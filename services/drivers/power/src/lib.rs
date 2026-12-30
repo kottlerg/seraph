@@ -4,10 +4,12 @@
 // services/drivers/power/src/lib.rs
 
 //! What a kept driver does in a system sleep (docs/power-management.md §
-//! Devices): the [`Gate`] its service loop passes to the device, and the
-//! [`Control`] that answers devmgr's `SUSPEND` and `RESUME`
-//! (`ipc::driver_power_labels`) through the driver's own [`Power`], on a
-//! thread of its own (`start`).
+//! Devices): it answers devmgr's `SUSPEND` and `RESUME`
+//! (`ipc::driver_power_labels`) on a thread of its own (`start`), through a
+//! [`Kept`]. A driver whose service loop runs one short request at a time keeps
+//! its device behind a [`Gate`], and its [`Kept`] is the [`Control`] of that gate
+//! over the driver's own [`Power`]. One whose loop has to answer its clients
+//! while the device is down gives a [`Kept`] of its own.
 
 pub mod alarm;
 
@@ -18,8 +20,8 @@ use ipc::IpcMessage;
 use ipc::driver_power_labels::{self as labels, Op};
 use ipc::gate::gate;
 
-/// How long a `SUSPEND` waits for the request in flight; devmgr waits longer
-/// for the reply.
+/// How long a `SUSPEND` waits for the request in flight, whatever answers it
+/// ([`Kept::suspend`]); devmgr waits longer for the reply.
 pub const DRAIN_BOUND: Duration = Duration::from_secs(10);
 
 /// The device, which one request at a time uses, and none while the gate is
@@ -146,83 +148,27 @@ pub enum Suspend
     Failed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stage
+/// How a kept driver takes the two verbs. The control thread makes every call.
+pub trait Kept
 {
-    Serving,
-    /// A `SUSPEND` was refused: the gate is closed over a device that serves.
-    Refused,
-    Suspended,
-}
-
-/// The control endpoint's side of the gate.
-pub struct Control<T, P>
-{
-    gate: Arc<Gate<T>>,
-    power: P,
-    stage: Stage,
-}
-
-impl<T, P: Power<T>> Control<T, P>
-{
-    /// The control of `gate`'s device, which serves.
-    pub const fn new(gate: Arc<Gate<T>>, power: P) -> Self
-    {
-        Self {
-            gate,
-            power,
-            stage: Stage::Serving,
-        }
-    }
+    /// Take what the control thread alone can hold: called there once, before
+    /// the first request is taken.
+    fn begin(&mut self) {}
 
     /// Answer a `SUSPEND`, waiting at most `bound` for the request in flight.
-    /// One that follows another without a `RESUME` fails and changes nothing.
-    pub fn suspend(&mut self, wake_delay: Option<u64>, bound: Duration) -> Suspend
-    {
-        if self.stage != Stage::Serving
-        {
-            return Suspend::Failed;
-        }
-        self.stage = Stage::Refused;
-        let power = &mut self.power;
-        match self
-            .gate
-            .close(bound, |device| power.suspend(device, wake_delay))
-        {
-            None => Suspend::Busy,
-            Some(Err(Failed)) => Suspend::Failed,
-            Some(Ok(alarm)) =>
-            {
-                self.stage = Stage::Suspended;
-                Suspend::Quiet { alarm }
-            }
-        }
-    }
+    /// `wake_delay` is that of [`Power::suspend`]. One that follows another
+    /// without a `RESUME` fails and changes nothing.
+    fn suspend(&mut self, wake_delay: Option<u64>, bound: Duration) -> Suspend;
 
-    /// Answer a `RESUME`: set a suspended device up and open the gate; only
-    /// open it after a refused `SUSPEND`; do nothing without one.
+    /// Answer a `RESUME`: set a suspended device up and serve; after a refused
+    /// `SUSPEND` only serve, and without one do nothing.
     ///
     /// # Errors
-    /// The device does not come back. The gate stays closed.
-    pub fn resume(&mut self) -> Result<(), Failed>
-    {
-        if self.stage == Stage::Suspended
-        {
-            let power = &mut self.power;
-            self.gate
-                .close(Duration::ZERO, |device| power.resume(device))
-                .unwrap_or(Err(Failed))?;
-        }
-        if self.stage != Stage::Serving
-        {
-            self.stage = Stage::Serving;
-            self.gate.open();
-        }
-        Ok(())
-    }
+    /// The device does not come back.
+    fn resume(&mut self) -> Result<(), Failed>;
 
     /// The reply to one request on the control endpoint.
-    pub fn answer(&mut self, request: &IpcMessage) -> IpcMessage
+    fn answer(&mut self, request: &IpcMessage) -> IpcMessage
     {
         let admitted = match gate(&labels::TABLE, request)
         {
@@ -256,20 +202,82 @@ impl<T, P: Power<T>> Control<T, P>
     }
 }
 
-/// The [`Power`] of a driver whose device cannot be suspended: a `SUSPEND`
-/// is refused, and the device serves on.
-pub struct Refuses;
-
-impl<T> Power<T> for Refuses
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage
 {
-    fn suspend(&mut self, _device: &mut T, _wake_delay: Option<u64>) -> Result<bool, Failed>
+    Serving,
+    /// A `SUSPEND` was refused: the gate is closed over a device that serves.
+    Refused,
+    Suspended,
+}
+
+/// The control endpoint's side of the gate.
+pub struct Control<T, P>
+{
+    gate: Arc<Gate<T>>,
+    power: P,
+    stage: Stage,
+}
+
+impl<T, P: Power<T>> Control<T, P>
+{
+    /// The control of `gate`'s device, which serves.
+    pub const fn new(gate: Arc<Gate<T>>, power: P) -> Self
     {
-        Err(Failed)
+        Self {
+            gate,
+            power,
+            stage: Stage::Serving,
+        }
+    }
+}
+
+impl<T, P: Power<T>> Kept for Control<T, P>
+{
+    fn begin(&mut self)
+    {
+        self.power.begin();
     }
 
-    fn resume(&mut self, _device: &mut T) -> Result<(), Failed>
+    fn suspend(&mut self, wake_delay: Option<u64>, bound: Duration) -> Suspend
     {
-        Err(Failed)
+        if self.stage != Stage::Serving
+        {
+            return Suspend::Failed;
+        }
+        self.stage = Stage::Refused;
+        let power = &mut self.power;
+        match self
+            .gate
+            .close(bound, |device| power.suspend(device, wake_delay))
+        {
+            None => Suspend::Busy,
+            Some(Err(Failed)) => Suspend::Failed,
+            Some(Ok(alarm)) =>
+            {
+                self.stage = Stage::Suspended;
+                Suspend::Quiet { alarm }
+            }
+        }
+    }
+
+    /// Open the gate, over a device set up again when it was suspended. It stays
+    /// closed when the device does not come back.
+    fn resume(&mut self) -> Result<(), Failed>
+    {
+        if self.stage == Stage::Suspended
+        {
+            let power = &mut self.power;
+            self.gate
+                .close(Duration::ZERO, |device| power.resume(device))
+                .unwrap_or(Err(Failed))?;
+        }
+        if self.stage != Stage::Serving
+        {
+            self.stage = Stage::Serving;
+            self.gate.open();
+        }
+        Ok(())
     }
 }
 
@@ -280,10 +288,9 @@ impl<T> Power<T> for Refuses
 /// No endpoint was delivered (`endpoint` is 0), or the thread was not
 /// started.
 #[cfg(target_os = "seraph")]
-pub fn start<T, P>(endpoint: u64, mut control: Control<T, P>) -> std::io::Result<()>
+pub fn start<K>(endpoint: u64, mut control: K) -> std::io::Result<()>
 where
-    T: Send + 'static,
-    P: Power<T> + Send + 'static,
+    K: Kept + Send + 'static,
 {
     if endpoint == 0
     {
@@ -295,7 +302,7 @@ where
             let ipc_buf = std::os::seraph::current_ipc_buf();
             let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
             let mut reply = ipc::serve::Reply::new();
-            control.power.begin();
+            control.begin();
             loop
             {
                 // SAFETY: ipc_buf is this thread's IPC buffer page, which the
@@ -508,18 +515,6 @@ mod tests
         let (_, mut refused) = control(Hooks::default());
         send(&mut refused, labels::SUSPEND, &[0], 0);
         assert_eq!(refused.stage, Stage::Serving, "no right, no suspend");
-    }
-
-    // Defect caught: a driver with no way to suspend that stops serving, or
-    // reports its device quiet.
-    #[test]
-    fn a_driver_that_cannot_suspend_refuses_and_serves_on()
-    {
-        let gate = Arc::new(Gate::new(Log::new()));
-        let mut control = Control::new(Arc::clone(&gate), Refuses);
-        assert_eq!(control.suspend(Some(5), LONG), Suspend::Failed);
-        assert_eq!(control.resume(), Ok(()));
-        gate.pass(|log| assert_eq!(*log, Log::new()));
     }
 
     // Defect caught: requests let through to a device that did not come back.

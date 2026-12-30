@@ -30,6 +30,15 @@
 //!   the server holds C's request, so the reply-and-receive binds it.
 //! - runs on: as binds, with C pinned to P.
 //!
+//! The server holds C's request [`SETTLE_MS`] after the second caller says that
+//! it is about to call, which makes a queued call likely and no more: a second
+//! caller held off its CPU for longer calls after the reply-and-receive has
+//! parked, and the criterion excludes the round. C ends every round of these two
+//! cases by waiting for the second caller's call of that round to return. So no
+//! round starts with a second caller still in the call of the one before, and,
+//! as the server answers that call after its records of the round, the harness
+//! checks no round the server has still to record.
+//!
 //! Each round C first sleeps a tick on its case's CPU, so the sleep's wake,
 //! which links it at the tail, starts a fresh turn (scheduler.md § Time Slice
 //! Policy): a call and a pass start none, and a turn that runs out during a
@@ -103,7 +112,7 @@ const DONE_POLLS: u32 = 4_000;
 
 /// Milliseconds the server holds a request before its reply-and-receive: for
 /// the caller's switch-out to complete, and for the second caller's call to
-/// queue.
+/// queue, which it makes likely and does not ensure.
 const SETTLE_MS: u64 = 2;
 
 /// The ticks of the fresh turn C's sleep starts each round: a fair thread's
@@ -158,10 +167,12 @@ const CASES: [Case; 3] = [Case::Parks, Case::Binds, Case::RunsOn];
 /// The case running, as its index in [`CASES`].
 static CASE: AtomicU32 = AtomicU32::new(0);
 
-/// The round whose request the server holds, and the round the second
-/// caller has called for (1-based; 0 before the first).
+/// The round whose request the server holds, the round the second caller is
+/// about to call for, and the round its call has returned from (1-based; 0
+/// before the first).
 static HOLDING: AtomicU32 = AtomicU32::new(0);
 static SECOND_CALLED: AtomicU32 = AtomicU32::new(0);
+static SECOND_RETURNED: AtomicU32 = AtomicU32::new(0);
 
 /// The CPU C's call returned on, each round.
 static RAN_ON: [AtomicU32; ROUNDS as usize] = [const { AtomicU32::new(u32::MAX) }; ROUNDS as usize];
@@ -383,6 +394,7 @@ fn rounds(
     CASE.store(u32::try_from(index).unwrap_or(0), Ordering::Release);
     HOLDING.store(0, Ordering::Release);
     SECOND_CALLED.store(0, Ordering::Release);
+    SECOND_RETURNED.store(0, Ordering::Release);
     CHILD_ERRORS.store(0, Ordering::Release);
     for ran_on in &RAN_ON
     {
@@ -721,7 +733,8 @@ fn mark_server_return(me: u64, round: u64, before: Option<u64>)
 /// turn (pinned there for the runs-on case, left unpinned after reaching it
 /// and sleeping otherwise), read its placement counts,
 /// call with the round as label, record the CPU the call returned on and the
-/// counts' differences, and mark the round; then report on `done`.
+/// counts' differences, and mark the round, then wait for the second caller's
+/// call of the round to return (when the case has one); then report on `done`.
 extern "C" fn caller_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `rounds` published for C.
@@ -794,12 +807,18 @@ extern "C" fn caller_entry(arg: u64) -> !
             }
             _ => fail(),
         }
+        if case.second_caller() && !wait_for(&SECOND_RETURNED, round)
+        {
+            fail();
+            break;
+        }
     }
     let _ = notification_send(done, 1);
     thread_exit()
 }
 
-/// The second caller: each round, once the server holds C's request, call.
+/// The second caller: each round, once the server holds C's request, call, and
+/// say when the call has returned.
 extern "C" fn second_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `rounds` published for the second caller.
@@ -824,6 +843,7 @@ extern "C" fn second_entry(arg: u64) -> !
             fail();
             break;
         }
+        SECOND_RETURNED.store(round, Ordering::Release);
     }
     thread_exit()
 }

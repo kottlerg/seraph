@@ -4459,8 +4459,8 @@ pub fn query_residency(
 
 /// The pause between two `PROCESS_DIED` calls of one teardown while memmgr
 /// replies `TEARDOWN_WAIT`: a grant of the dead process is being zeroed, or
-/// another call's revoke of a grant of it runs, as long as the grant's lendees
-/// made it (docs/limits.md § memmgr, `TEARDOWN_STEPS`). A zero takes memmgr
+/// another call makes its part of the revokes of its grants, at most
+/// `TEARDOWN_STEPS` kernel calls (docs/limits.md § memmgr). A zero takes memmgr
 /// at most about a second (`GRANT_REPLY_PAGES`,
 /// services/memmgr/docs/ipc-interface.md § Label 1), so the teardown asks
 /// again at most about a thousand times for it; each call is a short hold of

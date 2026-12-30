@@ -35,6 +35,13 @@ which owes no acknowledgement, it relays each delivery. The design is
 specified in
 [docs/virtio-architecture.md](../../docs/virtio-architecture.md).
 
+A driver that keeps its device through a system sleep takes it down and sets it up again over what
+it already has. `SplitVirtqueue::restart` puts a queue whose device is reset back to its first state
+in the same ring memory: the rings zeroed, every descriptor free, both indices 0.
+`isr::serve_until_paused` is the interrupt loop that a signal of the driver's own (`isr::PAUSE`)
+ends: it acknowledges the delivery that came with the pause first and nothing after, so the line
+owes nothing when it returns, and the driver's thread calls it again once the device is set up.
+
 ---
 
 ## Source Layout
@@ -54,7 +61,7 @@ virtio/core/
     ├── bootstrap.rs      # DeliveredDevice, DeviceInterrupt: the resource list of a VirtIO driver
     ├── dma.rs            # Map and unmap a driver's buffers for its device (DMA capability)
     ├── isr.rs            # Interrupt-service loop (wired: bounded wait, ISR read, acknowledge,
-    │                     #   signal; MSI-X: wait, signal)
+    │                     #   signal; MSI-X: wait, signal), and its pause for a system sleep
     ├── pci.rs            # Modern PCI transport register access, MSI-X vector routing, the
     │                     #   decode of a configuration read (config_word_addr, settle, settle_with)
     ├── property.rs       # The decoders' contract over any input (virtio_core_holds), for the

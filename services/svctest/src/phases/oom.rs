@@ -25,6 +25,7 @@ use svctest_fixtures::Fixture;
 
 use super::crashd_hold::Faulter;
 use super::fixtures;
+use super::progress::Progress;
 use super::session_servers::ServersUp;
 use super::sessiond::crashme_path;
 use crate::bootstrap::Caps;
@@ -38,15 +39,11 @@ pub(super) const OOMD_RECIPE: &str = "/system/config/svcmgr/services/oomd.svc";
 /// crashd's recipe, when the image starts crashd.
 const CRASHD_RECIPE: &str = svctest_fixtures::CRASHD_STAGED_PATH;
 
-/// How long the phase waits for the level to read `NORMAL`: before the
-/// fill, for what earlier phases left, and after it, for oomd's grace, its
-/// stop (with `stopsrc`'s job stopped first, a cooldown later), and
-/// memmgr's reclaim of the fixture's memory. A test wait bound.
-const NORMAL_WAIT: Duration = Duration::from_secs(60);
-
-/// How long the phase waits for oomd's and crashd's lines to reach logd's
-/// history once the level has fallen. A test wait bound.
-const LOG_WAIT: Duration = Duration::from_secs(10);
+/// How long a wait for the level, or for what oomd's stops change, goes on
+/// with nothing logged: past oomd's grace and its cooldown between two stops,
+/// and memmgr's reclaim of what a stop ended, none of which logs. A test wait
+/// bound.
+const LEVEL_STALL: Duration = Duration::from_secs(60);
 
 /// How often the phase reads the level, or logd's history, while it waits.
 const LEVEL_POLL: Duration = Duration::from_millis(20);
@@ -666,15 +663,11 @@ fn hold_svcmgr(crasher: u64, phase: &str)
 {
     std::fs::write(BOOT_HOLD, b"").unwrap_or_else(|e| panic!("{phase}: writing {BOOT_HOLD}: {e}"));
     super::svcmgr::fault_worker(crasher, phase);
-    let start = Instant::now();
-    while std::fs::metadata(BOOT_HELD).is_err()
-    {
-        assert!(
-            start.elapsed() < CHILD_WAIT,
-            "{phase}: the fixture's next instance is not held {CHILD_WAIT:?} after the fault"
-        );
-        std::thread::sleep(LEVEL_POLL);
-    }
+    Progress::start()
+        .until(LEVEL_POLL, |_| std::fs::metadata(BOOT_HELD).ok())
+        .unwrap_or_else(|why| {
+            panic!("{phase}: the fixture's next instance is not held after the fault: {why}")
+        });
 }
 
 /// Wait until logd's history holds, past the entry numbered `since`, oomd's
@@ -720,24 +713,25 @@ fn check_while_held(caps: &Caps, begun_us: u64, seen: WhileHeld, phase: &str) ->
         !seen.kept,
         "{phase}: memhog still held its pages after its stop"
     );
-    let lines = |needle: &[u8]| {
-        super::procmgr::logd_history_with(caps.logd_query, None, |entry| {
-            entry.us >= begun_us && entry.us <= seen.released_us && contains(entry.bytes, needle)
+    let unanswered = Progress::new(caps.logd_query)
+        .until(LEVEL_POLL, |progress| {
+            let (mut stops, mut unanswered) = (0usize, 0usize);
+            let read = progress.read(|entry| {
+                if entry.us >= begun_us && entry.us <= seen.released_us
+                {
+                    let stop = contains(entry.bytes, GATE_STOP_LINE);
+                    stops = stops.saturating_add(usize::from(stop));
+                    let left = contains(entry.bytes, UNANSWERED_LINE);
+                    unanswered = unanswered.saturating_add(usize::from(left));
+                }
+            });
+            (read && stops > 0).then_some(unanswered)
         })
-        .into_iter()
-        .filter(|&found| found)
-        .count()
-    };
-    let start = Instant::now();
-    while lines(GATE_STOP_LINE) == 0
-    {
-        assert!(
-            start.elapsed() < LOG_WAIT,
-            "{phase}: oomd's act read no stop source while svcmgr's main thread was held"
-        );
-        std::thread::sleep(LEVEL_POLL);
-    }
-    let unanswered = lines(UNANSWERED_LINE);
+        .unwrap_or_else(|why| {
+            panic!(
+                "{phase}: oomd's act read no stop source while svcmgr's main thread was held: {why}"
+            )
+        });
     assert_eq!(
         unanswered, 0,
         "{phase}: svcmgr left oomd's request for its stop sources unanswered"
@@ -781,9 +775,9 @@ pub(super) fn gate_staged(phase: &str) -> bool
 /// the pages another process frees in the window, which the fixture takes back
 /// only at its next tick (`mem_fill::TICK_MS`). Fails `phase` when the level
 /// does not read `CRITICAL` after the fill, or `NORMAL` after the window,
-/// within [`NORMAL_WAIT`]. `during`, the reads of the level and the stop must
-/// allocate nothing and write no log line; the stack they use is touched before
-/// the fill.
+/// before [`Progress`] ends the wait. `during`, the reads of the level and the
+/// stop must allocate nothing and write no log line; the stack they use is
+/// touched before the fill.
 pub(super) fn critical_window(caps: &Caps, up: ServersUp, phase: &str, during: impl FnOnce())
 {
     critical_window_after(caps, up, phase, || {}, during);
@@ -933,50 +927,46 @@ fn hog_call(up: ServersUp, fixture: u64, phase: &str) -> u64
     reply.word(0)
 }
 
-/// Wait, up to [`NORMAL_WAIT`], for memhog to have taken back what oomd's stops
-/// freed: memmgr can promise a process outside the reserve nothing more
-/// (`mem_fill::available`, what memhog's top-up takes) and the level reads
-/// `CRITICAL`. A write made before that top-up, after a stop, is granted the
-/// stop's pages, so the stop case's toucher waits for it. Allocates nothing
-/// until it fails.
+/// Wait for memhog to have taken back what oomd's stops freed: memmgr can
+/// promise a process outside the reserve nothing more (`mem_fill::available`,
+/// what memhog's top-up takes) and the level reads `CRITICAL`. A write made
+/// before that top-up, after a stop, is granted the stop's pages, so the stop
+/// case's toucher waits for it. Allocates nothing until it fails.
 fn await_full(phase: &str)
 {
-    let start = Instant::now();
-    loop
+    let mut left = None;
+    let full = Progress::start()
+        .stalled_after(LEVEL_STALL)
+        .until(LEVEL_POLL, |_| {
+            left = mem_fill::available();
+            (left == Some(0)
+                && std::os::seraph::memory_pressure() == Some(MemoryPressure::Critical))
+            .then_some(())
+        });
+    if let Err(why) = full
     {
-        let left = mem_fill::available();
-        if left == Some(0) && std::os::seraph::memory_pressure() == Some(MemoryPressure::Critical)
-        {
-            return;
-        }
-        assert!(
-            start.elapsed() < NORMAL_WAIT,
+        panic!(
             "{phase}: memmgr can still promise {left:?} pages, or the level is not CRITICAL, \
-             {NORMAL_WAIT:?} after sessiond listed no candidate"
+             after sessiond listed no candidate: {why}"
         );
-        std::thread::sleep(LEVEL_POLL);
     }
 }
 
-/// Wait up to [`NORMAL_WAIT`] for the level to read `level`, and return how
-/// long it took; `when` names the wait in a failure. Allocates nothing until
-/// it fails.
+/// Wait for the level to read `level`, and return how long it took; `when`
+/// names the wait in a failure. Allocates nothing until it fails.
 fn await_level(level: MemoryPressure, phase: &str, when: &str) -> Duration
 {
     let start = Instant::now();
-    loop
-    {
-        let read = std::os::seraph::memory_pressure();
-        if read == Some(level)
-        {
-            return start.elapsed();
-        }
-        assert!(
-            start.elapsed() < NORMAL_WAIT,
-            "{phase}: the level read {read:?}, not {level:?}, {NORMAL_WAIT:?} {when}"
-        );
-        std::thread::sleep(LEVEL_POLL);
-    }
+    let mut read = None;
+    let reached = Progress::start()
+        .stalled_after(LEVEL_STALL)
+        .until(LEVEL_POLL, |_| {
+            read = std::os::seraph::memory_pressure();
+            (read == Some(level)).then(|| start.elapsed())
+        });
+    reached.unwrap_or_else(|why| {
+        panic!("{phase}: the level read {read:?}, not {level:?}, {when}: {why}")
+    })
 }
 
 /// The counts of the log lines the phase reads, across logd's history.
@@ -1011,26 +1001,33 @@ struct Lines
 
 impl Lines
 {
-    /// The counts once `done` holds of them, read every [`LEVEL_POLL`]
-    /// for up to [`LOG_WAIT`]; the last counts read when it never does.
+    /// The counts once `done` holds of them, read every [`LEVEL_POLL`]; the
+    /// last counts read when [`Progress`] ends the wait first.
     fn await_where(query: u64, done: impl Fn(&Self) -> bool) -> Self
     {
-        let start = Instant::now();
-        loop
-        {
-            let lines = Self::read(query);
-            if done(&lines) || start.elapsed() > LOG_WAIT
+        let mut last = None;
+        let _ = Progress::new(query).until(LEVEL_POLL, |progress| {
+            let mut history = Vec::new();
+            if !progress.read(|entry| history.push((entry.kind, entry.bytes.to_vec())))
             {
-                return lines;
+                return None;
             }
-            std::thread::sleep(LEVEL_POLL);
-        }
+            let lines = Self::of(query, &history);
+            last = Some(lines);
+            done(&lines).then_some(())
+        });
+        last.unwrap_or_else(|| Self::read(query))
     }
 
     /// The counts in logd's history now, read through `query`.
     fn read(query: u64) -> Self
     {
-        let history = super::procmgr::logd_history(query, None);
+        Self::of(query, &super::procmgr::logd_history(query, None))
+    }
+
+    /// The counts in `history`, newest first, which `query` read.
+    fn of(query: u64, history: &[(u8, Vec<u8>)]) -> Self
+    {
         let count = |needle: &[u8]| {
             history
                 .iter()
@@ -1209,21 +1206,21 @@ impl Held
         Self { session, send }
     }
 
-    /// Wait, up to [`NORMAL_WAIT`], for sessiond to list no candidate: oomd
-    /// has stopped every session and job, or the level has fallen first,
-    /// which the checks after report. Allocates nothing until it fails.
+    /// Wait for sessiond to list no candidate: oomd has stopped every session
+    /// and job, or the level has fallen first, which the checks after report.
+    /// Allocates nothing until it fails.
     fn await_no_candidate(&self, phase: &str)
     {
-        let start = Instant::now();
-        while super::sessiond::candidate_count(self.send, phase) != 0
-            && std::os::seraph::memory_pressure() == Some(MemoryPressure::Critical)
-        {
-            assert!(
-                start.elapsed() < NORMAL_WAIT,
-                "{phase}: sessiond still lists candidates {NORMAL_WAIT:?} after the fill"
-            );
-            std::thread::sleep(LEVEL_POLL);
-        }
+        Progress::start()
+            .stalled_after(LEVEL_STALL)
+            .until(LEVEL_POLL, |_| {
+                (super::sessiond::candidate_count(self.send, phase) == 0
+                    || std::os::seraph::memory_pressure() != Some(MemoryPressure::Critical))
+                .then_some(())
+            })
+            .unwrap_or_else(|why| {
+                panic!("{phase}: sessiond still lists candidates after the fill: {why}")
+            });
     }
 
     /// Check that oomd stopped the session's job once, first, before
@@ -1292,13 +1289,12 @@ impl Toucher
         ))
     }
 
-    /// Wait, up to [`NORMAL_WAIT`], for crashd's line that it holds a write
-    /// of the child's, read from logd's history; fail at once when the child
-    /// exits with no such line, its writes all served. Allocates nothing until
-    /// it fails.
+    /// Wait for crashd's line that it holds a write of the child's, read from
+    /// logd's history; fail at once when the child exits with no such line, its
+    /// writes all served. Allocates nothing until it fails.
     fn await_held(&mut self, phase: &str)
     {
-        let start = Instant::now();
+        let mut progress = Progress::start().stalled_after(LEVEL_STALL);
         while self.0.logged(HELD_LINE) == 0
         {
             if let Some(status) = self.0.exited()
@@ -1311,11 +1307,14 @@ impl Toucher
                 );
                 return;
             }
-            assert!(
-                start.elapsed() < NORMAL_WAIT,
-                "{phase}: crashd held none of oom-touch's {TOUCH_PAGES} writes {NORMAL_WAIT:?} \
-                 after the go, with oomd stopping nothing past stopsrc's gate"
-            );
+            progress.look();
+            if let Some(why) = progress.ended()
+            {
+                panic!(
+                    "{phase}: crashd held none of oom-touch's {TOUCH_PAGES} writes after the go, \
+                     with oomd stopping nothing past stopsrc's gate: {why}"
+                );
+            }
             std::thread::sleep(LEVEL_POLL);
         }
     }

@@ -1141,6 +1141,151 @@ fn read_first_block(cap: u64, what: &str) -> u64
     call(cap, &read, what).label
 }
 
+/// What the driver of a held disk answered, `None` for a call that failed.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct HeldAnswers
+{
+    geometry: Option<u64>,
+    registered: Option<u64>,
+    retired: Option<u64>,
+    read: Option<u64>,
+    state: Option<u64>,
+    /// Whether the read left the region's memory as it was.
+    untouched: bool,
+}
+
+impl HeldAnswers
+{
+    /// Every request is answered: the geometry, a partition's registration and
+    /// its retirement as ever, and a read, with the region's state, that the
+    /// region serves nothing yet, so that vfsd does not take the driver for a
+    /// failed one.
+    pub(super) fn assert(&self)
+    {
+        let (served, pending) = (Some(blk_errors::SUCCESS), Some(blk_errors::REGION_PENDING));
+        assert_eq!(
+            *self,
+            Self {
+                geometry: served,
+                registered: served,
+                retired: served,
+                read: pending,
+                state: pending,
+                untouched: true,
+            },
+            "blk_regions: what a held disk's driver answered"
+        );
+    }
+}
+
+/// A disk that a system sleep is to hold: a pattern on its scratch range, and a
+/// region of its whole-disk cap to read it back through.
+pub(super) struct HeldDisk
+{
+    region: Region,
+    lba: u64,
+    count: u64,
+    /// What the scratch blocks held.
+    saved: Vec<u8>,
+}
+
+impl HeldDisk
+{
+    /// The byte the pattern on the scratch blocks counts up from.
+    const SEED: u8 = 0x5C;
+
+    /// Write the pattern to one page of the scratch range of `disk`, a whole-disk
+    /// cap.
+    pub(super) fn new(disk: u64) -> Self
+    {
+        let (block, _) = geometry(disk, "a disk to hold");
+        let in_blocks = |bytes: u64| bytes.checked_div(block).expect("a block size of zero");
+        let region = Region::register(
+            disk,
+            blk_labels::REGION_DEVICE_READS_WRITES,
+            "a held disk's region",
+        )
+        .unwrap_or_else(|label| panic!("blk_regions: a held disk's region refused ({label:#x})"));
+        let mut held = Self {
+            region,
+            lba: in_blocks(SCRATCH_BASE),
+            count: in_blocks(syscall_abi::PAGE_SIZE),
+            saved: Vec::new(),
+        };
+        held.transfer_ok(blk_labels::BLK_READ_REGION, "saving a held disk's blocks");
+        held.saved = held.region.get(0, page());
+        held.region.put(0, &pattern(Self::SEED));
+        held.transfer_ok(blk_labels::BLK_WRITE_REGION, "writing a disk to hold");
+        held.region.put(0, &vec![0; page()]);
+        held
+    }
+
+    fn transfer_ok(&self, label: u64, what: &str)
+    {
+        self.region
+            .transfer_ok(label, self.lba, self.count, 0, what);
+    }
+
+    /// Ask the held disk's driver, through its whole-disk cap `disk`, for each
+    /// thing vfsd asks of it. It asserts nothing: a failure while the serial driver
+    /// is away too would not reach the console ([`HeldAnswers::assert`]).
+    pub(super) fn ask(&self, disk: u64) -> HeldAnswers
+    {
+        let run = [self.lba, self.count, 0];
+        let registered = Self::answer(disk, blk_labels::REGISTER_PARTITION, &run[..2]);
+        let retired = registered.and_then(|(_, grant)| grant).and_then(|grant| {
+            let retired = Self::answer(grant, blk_labels::BLK_RETIRE_PARTITION, &[]);
+            let _ = syscall::cap_delete(grant);
+            retired
+        });
+        let label = |answer: Option<(u64, Option<u64>)>| answer.map(|(label, _)| label);
+        HeldAnswers {
+            geometry: label(Self::answer(disk, blk_labels::BLK_GET_GEOMETRY, &[])),
+            registered: label(registered),
+            retired: label(retired),
+            read: label(Self::answer(
+                self.region.cap,
+                blk_labels::BLK_READ_REGION,
+                &run,
+            )),
+            state: state(self.region.cap),
+            untouched: self.region.get(0, page()) == vec![0; page()],
+        }
+    }
+
+    /// The status of the request `label` of `words` on `cap`, and the second
+    /// capability of its reply; `None` when the call failed.
+    fn answer(cap: u64, label: u64, words: &[u64]) -> Option<(u64, Option<u64>)>
+    {
+        let mut msg = IpcMessage::builder(label);
+        for (at, &word) in words.iter().enumerate()
+        {
+            msg = msg.word(at, word);
+        }
+        // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+        let reply = unsafe { ipc::ipc_call(cap, &msg.build(), current_ipc_buf()) }.ok()?;
+        Some((reply.label, reply.caps().get(1).copied()))
+    }
+
+    /// Once the disk serves again, the region reads what was written before, and
+    /// the scratch blocks get back what they held.
+    pub(super) fn assert_kept(self)
+    {
+        self.transfer_ok(blk_labels::BLK_READ_REGION, "reading a disk that was held");
+        assert_eq!(
+            self.region.get(0, page()),
+            pattern(Self::SEED),
+            "blk_regions: what a disk held through its suspend"
+        );
+        self.region.put(0, &self.saved);
+        self.transfer_ok(
+            blk_labels::BLK_WRITE_REGION,
+            "restoring a held disk's blocks",
+        );
+        self.region.unregister("a held disk's region");
+    }
+}
+
 /// No client of the driver waits for devmgr behind another's region: with
 /// devmgr's threads suspended, so that it answers no `DMA_MAP` and no
 /// `DMA_UNMAP`, as when its IOMMU driver hangs or restarts, a transfer, the
@@ -1183,16 +1328,81 @@ fn others_are_served(served: &Region, disk: u64, when: &str)
     end_scratch(&fresh, when);
 }
 
-/// The end of `region` has not been signalled. The result of its registration may
-/// be pending still, a wait for it having ended with the driver's own answer.
+/// What has been signalled of the end of `region`: `REGION_WITHDRAWN`,
+/// `REGION_NOT_WITHDRAWN`, or 0 for nothing. The result of its registration may be
+/// pending still, a wait for it having ended with the driver's own answer.
+fn end_signalled(region: &Region, when: &str) -> u64
+{
+    match blk_region::look(region.liveness, 0)
+    {
+        Seen::Nothing => 0,
+        Seen::Signal(bits) =>
+        {
+            bits & (blk_labels::REGION_WITHDRAWN | blk_labels::REGION_NOT_WITHDRAWN)
+        }
+        seen @ (Seen::TimeUp | Seen::NoCap) =>
+        {
+            panic!("blk_regions: a region's liveness Notification {when}: {seen:?}")
+        }
+    }
+}
+
+/// The end of `region` has not been signalled.
 fn end_not_signalled(region: &Region, when: &str)
 {
-    let ended = blk_labels::REGION_WITHDRAWN | blk_labels::REGION_NOT_WITHDRAWN;
-    let seen = blk_region::look(region.liveness, 0);
-    assert!(
-        matches!(seen, Seen::Nothing) || matches!(seen, Seen::Signal(bits) if bits & ended == 0),
-        "blk_regions: a region's liveness Notification {when}: {seen:?}"
+    assert_eq!(
+        end_signalled(region, when),
+        0,
+        "blk_regions: the end of a region, signalled {when}"
     );
+}
+
+/// `region` waits to be mapped, says so, and serves no transfer.
+fn waits_to_be_mapped(region: &Region, when: &str)
+{
+    assert_eq!(
+        (
+            state(region.cap),
+            region.transfer(blk_labels::BLK_READ_REGION, 0, 1, 0, when)
+        ),
+        (Some(blk_errors::REGION_PENDING), blk_errors::REGION_PENDING),
+        "blk_regions: the state of a region {when}, and a transfer on it"
+    );
+}
+
+/// With devmgr suspended, a region of `partition` that was unregistered while the
+/// driver's call to devmgr for it was outstanding. It waits and serves no transfer
+/// while it stands, and [`others_are_served`].
+///
+/// The driver's devmgr thread takes a region some time after its registration was
+/// answered. The end of one it had not taken yet is signalled before the
+/// unregistration is answered, since devmgr never hears of it. Such a region shows
+/// nothing, so another is registered, until the thread has taken one.
+fn ended_while_asked(disk: u64, partition: u64, served: &Region, when: &str) -> Region
+{
+    let what = "the region devmgr is asked to map";
+    let start = Instant::now();
+    loop
+    {
+        let region = begin(partition, what);
+        waits_to_be_mapped(&region, when);
+        others_are_served(served, disk, when);
+        region.end(what);
+        match end_signalled(&region, when)
+        {
+            0 => return region,
+            blk_labels::REGION_WITHDRAWN =>
+            {}
+            bits => panic!("blk_regions: the end of a region never mapped, {when}: {bits:#x}"),
+        }
+        await_gone(&[region.cap], what);
+        let _ = syscall::cap_delete(region.liveness);
+        region.release(what);
+        assert!(
+            start.elapsed() < REVOKE_WAIT,
+            "blk_regions: every region that ended {when} was withdrawn at once for {REVOKE_WAIT:?}"
+        );
+    }
 }
 
 /// [`Region::begin`] of a region of the usual size, which must be admitted.
@@ -1203,34 +1413,23 @@ fn begin(partition: u64, what: &str) -> Region
         .unwrap_or_else(|label| panic!("blk_regions: {what}: refused ({label:#x})"))
 }
 
-/// With devmgr's `threads` suspended, three regions wait to be mapped: the driver
-/// has asked devmgr for the first, and the others are queued behind it. Each says
-/// so and serves no transfer, and [`others_are_served`]. The first is
-/// unregistered and the last one's grant retired, both answered meanwhile; the end
-/// of the last, which devmgr never heard of, completes at once, and that of the
-/// first once devmgr runs on. The region left, on `partition`, is then mapped, and
-/// is returned.
+/// With devmgr's `threads` suspended, the driver asks devmgr to map a region, which
+/// is unregistered meanwhile ([`ended_while_asked`]), and two more are queued behind
+/// it. Each says that it waits and serves no transfer, and [`others_are_served`]. The
+/// last one's grant is retired, answered meanwhile; the end of that region, which
+/// devmgr never heard of, completes at once, and that of the first once devmgr runs
+/// on. The region left, on `partition`, is then mapped, and is returned.
 fn map_outstanding(threads: &[u64], disk: u64, partition: u64, served: &Region) -> Region
 {
     let when = "with a DMA_MAP outstanding";
     let retired = scratch_partition(disk);
     let held = Suspended::new(threads, when);
-    let asked = begin(partition, "the region devmgr is asked to map");
+    let asked = ended_while_asked(disk, partition, served, when);
     let queued = begin(partition, "a region queued behind it");
     let dropped = begin(retired.cap, "a region of a grant retired meanwhile");
-    for region in [&asked, &queued, &dropped]
-    {
-        assert_eq!(
-            (
-                state(region.cap),
-                region.transfer(blk_labels::BLK_READ_REGION, 0, 1, 0, when)
-            ),
-            (Some(blk_errors::REGION_PENDING), blk_errors::REGION_PENDING),
-            "blk_regions: the state of a region {when}, and a transfer on it"
-        );
-    }
+    waits_to_be_mapped(&queued, when);
+    waits_to_be_mapped(&dropped, when);
     others_are_served(served, disk, when);
-    asked.end("the region devmgr is asked to map");
     end_scratch(&retired, "the retire of a grant whose region waits");
     let what = "a region devmgr never heard of";
     await_ended(dropped.cap, dropped.liveness, what);

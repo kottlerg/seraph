@@ -545,7 +545,9 @@ memmgr's ledger lock for at most one batch of `TEARDOWN_STEPS` steps and
 ([docs/limits.md](../../../docs/limits.md) § memmgr), so a process however
 large is torn down over several calls, between which memmgr serves every
 other request. Before its batch, a call makes at most `TEARDOWN_STEPS`
-revokes of the process's charge-only grants, with no lock held; a call that
+calls of `SYS_CAP_REVOKE` for the process's charge-only grants, with no lock
+held, and stops at the first the kernel cuts short, which the next
+`PROCESS_DIED` goes on with after a `TEARDOWN_MORE`; a call that
 reaches a grant another call is revoking replies `TEARDOWN_WAIT`. A grant
 of the process whose zero was running when it died holds the entry until that
 zero ends and the grant's runs are back in the

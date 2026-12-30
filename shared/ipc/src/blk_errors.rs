@@ -57,7 +57,9 @@ pub const DEVICE_FAULT: u64 = 7;
 /// too; no unregistration makes room for a region larger than
 /// `MAX_MAPPING_BYTES`.
 pub const REGION_LIMIT: u64 = 8;
-/// The region is registered and waits for devmgr to map it for the device: the
-/// answer to a transfer on it, or to a `BLK_REGION_STATE`, until the driver has
-/// signalled the result on its liveness Notification.
+/// The region is registered and serves no transfer yet: devmgr has not mapped it
+/// for the device, and the driver has signalled no result on its liveness
+/// Notification, or a system sleep holds the device (docs/power-management.md §
+/// Devices). The answer to a transfer on it, which then moved nothing, and to a
+/// `BLK_REGION_STATE`. It is no sign that the driver failed.
 pub const REGION_PENDING: u64 = 9;

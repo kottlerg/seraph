@@ -164,7 +164,7 @@ present (§ Output sinks).
 
 logd's history holds the completed entries of every slot, text lines and records, within
 the history's byte bound (256 KiB to 2 MiB with the machine's RAM) together, and at most the
-per-slot bound (32 entries at 256 KiB, in proportion above) of one slot
+per-slot bound (82 to 256 entries with the byte bound) of one slot
 (§ History; [`lib.rs`](../slot-table/src/lib.rs)). `log_labels::QUERY_HISTORY` reads it (§ Queries).
 
 Lines exceeding `LINE_BUF_SIZE` (256 bytes) flush without a
@@ -475,25 +475,26 @@ past the bound drops entries until the new one fits, each chosen from one order 
    goes only once none other is left ([sinks.md](sinks.md) § Pace); when a `hold` sink keeps every
    entry, it is the oldest entry of the first session's badge with the most entries.
 
-An owner that fills the history so drops its own entries, those of its busiest session first,
-and never another owner's while it holds more, unless a `hold` sink still owes every entry it
-holds; the system's entries are dropped so only while the system holds more than its reserve, and
-more past it than any session's owner holds, or while a `hold` sink still owes every entry of the
-owners ranked before it, so a session logging without pause cannot push the system's diagnostics out
-while the `hold` sinks keep pace. A slot keeps at most its last
-`PER_SLOT_HISTORY_MIN` (32) entries, scaled by the byte bound's ratio to the floor, a further entry
-dropping its own oldest entry no `hold` sink shows and has not written, else its oldest, so one
-sender logging without pause does not push a quieter or a dead sender's last lines out alone, and a
-sender's lines below every `hold` sink's level, which no window paces, do not push out its own lines
-a sink has still to write. The kernel's slot and logd's own are the exception: no window paces them
-(§ Hold window), so a further entry of theirs drops their oldest entry no `hold` sink shows and has
-not written, and keeps the others, which the byte bound alone then limits. A crash report's slot
-(§ Crash reports) keeps at least `crash_report::MAX_LINES` (82) entries, the longest crash block
-([services/crashd/docs/block-format.md](../../crashd/docs/block-format.md)), whatever the per-slot
-bound, so the one block written in it is held whole within the byte bound. An entry dropped before a
-sink reached it is counted as that sink's drop. The bound holds whatever the number of senders, so a
-logd restarted while memory is critical, to which every live sender is new, holds no more history
-than any other ([README](../README.md) § Role, Reserve service).
+An owner that fills the history so drops its own entries, those of its busiest session first, and
+never another owner's while it holds more, unless a `hold` sink still owes every entry it holds; the
+system's entries are dropped so only while the system holds more than its reserve, and more past it
+than any session's owner holds, or while a `hold` sink still owes every entry of the owners ranked
+before it, so a session logging without pause cannot push the system's diagnostics out while the
+`hold` sinks keep pace. A slot keeps at most its last entries, one for each
+`HISTORY_BYTES_PER_SLOT_ENTRY` (8 KiB) of the byte bound and at least `PER_SLOT_HISTORY_MIN` (82,
+`crash_report::MAX_LINES`), a further entry dropping its own oldest entry no `hold` sink shows and
+has not written, else its oldest, so one sender logging without pause does not push a quieter or a
+dead sender's last lines out alone, and a sender's lines below every `hold` sink's level, which no
+window paces, do not push out its own lines a sink has still to write. The kernel's slot and logd's
+own are the exception: no window paces them (§ Hold window), so a further entry of theirs drops
+their oldest entry no `hold` sink shows and has not written, and keeps the others, which the byte
+bound alone then limits. The per-slot bound is never below the longest crash block
+([services/crashd/docs/block-format.md](../../crashd/docs/block-format.md)), so a block is held
+whole, within the byte bound, in the crash report's slot (§ Crash reports) and in crashd's own,
+where the lines after a decline go and which logd cannot tell from another sender's. An entry
+dropped before a sink reached it is counted as that sink's drop. The bound holds whatever the number
+of senders, so a logd restarted while memory is critical, to which every live sender is new, holds
+no more history than any other ([README](../README.md) § Role, Reserve service).
 
 ### Retired slots
 
@@ -1018,7 +1019,7 @@ crash report:
   and its word 0 is the whole badge. A reader that trusts a crash block trusts it only from a
   flagged slot: the block was written by a holder of the debug authority through procmgr, about the
   process the badge's identity names.
-- **The history.** The slot keeps a whole crash block past the per-slot bound (§ History).
+- **The history.** The slot keeps a whole crash block, as every slot does (§ History).
 - **The eviction.** A death of the process evicts the crash report's slot with the process's, when
   it is live (§ Death-notification cascade), and a resync evicts it with its process (§ Death-queue
   resync). From then on logd refuses a `STREAM_BYTES` or `STREAM_RECORD` on the crash report's badge
@@ -1256,7 +1257,7 @@ Each holder of the barrier's authority holds it for one such act:
 |---|---|---|
 | pwrmgr | every power-off and reset it acts on, and its power-off on a core service's death ([pwrmgr](../../pwrmgr/README.md)) | the lines logged before the request or the death, a test's pass marker and crash reports among them |
 | acpid | on x86-64, its write of the sleep or reset register (`SLEEP`, `RESET`; [acpid](../../acpid/README.md) § Power requests) | its own line naming the write, which it logs after pwrmgr's flush and right before the write |
-| crashd | its decline of a fault ([crashd operation](../../crashd/docs/operation.md) § Per Fault) | the fault's report, since the decline can end logd itself |
+| crashd | its decline of a fault, and its next fault ([crashd operation](../../crashd/docs/operation.md) § Per Fault) | the fault's report, since the decline can end logd itself; its tokens also tell crashd whether the instance that took the report's lines still serves |
 | svctest | its `logd_sinks` phase's framebuffer cases, and that phase's stop of the serial driver, which stalls the serial sink ([svctest](../../svctest/README.md)); its `logd_flush` phase tests the barrier itself; its `logd_flood` phase's probe lines, each sent only once the probe holds fewer than `HOLD_WINDOW` lines unwritten (§ Hold window) | the lines of the phases before, the windows the boot's whole-lines checks read among them; for the probe, the room in its window, counted only from a `FLUSHED` answer given while every `hold` sink was served (`SINK_LIST`), since one given while no sink holds says nothing of a window |
 
 The label is served only on a badge carrying `log_labels::LOG_FLUSH_AUTHORITY` (§ Badge kinds).
@@ -1281,20 +1282,35 @@ The reply's label is its status:
 |---|---|---|
 | `FLUSHED` | 0 | `data[0]`: the token |
 | `FLUSH_PENDING` | 1 | `data[0]`: the token; `data[1]`: the retry hint, in milliseconds |
-| `FLUSH_INVALID` | 4 | none: `data[0]` sets a bit other than `AGAIN`, `ORDERLY` and `RESUME`, or both of the last two |
+| `FLUSH_GONE` | 2 | none: the token asked again for is an earlier logd instance's |
+| `FLUSH_INVALID` | 4 | none: `data[0]` sets a bit other than `AGAIN`, `ORDERLY` and `RESUME`, or both of the last two; or the token asked again for is one no instance has given |
 
 - **Token.** A new flush's token marks the end of the log as logd holds it when it answers: the
-  `seq` the next retained entry takes (§ History). A client never reads the token. It hands it back
-  unchanged when it asks again. A token holds only for the logd instance that issued it, since the
-  lines it marked went with the instance that held them. An instance reads every token as a number
-  of its own: one above the next `seq` it would issue (from before logd restarted, while the new
-  instance has retained fewer entries) answers `FLUSHED`, and a lower one waits on the new
-  instance's entries up to it, within the same bounds. Before the handover, init-logd answers an
-  authorised flush `FLUSHED`: it writes each line it takes to the UART, or leaves it off past its
-  bounds, before it answers ([handover-protocol.md](handover-protocol.md) § Answers before the
-  release). Once real-logd has begun to drain it, init-logd answers `FLUSH_PENDING` with token 0,
-  which no instance issues as a pending token (one is above a sink's cursor), and a client asks
-  again with a new flush.
+  `seq` the next retained entry takes (§ History), counted from the instance's **base**, the uptime
+  in microseconds at which it started, at least 1. A client never reads the token. It hands it back
+  unchanged when it asks again.
+- **Whose token.** A token holds only for the logd instance that gave it, since the lines it marked
+  went with the instance that held them, and an instance tells its own from every other's by the
+  number alone (`logd_codec::flush::judge`). One below its base is an earlier instance's: it answers
+  `FLUSH_GONE`, for the lines before that token are lost unless they were written, and the flush's
+  `ORDERLY` or `RESUME` was asked of the ended instance alone. One above the newest it could give is
+  no instance's: `FLUSH_INVALID`. Every token lies below the uptime at which it is given, so below
+  the base of every later instance: a new flush whose token would not, which takes more than one
+  entry retained for each microsecond since the instance started, is answered `FLUSH_PENDING` with
+  token 0 until the uptime has passed it. The uptime never goes back and stands still across a
+  system sleep, during which no instance starts or answers.
+- **An instance that ends within a wait.** On `FLUSH_GONE` `ipc::log_flush::wait` asks the instance
+  that serves for a new flush of the same kind, within the same bound, so an orderly end or a resume
+  reaches it, and returns to its caller that an instance was lost: `FLUSHED` from then on says
+  nothing of the lines the ended one took. pwrmgr and acpid go on with their act either way. crashd
+  takes a token before a report's first line and asks for it again after the decline, and sends the
+  whole report again when it is gone ([crashd's block
+  format](../../crashd/docs/block-format.md#delivery) § Delivery).
+- **Before the handover** init-logd answers an authorised flush `FLUSHED`, a new one with token 0,
+  which is below every instance's base: it writes each line it takes to the UART, or leaves it off
+  past its bounds, before it answers ([handover-protocol.md](handover-protocol.md) § Answers before
+  the release). Once real-logd has begun to drain it, init-logd answers `FLUSH_PENDING` with token
+  0, which no instance gives as a token, and a client asks again with a new flush.
 - **Flushed.** The log is flushed for a token once the cursor of every holding `hold` sink, serial's
   by default, is at or past it: every entry before it that the sink shows written, or given up
   (§ Output sinks). A sink that holds nobody (stalled, unserved, absent or `off`)
@@ -1309,7 +1325,8 @@ The reply's label is its status:
   token. Its own bound on the whole wait is its own. pwrmgr uses a log call's bound
   (`log::LOG_CALL_TIMEOUT_MS`) before a requested power-off or reset, and `SINK_STALL_MS` before
   its core-death power-off; acpid a log call's bound before its register write; crashd what is
-  left of a fault's 2 s bound.
+  left of a fault's 2 s bound before the decline, and 5 s or 10 s after it
+  ([crashd operation](../../crashd/docs/operation.md#bounds) § Bounds).
 - **Coverage.** A flush covers every entry retained before it: senders' lines, logd's own lines and
   the kernel's. A line whose message is still being served when the flush is answered is not
   covered, nor is one refused `WINDOW_FULL` and not yet sent again, nor one sent after. Such a
@@ -1341,22 +1358,22 @@ both are decisions, not defects:
   or more severe, and all the entries the serial sink was behind when it last stalled. The
   persistent-store sink keeps them across the warm reset that follows, when the platform keeps
   RAM: the next boot shows them ([sinks.md](sinks.md) § Persistent store).
-- **logd's own death.** The entries logd holds unwritten die with it. When no next instance
-  follows, svcmgr's own lines about the death are not lost: svcmgr logs them while it knows
-  init-logd serves the log endpoint, and otherwise prints them on the serial driver itself (svcmgr
-  restart protocol,
-  [§ Log sink start and emergency print](../../svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)),
-  while the entries the dead instance held stay lost. A restarted logd starts with a history of its
-  own. The processes that end logd, or the machine, wait on the flush barrier first
-  (§ Flush barrier): pwrmgr before a power-off or reset, acpid before the register write that enacts
-  one, crashd before it declines a fault, a fault of logd's own included. A fault of logd's owner
-  thread leaves logd unable to answer the flush: crashd's wait ends at its bound, and the report's
-  unwritten lines are lost with logd. The decline ends the faulting thread only, and after a fault
-  of another thread the owner answers on until procmgr tears the instance down, so the lines
-  any sender sends in that gap die with it too. crashd, which made the decline, sends none: it
-  logs nothing more until procmgr no longer lists the instance
-  ([crashd operation](../../crashd/docs/operation.md) § Per Fault), and its next lines wait on
-  the endpoint for the next instance.
+- **logd's own death.** The entries logd holds unwritten die with it. When no next instance follows,
+  svcmgr's own lines about the death are not lost: svcmgr logs them while it knows init-logd serves
+  the log endpoint, and otherwise prints them on the serial driver itself (svcmgr restart protocol,
+  [§ Log sink start and emergency
+  print](../../svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)), while the
+  entries the dead instance held stay lost. A restarted logd starts with a history of its own. The
+  processes that end logd, or the machine, wait on the flush barrier first (§ Flush barrier): pwrmgr
+  before a power-off or reset, acpid before the register write that enacts one, crashd before it
+  declines a fault, a fault of logd's own included. A fault of logd's owner thread leaves logd
+  unable to answer the flush, and a stalled sink holds none, so crashd's wait can end with the
+  report's lines unwritten: crashd sends the whole report again to the next instance. The decline
+  ends the faulting thread only, and after a fault of another thread the owner answers on until
+  procmgr tears the instance down, so the lines any sender sends in that gap die with it too.
+  crashd, which made the decline, sends none: it logs nothing more until procmgr no longer lists the
+  instance ([crashd operation](../../crashd/docs/operation.md) § Per Fault), and its next lines wait
+  on the endpoint for the next instance.
 
 ## Wait-set
 

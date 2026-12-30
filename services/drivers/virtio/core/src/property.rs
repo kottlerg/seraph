@@ -272,6 +272,18 @@ pub(crate) fn reserve_holds(chains: &mut Chains, bufs: &[(u64, u32, bool)]) -> O
     Some(reserved)
 }
 
+/// [`Chains::restart`] on `chains`, which holds the invariant, gives the
+/// bookkeeping of a new queue of its size.
+pub(crate) fn restart_holds(chains: &mut Chains)
+{
+    chains.restart();
+    let new = Chains::new(chains.queue_size);
+    assert!(
+        new.is_some_and(|new| same(chains, &new)),
+        "a restarted queue not a new one"
+    );
+}
+
 /// Every outstanding chain of `before` but the one at `except` is in
 /// `after` as it was: its length, its descriptors and its recorded bytes.
 fn others_kept(before: &Chains, after: &Chains, except: u16)
@@ -431,6 +443,8 @@ pub(crate) struct Outcomes
     pub(crate) unknown_head: bool,
     /// A chain refused for want of free descriptors (not for being empty).
     pub(crate) add_refused: bool,
+    /// The queue restarted with a chain outstanding.
+    pub(crate) restarted: bool,
 }
 
 /// Host memory standing in for a queue's rings: the descriptor table, the
@@ -550,7 +564,7 @@ struct Model
 ///
 /// The script: byte 0 sets the queue size to 2 to the power of its value
 /// modulo 8; bytes 1 and 2, little-endian, the index both rings start at;
-/// then each operation, a byte whose value modulo 5 names it, and its
+/// then each operation, a byte whose value modulo 6 names it, and its
 /// operands: 0, the driver submits a chain of as many buffers as the next
 /// byte's value modulo 9, each a byte whose bit 0 makes it device-writable
 /// and a little-endian `u32` length; 1, the device publishes an element, a
@@ -558,8 +572,8 @@ struct Model
 /// used index past it; 2, the device writes the used index, a little-endian
 /// `u16`; 3, the device writes a little-endian `u16` over the `next` and
 /// `flags` of the descriptor it names modulo the queue size, and over the
-/// available index; 4, the driver polls. The script ends where an
-/// operation's bytes do.
+/// available index; 4, the driver polls; 5, the device is reset and the driver
+/// restarts the queue. The script ends where an operation's bytes do.
 ///
 /// # Panics
 ///
@@ -609,7 +623,7 @@ pub(crate) fn queue_script(input: &[u8]) -> Outcomes
     while let Some(&op) = input.get(at)
     {
         at = at.saturating_add(1);
-        let Some(next) = (match op % 5
+        let Some(next) = (match op % 6
         {
             0 => add(input, at, &mut queue, &mut rings, &mut model, &mut outcomes),
             1 => publish(input, at, queue_size, &mut rings, &mut model),
@@ -628,9 +642,14 @@ pub(crate) fn queue_script(input: &[u8]) -> Outcomes
                 rings.set_avail_idx(value);
                 at.saturating_add(2)
             }),
-            _ =>
+            4 =>
             {
                 poll(&mut queue, &rings, &mut model, &mut outcomes);
+                Some(at)
+            }
+            _ =>
+            {
+                restart(&mut queue, &rings, &mut model, &mut outcomes);
                 Some(at)
             }
         })
@@ -803,6 +822,46 @@ fn poll(queue: &mut SplitVirtqueue, rings: &Rings, model: &mut Model, outcomes: 
         Err(VirtqueueError::IndexPastOutstanding { .. }) => outcomes.index_past = true,
         Err(VirtqueueError::UnknownHead { .. }) => outcomes.unknown_head = true,
     }
+}
+
+/// The device's reset and the driver's `restart`: every ring word is zero, and
+/// the queue and the model start again at index 0 with no chain outstanding.
+fn restart(queue: &mut SplitVirtqueue, rings: &Rings, model: &mut Model, outcomes: &mut Outcomes)
+{
+    outcomes.restarted |= !model.chains.is_empty();
+    let mut step = queue.chains.clone();
+    restart_holds(&mut step);
+    queue.restart();
+    assert!(
+        same(&queue.chains, &step),
+        "restart decided otherwise than its bookkeeping"
+    );
+    // The last word of each of the two rings is the event index, which no
+    // driver without its feature uses.
+    let entries = usize::from(queue.queue_size());
+    assert!(
+        rings
+            .desc
+            .iter()
+            .all(|d| d.addr == 0 && d.len == 0 && d.flags == 0 && d.next == 0)
+            && rings
+                .avail
+                .iter()
+                .take(entries.saturating_add(2))
+                .all(|&w| w == 0)
+            && rings
+                .used
+                .iter()
+                .take(entries.saturating_mul(2).saturating_add(1))
+                .all(|&w| w == 0),
+        "a restarted queue's rings not zero"
+    );
+    *model = Model {
+        used_idx: 0,
+        consumed: 0,
+        avail_idx: 0,
+        chains: Vec::new(),
+    };
 }
 
 // ── Configuration reads ─────────────────────────────────────────────────────

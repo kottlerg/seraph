@@ -15,6 +15,10 @@
 //! between them (`BLK_REGION_STATE` on the region cap): that call fails once the
 //! driver has died or the cap is revoked, which ends the wait.
 //!
+//! A system sleep can hold the device of a region that is mapped. The driver then
+//! answers a transfer and the question `REGION_PENDING`, and signals nothing when
+//! the device serves again, so [`mapped`] finds that at the end of a round.
+//!
 //! The two waits take the look and the call as closures, so a client bounds each
 //! as it trusts its driver, and a host test drives them.
 
@@ -107,12 +111,13 @@ pub enum Mapped
     Ended,
     /// The driver died, or the region cap was revoked: the call on it failed.
     Gone,
-    /// The caller's time is over and the driver still waits for devmgr.
+    /// The caller's time is over, and the driver still waits for devmgr or for
+    /// the end of a system sleep.
     Waiting,
 }
 
-/// Wait until the region just registered is mapped for the device, refused or
-/// ended.
+/// Wait until a region serves transfers, or is refused or ended: one just
+/// registered, or one whose transfer was answered `REGION_PENDING`.
 ///
 /// `look` looks for a signal on the region's liveness cap for the milliseconds
 /// it is given, 0 for what is pending now ([`look`](fn@look)). `ask` sends

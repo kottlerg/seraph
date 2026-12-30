@@ -255,16 +255,19 @@ whether the capability had been sent, so a freed capability that owes nothing co
 bits, and the endpoint is not read. What it owes is paid once `DERIVATION_LOCK` is dropped and
 before the reference is released, which keeps the endpoint to the drain's end: the end of the
 receives by the two parts of the interrupt drain (below), of which a revoke on another CPU waits for
-the first, and then the release of every waiter by `end_receives`, which `release_freed` calls. A
-dying CSpace's release of its slots owes the second alone, for the last capability. An interrupt
-window precedes each drain, so a syscall that runs many masks interrupts for one batch of one drain
-at a time. One free takes the count to zero, and it is the one that releases every waiter:
+the first and the reaper can finish the second, and then the release of every waiter, by the delete
+a batch a step ([capability-internals.md](capability-internals.md#unfinished-deletes) § Unfinished
+Deletes), or by the reaper, to which `release_freed` gives the endpoint (`end_receives`). A dying
+CSpace's release of its slots owes the second alone, for the last capability. An interrupt window
+precedes each drain, so a syscall that runs many masks interrupts for one batch of one drain at a
+time. One free takes the count to zero, and it is the one that has every waiter released:
 
-- when the capability was the `CSpace`'s own, in place (below);
-- when it had been sent, by the reaper: the free ends the receives that came through it, if any, and
-  gives an endpoint that still has a waiter to the reaper with the slot's reference
-  ([capability-internals.md](capability-internals.md) § Reaper). Those waiters are its sender's to
-  choose, and none of them can be served meanwhile, since no receiver is left.
+- a delete of a capability of the `CSpace`'s own releases them itself (below), and gives its CPU up
+  between two batches when a thread is to run there;
+- any other free (a delete of one that had been sent, a revoke, a move) ends the receives that came
+  through it, if any, and gives an endpoint that still has a waiter to the reaper with the slot's
+  reference ([capability-internals.md](capability-internals.md) § Reaper). None of those waiters can
+  be served meanwhile, since no receiver is left.
 
 **Release when no receiver is left.** `release_waiters` releases the waiters of both queues,
 `DRAIN_BATCH_WAITERS` (16) per hold of `ep.lock` (`ipc::drain_in_batches`), with an interrupt window
@@ -304,11 +307,20 @@ endpoint is left, as a receive that begins then fails:
    a receiver from a slot to the queue's tail with the round it finds, and one that did so before
    the cut visited its slot has an older round, since the round rises only after the last visit. The
    cut takes a time that grows with the CPUs and not with the receivers.
-2. The **wake** (`wake_ended`, `RecvQueue::next_ended`) takes the receivers at the queue's head
-   whose round is older than the one it read when it began, however many the endpoint's holders have
-   waiting. The first receiver of that round or a later one ends it: a receiver that receives again
+2. The **wake** (`wake_ended`, `RecvQueue::take_ended`) takes the receivers at the queue's head
+   whose round is older than the one it read when it began, a batch at a time, and tells whether it
+   left one. The first receiver of that round or a later one ends it: a receiver that receives again
    meanwhile joins behind it and is not ended twice, and receivers that keep joining do not prolong
-   it.
+   it. Who makes the batches after the first depends on the call, since the endpoint's holders
+   choose how many wait. A delete makes one a step, with that round kept from one to the next. A
+   revoke, a move, a transfer and a call that sends the capability wake one batch, for all the
+   endpoints whose receives they ended in one entry together, and give each endpoint that has more
+   to the reaper (`wake_or_leave`; [capability-internals.md](capability-internals.md#reaper) §
+   Reaper). The reaper begins with the round of the moment it takes the endpoint, so it wakes the
+   receivers of every cut made before the hand-over. The rounds are compared modulo 2^32, so a
+   queued receiver may not trail by half of that however long the reaper is kept from running: once
+   the first in the queue trails by 65,536 (`FAR_ROUNDS`), each cut has one receiver woken even when
+   the batch is used up.
 
 Between the two the ended receivers are the front of the queue. A call that comes then takes the
 newest queued receiver, unless that one's receive has ended too, so it finds one that may take it,
@@ -703,7 +715,7 @@ same `(*tcb).sched_lock`, which carries it to the refusing parker (see
 | `dealloc_object(Notification)` wake of every waiter (`interrupt_waiters_batch`) | removal from the waiter queue under `sig.lock` | INTERRUPTED |
 | `event_queue_drop` (`dealloc_object(EventQueue)`) wake of every waiter | removal from the waiter queue under `eq.lock` | INTERRUPTED |
 | `wait_set_drop` (`dealloc_object(WaitSet)`) wake of every waiter | removal from the waiter queue under `ws.lock` | INTERRUPTED |
-| the endpoint's send-queue drain (`release_waiters`, run by `end_receives` when the last capability with the Receive right left its slot, by the reaper when that capability had been sent, and by `dealloc_object(Endpoint)`) | dequeue under `ep.lock`, one batch per hold | episode + NO_RECEIVER (faulter: episode, `fault_outcome` = `FAULT_OUTCOME_NO_RECEIVER` (8)) |
+| the endpoint's send-queue drain (`release_waiters` and its batches, run, when the last capability with the Receive right left its slot, by the delete of a capability of the `CSpace`'s own, by the teardown of a `CSpace` that held it, and by the reaper otherwise, and by `dealloc_object(Endpoint)`) | dequeue under `ep.lock`, one batch per hold | episode + NO_RECEIVER (faulter: episode, `fault_outcome` = `FAULT_OUTCOME_NO_RECEIVER` (8)) |
 | the endpoint's recv-queue drain (`release_waiters`) | dequeue under `ep.lock`, one batch per hold | NO_RECEIVER |
 | the endpoint's interrupt drain (`cut_receives` and `wake_ended`, run when a capability that a receive came through left its slot, and by `end_carried_receives` before a call sends one) | the slot record's claim, or the dequeue, under `ep.lock`, one batch per hold | INTERRUPTED |
 | park-helper refused-commit rollbacks (`notification_wait`, `event_queue_recv`, `waitset_wait`, `endpoint_recv`'s recv-queue park) | source lock held continuously from publish to rollback — no waker ever saw the queued entry | INTERRUPTED on `ParkCommit::RefusedCancel` only; a `RefusedWake` rollback must leave the coalesced deposit deliverable |
@@ -1518,12 +1530,12 @@ specified in [scheduling-internals.md § Wake Protocol
 Invariants](scheduling-internals.md#wake-protocol-invariants). The wake-one primitives invoke
 `enqueue_and_wake` after releasing their source IPC lock; `waitset_notify` and `waitset_add`'s
 ready-at-add wake release `ws.lock` but wake while the notifying or registering source's lock is
-still held. The multi-waiter drains — the endpoint drains (`release_waiters` and
-`interrupt_receives`) and the Notification, EventQueue, and WaitSet destroy wakes
-(`interrupt_waiters_batch`) — hold the source lock for one batch of `DRAIN_BATCH_WAITERS` (16)
-waiters at a time, and the CPU takes its pending interrupts between batches: in an interrupt window
-within an endpoint drain, and between two steps of a teardown. All are per rule 5
-of [scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy).
+still held. The multi-waiter drains — the endpoint drains (`release_waiters` and `wake_ended`) and
+the Notification, EventQueue, and WaitSet destroy wakes (`interrupt_waiters_batch`) — hold the
+source lock for one batch of `DRAIN_BATCH_WAITERS` (16) waiters at a time, and the CPU takes its
+pending interrupts between batches: in an interrupt window within an endpoint drain, and between two
+steps of a teardown. All are per rule 5 of [scheduling-internals.md § Lock
+Hierarchy](scheduling-internals.md#lock-hierarchy).
 
 ### Lock-Free Notification Fast Path
 

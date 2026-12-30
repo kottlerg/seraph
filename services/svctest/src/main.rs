@@ -103,6 +103,7 @@ fn main()
 
     let caps = bootstrap::request();
     runner::arm_failure_shutdown(&caps);
+    phases::progress::arm(caps.logd_query);
 
     std::os::seraph::log!("starting");
 

@@ -18,7 +18,9 @@ holds unwritten end with it, and declines the fault (`FAULT_REPLY_KILL`), so the
 the exit reason and the death flow it would have had with no handler
 ([docs/fault-handling.md](../../docs/fault-handling.md) § Crash Reports). It logs nothing more until
 procmgr has torn the process down, so after a fault of logd's own its next lines wait for logd's
-next instance rather than reach the dying one.
+next instance rather than reach the dying one. When the logd instance that took a block has ended,
+crashd sends the whole block again to the next, within a bound, and counts on a line of its own what
+is not known to have reached the log ([docs/block-format.md](docs/block-format.md) § Delivery).
 
 A page fault memmgr would decline for want of memory crashd may hold first, when its recipe sets a
 stall (`CRASHD_OOM_STALL_MS`; the shipped recipe sets 10 000 ms): crashd registers an endpoint with

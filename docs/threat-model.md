@@ -642,10 +642,7 @@ service executes as built, since procmgr verified it.
   (`LIST_TIMEOUT` in `services/devmgr/src/decls.rs`), vfsd's mount probe and its `FS_UNMOUNT`
   (`PROBE_TIMEOUT_MS` in `services/vfsd/src/driver.rs`, `FS_UNMOUNT_TIMEOUT_MS` in
   `services/vfsd/src/main.rs`) and its requests to a block driver, a disk's whole partition read
-  together (`BLK_ANSWER_TIMEOUT_MS` in `shared/ipc/src/blk_labels.rs`, which an honest driver can
-  outlast while a system sleep holds it,
-  [power-management.md](power-management.md#what-a-client-sees) § What a client sees), devmgr's
-  requests to the
+  together (`BLK_ANSWER_TIMEOUT_MS` in `shared/ipc/src/blk_labels.rs`), devmgr's requests to the
   IOMMU driver (`IOMMU_ANSWER_TIMEOUT_MS` in `shared/ipc/src/iommu_labels.rs`), a child's bootstrap
   rounds (`ROUNDS_BOUND_MS` in `shared/ipc/src/bootstrap.rs`), svcmgr's file operations
   (`FILE_OP_BOUND_MS` in `services/svcmgr/svc-defs/src/file_ops.rs`; a listing also ends at
@@ -895,14 +892,14 @@ service executes as built, since procmgr verified it.
   it: those of its own tree, all of them in turn, and one of each other tree of its class for each
   teardown it makes. The part that grows runs in the fair class, below the services' levels, and
   lasts longer while they are busy. It gives way to them between its syscalls and between two steps
-  of the deletes that free the process's `CSpace` and address space, none of which grows with the
-  capabilities the process held but the step that ends the mappings of an `Mmio` object, which the
-  process needs a device capability for
+  of the deletes that free the process's threads, `CSpace` and address space, none of which grows
+  with the capabilities the process held but the step that ends the mappings of an `Mmio` object,
+  which the process needs a device capability for
   ([capability-internals.md](../core/kernel/docs/capability-internals.md#teardown) § Teardown). So
-  two sessions that end such processes can keep a
-  third session's processes waiting for their teardown, one teardown of each session between two of
-  its own, and a service that ends them can do so to another service, whose restart then waits, by
-  svcmgr's retries, for the memory of its last instance
+  two sessions that end such processes can keep a third session's processes waiting for their
+  teardown, one teardown of each session between two of its own, and a service that ends them can do
+  so to another service, whose restart then waits, by svcmgr's retries, for the memory of its last
+  instance
   ([services/svcmgr/docs/restart-protocol.md](../services/svcmgr/docs/restart-protocol.md)). A
   client's memory stays charged to it until the teardown, so the delay gives it none.
 - A session's compromised view service chooses which verified seal of the profile's leader runs.
@@ -922,12 +919,12 @@ service executes as built, since procmgr verified it.
   unfinished revoke beside each, so a client whose processes end one after another can take half of
   it while procmgr's releases wait for a CPU, and an object left to it then takes twice as long. A
   client that keeps leaving large objects can take that thread's share of a contended CPU, and
-  delays the reclaim of what other processes left behind its own: their memory, and the `NoReceiver`
-  of callers on an endpoint. Its backlog is bounded by the memory it paid for, which stays debited
-  until the reaper has freed it, so it runs out of its own memory and takes none of another's. A
-  holder of real-time priority on every CPU, which no client has by default, can hold the reaper
-  back for as long as it runs
-  ([scheduling-internals.md](../core/kernel/docs/scheduling-internals.md) § Reaper Thread).
+  delays the reclaim of what other processes left behind its own: their memory, the `NoReceiver` of
+  callers on an endpoint, and the return of receivers whose receives a revoke, a move or a call
+  ended. Its backlog is bounded by the memory it paid for, which stays debited until the reaper has
+  freed it, so it runs out of its own memory and takes none of another's. A holder of real-time
+  priority on every CPU, which no client has by default, can hold the reaper back for as long as it
+  runs ([scheduling-internals.md](../core/kernel/docs/scheduling-internals.md) § Reaper Thread).
 - A server that deletes the last capability to an `Mmio` or `IoPort` object a client sent it
   withdraws the mappings and bindings the client made through it, in its own thread, because the
   delete and the revoke of such a capability promise that they are gone. An object holds at most
@@ -1854,9 +1851,7 @@ configuration role ([signing.md](signing.md)).
 Implementation status: in part. No service asks for a sleep today. The kernel's entry and its resume
 path are complete on both architectures (`core/kernel/src/system_sleep.rs`).
 [power-management.md](power-management.md) is authoritative for this boundary; this section
-summarizes what it defends. The work left is Issues
-[#1938](https://github.com/kottlerg/seraph/issues/1938) (the `block` driver, the one driver devmgr
-keeps that does not suspend yet) and
+summarizes what it defends. The work left is Issue
 [#1941](https://github.com/kottlerg/seraph/issues/1941) (the request).
 
 **Attacker.** A process that holds the authority to sleep, or that asks for a sleep without it; and
@@ -1871,7 +1866,7 @@ nothing verifies memory afterwards. The kernel trusts firmware to jump to the ad
 gave it, to leave alone the memory its own map gives to the system, and to start no DMA of its own
 that outlives it.
 
-**Mitigations.** Each says whether it is in place; a planned one comes with the Issues above.
+**Mitigations.** Each says whether it is in place; a planned one comes with the Issue above.
 
 - Only the kernel chooses where it resumes. In place: `SYS_SYSTEM_SLEEP` takes no address and
   refuses a word it does not define, `SYS_SBI_CALL` rejects System Suspend whatever rights its

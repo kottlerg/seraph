@@ -26,6 +26,8 @@ use syscall::EXIT_KILLED;
 
 use logd_slot_table::PER_SLOT_HISTORY_MIN;
 
+use super::procmgr::QueryFailure;
+use super::progress::Progress;
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
@@ -48,20 +50,12 @@ const PRIVATE_RANK: u32 = 5;
 /// which svctest finds its session among the candidates.
 const SERVER_RANK: u32 = 7;
 
-/// How long the restart step waits for the server's session to start again:
-/// far past its profile's 100 ms backoff.
-const RESTART_WAIT: Duration = Duration::from_secs(5);
-
 /// The required profile's rank `r` in the services layer's image policy, by
 /// which svctest finds its session among the candidates.
 const REQUIRED_RANK: u32 = 6;
 
 /// The dependent profile's rank `r` in the services layer's image policy.
 const DEPENDENT_RANK: u32 = 8;
-
-/// How long the requires step waits for both sessions to start again: far
-/// past the required profile's 2 s backoff.
-const REQUIRES_WAIT: Duration = Duration::from_secs(10);
 
 /// The path of the leader fixture's executable in its own view, by which
 /// procmgr names the job the leader starts of its own entry.
@@ -180,10 +174,6 @@ const LOAD_REFUSALS: [&str; 6] = [
      taken serves it",
 ];
 
-/// How long the profiles phase waits for sessiond to have started its boot
-/// sessions.
-const BOOT_WAIT: Duration = Duration::from_secs(30);
-
 /// How often the profiles phase reads logd's history while it waits for
 /// sessiond's start.
 const LOAD_POLL: Duration = Duration::from_millis(10);
@@ -221,7 +211,7 @@ struct Logged
 /// its per-slot bound, so a slot that drops an entry before or while this
 /// read walks it shows at least that many entries in the read: the entries
 /// it held when the walk reached it, and those it took after.
-fn history_up(query: u64) -> Vec<Logged>
+fn history_up(query: u64) -> Result<Vec<Logged>, QueryFailure>
 {
     use ipc::log_query::{
         HistoryEntries, HistoryRequest, QUERY_OK, Walk, reply_more, reply_status,
@@ -234,12 +224,12 @@ fn history_up(query: u64) -> Vec<Logged>
     };
     loop
     {
-        let reply = super::procmgr::logd_query_call(query, &req.message());
-        assert_eq!(
-            reply_status(reply.label),
-            QUERY_OK,
-            "sessiond_profiles: logd refused a history page"
-        );
+        let bound_ms = super::procmgr::logd_call_bound_ms();
+        let reply = super::procmgr::logd_query_call_quiet(query, &req.message(), bound_ms)?;
+        if reply_status(reply.label) != QUERY_OK
+        {
+            return Err(QueryFailure::Refused(reply.label));
+        }
         for entry in HistoryEntries::new(&reply)
         {
             req.walk = Walk::Up {
@@ -254,36 +244,33 @@ fn history_up(query: u64) -> Vec<Logged>
         }
         if !reply_more(reply.label)
         {
-            return history;
+            return Ok(history);
         }
     }
 }
 
 /// Read logd's history ([`history_up`]) until `done` accepts it, every
-/// `poll`; `phase` fails with `what` once the phase has run [`BOOT_WAIT`]
-/// since `started`.
+/// `poll`; `phase` fails with `what` once [`Progress`] ends the wait. A
+/// failed read is read again.
 fn read_history_until(
     query: u64,
-    started: std::time::Instant,
     poll: Duration,
     phase: &str,
     what: &str,
     done: impl Fn(&[Logged]) -> bool,
 ) -> Vec<Logged>
 {
-    loop
-    {
-        let history = history_up(query);
-        if done(&history)
+    Progress::new(query)
+        .until(poll, |progress| match history_up(query)
         {
-            return history;
-        }
-        assert!(
-            started.elapsed() < BOOT_WAIT,
-            "{phase}: {what} in {BOOT_WAIT:?}"
-        );
-        std::thread::sleep(poll);
-    }
+            Ok(history) => done(&history).then_some(history),
+            Err(e) =>
+            {
+                progress.failed(e);
+                None
+            }
+        })
+        .unwrap_or_else(|why| panic!("{phase}: {what}: {why}"))
 }
 
 /// Fail `phase` unless one of `entries`, sessiond's in logd's history,
@@ -329,10 +316,8 @@ fn profiles_phase(caps: &Caps)
 {
     let phase = "sessiond_profiles";
     assert_ne!(caps.logd_query, 0, "{phase}: no logd.query seed");
-    let started = std::time::Instant::now();
     let load = read_history_until(
         caps.logd_query,
-        started,
         LOAD_POLL,
         phase,
         "sessiond did not finish its start",
@@ -379,11 +364,10 @@ fn profiles_phase(caps: &Caps)
     image_owner_derived(&sessiond, phase);
     let boot = read_history_until(
         caps.logd_query,
-        started,
         BOOT_POLL,
         phase,
         "sessiond did not start every boot session, refuse other-hidden's start, or take required's \
-         and app-server's image grants,",
+         and app-server's image grants",
         |history| {
             let seen = |text: &str| history.iter().any(|entry| holds(&entry.bytes, text));
             BOOT_PROFILES
@@ -1088,19 +1072,11 @@ fn restart(send: u64, phase: &str)
         stop_labels::SUCCESS,
         "{phase}: STOP_CANDIDATE(server) replied {label:#x}"
     );
-    let started = std::time::Instant::now();
-    let second = loop
-    {
-        if let Some(key) = server(phase).filter(|&key| key != first)
-        {
-            break key;
-        }
-        assert!(
-            started.elapsed() < RESTART_WAIT,
-            "{phase}: the server's session did not start again in {RESTART_WAIT:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let second = Progress::start()
+        .until(Duration::from_millis(50), |_| {
+            server(phase).filter(|&key| key != first)
+        })
+        .unwrap_or_else(|why| panic!("{phase}: the server's session did not start again: {why}"));
     let label = super::svcmgr::stop_candidate(send, second);
     assert_eq!(
         label,
@@ -1144,27 +1120,26 @@ fn requires_restart(caps: &Caps, send: u64, phase: &str)
     // and a lower position a later entry. The wait ends on the log line of
     // dependent's start after its wait, which the boot thread writes once the
     // start is settled, so the session is listed by then too.
-    let started = std::time::Instant::now();
-    let (wait, required, dependent) = loop
-    {
-        let history = super::procmgr::logd_history(caps.logd_query, None);
-        let newest = |text: &str| history.iter().position(|(_, bytes)| holds(bytes, text));
-        let wait = newest("profile dependent not started: it waits for a profile it requires");
-        let dependent = newest("of profile dependent started at boot");
-        if let Some((wait, dependent)) = wait.zip(dependent).filter(|&(w, d)| d < w)
-        {
-            break (
-                wait,
-                newest("of profile required started at boot"),
-                dependent,
-            );
-        }
-        assert!(
-            started.elapsed() < REQUIRES_WAIT,
-            "{phase}: sessiond logged no wait of profile dependent's restart followed by its start in {REQUIRES_WAIT:?}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    };
+    let (wait, required, dependent) = Progress::new(caps.logd_query)
+        .until(Duration::from_millis(100), |progress| {
+            let mut history = Vec::new();
+            if !progress.read(|entry| history.push(entry.bytes.to_vec()))
+            {
+                return None;
+            }
+            let newest = |text: &str| history.iter().position(|bytes| holds(bytes, text));
+            let wait = newest("profile dependent not started: it waits for a profile it requires");
+            let dependent = newest("of profile dependent started at boot");
+            let (wait, dependent) = wait.zip(dependent).filter(|&(w, d)| d < w)?;
+            let required = newest("of profile required started at boot");
+            Some((wait, required, dependent))
+        })
+        .unwrap_or_else(|why| {
+            panic!(
+                "{phase}: sessiond logged no wait of profile dependent's restart followed by its \
+                 start: {why}"
+            )
+        });
     assert!(
         required.is_some_and(|required| dependent < required && required < wait),
         "{phase}: profile dependent started again before the profile it requires"
@@ -1551,8 +1526,6 @@ fn many_sessions(operator: u64, phase: &str)
 /// and the leader's exit ends it.
 fn session_life(operator: u64, send: u64, phase: &str)
 {
-    // How long sessiond may take to end the session once its leader exits.
-    const END_WAIT: Duration = Duration::from_secs(5);
     let mut session = Session::open(operator, phase);
     session.send(&format!("echo {ECHO_MARKER}"), phase);
     session.expect(ECHO_MARKER, phase);
@@ -1596,17 +1569,16 @@ fn session_life(operator: u64, send: u64, phase: &str)
     // The relay carries the leader's exit before sessiond takes it off its
     // death queue, and until then the session is started, so a stop of its
     // key would end it: wait for sessiond to stop listing it.
-    let exited = std::time::Instant::now();
-    while super::svcmgr::list_candidates(send, phase)
-        .iter()
-        .any(|c| c.key == key)
-    {
-        assert!(
-            exited.elapsed() < END_WAIT,
-            "{phase}: sessiond still lists the session {key:#x} {END_WAIT:?} after its leader's exit"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    Progress::start()
+        .until(POLL, |_| {
+            let listed = super::svcmgr::list_candidates(send, phase);
+            (!listed.iter().any(|c| c.key == key)).then_some(())
+        })
+        .unwrap_or_else(|why| {
+            panic!(
+                "{phase}: sessiond still lists the session {key:#x} after its leader's exit: {why}"
+            )
+        });
     let label = super::svcmgr::stop_candidate(send, key);
     assert_eq!(
         label,
@@ -1647,11 +1619,6 @@ fn named_caps(operator: u64, phase: &str)
         "{phase}: the named-caps leader's exit gave {status}"
     );
 }
-
-/// How long the composition phase waits for the view service's notices in
-/// logd's history. A test wait bound: the notices are logged before `INIT`
-/// replies, so before the open does.
-const NOTICE_WAIT: Duration = Duration::from_secs(5);
 
 /// A session of the `composed` profile, whose sets are the image set and
 /// both of the services layer's test sets, in that order. The fixtures set's
@@ -1696,19 +1663,22 @@ fn composition(caps: &Caps, operator: u64, phase: &str)
             )
         },
     ];
-    let started = std::time::Instant::now();
-    while !notices.iter().all(|notice| {
-        super::procmgr::logd_history(caps.logd_query, None)
-            .iter()
-            .any(|(_, bytes)| holds(bytes, notice))
-    })
-    {
-        assert!(
-            started.elapsed() < NOTICE_WAIT,
-            "{phase}: logd's history holds not every one of {notices:?}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    // The view service logs the notices before `INIT` replies, so before the
+    // open does.
+    Progress::new(caps.logd_query)
+        .until(Duration::from_millis(100), |progress| {
+            let mut held = [false; 2];
+            let read = progress.read(|entry| {
+                for (seen, notice) in held.iter_mut().zip(&notices)
+                {
+                    *seen |= holds(entry.bytes, notice);
+                }
+            });
+            (read && held.iter().all(|&seen| seen)).then_some(())
+        })
+        .unwrap_or_else(|why| {
+            panic!("{phase}: logd's history holds not every one of {notices:?}: {why}")
+        });
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let rights = u64::from(namespace_protocol::NamespaceRights::ALL.raw());
     let (commands, _, _) = crate::ipc_util::ns::ns_lookup(view, b"commands", rights, ipc_buf)
@@ -1961,12 +1931,10 @@ fn session_stop(operator: u64, send: u64, phase: &str)
     );
 }
 
-/// How long a step waits for a session's capabilities to die after its
-/// leader's end, which sessiond acts on once procmgr has posted it.
+/// How long a step of `super::session_scratch` waits for a session's
+/// capabilities to die after its leader's end, which sessiond acts on once
+/// procmgr has posted it.
 pub(super) const ROOT_DEATH_WAIT: Duration = Duration::from_secs(5);
-
-/// How long a step waits for vfsd's owners notice to reach sessiond.
-const OWNERS_WAIT: Duration = Duration::from_secs(10);
 
 /// The interval at which a step looks again for what it waits for.
 pub(super) const POLL: Duration = Duration::from_millis(10);
@@ -2103,16 +2071,16 @@ fn vfsd_roots(operator: u64, phase: &str)
     let copies = super::unmount::derive_copies(view, phase);
     session.close(phase);
     let caps = [root, owner_root, view, resolver, system];
-    let start = std::time::Instant::now();
-    while caps.iter().any(|&cap| answers(cap))
-    {
-        assert!(
-            start.elapsed() < ROOT_DEATH_WAIT,
-            "{phase}: a capability of the ended session's vfsd endpoint or view service still \
-             answers"
-        );
-        std::thread::sleep(POLL);
-    }
+    Progress::start()
+        .until(POLL, |_| {
+            (!caps.iter().any(|&cap| answers(cap))).then_some(())
+        })
+        .unwrap_or_else(|why| {
+            panic!(
+                "{phase}: a capability of the ended session's vfsd endpoint or view service still \
+                 answers: {why}"
+            )
+        });
     super::unmount::assert_copies_end(&copies, phase);
     let (label, _) = call(operator, sl::HOLD_ROOTS, &[nonce, key], &[], phase);
     assert_eq!(
@@ -2258,21 +2226,20 @@ pub(super) fn assert_hung_up(session: Session, phase: &str)
     std::os::seraph::log!("{phase}: the loss of /data/owners hung up the session ({status})");
 }
 
-/// Once `/data/owners` is torn down, vfsd's notice reaches sessiond within
-/// [`OWNERS_WAIT`], and sessiond answers an open of the operator profile,
-/// which uses owner storage, with a session of the interface's recovery
-/// console, the services layer's `scratch` (image policy's
-/// `recovery.remote`), its reply saying so (`sl::OPENED_RECOVERY`): its
-/// leader runs and keeps a file of its owner's storage in memory, and a
-/// second open beside it, and an open of `needs-server`, whose required
-/// server waits for the mount too, are answered so too. A session
-/// of the operator profile opened before the notice reached sessiond is ended
-/// by its leader's exit or by its hangup, and an `OWNERS_ABSENT` refusal is
-/// of an open the loss overtook.
+/// Once `/data/owners` is torn down, vfsd's notice reaches sessiond, and
+/// sessiond answers an open of the operator profile, which uses owner storage,
+/// with a session of the interface's recovery console, the services layer's
+/// `scratch` (image policy's `recovery.remote`), its reply saying so
+/// (`sl::OPENED_RECOVERY`): its leader runs and keeps a file of its owner's
+/// storage in memory, and a second open beside it, and an open of
+/// `needs-server`, whose required server waits for the mount too, are answered
+/// so too. A session of the operator profile opened before the notice reached
+/// sessiond is ended by its leader's exit or by its hangup, and an
+/// `OWNERS_ABSENT` refusal is of an open the loss overtook.
 pub(super) fn assert_recovery_console(caps: &Caps, phase: &str)
 {
     let operator = operator(caps, phase);
-    let start = std::time::Instant::now();
+    let mut progress = Progress::new(caps.logd_query);
     let mut session = loop
     {
         match Session::try_open(operator, phase)
@@ -2295,10 +2262,11 @@ pub(super) fn assert_recovery_console(caps: &Caps, phase: &str)
                 panic!("{phase}: OPEN_SESSION without /data/owners replied {label:#x} ({code})")
             }
         }
-        assert!(
-            start.elapsed() < OWNERS_WAIT,
-            "{phase}: sessiond opened no recovery console without /data/owners"
-        );
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!("{phase}: sessiond opened no recovery console without /data/owners: {why}");
+        }
         std::thread::sleep(POLL);
     };
     session.send(&format!("echo {ECHO_MARKER}"), phase);
@@ -2343,42 +2311,37 @@ pub(super) fn assert_recovery_console(caps: &Caps, phase: &str)
 }
 
 /// Once `/data/owners` is mounted again, vfsd's second notice reaches
-/// sessiond within [`OWNERS_WAIT`], and a session of the operator profile
+/// sessiond, and a session of the operator profile
 /// opens and runs again; until then an open is answered with the recovery
 /// console, ended at once, or refused `OWNERS_ABSENT`.
 pub(super) fn assert_owners_returned(caps: &Caps, phase: &str)
 {
     let operator = operator(caps, phase);
-    let start = std::time::Instant::now();
+    let mut progress = Progress::new(caps.logd_query);
     let mut session = loop
     {
-        match Session::try_open(operator, phase)
+        let still = match Session::try_open(operator, phase)
         {
             Ok(session) if session.opened == sl::OPENED_ASKED => break session,
             Ok(recovery) =>
             {
                 recovery.close(phase);
-                assert!(
-                    start.elapsed() < OWNERS_WAIT,
-                    "{phase}: sessiond still opens the recovery console with /data/owners mounted"
-                );
-                std::thread::sleep(POLL);
+                "opens the recovery console"
             }
-            Err((sl::OWNERS_ABSENT, _)) =>
-            {
-                assert!(
-                    start.elapsed() < OWNERS_WAIT,
-                    "{phase}: sessiond still refuses opens with /data/owners mounted"
-                );
-                std::thread::sleep(POLL);
-            }
+            Err((sl::OWNERS_ABSENT, _)) => "refuses opens",
             Err((label, code)) =>
             {
                 panic!(
                     "{phase}: OPEN_SESSION with /data/owners mounted replied {label:#x} ({code})"
                 )
             }
+        };
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!("{phase}: sessiond still {still} with /data/owners mounted: {why}");
         }
+        std::thread::sleep(POLL);
     };
     session.send(&format!("echo {ECHO_MARKER}"), phase);
     session.expect(ECHO_MARKER, phase);

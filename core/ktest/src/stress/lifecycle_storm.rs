@@ -37,9 +37,11 @@
 //! watchdog report a stalled CPU. The cell's controllers share one lock of the
 //! whole machine, `DERIVATION_LOCK`, which every delete takes. It is not FIFO,
 //! and its holder waits for no other lock
-//! (core/kernel/docs/capability-internals.md § Global Derivation Lock); the
-//! slots of ktest's `CSpace`, which every create and delete shares, are taken and
-//! given back without a lock. So a storm whose delete step grew can be a crowd
+//! (core/kernel/docs/capability-internals.md § Global Derivation Lock). A
+//! delete that gives up its CPU also takes the lock of the unfinished deletes,
+//! which has no queue either (§ Unfinished Deletes there). The slots of ktest's
+//! `CSpace`, which every create and delete shares, are taken and given back
+//! without a lock. So a storm whose delete step grew can be a crowd
 //! at `DERIVATION_LOCK`, and one whose create or delete step grew a queue at the
 //! locks of the Memory object that funds the workers; growth in the other steps
 //! alone points at another lock. The cell does not measure the time the host

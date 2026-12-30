@@ -20,6 +20,7 @@ use std::time::Duration;
 use syscall_abi::SyscallError;
 
 use super::job_leader::JobLeader;
+use super::progress::Progress;
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
@@ -316,7 +317,7 @@ pub(crate) fn try_logd_query_call(
 
 /// [`try_logd_query_call`] bounded by `bound_ms`, with its failure as a
 /// [`QueryFailure`], so it allocates nothing.
-fn logd_query_call_quiet(
+pub(crate) fn logd_query_call_quiet(
     cap: u64,
     msg: &ipc::IpcMessage,
     bound_ms: u32,
@@ -497,29 +498,21 @@ fn logd_await_retired(query: u64, children: u32) -> Vec<(u64, u32)>
 {
     use ipc::log_query::{SLOT_EVICTED_DEATH, SLOT_LIVE};
 
-    const POLL_INTERVAL_MS: u64 = 10;
-    // 30 s, as `init_cspace_released` polls: procmgr posts the death after
-    // its teardown, and logd drains it on its next wake.
-    const MAX_POLLS: u32 = 3000;
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-    let mut retired = false;
-    for _ in 0..MAX_POLLS
-    {
-        let dead = logd_named_slots(query)
-            .iter()
-            .filter(|&&(_, state, _, _)| state == SLOT_EVICTED_DEATH)
-            .count();
-        if u32::try_from(dead).is_ok_and(|dead| dead >= children)
-        {
-            retired = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(POLL_INTERVAL_MS));
-    }
-    assert!(
-        retired,
-        "logd_death_forward: child's slot not evicted within the poll budget"
-    );
+    // procmgr posts the death after its teardown, and logd drains it on its
+    // next wake.
+    Progress::new(query)
+        .until(POLL_INTERVAL, |_| {
+            let dead = logd_named_slots(query)
+                .iter()
+                .filter(|&&(_, state, _, _)| state == SLOT_EVICTED_DEATH)
+                .count();
+            u32::try_from(dead)
+                .is_ok_and(|dead| dead >= children)
+                .then_some(())
+        })
+        .unwrap_or_else(|why| panic!("logd_death_forward: child's slot not evicted: {why}"));
     // A walk is no snapshot: the one that saw the retired slot may have read
     // the live slot on an earlier page, before logd retired it. Once retired,
     // the dead child's badge sends nothing more, so a fresh walk is stable.
@@ -773,22 +766,18 @@ pub fn init_cspace_released_phase(_: &Caps)
 /// Wait until procmgr reports init's `CSpace` freed, which it is only after
 /// init's `AddressSpace` (docs/process-lifecycle.md § Init reap): from the
 /// return on, no mapping of init's holds a donated run on memmgr's deferred
-/// list. Panics when the probe was not placed or does not read released within
-/// the poll budget.
+/// list. Panics when the probe was not placed or does not read released before
+/// [`Progress`] ends the wait.
 pub(crate) fn await_init_released()
 {
     use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 
-    const POLL_INTERVAL_MS: u64 = 10;
-    // 30 s: far past the handover on every CI cell, short enough to fail
-    // rather than hang when the reap never runs or never releases.
-    const MAX_POLLS: u32 = 3000;
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
     let procmgr = startup_info().procmgr_endpoint;
     let query = IpcMessage::builder(procmgr_labels::QUERY_INIT_REAP).build();
     let mut reaped = false;
-    for _ in 0..MAX_POLLS
-    {
+    let released = Progress::start().until(POLL_INTERVAL, |_| {
         // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
         let reply = unsafe { ipc::ipc_call(procmgr, &query, std::os::seraph::current_ipc_buf()) }
             .unwrap_or_else(|e| panic!("QUERY_INIT_REAP: ipc_call failed ({e})"));
@@ -806,14 +795,13 @@ pub(crate) fn await_init_released()
                 procmgr_labels::INIT_REAP_PROBE_UNCHECKED,
                 "procmgr could not place its release probe in init's CSpace"
             );
-            if reply.word(1) == procmgr_labels::INIT_REAP_PROBE_RELEASED
-            {
-                return;
-            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(POLL_INTERVAL_MS));
+        (reaped && reply.word(1) == procmgr_labels::INIT_REAP_PROBE_RELEASED).then_some(())
+    });
+    if let Err(why) = released
+    {
+        panic!("init's reap: init's CSpace not released (reap ran: {reaped}): {why}");
     }
-    panic!("init's reap: init's CSpace not released within the poll budget (reap ran: {reaped})");
 }
 
 /// `command_*`, `stdio_file_unsupported`, `procmgr_refusals`, `crash_endpoint`,

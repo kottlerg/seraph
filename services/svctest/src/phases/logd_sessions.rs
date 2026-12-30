@@ -83,6 +83,7 @@ use ipc::stream_labels::{
     level_bits,
 };
 
+use super::progress::Progress;
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
 
@@ -178,7 +179,7 @@ const DRAIN_LINE: &str = "logd_sessions drain line ";
 const DRAIN_BEFORE_REVOKE: u64 = 17;
 
 /// The most lines the ending session's sender has answered before it waits
-/// for the revoke: below the 32 entries logd keeps of one sender at its
+/// for the revoke: below the 82 entries logd keeps of one sender at its
 /// smallest history (services/logd/docs/ipc-interface.md § History), so
 /// every line logd answered is still in the history when [`check_end`]
 /// counts them, however late svctest revokes.
@@ -1015,15 +1016,13 @@ fn dead_senders_phase(caps: &Caps)
             break;
         }
     }
-    let start = Instant::now();
-    while !seen
+    if !seen
     {
-        assert!(
-            start.elapsed() < Duration::from_millis(u64::from(CALL_BOUND_MS)),
-            "{phase}: no resync evicted a slot of {sent} dead senders"
-        );
-        std::thread::sleep(LOOK_INTERVAL);
-        seen = evicted();
+        Progress::new(query)
+            .until(LOOK_INTERVAL, |_| evicted().then_some(()))
+            .unwrap_or_else(|why| {
+                panic!("{phase}: no resync evicted a slot of {sent} dead senders: {why}")
+            });
     }
     let reply = minter_call(
         minter,
@@ -1069,21 +1068,18 @@ fn receive_revoked_phase(caps: &Caps)
         .unwrap_or_else(|e| panic!("{phase}: revoking the receive side failed ({e})"));
     let queued =
         std::thread::spawn(move || try_call(sender, &stream(STREAM_BYTES, LINE), CALL_BOUND_MS));
-    let start = Instant::now();
-    while !origin(
-        query,
-        session,
-        "of the session whose receive side is gone",
-        phase,
-    )
-    .ended
-    {
-        assert!(
-            start.elapsed() < Duration::from_millis(u64::from(CALL_BOUND_MS)),
-            "{phase}: logd has not ended the session within {CALL_BOUND_MS} ms"
-        );
-        std::thread::sleep(LOOK_INTERVAL);
-    }
+    Progress::new(query)
+        .until(LOOK_INTERVAL, |_| {
+            origin(
+                query,
+                session,
+                "of the session whose receive side is gone",
+                phase,
+            )
+            .ended
+            .then_some(())
+        })
+        .unwrap_or_else(|why| panic!("{phase}: logd has not ended the session: {why}"));
 
     assert_served(
         beside_sender,

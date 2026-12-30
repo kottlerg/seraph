@@ -1718,6 +1718,12 @@ pub fn cap_bind_sole_reference(cap: u64, event_queue_cap: u64, correlator: u64) 
 /// to it, the caller among them, later. A caller that needs one of these
 /// effects waits for it.
 ///
+/// A delete that tears the object down itself, or wakes threads that waited on
+/// it, gives its CPU up between two bounded steps to a thread that is to run
+/// there, and goes on when the caller runs again. A second delete the caller
+/// makes meanwhile (in an upcall handler) can return with its rest left to the
+/// reaper.
+///
 /// Deleting an `Mmio` or `IoPort` capability unmaps the mappings and withdraws
 /// the port bindings made through it. Deleting the caller's own Thread
 /// capability is refused instead. A teardown of a Thread left `current` on a
@@ -1761,7 +1767,7 @@ pub fn cap_delete(slot: u64) -> Result<(), i64>
 /// down as [`cap_delete`] describes, including the cases in which the call
 /// never returns, and a revoked capability with the Receive right on an
 /// endpoint ends the endpoint's receives and queued calls when a delete of it
-/// would.
+/// would. The threads can return from them soon after the revoke does.
 ///
 /// # Errors
 /// - `InvalidCapability` (-2) — the handle names no live slot, or its
@@ -1809,7 +1815,8 @@ pub fn cap_revoke_all(slot: u64) -> Result<(), i64>
 /// object refcount is unchanged. Moving a capability with the Receive right
 /// on an endpoint that a receive was made through ends every receive waiting
 /// on that endpoint, whichever capability it was made through
-/// ([`raw_ipc_recv`]).
+/// ([`raw_ipc_recv`]). The threads can return from those receives soon after
+/// the move does.
 ///
 /// Returns the destination capability handle.
 ///

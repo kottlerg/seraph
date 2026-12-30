@@ -8,15 +8,15 @@ architecture's test proves.
 
 ## Implementation Status
 
-No service asks for a sleep today. Two parts of the path exist:
+No service asks for a sleep today. Three parts of the path exist:
 
 - The kernel's: the call, `SYS_SYSTEM_SLEEP` ([syscalls.md](../core/kernel/docs/syscalls.md)
   § `SYS_SYSTEM_SLEEP`), with everything § The Sleep Entry, § The Monotonic Clock and § An event
   that arrives before the sleep say the kernel does. The machine sleeps and wakes on both
   architectures. ktest is its one caller.
 - devmgr's device phase, § Before the sleep and § After the wake. devmgr takes it on request, and
-  nothing but svctest requests it; the `tpm` and `rtc` drivers suspend and resume, and the `block`
-  driver refuses its `SUSPEND` until it has hooks of its own, so every phase ends in an abort.
+  nothing but svctest requests it. Every kept driver suspends and resumes. The steps after the wake
+  have run only on machines that did not sleep.
 - acpid's event devices, § Wake Sources: a press of the control-method button powers the machine off
   as the fixed button's does, on both architectures
   ([services/acpid/README.md](../services/acpid/README.md) § Event devices). acpid's library also
@@ -31,8 +31,7 @@ restart, the interrupt debt, S5, the power button) describe the code, and each l
 that owns it. § Evidence records what QEMU does, as measured with a throwaway EFI program that
 enters the sleep state itself.
 
-The work left is v0.1.9's: the `block` driver
-([#1938](https://github.com/kottlerg/seraph/issues/1938)), the disk tier
+The work left is v0.1.9's: the disk tier
 ([#1940](https://github.com/kottlerg/seraph/issues/1940)), acpid and pwrmgr
 ([#1941](https://github.com/kottlerg/seraph/issues/1941) and
 [#2605](https://github.com/kottlerg/seraph/issues/2605)), the test cases
@@ -235,13 +234,17 @@ own, to which devmgr alone holds a sender. A thread that does nothing else recei
 times, so the driver takes `SUSPEND` while its service loop is busy with a request: `virtio-blk`
 serves one at a time, and gives one up only after 50 s.
 
-- **`SUSPEND`** closes a gate that the service loop passes before it touches the device, waits at
-  most 10 s for the request in flight, leaves the device quiet and every interrupt line
-  acknowledged, and replies; past the 10 s it refuses. From then on the driver acknowledges no
-  line. A client's call waits, in the service endpoint's queue or at the gate.
-- **`RESUME`** sets the device up from nothing and opens the gate. After a `SUSPEND` that was
-  refused it only opens the gate, and without a `SUSPEND` before it, it does nothing and succeeds,
-  so devmgr can send it whatever became of the `SUSPEND`.
+- **`SUSPEND`** lets no further request reach the device, waits at most 10 s for the one in flight,
+  leaves the device quiet and every interrupt line acknowledged, and replies; past the 10 s it
+  refuses. From then on the driver acknowledges no line. A client's request for the device waits.
+  The `tpm` and `rtc` drivers hold it at a gate that their service loop passes before it touches the
+  device. `virtio-blk` passes the verb to its service loop, which takes the device down between two
+  requests, leaves its filesystem and swap clients' requests in their queues, and goes on answering
+  its service endpoint, on which vfsd bounds its wait ([its
+  README](../services/drivers/virtio/blk/README.md) § System Sleep).
+- **`RESUME`** sets the device up from nothing and serves again. After a `SUSPEND` that was refused
+  it only serves, and without a `SUSPEND` before it, it does nothing and succeeds, so devmgr can
+  send it whatever became of the `SUSPEND`.
 
 ### Before the sleep
 
@@ -400,13 +403,20 @@ bound of that `RESUME` is treated as in § Failure after the wake.
 
 ### What a client sees
 
-- **A kept driver's client** sees nothing but a delay: its call waits until the driver serves
-  again. swapd is one, so a process that touches a swapped page during the device phase waits, and
-  the page is read after the wake. vfsd bounds its own calls to a `block` driver
-  (`BLK_ANSWER_TIMEOUT_MS`, 60 s) and does not know of the phase, so a call that a longer phase
-  holds fails there, although the driver is healthy: a disk whose partition table it was reading
-  holds no partitions, and a partition it was registering is not handed out
-  ([#1938](https://github.com/kottlerg/seraph/issues/1938)).
+- **A kept driver's client** sees nothing but a delay: its call waits until the driver serves again.
+  swapd is one, so a process that touches a swapped page during the device phase waits, and the page
+  is read after the wake. vfsd bounds its own calls to a `block` driver (`BLK_ANSWER_TIMEOUT_MS`, 60
+  s), and `virtio-blk` answers them throughout the phase, so the bound tells a failed driver from a
+  held one: a partition is registered and retired as ever, and a read of a partition table is
+  answered that the disk serves no transfer yet.
+- **A mount of a held disk that was not read yet** is the one exception. vfsd trusts a `block`
+  driver less than itself, and a driver can say without end that it is held, so vfsd waits 5 s
+  (`REGION_WAIT`), sets the disk aside unread and goes on. A `MOUNT` or a `GET_SWAP_PARTITION` that
+  names a partition of the disk fails until then, and each later one looks at the disk again, so the
+  first after the wake finds it.
+- **A filesystem driver** waits for its disk without a bound. vfsd bounds its calls to one, and a
+  phase that holds the disk for longer than such a bound makes vfsd give up a healthy driver
+  ([#2807](https://github.com/kottlerg/seraph/issues/2807)).
 - **Any other driver's client** sees a restart, and recovers by the class watch as it does from a
   crash ([services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md) §
   Clients). Input that arrives during the sleep's device phases is lost.

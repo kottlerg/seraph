@@ -59,6 +59,7 @@ use ipc::{fb_labels, input_labels, rtc_labels, serial_errors, serial_labels};
 
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
+use crate::phases::progress::Progress;
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -87,15 +88,13 @@ pub fn phases() -> &'static [Phase]
     ]
 }
 
-/// A test wait bound, in milliseconds: how long svctest waits on a
-/// `WATCH_CLASS` watch for devmgr to serve the input, the entropy, or the
-/// `test-dma` driver (`ipc::await_device`) before it fails. Each is spawned from disk
-/// by the drivers-directory pass `SET_DRIVERS_DIR` posts, and a query devmgr
-/// receives after that waits for the pass's settle, so the watch only
-/// covers a query that reaches devmgr first. devmgr spawns the serial and
-/// framebuffer drivers before it serves any query, so their queries do not
-/// wait. Shared with the devmgr phases.
-pub(crate) const DEVICE_WAIT_MS: u64 = 5_000;
+/// How long one `WATCH_CLASS` wait of [`await_driver`] lasts, in
+/// milliseconds, before it looks at the system's progress.
+const DEVICE_LOOK_MS: u64 = 500;
+
+/// How long [`await_driver`] sleeps between those waits, which end at once when
+/// devmgr refuses the watch.
+const DEVICE_POLL: Duration = Duration::from_millis(10);
 
 /// The fewest bytes each of the hwrng read phase's two reads must answer:
 /// enough that two reads of a working source agreeing on them is negligible.
@@ -127,8 +126,7 @@ fn labels_denied<Op: Copy, L: Layout>(
 /// `deny_class`.
 fn hwrng_denied(deny_class: u64)
 {
-    let hwrng = granted_send(deny_class, "hwrng-deny", Some(DEVICE_WAIT_MS))
-        .expect("drivers deny: no hwrng driver");
+    let hwrng = awaited_send(deny_class, "hwrng-deny").expect("drivers deny: no hwrng driver");
     labels_denied(
         hwrng,
         "the hwrng driver",
@@ -155,7 +153,7 @@ fn right_deny_phase(caps: &Caps)
     }
 
     hwrng_denied(caps.hwrng_deny_class);
-    let serial = granted_send(caps.serial_deny_class, "serial-deny", None)
+    let serial = granted_send(caps.serial_deny_class, "serial-deny")
         .expect("drivers deny: no serial driver");
     labels_denied(
         serial,
@@ -163,15 +161,15 @@ fn right_deny_phase(caps: &Caps)
         &serial_labels::TABLE,
         &serial_labels::LABELS,
     );
-    let input = granted_send(caps.input_deny_class, "input-deny", Some(DEVICE_WAIT_MS))
-        .expect("drivers deny: no input driver");
+    let input =
+        awaited_send(caps.input_deny_class, "input-deny").expect("drivers deny: no input driver");
     labels_denied(
         input,
         "the input driver",
         &input_labels::TABLE,
         &input_labels::LABELS,
     );
-    if let Some(fb) = granted_send(caps.framebuffer_deny_class, "framebuffer-deny", None)
+    if let Some(fb) = granted_send(caps.framebuffer_deny_class, "framebuffer-deny")
     {
         labels_denied(
             fb,
@@ -209,8 +207,7 @@ fn driver_gate<'a, Op: Copy, L: Layout>(
 /// The entropy driver's refusals, through the `hwrng` class SEND `class`.
 fn hwrng_refusals(class: u64)
 {
-    let hwrng = granted_send(class, "hwrng", Some(DEVICE_WAIT_MS))
-        .expect("drivers request gate: no hwrng driver");
+    let hwrng = awaited_send(class, "hwrng").expect("drivers request gate: no hwrng driver");
     let gate = driver_gate(hwrng, "the hwrng driver", &hwrng_protocol::TABLE);
     gate.refuses_too_few_words(hwrng_protocol::READ);
     gate.refuses_extra_words(hwrng_protocol::READ);
@@ -286,14 +283,13 @@ fn request_gate_phase(caps: &Caps)
 
     hwrng_refusals(caps.hwrng_class);
 
-    let rtc = granted_send(caps.rtc_class, "rtc", Some(DEVICE_WAIT_MS))
-        .expect("drivers request gate: no rtc driver");
+    let rtc = awaited_send(caps.rtc_class, "rtc").expect("drivers request gate: no rtc driver");
     let gate = driver_gate(rtc, "the RTC driver", &rtc_labels::TABLE);
     gate.refuses_extra_words(rtc_labels::RTC_GET_EPOCH_TIME);
     gate.refuses_extra_caps(rtc_labels::RTC_GET_EPOCH_TIME);
     let _ = syscall::cap_delete(rtc);
 
-    if let Some(fb) = granted_send(caps.framebuffer_deny_class, "framebuffer-deny", None)
+    if let Some(fb) = granted_send(caps.framebuffer_deny_class, "framebuffer-deny")
     {
         driver_gate(fb, "the framebuffer driver", &fb_labels::TABLE);
         let _ = syscall::cap_delete(fb);
@@ -305,14 +301,14 @@ fn request_gate_phase(caps: &Caps)
         );
     }
 
-    let serial = granted_send(caps.serial_class, "serial", None)
-        .expect("drivers request gate: no serial driver");
+    let serial =
+        granted_send(caps.serial_class, "serial").expect("drivers request gate: no serial driver");
     serial_refusals(serial);
     let _ = syscall::cap_delete(serial);
 
     // A read the driver admitted would block for a key.
-    let input = granted_send(caps.input_class, "input", Some(DEVICE_WAIT_MS))
-        .expect("drivers request gate: no input driver");
+    let input =
+        awaited_send(caps.input_class, "input").expect("drivers request gate: no input driver");
     let gate = driver_gate(input, "the input driver", &input_labels::TABLE);
     gate.refuses_extra_words(input_labels::INPUT_READ_EVENTS);
     gate.refuses_extra_caps(input_labels::INPUT_READ_EVENTS);
@@ -386,7 +382,7 @@ fn rx_notify_flood_phase(caps: &Caps)
         "rx notify flood: no devmgr.class.serial cap seeded"
     );
     let serial =
-        granted_send(caps.serial_class, "serial", None).expect("rx notify flood: no serial driver");
+        granted_send(caps.serial_class, "serial").expect("rx notify flood: no serial driver");
     flood_opens(serial);
     let receive_side = opened_receive_side(serial);
     flood_registrations(
@@ -416,31 +412,57 @@ fn rx_notify_flood_phase(caps: &Caps)
 
 /// The SEND on the first live driver of the class whose class SEND is
 /// `class_send` (`ipc::first_device`), carrying that class SEND's rights,
-/// or `None` when devmgr reports `NO_DEVICE`: at once with no `wait_ms`, or
-/// once a `WATCH_CLASS` wait of `wait_ms` milliseconds ends with no driver
-/// (`ipc::await_device`).
-fn granted_send(class_send: u64, name: &str, wait_ms: Option<u64>) -> Option<u64>
+/// or `None` when devmgr reports `NO_DEVICE`.
+fn granted_send(class_send: u64, name: &str) -> Option<u64>
 {
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    let found = match wait_ms
-    {
-        None =>
-        {
-            // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-            unsafe { ipc::first_device(class_send, ipc_buf) }
-        }
-        Some(ms) =>
-        {
-            // SAFETY: as above.
-            unsafe { ipc::await_device(class_send, ms, ipc_buf, || {}) }
-        }
-    };
+    // SAFETY: the buffer is the kernel-registered IPC buffer page.
+    let found = unsafe { ipc::first_device(class_send, std::os::seraph::current_ipc_buf()) };
+    send_or_none(found, name)
+}
+
+/// [`granted_send`], waited for while devmgr serves no such driver
+/// ([`await_driver`]).
+fn awaited_send(class_send: u64, name: &str) -> Option<u64>
+{
+    send_or_none(await_driver(class_send), name)
+}
+
+/// The driver SEND `found`, or `None` for `NO_DEVICE`; panics on any other
+/// outcome of the query of class `name`.
+fn send_or_none(found: Result<u64, ipc::ClassCallError>, name: &str) -> Option<u64>
+{
     match found
     {
         Ok(cap) => Some(cap),
         Err(ipc::ClassCallError::Refused(ipc::devmgr_errors::NO_DEVICE)) => None,
         Err(e) => panic!("{name} QUERY_DEVICE failed: {e:?}"),
     }
+}
+
+/// The SEND on the first live driver of the class SEND `class_send`, waited
+/// for on a `WATCH_CLASS` watch (`ipc::await_device`) while devmgr serves
+/// none, or `NO_DEVICE` once [`Progress`] ends the wait.
+///
+/// The input, entropy, RTC and `test-dma` drivers are spawned from disk by the
+/// drivers-directory pass `SET_DRIVERS_DIR` posts, and a query devmgr receives
+/// after that waits for the pass's settle, so the watch only covers a query that
+/// reaches devmgr first. devmgr spawns the serial and framebuffer drivers before
+/// it serves any query, so their queries do not wait.
+pub(crate) fn await_driver(class_send: u64) -> Result<u64, ipc::ClassCallError>
+{
+    const NONE: ipc::ClassCallError = ipc::ClassCallError::Refused(ipc::devmgr_errors::NO_DEVICE);
+
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    Progress::start()
+        .until(DEVICE_POLL, |_| {
+            // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
+            let found = unsafe { ipc::await_device(class_send, DEVICE_LOOK_MS, ipc_buf, || {}) };
+            (found != Err(NONE)).then_some(found)
+        })
+        .unwrap_or_else(|why| {
+            std::os::seraph::log!("no driver of the class awaited is served: {why}");
+            Err(NONE)
+        })
 }
 
 /// How long [`hwrng_read`] asks again while the entropy driver answers
@@ -504,8 +526,8 @@ fn hwrng_read_phase(caps: &Caps)
         caps.hwrng_class != 0,
         "drivers hwrng read: no devmgr.class.hwrng cap seeded"
     );
-    let driver = granted_send(caps.hwrng_class, "hwrng", Some(DEVICE_WAIT_MS))
-        .expect("drivers hwrng read: no hwrng driver");
+    let driver =
+        awaited_send(caps.hwrng_class, "hwrng").expect("drivers hwrng read: no hwrng driver");
 
     let mut first = [0u8; MAX_READ_BYTES];
     let n1 = hwrng_read(driver, &mut first);
@@ -544,10 +566,6 @@ fn hwrng_read_phase(caps: &Caps)
 /// it with as its `argv[0]`.
 const HWRNG_NAME: &[u8] = b"/system/services/drivers/virtio-rng";
 
-/// How long the restart phase waits, at most, for the killed driver to be
-/// gone and its ordinal withdrawn.
-const RESTART_DEATH_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Kill the entropy driver and require devmgr to restart it (see the module
 /// documentation).
 fn hwrng_restart_phase(caps: &Caps)
@@ -570,25 +588,23 @@ fn hwrng_restart_phase(caps: &Caps)
 
     super::logd_sinks::kill(caps.debug_authority, process, "virtio-rng");
     super::logd_sinks::await_gone(caps.debug_authority, process, HWRNG_NAME, "virtio-rng");
-    let start_at = Instant::now();
-    loop
-    {
-        // SAFETY: as above.
-        match unsafe { ipc::query_device(caps.hwrng_class, ordinal, ipc_buf) }
-        {
-            Ok(copy) =>
+    Progress::start()
+        .until(Duration::from_millis(10), |_| {
+            // SAFETY: as above.
+            match unsafe { ipc::query_device(caps.hwrng_class, ordinal, ipc_buf) }
             {
-                let _ = syscall::cap_delete(copy);
+                Ok(copy) =>
+                {
+                    let _ = syscall::cap_delete(copy);
+                    None
+                }
+                Err(ipc::ClassCallError::Refused(ipc::devmgr_errors::WITHDRAWN)) => Some(()),
+                Err(e) => panic!("drivers hwrng restart: querying ordinal {ordinal} ({e:?})"),
             }
-            Err(ipc::ClassCallError::Refused(ipc::devmgr_errors::WITHDRAWN)) => break,
-            Err(e) => panic!("drivers hwrng restart: querying ordinal {ordinal} ({e:?})"),
-        }
-        assert!(
-            start_at.elapsed() < RESTART_DEATH_TIMEOUT,
-            "drivers hwrng restart: devmgr has not withdrawn the killed driver"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        })
+        .unwrap_or_else(|why| {
+            panic!("drivers hwrng restart: devmgr has not withdrawn the killed driver: {why}")
+        });
 
     // devmgr posts the restart in the hold that withdraws the dead driver, so
     // this query waits for the restart's settle.

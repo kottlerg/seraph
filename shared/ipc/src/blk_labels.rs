@@ -190,11 +190,12 @@ pub const BLK_UNREGISTER_REGION: u64 = 9;
 pub const BLK_RETIRE_PARTITION: u64 = 10;
 /// Ask how the region the region cap names stands, sent on it with no data word
 /// and no capability. The reply has no data word: `SUCCESS` for a region that is
-/// mapped for the device, `REGION_PENDING` for one that waits for devmgr,
-/// `REGION_LIMIT` or `DEVICE_FAULT` for one the driver refused, and
-/// `OUT_OF_BOUNDS` for one that has ended. The call reaches neither devmgr nor the
-/// device. A client that waits for a signal sends it between two waits
-/// ([`crate::blk_region`]): it fails once the driver has died. Specified in
+/// mapped for the device, `REGION_PENDING` for one that waits for devmgr and for
+/// a mapped one while a system sleep holds the device, `REGION_LIMIT` or
+/// `DEVICE_FAULT` for one the driver refused, and `OUT_OF_BOUNDS` for one that
+/// has ended. The call reaches neither devmgr nor the device. A client that
+/// waits for a signal sends it between two waits ([`crate::blk_region`]): it
+/// fails once the driver has died. Specified in
 /// `services/drivers/virtio/blk/README.md` § Label 11: `BLK_REGION_STATE`.
 pub const BLK_REGION_STATE: u64 = 11;
 /// [`BLK_REGISTER_REGION`] access: the device only reads the region, so
@@ -235,12 +236,11 @@ pub const REGION_NOT_WITHDRAWN: u64 = 1 << 4;
 /// driver miss the bound. No request waits for devmgr: the driver maps and unmaps
 /// regions on a thread of its own, so an IOMMU driver that hangs or restarts
 /// delays a region's signals alone, and a client asks about such a region with
-/// [`BLK_REGION_STATE`]. A driver silent past the bound has therefore failed, unless
-/// a system sleep holds it: from devmgr's `SUSPEND` to its `RESUME` the driver
-/// answers no request (`services/drivers/power/README.md`), for a time that grows
-/// with the other kept drivers and has no fixed bound, so silence then says
-/// nothing of the driver. A reply past the bound fails at the driver, which takes
-/// back the grant or region it carried.
+/// [`BLK_REGION_STATE`]. Nor does one wait for the end of a system sleep that holds
+/// the device: the driver answers a transfer `REGION_PENDING` meanwhile and serves
+/// the rest (`services/drivers/virtio/blk/README.md` § System Sleep). A driver
+/// silent past the bound has therefore failed. A reply past the bound fails at the
+/// driver, which takes back the grant or region it carried.
 ///
 /// The bound says nothing of a request on a partition cap or on a region cap
 /// registered on one. Such a request waits, besides, for one request of every

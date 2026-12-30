@@ -23,6 +23,7 @@ extern crate alloc;
 pub mod property;
 
 use alloc::vec::Vec;
+use core::time::Duration;
 
 /// Largest logical block size the parser takes. A GPT's LBAs are in the
 /// device's logical block size (UEFI 2.10 §5.3: the header sits at LBA 1 and
@@ -643,7 +644,8 @@ pub struct DiskGpt
 ///
 /// `block_size` is the device's logical block size and `blocks` its
 /// length in those blocks; `list` is the room for the partitions, reserved
-/// before the disk is read; `read_block` reads a block as for
+/// before the disk is read, which the result takes and an error leaves for
+/// another read; `read_block` reads a block as for
 /// [`collect_partitions`]. The backup is read only when the primary fails,
 /// and neither copy is written: restoring a damaged copy from the other is
 /// left to firmware and to tools that own the disk.
@@ -654,19 +656,111 @@ pub struct DiskGpt
 pub fn read_gpt(
     block_size: usize,
     blocks: u64,
-    mut list: PartitionList,
+    list: &mut PartitionList,
     mut read_block: impl FnMut(u64, &mut [u8]) -> bool,
 ) -> Result<DiskGpt, [GptFault; 2]>
 {
     let (header, copy, primary_fault) = choose_copy(blocks, |lba| {
-        read_copy(block_size, lba, &mut list, &mut read_block)
+        read_copy(block_size, lba, list, &mut read_block)
     })?;
     Ok(DiskGpt {
         header,
-        entries: list.into_entries(),
+        entries: core::mem::take(&mut list.0),
         copy,
         primary_fault,
     })
+}
+
+/// How a disk's driver answered the read of one block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockRead
+{
+    /// The buffer holds the block.
+    Done,
+    /// The read failed.
+    Failed,
+    /// The driver serves no read now and has read nothing; it will later.
+    Pending,
+}
+
+/// [`read_gpt`] on a disk whose driver may have to be waited for: `wait` returns
+/// once the driver says that it serves reads, or fails with why the caller waits
+/// no longer. It is called before the first read, and again each time
+/// `read_block` finds that the driver serves none after all, whose block is then
+/// read again.
+///
+/// The caller bounds the calls of `wait` together, not each one ([`Patience`]):
+/// a driver may say that it serves reads and answer every read
+/// [`BlockRead::Pending`].
+///
+/// # Errors
+/// What `wait` failed with. No block is read after it, and `list` keeps its
+/// room, so the disk can be read again.
+pub fn read_gpt_waiting<W>(
+    block_size: usize,
+    blocks: u64,
+    list: &mut PartitionList,
+    mut wait: impl FnMut() -> Result<(), W>,
+    mut read_block: impl FnMut(u64, &mut [u8]) -> BlockRead,
+) -> Result<Result<DiskGpt, [GptFault; 2]>, W>
+{
+    wait()?;
+    let mut ended = None;
+    let read = read_gpt(block_size, blocks, list, |lba, buf| {
+        // The backup is not read either once the wait has ended.
+        while ended.is_none()
+        {
+            match read_block(lba, buf)
+            {
+                BlockRead::Done => return true,
+                BlockRead::Failed => return false,
+                BlockRead::Pending => ended = wait().err(),
+            }
+        }
+        false
+    });
+    match ended
+    {
+        Some(why) => Err(why),
+        None => Ok(read),
+    }
+}
+
+/// The time a caller gives a disk's driver to serve reads: one bound over all its
+/// waits during one read of the disk, however often the read goes back to them.
+pub struct Patience<C>
+{
+    /// The time since the read began.
+    elapsed: C,
+    bound: Duration,
+    looked: bool,
+}
+
+impl<C: Fn() -> Duration> Patience<C>
+{
+    /// A patience of `bound`, which may be zero, over a read whose age `elapsed`
+    /// tells.
+    pub const fn new(bound: Duration, elapsed: C) -> Self
+    {
+        Self {
+            elapsed,
+            bound,
+            looked: false,
+        }
+    }
+
+    /// How long, in milliseconds, the caller may look for the driver's signal when
+    /// it would look for `ms`; `None` once its time is over. The first look is
+    /// allowed whatever the bound, for no time when there is none left.
+    pub fn look(&mut self, ms: u64) -> Option<u64>
+    {
+        let left = self.bound.saturating_sub((self.elapsed)());
+        if core::mem::replace(&mut self.looked, true) && left.is_zero()
+        {
+            return None;
+        }
+        Some(ms.min(u64::try_from(left.as_millis()).unwrap_or(u64::MAX)))
+    }
 }
 
 /// Choose the copy of a disk of `blocks` blocks that [`read_gpt`] reads:
@@ -1211,6 +1305,10 @@ impl NamedPick
 mod tests
 {
     use super::*;
+    use core::cell::{Cell, RefCell};
+    use core::ops::Range;
+    use ipc::blk_errors;
+    use ipc::blk_region::{Mapped, Seen, mapped};
 
     /// A 512-byte header block whose first usable LBA is 34, where a default
     /// 128-entry, 128-byte array from LBA 2 ends.
@@ -2231,7 +2329,7 @@ mod tests
     fn read_disk(disk: &[u8], failing: &[u64]) -> Result<DiskGpt, [GptFault; 2]>
     {
         let blocks = (disk.len() / 512) as u64;
-        read_gpt(512, blocks, room(), |lba, buf| {
+        read_gpt(512, blocks, &mut room(), |lba, buf| {
             let off = usize::try_from(lba).unwrap() * buf.len();
             if failing.contains(&lba) || off + buf.len() > disk.len()
             {
@@ -2304,7 +2402,7 @@ mod tests
         );
         // A disk of no blocks has no last LBA to hold a backup.
         assert_eq!(
-            read_gpt(512, 0, room(), |_, _| false).err(),
+            read_gpt(512, 0, &mut room(), |_, _| false).err(),
             Some([GptFault::Header(GptError::IoError), GptFault::NoBackup])
         );
     }
@@ -2359,6 +2457,174 @@ mod tests
         assert!(replayed > 0, "no checked-in input under {}", dir.display());
     }
 
+    /// A block driver over a played clock, as vfsd reads a disk through it.
+    struct Driver<'a>
+    {
+        disk: &'a [u8],
+        /// Milliseconds since the read began.
+        now: Cell<u64>,
+        /// The times from and until which a system sleep holds the disk.
+        held: Range<u64>,
+        /// What the driver says of its region while the disk is held.
+        says: u64,
+        /// The times, and the blocks, it was asked to read.
+        asked: RefCell<Vec<(u64, u64)>>,
+    }
+
+    impl<'a> Driver<'a>
+    {
+        fn new(disk: &'a [u8], held: Range<u64>, says: u64) -> Self
+        {
+            Self {
+                disk,
+                now: Cell::new(0),
+                held,
+                says,
+                asked: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn is_held(&self) -> bool
+        {
+            self.held.contains(&self.now.get())
+        }
+
+        /// Read the disk with `patience`, from now. Each request takes the
+        /// driver 1 ms, and a look with no signal all its time.
+        fn read(
+            &self,
+            list: &mut PartitionList,
+            patience: Duration,
+        ) -> Result<Result<DiskGpt, [GptFault; 2]>, Mapped>
+        {
+            let begun = self.now.get();
+            let pass = |ms: u64| self.now.set(self.now.get() + ms);
+            let mut patience =
+                Patience::new(patience, || Duration::from_millis(self.now.get() - begun));
+            let wait = || {
+                let look = |ms| match patience.look(ms)
+                {
+                    None => Seen::TimeUp,
+                    Some(ms) =>
+                    {
+                        pass(ms);
+                        Seen::Nothing
+                    }
+                };
+                let ask = || {
+                    pass(1);
+                    Some(
+                        if self.is_held()
+                        {
+                            self.says
+                        }
+                        else
+                        {
+                            blk_errors::SUCCESS
+                        },
+                    )
+                };
+                match mapped(look, ask)
+                {
+                    Mapped::Ready => Ok(()),
+                    state @ (Mapped::Refused(_)
+                    | Mapped::Ended
+                    | Mapped::Gone
+                    | Mapped::Waiting) => Err(state),
+                }
+            };
+            let blocks = (self.disk.len() / 512) as u64;
+            read_gpt_waiting(512, blocks, list, wait, |lba, buf| {
+                pass(1);
+                self.asked.borrow_mut().push((self.now.get(), lba));
+                if self.is_held()
+                {
+                    return BlockRead::Pending;
+                }
+                let off = usize::try_from(lba).unwrap() * buf.len();
+                buf.copy_from_slice(&self.disk[off..off + buf.len()]);
+                BlockRead::Done
+            })
+        }
+    }
+
+    const PATIENCE: Duration = Duration::from_secs(5);
+
+    // Defect caught: a disk that a system sleep takes in the middle of its read
+    // shown without its partitions, or with its backup's, the primary's read
+    // having been answered that it is not served now.
+    #[test]
+    fn a_hold_shorter_than_the_patience_delays_the_read_alone()
+    {
+        let disk = disk_image(&[(0xE5, 34, 99, 0)]);
+        for from in 0..40
+        {
+            let driver = Driver::new(&disk, from..from + 3_000, blk_errors::REGION_PENDING);
+            let gpt = driver
+                .read(&mut room(), PATIENCE)
+                .expect("a read in time")
+                .expect("GPT");
+            assert_eq!(gpt.copy, GptCopy::Primary, "held from {from} ms");
+            assert_eq!(gpt.primary_fault, None);
+            assert_eq!(gpt.entries, discover(&disk));
+        }
+    }
+
+    // Defect caught: a disk held for longer than a driver has to answer taken
+    // for one without partitions, or one set aside then not found by the next
+    // lookup, which does not wait, or a lookup in the hold that waits.
+    #[test]
+    fn a_disk_set_aside_in_a_hold_is_read_by_the_next_lookup_after_it()
+    {
+        let disk = disk_image(&[(0xE5, 34, 99, 0)]);
+        let end = 10 * u64::from(ipc::blk_labels::BLK_ANSWER_TIMEOUT_MS);
+        for from in [0, 1_003, 1_010]
+        {
+            let driver = Driver::new(&disk, from..end, blk_errors::REGION_PENDING);
+            let mut list = room();
+            assert!(matches!(
+                driver.read(&mut list, PATIENCE),
+                Err(Mapped::Waiting)
+            ));
+            assert!(driver.now.get() <= from + 6_000, "from {from}");
+            let before = driver.now.get();
+            assert!(matches!(
+                driver.read(&mut list, Duration::ZERO),
+                Err(Mapped::Waiting)
+            ));
+            assert!(driver.now.get() < before + 10, "a lookup that waited");
+            driver.now.set(end);
+            let gpt = driver
+                .read(&mut list, Duration::ZERO)
+                .expect("a read at once")
+                .expect("GPT");
+            assert_eq!(gpt.entries, discover(&disk));
+        }
+    }
+
+    // Defect caught: a driver that says its region serves and answers every
+    // transfer that it does not keeping its reader for ever, each such answer
+    // having begun the wait's time again.
+    #[test]
+    fn a_driver_that_never_serves_what_it_promises_is_set_aside()
+    {
+        let disk = disk_image(&[(0xE5, 34, 99, 0)]);
+        let driver = Driver::new(&disk, 0..u64::MAX, blk_errors::SUCCESS);
+        assert!(matches!(
+            driver.read(&mut room(), PATIENCE),
+            Err(Mapped::Waiting)
+        ));
+        let asked = driver.asked.take();
+        assert!(asked.len() > 1 && asked.iter().all(|&(_, lba)| lba == 1));
+        assert!(driver.now.get() <= 5_010, "{} ms", driver.now.get());
+        // With no patience it is asked once.
+        assert!(matches!(
+            driver.read(&mut room(), Duration::ZERO),
+            Err(Mapped::Waiting)
+        ));
+        assert_eq!(driver.asked.take().len(), 1);
+    }
+
     // Defect caught: a read of a backup header at LBA 1 or 0 on a disk too
     // short to hold one past the primary, which reads the primary or the
     // protective MBR again as if it were the backup.
@@ -2369,7 +2635,7 @@ mod tests
         disk.truncate(2 * 512);
         disk[512 + 16] ^= 1;
         let mut reads = Vec::new();
-        let result = read_gpt(512, 2, room(), |lba, buf| {
+        let result = read_gpt(512, 2, &mut room(), |lba, buf| {
             reads.push(lba);
             let off = usize::try_from(lba).unwrap() * 512;
             disk.get(off..off + 512)

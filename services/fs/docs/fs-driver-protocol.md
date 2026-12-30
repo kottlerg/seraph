@@ -187,8 +187,9 @@ its block device endpoint and reply success or a typed error.
 
 **Reply (error)**: `label = ipc::fs_errors::*`, e.g. `IO_ERROR` (the
 block device's `BLK_GET_GEOMETRY`, a registration of the driver's
-transfer buffers, or the BPB read failed), `LIMIT` (the block device
-refused a registration at its region bound, `REGION_LIMIT`), or
+transfer buffers, the mapping of one for the device, or the BPB read
+failed), `LIMIT` (the block device refused a buffer at its region bound or
+devmgr's, `REGION_LIMIT`), or
 `NOT_FOUND` for a malformed BPB, one whose sector size is not the
 device's logical block size (the driver reads one block per sector, 512
 to 4096 bytes), one whose sectors per cluster are not a power of two,

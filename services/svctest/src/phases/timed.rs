@@ -512,7 +512,7 @@ pub fn system_time_phase(_: &Caps)
 
 /// devmgr's process name in `LIST_PROCESSES`: init creates it from its boot
 /// module.
-const DEVMGR_NAME: &[u8] = b"devmgr";
+pub(super) const DEVMGR_NAME: &[u8] = b"devmgr";
 
 /// How long the RTC create-retry phase waits for each of devmgr's lines and
 /// for the retried driver: past devmgr's whole retry schedule (63 s,
@@ -760,8 +760,9 @@ fn await_served(class: u64, next: u64, phase: &str)
     }
 }
 
-/// Attach to devmgr, `process`: the caps of its threads, main thread first.
-fn attach(authority: u64, process: u64, phase: &str) -> Vec<u64>
+/// Attach to devmgr, `process`: the caps of its threads, main thread first, as many
+/// as one reply carries.
+pub(super) fn attach(authority: u64, process: u64, phase: &str) -> Vec<u64>
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let msg = IpcMessage::builder(procmgr_labels::ATTACH_PROCESS)
@@ -782,7 +783,7 @@ fn attach(authority: u64, process: u64, phase: &str) -> Vec<u64>
 
 /// Let go of devmgr, `process` (`DETACH_PROCESS`), and delete its thread
 /// caps.
-fn detach(authority: u64, process: u64, threads: Vec<u64>, phase: &str)
+pub(super) fn detach(authority: u64, process: u64, threads: Vec<u64>, phase: &str)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let msg = IpcMessage::builder(procmgr_labels::DETACH_PROCESS)

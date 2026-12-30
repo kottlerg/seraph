@@ -58,9 +58,10 @@ use std::os::seraph::{reserve_pages, startup_info, unreserve_pages};
 use syscall_abi::PAGE_SIZE;
 
 /// Declare devmgr on the core path before it serves
-/// (`procmgr_labels::DECLARE_NO_CORE`): it maps every block transfer's
-/// buffer on its DMA endpoint, so a core written while it is held would wait
-/// on it. A refusal leaves its core to the crash service's dump bound.
+/// (`procmgr_labels::DECLARE_NO_CORE`): it maps a filesystem driver's
+/// transfer buffers on its DMA endpoint, for which the mount waits, so a core
+/// written while it is held can wait on it. A refusal leaves its core to the
+/// crash service's dump bound.
 fn declare_no_core(procmgr: u64, ipc_buf: *mut u64)
 {
     // SAFETY: ipc_buf is the registered IPC buffer page.

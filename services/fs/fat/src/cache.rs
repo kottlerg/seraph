@@ -111,7 +111,9 @@
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use ipc::{IpcMessage, blk_errors, blk_labels, fs_errors, memmgr_errors, memmgr_labels};
+use ipc::{
+    IpcMessage, blk_errors, blk_labels, blk_region, fs_errors, memmgr_errors, memmgr_labels,
+};
 use std::os::seraph::{mem_map_funded, reserve_pages};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -1342,21 +1344,23 @@ fn region_transfer(
 
 /// The codes the block driver refuses a transfer with
 /// (services/drivers/virtio/blk/README.md § Label 7 and § Label 8).
-const TRANSFER_REFUSALS: [u64; 5] = [
+const TRANSFER_REFUSALS: [u64; 6] = [
     blk_errors::DEVICE_STATUS_IOERR,
     blk_errors::DEVICE_STATUS_UNSUPP,
     blk_errors::OUT_OF_BOUNDS,
     blk_errors::INVALID_MEMORY_CAP,
     blk_errors::DEVICE_FAULT,
+    blk_errors::REGION_PENDING,
 ];
 
 /// Register device buffer `buffer` with the block device `block_dev`
 /// (`BLK_REGISTER_REGION`, the device reading and writing it), lending the
-/// driver a derivation of its cap, and record the region cap. A buffer
+/// driver a derivation of its cap, wait until devmgr has mapped it for the device
+/// ([`region_ready`]), and record the region cap. A buffer
 /// already registered is left as it is. The region's liveness cap is kept and
 /// never deleted, so the registration lasts until the fs exits or vfsd
 /// retires the partition. The `fs_errors` code of a failed derivation, call
-/// or registration: `LIMIT` for a refusal at the device's region bound
+/// or registration: `LIMIT` for a refusal at the device's or devmgr's bound
 /// (`REGION_LIMIT`, the label the log gives), and `IO_ERROR` otherwise.
 fn register_buffer(buffer: &DeviceBuffer, block_dev: u64, ipc_buf: *mut u64) -> Result<(), u64>
 {
@@ -1387,8 +1391,15 @@ fn register_buffer(buffer: &DeviceBuffer, block_dev: u64, ipc_buf: *mut u64) -> 
     };
     match (reply.label, reply.caps())
     {
-        (blk_errors::SUCCESS, &[region, _liveness]) =>
+        (blk_errors::SUCCESS, &[region, liveness]) =>
         {
+            if let Err(code) = region_ready(region, liveness, ipc_buf)
+            {
+                // Giving up both caps ends the region at the driver.
+                let _ = syscall::cap_delete(region);
+                let _ = syscall::cap_delete(liveness);
+                return Err(code);
+            }
             buffer.region.store(region, Ordering::Release);
             Ok(())
         }
@@ -1403,6 +1414,47 @@ fn register_buffer(buffer: &DeviceBuffer, block_dev: u64, ipc_buf: *mut u64) -> 
             {
                 return Err(fs_errors::LIMIT);
             }
+            Err(fs_errors::IO_ERROR)
+        }
+    }
+}
+
+/// Wait until the region just registered, whose region cap is `region` and
+/// liveness cap `liveness`, is mapped for the device
+/// ([`ipc::blk_region::mapped`]). The wait has no bound of its own while the
+/// block driver answers that it waits for devmgr; the driver's death and the
+/// retirement of the partition end it. The `fs_errors` code, logged, of a region
+/// that was not mapped.
+fn region_ready(region: u64, liveness: u64, ipc_buf: *mut u64) -> Result<(), u64>
+{
+    let ask = || {
+        let msg = IpcMessage::new(blk_labels::BLK_REGION_STATE);
+        // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
+        let reply = unsafe { block_call(region, &msg, ipc_buf) }?;
+        blk_region::state(&reply)
+    };
+    match blk_region::mapped(|ms| blk_region::look(liveness, ms), ask)
+    {
+        blk_region::Mapped::Ready => Ok(()),
+        blk_region::Mapped::Refused(code) =>
+        {
+            std::os::seraph::log!(error: "region not mapped for the device, code={code}");
+            Err(
+                if code == blk_errors::REGION_LIMIT
+                {
+                    fs_errors::LIMIT
+                }
+                else
+                {
+                    fs_errors::IO_ERROR
+                },
+            )
+        }
+        state @ (blk_region::Mapped::Ended
+        | blk_region::Mapped::Gone
+        | blk_region::Mapped::Waiting) =>
+        {
+            std::os::seraph::log!(error: "region not mapped for the device, {state:?}");
             Err(fs_errors::IO_ERROR)
         }
     }

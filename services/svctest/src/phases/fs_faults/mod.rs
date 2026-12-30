@@ -37,7 +37,8 @@
 //! revoked, as vfsd ends one it cannot use, exits at its next receive
 //! (`ipc::recv_guard::EXIT_RECV_WEDGE`), though caps to call it on are left.
 //! A device that refuses the driver's region registrations at its region
-//! bound fails the mount with `LIMIT` (§ Label 10: `FS_MOUNT`). A driver
+//! bound fails the mount with `LIMIT` (§ Label 10: `FS_MOUNT`), and one that
+//! dies before it has mapped a region ends the driver's wait for it. A driver
 //! whose own memory memmgr refuses
 //! answers an `FS_SESSION` whose session index cannot have its first page
 //! `TOO_MANY_OPEN`, keeps serving, and serves the same request once its
@@ -69,7 +70,7 @@ use crate::ipc_util::ns::{ns_lookup, ns_readdir};
 use crate::phases::fs_sessions::{charge_handle, sub_node};
 use crate::phases::node_handle::release_refused;
 use crate::runner::Phase;
-use ramdisk::{Fault, RamDisk, SharedDisk, lock};
+use ramdisk::{Fault, RamDisk, Registration, SharedDisk, lock};
 
 pub fn phases() -> &'static [Phase]
 {
@@ -139,6 +140,7 @@ pub fn fs_block_faults_phase(_: &Caps)
     unmount_forced_releases_opens();
     revoked_service_ends_driver();
     region_limit_fails_mount();
+    device_death_ends_the_wait_for_a_region();
     own_memory::session_refused_while_driver_memory_refused();
     last_page::last_page_reads_and_writes();
 }
@@ -302,18 +304,48 @@ fn create_open_existing(dir: u64, name: &[u8], session: u64) -> Result<(), u64>
 
 /// A device that refuses fatfs's region registrations at its region bound
 /// (`REGION_LIMIT`), as virtio-blk does once a partition holds
-/// `MAX_REGIONS_PER_PARTITION` regions, fails the mount with `LIMIT`, the
+/// `MAX_REGIONS_PER_PARTITION` regions, or registers them and then signals that
+/// devmgr refused them for want of room, fails the mount with `LIMIT`, the
 /// bound named, not with `IO_ERROR`
 /// (services/fs/docs/fs-driver-protocol.md § Label 10: `FS_MOUNT`).
 fn region_limit_fails_mount()
 {
+    for registration in [Registration::Refuse, Registration::RefuseLater]
+    {
+        let disk = RamDisk::formatted();
+        lock(&disk).register_regions(registration);
+        let (fs, mount) = OwnFatfs::start_mount(&disk);
+        assert_eq!(
+            mount,
+            fs_errors::LIMIT,
+            "fs_block_faults: FS_MOUNT on a device out of regions ({registration:?})"
+        );
+        fs.stop();
+    }
+}
+
+/// A block device that dies while fatfs waits for its region to be mapped ends
+/// that wait: the thread parked on the liveness Notification is not woken by the
+/// death, and finds it at its next `BLK_REGION_STATE`. The mount fails `IO_ERROR`
+/// and the driver exits, its device gone.
+fn device_death_ends_the_wait_for_a_region()
+{
     let disk = RamDisk::formatted();
-    lock(&disk).refuse_regions();
-    let (fs, mount) = OwnFatfs::start_mount(&disk);
+    lock(&disk).register_regions(Registration::DieWaiting { asked: false });
+    let (mut fs, mount) = OwnFatfs::start_mount(&disk);
     assert_eq!(
         mount,
-        fs_errors::LIMIT,
-        "fs_block_faults: FS_MOUNT on a device out of regions"
+        fs_errors::IO_ERROR,
+        "fs_block_faults: FS_MOUNT on a device that died before it mapped a region"
+    );
+    fs.server
+        .take()
+        .expect("fs_block_faults: the block server's thread")
+        .join()
+        .expect("fs_block_faults: block server thread panicked");
+    fs.expect_exit(
+        fs_labels::EXIT_DEVICE_GONE,
+        "fs_block_faults: the driver after its device died before it mapped a region",
     );
     fs.stop();
 }

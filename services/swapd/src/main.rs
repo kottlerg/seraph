@@ -230,12 +230,13 @@ struct Buffer
 /// A buffer: a contiguous grant of [`BUF_PAGES`] pages, which swapd never
 /// maps, registered as a region on `partition` (`BLK_REGISTER_REGION`, the
 /// device reading and writing it) with a derivation of its cap lent to the
-/// driver. The region's liveness cap is kept and never deleted, so the
+/// driver, and waited for until devmgr has mapped it for the device
+/// ([`mapped`]). The region's liveness cap is kept and never deleted, so the
 /// region lasts until swapd ends or vfsd retires the partition at its next
-/// hand-out. A registration refused `DEVICE_FAULT` sets `lost` and gives a
-/// buffer with no region: the driver fails every request, and a new instance
+/// hand-out. A region refused `DEVICE_FAULT` sets `lost` and gives a
+/// buffer with no region: a new instance
 /// would meet the same driver, so swapd serves on with the partition lost.
-/// Any other refusal ends swapd with a fault.
+/// Any other refusal, and a driver that died, ends swapd with a fault.
 fn buffer(partition: u64, ipc_buf: *mut u64, lost: &mut bool) -> Buffer
 {
     let cap = grant();
@@ -254,7 +255,18 @@ fn buffer(partition: u64, ipc_buf: *mut u64, lost: &mut bool) -> Buffer
     let reply = reply.unwrap_or_else(|e| fail(format_args!("BLK_REGISTER_REGION failed, err={e}")));
     match (reply.label, reply.caps())
     {
-        (ipc::blk_errors::SUCCESS, &[region, _liveness]) => Buffer { cap, region },
+        (ipc::blk_errors::SUCCESS, &[region, liveness]) =>
+        {
+            if mapped(region, liveness, ipc_buf)
+            {
+                return Buffer { cap, region };
+            }
+            // Giving up both caps ends the region at the driver.
+            let _ = syscall::cap_delete(region);
+            let _ = syscall::cap_delete(liveness);
+            *lost = true;
+            Buffer { cap, region: 0 }
+        }
         (ipc::blk_errors::DEVICE_FAULT, _) =>
         {
             *lost = true;
@@ -263,6 +275,31 @@ fn buffer(partition: u64, ipc_buf: *mut u64, lost: &mut bool) -> Buffer
         (label, _) => fail(format_args!(
             "BLK_REGISTER_REGION refused, label={label:#x}"
         )),
+    }
+}
+
+/// Wait until the region just registered, whose region cap is `region` and
+/// liveness cap `liveness`, is mapped for the device
+/// ([`ipc::blk_region::mapped`]): `false` when it was refused `DEVICE_FAULT`. The
+/// wait lasts while the block driver answers that it waits for devmgr; every other
+/// end of it ends swapd with a fault.
+fn mapped(region: u64, liveness: u64, ipc_buf: *mut u64) -> bool
+{
+    use ipc::blk_region::{self, Mapped};
+    let ask = || {
+        let msg = IpcMessage::new(blk_labels::BLK_REGION_STATE);
+        // SAFETY: ipc_buf is the registered IPC buffer page.
+        let reply = unsafe { ipc::ipc_call(region, &msg, ipc_buf) }.ok()?;
+        blk_region::state(&reply)
+    };
+    match blk_region::mapped(|ms| blk_region::look(liveness, ms), ask)
+    {
+        Mapped::Ready => true,
+        Mapped::Refused(ipc::blk_errors::DEVICE_FAULT) => false,
+        state @ (Mapped::Refused(_) | Mapped::Ended | Mapped::Gone | Mapped::Waiting) =>
+        {
+            fail(format_args!("buffer region not mapped, {state:?}"))
+        }
     }
 }
 

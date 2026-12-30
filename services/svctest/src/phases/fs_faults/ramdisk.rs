@@ -7,9 +7,9 @@
 //! just past FAT12's cluster count, formatted at run time and held sparsely,
 //! served over the `BLK_GET_GEOMETRY` request and the registered-region
 //! labels fatfs issues (`BLK_REGISTER_REGION`, `BLK_READ_REGION`,
-//! `BLK_WRITE_REGION`, `BLK_UNREGISTER_REGION`; [`Regions`]), through the
-//! gate of virtio-blk's table, with block faults
-//! armed by sector and attempt, or every request failed at once ([`RamDisk::fail_all`]).
+//! `BLK_WRITE_REGION`, `BLK_UNREGISTER_REGION`, `BLK_REGION_STATE`; [`Regions`]),
+//! through the gate of virtio-blk's table, with block faults armed by sector
+//! and attempt, or every request failed at once ([`RamDisk::fail_all`]).
 //! The device keeps a log of the reads and of the writes it served
 //! ([`RamDisk::take_reads`], [`RamDisk::take_writes`]). The volume fills
 //! the partition the device answers, [`TOTAL_SECTORS`] sectors, which is no
@@ -107,6 +107,26 @@ impl Fault
     }
 }
 
+/// What the device does with a region registration.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Registration
+{
+    /// Register the region and signal it ready.
+    Serve,
+    /// Refuse it `REGION_LIMIT` in the reply, as at the partition's bound.
+    Refuse,
+    /// Register the region and signal it refused for want of room, as when devmgr
+    /// refuses to map it.
+    RefuseLater,
+    /// Register the region and signal nothing, answer the first
+    /// `BLK_REGION_STATE` on it `REGION_PENDING`, and die at the second, unanswered.
+    DieWaiting
+    {
+        /// The first was answered.
+        asked: bool,
+    },
+}
+
 /// Which way a block request moves sectors.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Direction
@@ -135,9 +155,8 @@ pub struct RamDisk
     /// Every read and write is answered `DEVICE_STATUS_IOERR` and moves no
     /// sector.
     failing: bool,
-    /// Every `BLK_REGISTER_REGION` is refused `REGION_LIMIT`, as by a
-    /// device that holds as many regions as it admits.
-    refusing_regions: bool,
+    /// What the device does with every `BLK_REGISTER_REGION`.
+    registration: Registration,
     /// The reply to the write being served carries a capability
     /// ([`Fault::CapWithWrite`]).
     cap_with_reply: bool,
@@ -201,7 +220,7 @@ impl RamDisk
             sectors: BTreeMap::from([(0, Box::new(boot)), (FAT_LBA, Box::new(fat))]),
             rules: Vec::new(),
             failing: false,
-            refusing_regions: false,
+            registration: Registration::Serve,
             cap_with_reply: false,
             reads: Vec::new(),
             writes: Vec::new(),
@@ -331,10 +350,10 @@ impl RamDisk
         self.rules.clear();
     }
 
-    /// Refuse every region registration `REGION_LIMIT` from now on.
-    pub fn refuse_regions(&mut self)
+    /// Treat every region registration as `registration` says from now on.
+    pub fn register_regions(&mut self, registration: Registration)
     {
-        self.refusing_regions = true;
+        self.registration = registration;
     }
 
     /// Fail every read and write until [`RamDisk::serve_all`].
@@ -419,8 +438,16 @@ impl Regions
 
     /// `BLK_REGISTER_REGION` with `memory` and the access word `access`: the
     /// reply label and, on success, the region cap and the liveness cap. The
-    /// device keeps `memory` on success; the caller deletes it otherwise.
-    fn register(&mut self, ep: u64, memory: u64, access: u64) -> (u64, Option<(u64, u64)>)
+    /// device keeps `memory` on success; the caller deletes it otherwise. The
+    /// bits `result`, when it has any, are signalled on the region's liveness
+    /// Notification.
+    fn register(
+        &mut self,
+        ep: u64,
+        memory: u64,
+        access: u64,
+        result: u64,
+    ) -> (u64, Option<(u64, u64)>)
     {
         let writable = match access
         {
@@ -451,8 +478,13 @@ impl Regions
             |slab| syscall::cap_create_notification(slab).ok(),
         )
         .expect("fs_faults block server: liveness notification creation failed");
-        let child = syscall::cap_derive(liveness, 0)
+        let child = syscall::cap_derive(liveness, syscall::RIGHTS_NTF_WAIT)
             .expect("fs_faults block server: liveness cap derivation failed");
+        if result != 0
+        {
+            syscall::notification_send(liveness, result)
+                .expect("fs_faults block server: signalling a region's result");
+        }
         if let Some(free) = self.slots.get_mut(slot)
         {
             *free = Some(Region {
@@ -466,8 +498,8 @@ impl Regions
         (blk_errors::SUCCESS, Some((region_cap, child)))
     }
 
-    /// `BLK_UNREGISTER_REGION` of the region of `identity`: revoke every
-    /// copy of its caps and delete the device's. The reply label.
+    /// `BLK_UNREGISTER_REGION` of the region of `identity`: signal its end, revoke
+    /// every copy of its region cap and delete the device's caps. The reply label.
     fn unregister(&mut self, identity: u64) -> u64
     {
         let Some(region) = usize::try_from(identity)
@@ -478,16 +510,17 @@ impl Regions
         {
             return blk_errors::OUT_OF_BOUNDS;
         };
+        let _ = syscall::notification_send(region.liveness, blk_labels::REGION_WITHDRAWN);
         Self::release(&region);
         blk_errors::SUCCESS
     }
 
-    /// Revoke and delete a region's caps.
+    /// Revoke every copy of a region's cap and delete the device's caps of it. The
+    /// client's liveness cap is its own.
     fn release(region: &Region)
     {
         let _ = syscall::cap_revoke_all(region.root);
         let _ = syscall::cap_delete(region.root);
-        let _ = syscall::cap_revoke_all(region.liveness);
         let _ = syscall::cap_delete(region.liveness);
         let _ = syscall::cap_delete(region.memory);
     }
@@ -538,6 +571,23 @@ pub fn serve(ep: u64, disk: &SharedDisk)
             std::os::seraph::unreserve_pages(scratch);
             // SAFETY: as above.
             let _ = unsafe { ipc::ipc_reply(&IpcMessage::new(0), ipc_buf) };
+            return;
+        }
+        if msg.label == blk_labels::BLK_REGION_STATE
+            && lock(disk).registration == (Registration::DieWaiting { asked: true })
+        {
+            // The device dies as its driver's process does: what is derived from
+            // its endpoint goes, and the caller's call fails unanswered, which the
+            // receive ends it with as the death of the serving thread would.
+            syscall::cap_revoke_all(ep).expect("fs_faults block server: revoke of the device");
+            // SAFETY: as above.
+            let left = unsafe { ipc::ipc_recv_timeout(ep, ipc_buf, 1) };
+            assert!(
+                left.is_err(),
+                "fs_faults block server: a caller after the device's revoke"
+            );
+            regions.clear();
+            std::os::seraph::unreserve_pages(scratch);
             return;
         }
         answer(ep, disk, aspace, va, &mut regions, &msg);
@@ -598,14 +648,17 @@ fn admitted_reply(
         Op::RegisterRegion =>
         {
             let memory = request.caps().first().copied().unwrap_or(0);
-            let (status, caps) = if lock(disk).refusing_regions
+            let registration = lock(disk).registration;
+            let result = match registration
             {
-                (blk_errors::REGION_LIMIT, None)
-            }
-            else
-            {
-                regions.register(ep, memory, request.word(0))
+                Registration::Refuse => None,
+                Registration::Serve => Some(blk_labels::REGION_READY),
+                Registration::RefuseLater => Some(blk_labels::REGION_REFUSED_LIMIT),
+                Registration::DieWaiting { .. } => Some(0),
             };
+            let (status, caps) = result.map_or((blk_errors::REGION_LIMIT, None), |result| {
+                regions.register(ep, memory, request.word(0), result)
+            });
             if let Some((region_cap, liveness_cap)) = caps
             {
                 return IpcMessage::builder(status)
@@ -620,10 +673,31 @@ fn admitted_reply(
             status
         }
         Op::UnregisterRegion => regions.unregister(request.identity()),
+        Op::RegionState => region_state(disk, regions, request.identity()),
         Op::RegisterPartition => blk_errors::REGISTER_REJECTED,
         Op::RetirePartition => blk_errors::OUT_OF_BOUNDS,
     };
     IpcMessage::new(status)
+}
+
+/// `BLK_REGION_STATE` of the region of `identity`: the reply label.
+fn region_state(disk: &SharedDisk, regions: &Regions, identity: u64) -> u64
+{
+    if regions.get(identity).is_none()
+    {
+        return blk_errors::OUT_OF_BOUNDS;
+    }
+    let mut disk = lock(disk);
+    match disk.registration
+    {
+        Registration::Serve | Registration::Refuse => blk_errors::SUCCESS,
+        Registration::RefuseLater => blk_errors::REGION_LIMIT,
+        Registration::DieWaiting { .. } =>
+        {
+            disk.registration = Registration::DieWaiting { asked: true };
+            blk_errors::REGION_PENDING
+        }
+    }
 }
 
 /// The reply label for a request whose Memory cap the block server's map

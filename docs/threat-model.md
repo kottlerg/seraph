@@ -303,8 +303,8 @@ service executes as built, since procmgr verified it.
   partition grant's endpoint against the same table, moves data only on the badge of a region it
   registered, registers a partition only for a badge that carries `blk_labels::MOUNT_AUTHORITY`, and
   ends a partition grant only on the grant cap that registration returned, which the partition's
-  holder never has. The requests of its own sweeper thread come on a badge of a kind no client's
-  capability carries, against `SWEEP_TABLE` (`services/drivers/virtio/blk/src/lib.rs`).
+  holder never has. The requests of its own sweeper and devmgr threads come on badges of a kind no
+  client's capability carries, against `OWN_TABLE` (`services/drivers/virtio/blk/src/lib.rs`).
 - The test fixtures that serve an endpoint, which no default image holds, check their requests the
   same way: `stopsrc`, `memhog` and `crasher` against `stopsrc_labels::TABLE`,
   `memhog_labels::TABLE` and `restart_probe_labels::TABLE` (`services/fixtures/service-modes/src`),

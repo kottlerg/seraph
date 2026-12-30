@@ -13,9 +13,9 @@
 //! (`driver_binding::resources::SLOT_DMA`). The thread serves `DMA_MAP`, `DMA_UNMAP`, and
 //! `DMA_FAULTS` (`ipc::devmgr_dma_labels`) on its own, at the boot drivers' level
 //! (`BOOT_DRIVER_PRIORITY`, above devmgr's), so a driver's mapping never waits for the control
-//! thread: that thread makes nested calls (a `READ_VERIFIED` of a driver image reads it through
-//! virtio-blk, whose one thread may be blocked in a `DMA_MAP` for a region another client
-//! registers) and settles a batch whose drivers map their rings before they report ready.
+//! thread: that thread makes nested calls (a `READ_VERIFIED` of a driver image reads it through a
+//! filesystem driver, whose start waits for virtio-blk to have its buffers mapped) and settles a
+//! batch whose drivers map their rings before they report ready.
 //!
 //! A device the IOMMU confines gets an IOVA from its own IOVA space for each
 //! mapping, and the thread has the IOMMU driver install the mapping (`MAP`,
@@ -360,10 +360,10 @@ impl DmaService
             iommu: OnceLock::new(),
         });
         let served = Arc::clone(&shared);
-        // At the boot drivers' level, above devmgr's own: virtio-blk, the
-        // root-disk path, blocks on this thread at each region's
-        // registration and unregistration (a mount's, a sweep's), so a
-        // thread below it would let any runnable thread between the two
+        // At the boot drivers' level, above devmgr's own: a mount on the
+        // root-disk path waits on this thread for its regions' mappings,
+        // through a thread of virtio-blk's, so a thread below that level
+        // would let any runnable thread between the two
         // levels delay that path (`ipc::sched_policy`). One inversion stays,
         // bounded: the thread shares the table's lock with the control
         // thread (24), and while it holds it in a `grant` or `withdraw` (a

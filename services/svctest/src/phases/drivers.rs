@@ -457,7 +457,7 @@ const HWRNG_READY_BOUND: Duration = Duration::from_secs(10);
 /// driver's wait bound earns, is asked again, as the protocol tells the
 /// caller to, until [`HWRNG_READY_BOUND`] has passed; the phase fails when
 /// no reply within it carries bytes, and on any other label at once.
-fn hwrng_read(driver: u64, out: &mut [u8]) -> usize
+pub(crate) fn hwrng_read(driver: u64, out: &mut [u8]) -> usize
 {
     let asked = out.len();
     let ipc_buf = std::os::seraph::current_ipc_buf();

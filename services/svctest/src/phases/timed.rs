@@ -24,7 +24,8 @@
 //! timed in the same way, and svcmgr restarts it under its recipe's
 //! `restart = on_failure`. The new timed resolves the RTC after the
 //! driver's restart, so it must find the new instance past the withdrawn
-//! ordinal: `SystemTime::now()` must give a time again within a bound, where
+//! ordinal: `SystemTime::now()` must give a time again before its wait ends
+//! (`super::progress`), where
 //! a timed that resolved the withdrawn ordinal answers
 //! `WALL_CLOCK_UNAVAILABLE` for the boot and `now()` gives `UNIX_EPOCH`.
 //!
@@ -79,6 +80,7 @@ use crate::arch::current::RTC_DRIVER_NAME;
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
 use crate::ipc_util::time::epoch_to_ymdhms;
+use crate::phases::progress::Progress;
 use crate::phases::session_servers::ServersUp;
 use crate::runner::Phase;
 use crate::suspend::Suspended;
@@ -119,9 +121,9 @@ pub fn phases() -> &'static [Phase]
 /// timed's process name: the first word of its recipe's `argv`.
 const TIMED_NAME: &[u8] = b"timed";
 
-/// How long the RTC restart phase waits, at most, for each restart: the RTC
-/// driver's, and timed's answer with a time.
-const RESTART_TIMEOUT: Duration = Duration::from_secs(30);
+/// How far the time timed serves in the RTC answer phase may be from the one
+/// the phase's driver gave, by the time the answers took.
+const ANSWER_SLACK: Duration = Duration::from_secs(30);
 
 /// How long the RTC restart phase waits between looks.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -219,7 +221,7 @@ fn timed_rtc_answer_phase(_: &Caps)
             // it by the time since.
             let us = reply.word(0);
             assert!(
-                Duration::from_micros(us.abs_diff(OWN_RTC_US)) <= RESTART_TIMEOUT,
+                Duration::from_micros(us.abs_diff(OWN_RTC_US)) <= ANSWER_SLACK,
                 "{RTC_ANSWER}: {answer:?}: timed gives {us} us for the driver's {OWN_RTC_US} us"
             );
         }
@@ -510,7 +512,7 @@ pub fn system_time_phase(_: &Caps)
 
 /// devmgr's process name in `LIST_PROCESSES`: init creates it from its boot
 /// module.
-const DEVMGR_NAME: &[u8] = b"devmgr";
+pub(super) const DEVMGR_NAME: &[u8] = b"devmgr";
 
 /// How long the RTC create-retry phase waits for each of devmgr's lines and
 /// for the retried driver: past devmgr's whole retry schedule (63 s,
@@ -758,8 +760,9 @@ fn await_served(class: u64, next: u64, phase: &str)
     }
 }
 
-/// Attach to devmgr, `process`: the caps of its threads, main thread first.
-fn attach(authority: u64, process: u64, phase: &str) -> Vec<u64>
+/// Attach to devmgr, `process`: the caps of its threads, main thread first, as many
+/// as one reply carries.
+pub(super) fn attach(authority: u64, process: u64, phase: &str) -> Vec<u64>
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let msg = IpcMessage::builder(procmgr_labels::ATTACH_PROCESS)
@@ -780,7 +783,7 @@ fn attach(authority: u64, process: u64, phase: &str) -> Vec<u64>
 
 /// Let go of devmgr, `process` (`DETACH_PROCESS`), and delete its thread
 /// caps.
-fn detach(authority: u64, process: u64, threads: Vec<u64>, phase: &str)
+pub(super) fn detach(authority: u64, process: u64, threads: Vec<u64>, phase: &str)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let msg = IpcMessage::builder(procmgr_labels::DETACH_PROCESS)
@@ -841,18 +844,20 @@ pub fn timed_rtc_restart_phase(caps: &Caps)
 {
     let authority = caps.debug_authority;
     assert_ne!(authority, 0, "timed_rtc_restart: no debug authority");
+    assert_ne!(caps.logd_query, 0, "timed_rtc_restart: no logd.query seed");
 
     let rtc = super::crash::badge_named(authority, RTC_DRIVER_NAME)
         .expect("timed_rtc_restart: LIST_PROCESSES lists no RTC driver");
     super::logd_sinks::kill(authority, rtc, "RTC");
     super::logd_sinks::await_gone(authority, rtc, RTC_DRIVER_NAME, "RTC");
-    let start_at = Instant::now();
+    let mut progress = Progress::new(caps.logd_query);
     while super::crash::badge_named(authority, RTC_DRIVER_NAME).is_none_or(|b| b == rtc)
     {
-        assert!(
-            start_at.elapsed() < RESTART_TIMEOUT,
-            "timed_rtc_restart: devmgr did not restart the RTC driver"
-        );
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!("timed_rtc_restart: devmgr did not restart the RTC driver: {why}");
+        }
         std::thread::sleep(POLL_INTERVAL);
     }
 
@@ -861,12 +866,14 @@ pub fn timed_rtc_restart_phase(caps: &Caps)
     super::logd_sinks::kill(authority, timed, "timed");
     super::logd_sinks::await_gone(authority, timed, TIMED_NAME, "timed");
 
-    // The calls queue on timed's endpoint, which svcmgr keeps across the
-    // restart, until the new instance receives on it.
-    let start_at = Instant::now();
+    // A call queues on timed's endpoint, which svcmgr keeps across the
+    // restart, until the new instance receives on it, which it may do only
+    // once it has waited for its clock, logging nothing. A timed that stays
+    // down answers none, so each call ends with the wait.
+    let mut progress = Progress::new(caps.logd_query);
     let secs = loop
     {
-        let secs = SystemTime::now()
+        let secs = std::os::seraph::with_call_deadline(progress.deadline(), SystemTime::now)
             .duration_since(UNIX_EPOCH)
             .expect("SystemTime::now must be at or after UNIX_EPOCH")
             .as_secs();
@@ -874,11 +881,14 @@ pub fn timed_rtc_restart_phase(caps: &Caps)
         {
             break secs;
         }
-        assert!(
-            start_at.elapsed() < RESTART_TIMEOUT,
-            "timed_rtc_restart: the timed started after the RTC driver's restart has no wall \
-             clock (SystemTime::now gives UNIX_EPOCH)"
-        );
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!(
+                "timed_rtc_restart: SystemTime::now gave no time after the RTC driver and timed were \
+                 killed; timed did not answer, or has no wall clock: {why}"
+            );
+        }
         std::thread::sleep(POLL_INTERVAL);
     };
     assert!(

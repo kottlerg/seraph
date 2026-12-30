@@ -303,8 +303,8 @@ service executes as built, since procmgr verified it.
   partition grant's endpoint against the same table, moves data only on the badge of a region it
   registered, registers a partition only for a badge that carries `blk_labels::MOUNT_AUTHORITY`, and
   ends a partition grant only on the grant cap that registration returned, which the partition's
-  holder never has. The requests of its own sweeper thread come on a badge of a kind no client's
-  capability carries, against `SWEEP_TABLE` (`services/drivers/virtio/blk/src/lib.rs`).
+  holder never has. The requests of its own sweeper and devmgr threads come on badges of a kind no
+  client's capability carries, against `OWN_TABLE` (`services/drivers/virtio/blk/src/lib.rs`).
 - The test fixtures that serve an endpoint, which no default image holds, check their requests the
   same way: `stopsrc`, `memhog` and `crasher` against `stopsrc_labels::TABLE`,
   `memhog_labels::TABLE` and `restart_probe_labels::TABLE` (`services/fixtures/service-modes/src`),
@@ -695,7 +695,9 @@ service executes as built, since procmgr verified it.
   and the host bridges it records for acpid (`MAX_REGION_PAGES` and `MAX_HOST_BRIDGES` in
   `services/devmgr/firmware/src/acpid.rs`), its PCI records, one per address
   (`services/devmgr/firmware/src/pci_records.rs`), the drivers a session reaches on endpoints of its
-  own in vfsd (`MAX_SESSION_DRIVERS` in `services/vfsd/session/src/drivers.rs`), vfsd's sessions,
+  own in vfsd (`MAX_SESSION_DRIVERS` in `services/vfsd/session/src/drivers.rs`), the capabilities
+  clients derived on such an endpoint or on a mount's, which vfsd ends on such a thread too, one
+  step of each endpoint in turn (`services/vfsd/src/endpoint.rs`), vfsd's sessions,
   the anchors of each and the watches of its owners directory (`MAX_SESSIONS`, `MAX_ANCHORS` and
   `MAX_OWNER_WATCHES` in `shared/ipc/src/vfsd_labels.rs`), its mounts and the nodes of its synthetic
   tree (`MAX_MOUNTS` and `MAX_NODES` in `services/vfsd/root-backend/src/lib.rs`), the watchers of a
@@ -900,8 +902,9 @@ service executes as built, since procmgr verified it.
   holder gains no right, since it could take their calls instead.
 - The reaper is one fair thread for the whole kernel, and takes objects in the order they were left
   to it. It also takes the deletes on that their threads have not finished, a step of one between
-  two steps of an object, so a client whose processes end one after another can take half of it
-  while procmgr's releases wait for a CPU, and an object left to it then takes twice as long. A
+  two steps of an object, and frees up to 16 capabilities that derives have taken out of an
+  unfinished revoke beside each, so a client whose processes end one after another can take half of
+  it while procmgr's releases wait for a CPU, and an object left to it then takes twice as long. A
   client that keeps leaving large objects can take that thread's share of a contended CPU, and
   delays the reclaim of what other processes left behind its own: their memory, and the `NoReceiver`
   of callers on an endpoint. Its backlog is bounded by the memory it paid for, which stays debited
@@ -911,11 +914,22 @@ service executes as built, since procmgr verified it.
   ([scheduling-internals.md](../core/kernel/docs/scheduling-internals.md) § Reaper Thread).
 - A server that deletes the last capability to an `Mmio` or `IoPort` object a client sent it
   withdraws the mappings and bindings the client made through it, in its own thread, because the
-  delete and the revoke of such a capability promise that they are gone. It costs the server time in
-  proportion to the mappings. Only a holder of device authority has such a capability to send, a
-  driver or a service that starts one, so no ordinary client can. Freeing a mapping's record when it
-  is unmapped, so that an object needs a fixed number of them, would bound it
-  ([#2612](https://github.com/kottlerg/seraph/issues/2612)).
+  delete and the revoke of such a capability promise that they are gone. An object holds at most
+  four of either, so what it costs the server is bounded for a binding and grows with the size of
+  the region for a mapping. Only a holder of device authority has such a capability to send, a
+  driver or a service that starts one, so no ordinary client can.
+- A service that revokes its own capability in a thread that serves clients, and repeats the call
+  there until the revoke has ended (`cap_revoke_all`), pays before it serves again for every
+  capability its client derived below it. The kernel bounds one call, at 256 capabilities, so a
+  service can serve between two calls; until its code does, a client that derives many capabilities
+  holds it from its other clients for the time their free takes
+  ([#2749](https://github.com/kottlerg/seraph/issues/2749)).
+- While any program's revoke has not ended, every derive in the system first takes two capabilities
+  out of that revoke's tree, which costs it about 1,500 instructions more. A program can leave a
+  revoke unfinished on purpose. It costs others only as many derives as half the capabilities it
+  had below it, each of which it paid for, and its own derives shorten the tree as theirs do
+  ([capability-internals.md](../core/kernel/docs/capability-internals.md#unfinished-revokes)
+  § Unfinished Revokes).
 - A server that receives through a Receive capability a client sent it pays, when it deletes the
   capability, for the end of every receive waiting on that endpoint, the client's included ([IPC
   Design § Endpoints](ipc-design.md#endpoints)). A server that receives on an endpoint it was sent,
@@ -1176,29 +1190,30 @@ is.
 - `devmgr-firmware` (`xtask/fuzz/targets/src/bin/devmgr-firmware.rs`) drives
   `devmgr_firmware::property::firmware_holds` over an input read as each firmware table devmgr's
   `firmware` crate interprets, from the seeds in
-  `services/devmgr/firmware/fuzz/devmgr-firmware/seeds/`: the FADT, the MADT, the DMAR, the RIMT, a
-  DSDT or SSDT's AML with each reported device's resource template, a resource template, and a
-  flattened device tree. `firmware-tables` (`xtask/fuzz/targets/src/bin/firmware-tables.rs`)
+  `services/devmgr/firmware/fuzz/devmgr-firmware/seeds/`: the MADT, the DMAR, the RIMT, a DSDT or
+  SSDT's AML with each reported device's resource template, a resource template, and a flattened
+  device tree. `firmware-tables` (`xtask/fuzz/targets/src/bin/firmware-tables.rs`)
   drives `firmware_tables::property::tables_holds` over the formats both devmgr and the bootloader
   read, from the seeds in `shared/firmware-tables/fuzz/firmware-tables/seeds/`: the RSDP, an SDT
-  header, the XSDT, the MCFG, the MADT, the DMAR, the SPCR, and a flattened device tree.
+  header, the XSDT, the MCFG, the MADT, the FADT, the DMAR, the SPCR, and a flattened device tree.
   `boot-firmware` (`xtask/fuzz/targets/src/bin/boot-firmware.rs`) drives
   `boot_firmware::property::boot_firmware_holds` over the bootloader's readings of them, from the
   seeds in `core/boot/firmware/fuzz/boot-firmware/seeds/`: a memory map with the range a table
-  claims, the MADT, RHCT, SSDT, TPM2, SPCR and DMAR the bootloader reads, the aperture seeds of any
-  ACPI table, a flattened device tree, and a list of CPU IDs. A pull request whose change can affect
-  them runs them locally (`cargo xtask fuzz boot-firmware`), `kani-fuzz.yml`'s `fuzz` job runs them
-  on each push to `master`, and the campaign for 30 minutes each.
+  claims, the MADT, RHCT, SSDT, TPM2, SPCR, DMAR, FADT and FACS the bootloader reads, the aperture
+  seeds of any ACPI table, a flattened device tree, and a list of CPU IDs. A pull request whose
+  change can affect them runs them locally (`cargo xtask fuzz boot-firmware`), `kani-fuzz.yml`'s
+  `fuzz` job runs them on each push to `master`, and the campaign for 30 minutes each.
 - The `proofs` modules of `shared/firmware-tables/src/acpi.rs`,
-  `shared/firmware-tables/src/dmar.rs`, `shared/firmware-tables/src/spcr.rs` and
-  `shared/firmware-tables/src/fdt.rs` prove that crate's property ([testing.md](testing.md) §
-  Bounded verification): the RSDP, an SDT header, the XSDT up to two entries, the SPCR and the
-  device tree's header whole on any input up to their bounds; the MCFG, the MADT, the DMAR and the
+  `shared/firmware-tables/src/fadt.rs`, `shared/firmware-tables/src/dmar.rs`,
+  `shared/firmware-tables/src/spcr.rs` and `shared/firmware-tables/src/fdt.rs` prove that crate's
+  property ([testing.md](testing.md) § Bounded verification): the RSDP, an SDT header, the XSDT up
+  to two entries, the FADT, the SPCR and the device tree's header whole on any input up to their
+  bounds; the MCFG, the MADT, the DMAR and the
   device tree by their steps: each table's end, an MCFG entry, a MADT structure, a DMAR remapping
   structure, a device tree token, a `reg` read and the `compatible` match, at any place. Those of
   `services/devmgr/firmware/src/acpi.rs`, `services/devmgr/firmware/src/dmar.rs`,
   `services/devmgr/firmware/src/rimt.rs`, `services/devmgr/firmware/src/aml.rs` and
-  `services/devmgr/firmware/src/dtb.rs` prove devmgr's interpretations: the FADT whole; the MADT's
+  `services/devmgr/firmware/src/dtb.rs` prove devmgr's interpretations: the MADT's
   interrupt-controller window and each structure's interpretations; the DMAR's flags and each device
   scope; the RIMT by its end, each node and ID mapping; the AML by each term, the record of a
   `Name`'s value, the take of a `_CID` value and of each element of a `_CID` `Package`, the take of
@@ -1597,7 +1612,7 @@ servers of a session's endpoints execute as built.
   readers; `services/logd`, `services/sessiond`). A session holds the whole-system `logd.query`
   only as a test seed, which only a test image's profile can take.
 - Per-session revocation: vfsd, every fs driver, logd and the view service serve a session on an
-  endpoint made for it, whose original sessiond or vfsd revokes at the session's end, and each
+  endpoint made for it, whose capabilities sessiond or vfsd revokes at the session's end, and each
   client of a server session holds a SEND from a parent sessiond revokes at the client's end, as
   built for server sessions ([capability-model.md](capability-model.md) § Per-session endpoint
   pattern; `services/sessiond`, `services/vfsd`, `services/fs/fat`, `services/logd`,
@@ -1813,13 +1828,14 @@ configuration role ([signing.md](signing.md)).
 
 ## System Sleep
 
-Implementation status: design intent, not yet implemented. No path suspends the system today, and
-the kernel's firmware-call floor rejects SBI System Suspend (`core/kernel/src/syscall/sbi.rs`).
-[power-management.md](power-management.md) is authoritative for this boundary; this section
-summarizes what it defends. The work is Issues
-[#1932](https://github.com/kottlerg/seraph/issues/1932) (the kernel's entry),
-[#1935](https://github.com/kottlerg/seraph/issues/1935) and
-[#1937](https://github.com/kottlerg/seraph/issues/1937) (the PCI configuration and the IOMMU) and
+Implementation status: in part. No path suspends the system today. The kernel's entry exists with
+its checks, and refuses with `NotSupported` where the machine would go to sleep, since no resume
+path exists (`core/kernel/src/syscall/sleep.rs`). [power-management.md](power-management.md) is
+authoritative for this boundary; this section summarizes what it defends. The work left is Issues
+[#1933](https://github.com/kottlerg/seraph/issues/1933) and
+[#1934](https://github.com/kottlerg/seraph/issues/1934) (the resume paths),
+[#1938](https://github.com/kottlerg/seraph/issues/1938) (the `block` driver, the one driver devmgr
+keeps that does not suspend yet) and
 [#1941](https://github.com/kottlerg/seraph/issues/1941) (the request).
 
 **Attacker.** A process that holds the authority to sleep, or that asks for a sleep without it; and
@@ -1834,29 +1850,40 @@ nothing verifies memory afterwards. The kernel trusts firmware to jump to the ad
 gave it, to leave alone the memory its own map gives to the system, and to start no DMA of its own
 that outlives it.
 
-**Mitigations.** All planned, with the Issues above.
+**Mitigations.** Each says whether it is in place; a planned one comes with the Issues above.
 
-- Only the kernel chooses where it resumes. The sleep call takes no address, no capability is
-  minted over the startup page or the FACS, and `SYS_SBI_CALL` goes on rejecting System Suspend
+- Only the kernel chooses where it resumes. In place: `SYS_SYSTEM_SLEEP` takes no address and
+  refuses a word it does not define, `SYS_SBI_CALL` rejects System Suspend whatever rights its
+  capability carries, and no capability covers the startup page, which the kernel keeps for the
+  whole run ([cpu-stop.md](../core/kernel/docs/cpu-stop.md) § The restart). The kernel also drops
+  the handover's sleep record when the FACS lies in memory or an aperture it mints a boot capability
+  over, the RSDP's page and the device tree among them (`SleepRegisters::check`,
+  `platform::init_sleep`). Planned: the write of the resume address
   ([power-management.md](power-management.md) § The Sleep Entry).
-- The authority is held by three processes. On x86-64 it is the capability over the sleep register,
-  which acpid and pwrmgr hold and which already lets its holder power the machine off; on riscv64 it
-  is an `SbiControl` right that pwrmgr holds. devmgr keeps the wider capability each is derived
-  from, on both. A client asks pwrmgr, under a badge right of its own. devmgr takes the drivers and
-  the devices down on a badge right of their own, `SLEEP_AUTHORITY`, on a name svcmgr gives to no
-  caller and that no product recipe seeds. What a misuse costs is availability until something wakes
-  the machine.
+- A sleep needs a capability. In place: the kernel refuses a caller without one before it reads the
+  state of any interrupt line. On x86-64 it is the capability over the sleep control register, which
+  acpid and pwrmgr hold and which already lets its holder power the machine off; devmgr keeps the
+  wider capability each is derived from. There, a holder of a capability over other ports or another
+  aperture is refused too, but learns whether the platform can sleep
+  ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_SYSTEM_SLEEP`). On riscv64 it is
+  the `SbiControl` `Suspend` right, which no process holds after init's reap. In place too: devmgr
+  takes the drivers and the devices down on a badge right of their own, `SLEEP_AUTHORITY`, on a name
+  svcmgr gives to no caller and that no product recipe seeds. Planned: devmgr keeps the `Suspend`
+  right, pwrmgr holds a derivation, and a client asks pwrmgr, under a badge right of its own. What a
+  misuse costs is availability until something wakes the machine.
 - Bus mastering is off on every function and bridge from before the sleep until the IOMMU translates
-  again, or until devmgr has failed closed and withdrawn every confined device. A RISC-V IOMMU's own
-  function and the bridges above it are excepted, and so is a function of the chipset's own whose
-  bit is hard-wired on: one of base class 06 with a type-0 header, on a root bus, that has no
-  driver bound and is not confined ([power-management.md](power-management.md) § Before the sleep).
-  A device cannot claim the exception by the class it states. A function that was confined before
+  again, or until devmgr has failed closed and withdrawn every confined device. In place in devmgr's
+  device phase, which no sleep uses yet. A RISC-V IOMMU's own function and the bridges above it are
+  excepted, and so is a function of the chipset's own whose bit is hard-wired on: one of base class
+  06 with a type-0 header, on a root bus, that has no driver bound and is not confined
+  ([power-management.md](power-management.md) § Before the sleep). A device cannot claim the
+  exception by the class it states. A function that was confined before
   the sleep is confined again or refused, under either value of `dma-confinement`
   ([power-management.md](power-management.md) § DMA until the IOMMU is back).
 - A wake event that arrives as the machine goes to sleep refuses the entry, and the kernel checks
-  for one last ([power-management.md](power-management.md) § An event that arrives before the
-  sleep).
+  for one last. In place: every wired line goes to the boot CPU, and the check
+  (`irq::lines_admit_sleep`). Planned: the stop of the other CPUs before it, by the stop that
+  exists ([power-management.md](power-management.md) § An event that arrives before the sleep).
 
 **Fuzz targets and proof harnesses.** None.
 

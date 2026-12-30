@@ -27,9 +27,10 @@
 //! registrations past its bound, its registration of a child as the crash
 //! service, and what a mapped lent page reads across a forced unmount.
 //!
-//! Three roles are launched by svcmgr from a test recipe, not spawned by a
+//! Four roles are launched by svcmgr from a test recipe, not spawned by a
 //! phase, so each argv token must match its recipe's `argv`: `reboot`, from
 //! the `reboot` recipe the `shutdown` case's reboot boot stages,
+//! `device-sleep`, from the `device-sleep` recipe the `tpm` case stages,
 //! `pstore-writer`, from the `pstore-writer` recipe the `pstore-logd` case
 //! stages, and `reserve-creator`, from the `reserve-creator` recipe
 //! (`rootfs/system/config/svcmgr/tests/`) that the `logd_reserve` phase uses.
@@ -50,7 +51,12 @@ use crate::phases;
 /// The roles svcmgr launches from a test recipe, which can start before the
 /// harness itself (`svcmgr_defs::launch_order` starts a provider ahead of a
 /// pure consumer, such as svctest).
-const RECIPE_ROLES: [&str; 3] = ["reboot", "reserve-creator", phases::pstore_writer::ROLE];
+const RECIPE_ROLES: [&str; 4] = [
+    "reboot",
+    "reserve-creator",
+    phases::pstore_writer::ROLE,
+    phases::devmgr_sleep::ROLE,
+];
 
 /// The display name svctest registers with logd when run with `role` as
 /// argv[1]: a recipe role's own token, since it can start first and would
@@ -109,6 +115,7 @@ pub fn dispatch(role: &str)
     phases::numa_refill::reentry_main(role);
     phases::unmount::reentry_main(role);
     phases::pwrmgr::reentry_main(role);
+    phases::devmgr_sleep::reentry_main(role);
     phases::pstore_writer::reentry_main(role);
     phases::logd_restart::reentry_main(role);
     phases::logd_flood::reentry_main(role);

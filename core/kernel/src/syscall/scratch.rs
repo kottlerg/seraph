@@ -15,8 +15,7 @@
 //! Users: `SYS_THREAD_READ_MEM`, `SYS_THREAD_WRITE_MEM` and
 //! `SYS_THREAD_READ_REGS` stage the bytes they move, and
 //! `SYS_THREAD_LIST_PAGES` the runs it builds ([`thread_mem`]), and
-//! `SYS_CAP_REVOKE` snapshots each batch's revoked objects
-//! ([`revoke_snapshot`]).
+//! `SYS_CAP_REVOKE` collects the references its batch freed ([`revoked`]).
 
 use crate::cap::derivation::MAX_REVOKE_EDITS;
 use crate::cap::freed_ref::FreedRef;
@@ -30,7 +29,7 @@ union SyscallScratch
 {
     /// The thread-memory and thread-state syscalls' staged bytes.
     thread_mem: [u8; syscall::MAX_THREAD_MEM_COPY],
-    /// `SYS_CAP_REVOKE`'s copy of the references one batch freed.
+    /// The references `SYS_CAP_REVOKE`'s batch freed.
     revoke: [Option<FreedRef>; MAX_REVOKE_EDITS],
 }
 
@@ -102,12 +101,11 @@ pub unsafe fn thread_mem() -> &'static mut [u8; syscall::MAX_THREAD_MEM_COPY]
     }
 }
 
-/// The calling CPU's buffer as `SYS_CAP_REVOKE`'s snapshot of one batch's
-/// revoked objects.
+/// The calling CPU's buffer as the references `SYS_CAP_REVOKE`'s batch frees.
 ///
 /// # Safety
 /// As for [`thread_mem`].
-pub unsafe fn revoke_snapshot() -> &'static mut [Option<FreedRef>; MAX_REVOKE_EDITS]
+pub unsafe fn revoked() -> &'static mut [Option<FreedRef>; MAX_REVOKE_EDITS]
 {
     let scratch = this_cpu();
     #[expect(

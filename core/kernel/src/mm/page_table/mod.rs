@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// core/kernel/src/mm/page_table.rs
+// core/kernel/src/mm/page_table/mod.rs
 
 //! The page-table algorithm of both architectures.
 //!
@@ -11,15 +11,17 @@
 //! is here: the kernel's own mappings ([`map_page`], [`map_large_page`]) and
 //! every read and edit of a user address space's tables ([`UserTables`]).
 //!
-//! Nothing here touches a TLB. An edit reports what it changed (a
-//! [`MapOutcome`], the frames it cleared, the tables it freed), and the address
-//! space owes the invalidation and holds back every frame until it is done
-//! (`mm::address_space`).
+//! Nothing in this file touches a TLB. A function that changes a user table
+//! reports what it changed (a [`MapOutcome`], the frames it cleared, the tables
+//! it freed) to its one caller, [`Edit`], which owes the invalidation and holds
+//! back every frame until it is done.
 //!
 //! Levels count from 0, the table of 4 KiB leaves, up to the root. A table is
 //! an array of atomic words ([`Table`]): the processor sets a leaf's accessed
 //! and dirty bits, and on RISC-V the lock-free fault path does, whatever lock
 //! the kernel holds.
+
+mod edit;
 
 use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
@@ -30,6 +32,8 @@ use crate::mm::paging::{
     EmptyTables, LARGE_PAGE_SIZE, LeafGrant, MapOutcome, PageFlags, PagingError, PoolState,
     phys_to_virt,
 };
+
+pub use edit::{Cpus, Edit, Edited, Flush, Flushed, PROMOTE_BATCH};
 
 /// Entries of one table.
 pub const TABLE_ENTRIES: usize = 512;
@@ -497,7 +501,8 @@ pub enum WarmLargeLeaf
     Split,
 }
 
-/// A user address space's tables, walked and edited while its lock is held.
+/// A user address space's tables, walked and edited while its lock is held. The
+/// walks are public; the functions that change a table are [`Edit`]'s.
 ///
 /// A 2 MiB-aligned window whose 512 leaves are one translation may be held as
 /// one level 1 leaf: a cache of those leaves, which every function here reads
@@ -604,7 +609,7 @@ impl<'a, S: TableFrames> UserTables<'a, S>
         reason = "the per-page step of a map, inlined at both of its callers (above)"
     )]
     #[inline(always)]
-    pub fn map(
+    fn map(
         &self,
         va: u64,
         phys: u64,
@@ -640,7 +645,7 @@ impl<'a, S: TableFrames> UserTables<'a, S>
     /// frames from `phys`, both aligned to a group, as one group in one
     /// descent: `false`, mapping nothing, when a page of it is mapped already,
     /// no frame is left for a table, or the architecture has no groups.
-    pub fn map_group(&self, va: u64, phys: u64, flags: PageFlags, grant: LeafGrant) -> bool
+    fn map_group(&self, va: u64, phys: u64, flags: PageFlags, grant: LeafGrant) -> bool
     {
         debug_assert!((va | phys).is_multiple_of(GROUP_BYTES));
         if Entries::GROUP_PAGES == 1
@@ -677,7 +682,7 @@ impl<'a, S: TableFrames> UserTables<'a, S>
         reason = "the per-page step of a protect, inlined at both of its callers (above)"
     )]
     #[inline(always)]
-    pub fn protect(&self, va: u64, flags: PageFlags) -> Result<(MapOutcome, bool), PagingError>
+    fn protect(&self, va: u64, flags: PageFlags) -> Result<(MapOutcome, bool), PagingError>
     {
         let directory = self.find(va, 1).ok_or(PagingError::NotMapped)?;
         let parent = directory.slot(1, va);
@@ -723,7 +728,7 @@ impl<'a, S: TableFrames> UserTables<'a, S>
     /// Clear the leaf of the page `va`, demoting a large leaf that maps it
     /// first, and return the frame it mapped. Changes nothing when no table
     /// covers `va`. Frees no table.
-    pub fn unmap(&self, va: u64) -> Option<u64>
+    fn unmap(&self, va: u64) -> Option<u64>
     {
         let directory = self.find(va, 1)?;
         let parent = directory.slot(1, va);
@@ -757,7 +762,7 @@ impl<'a, S: TableFrames> UserTables<'a, S>
     /// A freed frame may still be walked by a CPU that cached the entry that
     /// named it, so the caller holds the lock until every CPU has dropped the
     /// span's translations and the cached entries above them.
-    pub fn unmap_span(
+    fn unmap_span(
         &self,
         base: u64,
         pages: usize,
@@ -935,7 +940,10 @@ impl<'a, S: TableFrames> UserTables<'a, S>
     /// then drops the space's translations on every CPU that runs it, cached
     /// directory entries included, and only then calls
     /// [`Self::finish_promotion`], all under one hold of the lock.
-    pub fn promote(&self, window: u64) -> Option<u64>
+    // Out of line, so that the scan of the window's 512 leaves, inlined here,
+    // keeps its registers whatever its caller does between two windows.
+    #[inline(never)]
+    fn promote(&self, window: u64) -> Option<u64>
     {
         debug_assert!(window.is_multiple_of(LARGE_PAGE_SIZE));
         let slot = self.find(window, 1)?.slot(1, window);
@@ -961,8 +969,8 @@ impl<'a, S: TableFrames> UserTables<'a, S>
     ///
     /// # Safety
     /// `old_table` is what [`Self::promote`] returned for `window` under this hold
-    /// of the lock, and no CPU can walk it any more.
-    pub unsafe fn finish_promotion(&self, window: u64, old_table: u64)
+    /// of the lock, and the invalidation `_flushed` proves came after that.
+    unsafe fn finish_promotion(&self, window: u64, old_table: u64, _flushed: &Flushed)
     {
         let bits = Self::table_at(old_table)
             .slots()
@@ -1030,12 +1038,29 @@ impl<'a, S: TableFrames> UserTables<'a, S>
     ///
     /// Owes no invalidation otherwise
     /// (core/kernel/docs/memory-internals.md § Accessed Bits).
-    pub fn clear_accessed(
+    fn clear_accessed(
         &self,
         base: u64,
         pages: usize,
         reported: &impl Fn(u64) -> bool,
         warm: WarmLargeLeaf,
+    ) -> bool
+    {
+        match warm
+        {
+            WarmLargeLeaf::Keep => self.clear_accessed_of::<false>(base, pages, reported),
+            WarmLargeLeaf::Split => self.clear_accessed_of::<true>(base, pages, reported),
+        }
+    }
+
+    /// [`Self::clear_accessed`], splitting warm large leaves when `SPLIT`. A
+    /// constant, so that the walk that splits none holds no pool in a register
+    /// over its pages.
+    fn clear_accessed_of<const SPLIT: bool>(
+        &self,
+        base: u64,
+        pages: usize,
+        reported: &impl Fn(u64) -> bool,
     ) -> bool
     {
         let span = span_of(base, pages);
@@ -1045,7 +1070,6 @@ impl<'a, S: TableFrames> UserTables<'a, S>
         };
         // The last group judged, by its first VA, and whether it may be cleared.
         let mut judged: Option<(u64, bool)> = None;
-        let split = warm == WarmLargeLeaf::Split;
         let mut demoted = false;
         let mut visit = (
             |(): &mut (), table: &Table, va: u64| {
@@ -1073,7 +1097,7 @@ impl<'a, S: TableFrames> UserTables<'a, S>
             },
             |(): &mut (), slot: &AtomicU64, part: Range<u64>| {
                 let read = slot.load(Ordering::Relaxed) & Entries::ACCESSED != 0;
-                if split && read && part.clone().step_by(PAGE_SIZE).any(reported)
+                if SPLIT && read && part.clone().step_by(PAGE_SIZE).any(reported)
                 {
                     let split = self.demote(slot).is_some();
                     demoted |= split;
@@ -1376,216 +1400,19 @@ fn classify(prior: u64, new: u64) -> MapOutcome
 }
 
 #[cfg(test)]
+mod tree;
+
+#[cfg(test)]
 mod tests
 {
-    use std::cell::{Cell, RefCell};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
+    use super::tree::{
+        ALL, DEVICE, FRAMES, LEVELS, NONE, RO, RW, RX, Random, Space, WINDOW, address, middle,
+        new_table,
+    };
     use super::*;
     use crate::arch::current::paging::{user_leaf_flags, user_leaf_grant};
-    use crate::mm::paging::CacheMode;
-
-    // ── A tree on host frames ─────────────────────────────────────────────────
-
-    /// Table frames on the host heap, each frame's host address standing for
-    /// its physical one. A freed frame stays allocated, so a walk that reads one
-    /// is reported by [`Space::audit`] and not undefined.
-    struct Arena
-    {
-        live: RefCell<BTreeMap<u64, Box<Table>>>,
-        freed: RefCell<Vec<Box<Table>>>,
-        kept: RefCell<Vec<u64>>,
-        /// Frames left to hand out.
-        left: Cell<usize>,
-    }
-
-    fn new_table() -> Box<Table>
-    {
-        Table::of(&[])
-    }
-
-    fn address(table: &Table) -> u64
-    {
-        core::ptr::from_ref(table).expose_provenance() as u64
-    }
-
-    impl Reach for Arena
-    {
-        fn virt(phys: u64) -> u64
-        {
-            phys
-        }
-    }
-
-    impl TableFrames for Arena
-    {
-        const POOLED: bool = true;
-
-        unsafe fn alloc(&self) -> Option<u64>
-        {
-            self.left.set(self.left.get().checked_sub(1)?);
-            let table = new_table();
-            let phys = address(&table);
-            self.live.borrow_mut().insert(phys, table);
-            Some(phys)
-        }
-
-        unsafe fn free(&self, phys: u64)
-        {
-            let table = self.live.borrow_mut().remove(&phys);
-            self.freed
-                .borrow_mut()
-                .push(table.expect("a frame of the arena, freed once"));
-        }
-
-        unsafe fn keep_for_demotion(&self, phys: u64)
-        {
-            self.kept.borrow_mut().push(phys);
-        }
-
-        unsafe fn take_kept(&self) -> Option<u64>
-        {
-            self.kept.borrow_mut().pop()
-        }
-    }
-
-    /// A user tree whose root is at `level`.
-    struct Space
-    {
-        root: Box<Table>,
-        level: usize,
-        arena: Arena,
-    }
-
-    /// The root levels of the paging modes: three, four and five levels.
-    const LEVELS: [usize; 3] = [2, 3, 4];
-
-    /// A 1 GiB-aligned user address whose index at every level from 2 to
-    /// `level`, the root's, is not 0, so a walk that passes over a level or
-    /// takes the wrong bits for it leaves the path. The spans below meet it in
-    /// their middle, so they cross an entry of every level under the root.
-    fn middle(level: usize) -> u64
-    {
-        (2..=level).fold(0, |va, level| va | (3 << (12 + 9 * level)))
-    }
-
-    impl Space
-    {
-        fn new(level: usize) -> Self
-        {
-            Self {
-                root: new_table(),
-                level,
-                arena: Arena {
-                    live: RefCell::default(),
-                    freed: RefCell::default(),
-                    kept: RefCell::default(),
-                    left: Cell::new(usize::MAX),
-                },
-            }
-        }
-
-        fn tables(&self) -> UserTables<'_, Arena>
-        {
-            UserTables {
-                root: Root {
-                    table: &self.root,
-                    level: self.level,
-                },
-                frames: &self.arena,
-            }
-        }
-
-        /// The entry of `va` at `level`, whose table exists.
-        fn slot(&self, level: usize, va: u64) -> &AtomicU64
-        {
-            self.tables()
-                .find(va, level)
-                .expect("a table")
-                .slot(level, va)
-        }
-
-        /// Promote the window at `window`, as the address space does.
-        fn promote(&self, window: u64) -> bool
-        {
-            let Some(table) = self.tables().promote(window)
-            else
-            {
-                return false;
-            };
-            // SAFETY: `promote` returned the table for this window, and no
-            // other thread reads the tree.
-            unsafe { self.tables().finish_promotion(window, table) };
-            true
-        }
-
-        /// Fail unless the arena's live frames are exactly the tables the tree
-        /// names, each once, and one kept frame for each large leaf.
-        fn audit(&self)
-        {
-            fn visit(table: &Table, level: usize, seen: &mut BTreeSet<u64>, large: &mut usize)
-            {
-                for word in table.words()
-                {
-                    match Entries::directory(word, level)
-                    {
-                        Directory::Table(phys) =>
-                        {
-                            assert!(seen.insert(phys), "a table named twice");
-                            if level > 1
-                            {
-                                // SAFETY: a table of the arena, whose memory
-                                // outlives the test's walks even once freed.
-                                visit(unsafe { Table::at(phys) }, level - 1, seen, large);
-                            }
-                        }
-                        Directory::Leaf => *large += 1,
-                        Directory::Absent => (),
-                    }
-                }
-            }
-            let (mut seen, mut large) = (BTreeSet::new(), 0);
-            visit(&self.root, self.level, &mut seen, &mut large);
-            let kept = self.arena.kept.borrow();
-            assert_eq!(kept.len(), large, "one kept frame for each large leaf");
-            for &frame in kept.iter()
-            {
-                assert!(seen.insert(frame), "a kept frame the tree still names");
-            }
-            let live: BTreeSet<u64> = self.arena.live.borrow().keys().copied().collect();
-            assert_eq!(seen, live, "a leaked frame, or a freed one still in use");
-        }
-    }
-
-    const WINDOW: u64 = LARGE_PAGE_SIZE;
-    const FRAMES: u64 = 0x1_4000_0000;
-
-    const RO: PageFlags = PageFlags {
-        readable: true,
-        writable: false,
-        executable: false,
-        cache: CacheMode::WriteBack,
-    };
-    const RW: PageFlags = PageFlags {
-        writable: true,
-        ..RO
-    };
-    const RX: PageFlags = PageFlags {
-        executable: true,
-        ..RO
-    };
-    const DEVICE: PageFlags = PageFlags {
-        cache: CacheMode::Uncacheable,
-        ..RW
-    };
-    const ALL: LeafGrant = LeafGrant {
-        writable: true,
-        executable: true,
-    };
-    const NONE: LeafGrant = LeafGrant {
-        writable: false,
-        executable: false,
-    };
 
     /// Map the window at `window` page by page to the frames from `phys`.
     fn fill(space: &Space, window: u64, phys: u64, flags: PageFlags)
@@ -1629,20 +1456,6 @@ mod tests
                 MapOutcome::Widen
             }
             Some(_) => MapOutcome::Replace,
-        }
-    }
-
-    /// The xorshift generator of the test's operations.
-    struct Random(u64);
-
-    impl Random
-    {
-        fn below(&mut self, end: usize) -> usize
-        {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            usize::try_from((self.0 >> 11) % end as u64).expect("below end")
         }
     }
 
@@ -1704,7 +1517,7 @@ mod tests
                 assert_eq!(got, Err(PagingError::NotMapped));
                 return;
             };
-            if !prior.grant.admits(flags)
+            if !prior.grant.admits(LeafGrant::of(flags))
             {
                 assert_eq!(got, Err(PagingError::NotGranted));
                 return;
@@ -2258,7 +2071,11 @@ mod tests
             .slot(0, base + 7 * PAGE)
             .fetch_or(Entries::ACCESSED, Ordering::Relaxed);
         // SAFETY: `promote` returned the table, and nothing else reads the tree.
-        unsafe { space.tables().finish_promotion(base, old) };
+        unsafe {
+            space
+                .tables()
+                .finish_promotion(base, old, &Flushed::of_no_cpu());
+        };
         assert_eq!(accessed(&space, base, 512).len(), 512);
         assert_eq!(space.tables().unmap(base), Some(FRAMES));
         assert_eq!(accessed(&space, base, 512).len(), 511);

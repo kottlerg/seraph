@@ -972,7 +972,8 @@ pub fn find_boot_disk<'a, L: PartialEq + 'a>(
 /// Whether a disk at `at` is a boot-disk candidate for the reported
 /// `location`: it is at that location, compared whole; with none reported,
 /// every disk is.
-fn is_candidate<L: PartialEq>(location: Option<&L>, at: Option<&L>) -> bool
+#[must_use]
+pub fn is_candidate<L: PartialEq>(location: Option<&L>, at: Option<&L>) -> bool
 {
     location.is_none_or(|wanted| at == Some(wanted))
 }

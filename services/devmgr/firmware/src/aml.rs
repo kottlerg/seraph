@@ -593,6 +593,9 @@ pub enum CrsResource
         shared: bool,
         /// Whether `line` is an ISA IRQ number.
         isa: bool,
+        /// Whether the firmware marks the line able to wake the machine from
+        /// a sleep.
+        wake: bool,
     },
 }
 
@@ -714,6 +717,7 @@ fn report<F: FnMut(CrsResource)>(em: &mut Emit<F>, r: &Resource<'_>) -> bool
                         mode,
                         shared: irq.shared(),
                         isa: true,
+                        wake: irq.wake(),
                     })
                 })
         }
@@ -726,6 +730,7 @@ fn report<F: FnMut(CrsResource)>(em: &mut Emit<F>, r: &Resource<'_>) -> bool
                     mode,
                     shared: irq.shared(),
                     isa: false,
+                    wake: irq.wake(),
                 })
             })
         }
@@ -991,7 +996,8 @@ pub(crate) mod tests
                     line: 4,
                     mode: 0,
                     shared: false,
-                    isa: true
+                    isa: true,
+                    wake: false
                 },
             ]
         );
@@ -1008,7 +1014,8 @@ pub(crate) mod tests
                     line: 8,
                     mode: 0,
                     shared: false,
-                    isa: true
+                    isa: true,
+                    wake: false
                 },
             ]
         );
@@ -1019,7 +1026,8 @@ pub(crate) mod tests
     {
         let crs = [
             0x86, 9, 0, 0, 0x00, 0x00, 0x10, 0x10, 0x00, 0x10, 0x00, 0x00, // Mem32Fixed
-            0x89, 6, 0, 1, 0x01, 0x0A, 0x00, 0x00, 0x00, // ExtIRQ level high line 10
+            0x89, 6, 0, 0x11, 0x01, 0x0A, 0x00, 0x00,
+            0x00, // ExtIRQ level high line 10, wakes
             0x79, 0,
         ];
         let t = table(&device(
@@ -1044,7 +1052,8 @@ pub(crate) mod tests
                     line: 10,
                     mode: syscall_abi::IRQ_MODE_LEVEL,
                     shared: false,
-                    isa: false
+                    isa: false,
+                    wake: true
                 },
             ]
         );
@@ -1266,14 +1275,15 @@ pub(crate) mod tests
     #[test]
     fn crs_irq_flags()
     {
-        let l = crs_list(&[0x23, 0x00, 0x08, 0b0001_1000, 0x79, 0]);
+        let l = crs_list(&[0x23, 0x00, 0x08, 0b0011_1000, 0x79, 0]);
         assert_eq!(
             l,
             vec![CrsResource::Interrupt {
                 line: 11,
                 mode: syscall_abi::IRQ_MODE_LEVEL | syscall_abi::IRQ_MODE_ACTIVE_LOW,
                 shared: true,
-                isa: true
+                isa: true,
+                wake: true
             }]
         );
         let l = crs_list(&[0x23, 0x03, 0x00, 0x01, 0x79, 0]);
@@ -1284,7 +1294,8 @@ pub(crate) mod tests
                 line: 1,
                 mode: 0,
                 shared: false,
-                isa: true
+                isa: true,
+                wake: false
             }
         );
     }

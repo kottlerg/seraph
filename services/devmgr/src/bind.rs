@@ -1713,6 +1713,7 @@ fn carve_platform_device(
                 dev.release();
                 return None;
             }
+            dev.wakes = record.line().is_some_and(|line| line.wake);
         }
         None if decl.interrupt.need == InterruptNeed::Required =>
         {
@@ -1780,14 +1781,8 @@ fn platform_wired(
     {
         return None;
     }
-    let (line, mode, isa) = record.resources().find_map(|r| match r
-    {
-        CrsResource::Interrupt {
-            line, mode, isa, ..
-        } => Some((line, mode, isa)),
-        CrsResource::Mmio { .. } | CrsResource::IoPort { .. } => None,
-    })?;
-    let (gsi, mode) = arch::current::platform_line(carve.irq_range, line, mode, isa);
+    let line = record.line()?;
+    let (gsi, mode) = arch::current::platform_line(carve.irq_range, line.line, line.mode, line.isa);
     match carve.irq_range.exclusive_line(gsi, mode)
     {
         Ok(cap) => Some((cap, mode)),
@@ -1815,6 +1810,9 @@ pub struct PlatformDeviceCaps
     /// the bind and the registry as a few words.
     resources: Vec<Resource>,
     pub device_badge: u64,
+    /// Whether the device's driver was given an interrupt line, and the line
+    /// can wake the machine from a sleep.
+    pub wakes: bool,
 }
 
 impl PlatformDeviceCaps
@@ -1826,6 +1824,7 @@ impl PlatformDeviceCaps
         Some(Self {
             resources: bound_resources()?,
             device_badge: 0,
+            wakes: false,
         })
     }
 

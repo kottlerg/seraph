@@ -14,9 +14,14 @@
 //! immediately before its service loop: devmgr serves the driver's endpoint
 //! only after that report. Implements the one-label RTC driver contract
 //! ([`rtc_labels::RTC_GET_EPOCH_TIME`]).
+//!
+//! It is kept through a system sleep. At devmgr's `SUSPEND` it leaves the clock
+//! raising no interrupt but the alarm it sets for a timed wake.
 
 use driver_binding::resources::{self, PlatformDelivery, Resource};
-use driver_power::{Control, Gate, Refuses};
+use driver_power::alarm::{Alarm, AlarmClock, WakeLine};
+use driver_power::{Control, Gate};
+use goldfish_rtc::{Registers, WINDOW_BYTES};
 use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, rtc_errors, rtc_labels};
@@ -24,10 +29,8 @@ use std::os::seraph::{reserve_pages, startup_info};
 use std::sync::Arc;
 use syscall_abi::PAGE_SIZE;
 
-// ── Register offsets (Goldfish RTC) ────────────────────────────────────────
-
-const REG_TIME_LOW: u64 = 0x00;
-const REG_TIME_HIGH: u64 = 0x04;
+// The register offsets and sequences live in the crate's library
+// (`goldfish_rtc`).
 
 // ── Declaration ────────────────────────────────────────────────────────────
 
@@ -38,7 +41,8 @@ driver_binding::driver_declaration!(driver_binding::decl::Declaration {
     class: Some("rtc"),
     matches: &[driver_binding::decl::Match::Platform("google,goldfish-rtc")],
     instance_limit: Some(1),
-    interrupt: driver_binding::decl::Interrupt::NONE,
+    // The alarm's. Without one the clock is served and no alarm set.
+    interrupt: driver_binding::decl::Interrupt::OPTIONAL,
     dma: false,
     dma_width: None,
     phys_access: false,
@@ -51,7 +55,7 @@ driver_binding::driver_declaration!(driver_binding::decl::Declaration {
 
 /// Receive the resource list (`driver_binding::resources`): the RTC's
 /// register page as an `Mmio` range, and the endpoints. `None` unless the
-/// range is page-aligned, holds the time registers, and spans at most one
+/// range is page-aligned, holds the driver's registers, and spans at most one
 /// page, so its cap maps into a one-page reservation.
 fn bootstrap(creator_endpoint: u64, ipc_buf: *mut u64) -> Option<(u64, PlatformDelivery)>
 {
@@ -69,36 +73,65 @@ fn bootstrap(creator_endpoint: u64, ipc_buf: *mut u64) -> Option<(u64, PlatformD
     {
         return None;
     };
-    let fits = phys % PAGE_SIZE == 0 && (REG_TIME_HIGH + 4..=PAGE_SIZE).contains(&bytes);
+    let fits = phys % PAGE_SIZE == 0 && (WINDOW_BYTES as u64..=PAGE_SIZE).contains(&bytes);
     fits.then_some((cap, device))
 }
 
-// ── MMIO read sequence ─────────────────────────────────────────────────────
+// ── Register page ──────────────────────────────────────────────────────────
 
-fn read_epoch_ns(base_va: u64) -> u64
+/// The clock: its register page, mapped at this address for the process's
+/// lifetime. The clock's gate holds it.
+struct Clock
 {
-    // Both registers lie inside the mapped page: no saturation.
-    let low_addr = base_va.saturating_add(REG_TIME_LOW) as *const u32;
-    let high_addr = base_va.saturating_add(REG_TIME_HIGH) as *const u32;
+    base_va: u64,
+}
 
-    // Read order: LOW first latches the 64-bit value; subsequent HIGH
-    // read returns the latched upper half. Per the Goldfish RTC model
-    // in QEMU (hw/rtc/goldfish_rtc.c).
-    // SAFETY: base_va was mapped via mmio_map; addresses are within
-    // the mapped page and naturally aligned.
-    let low = unsafe { core::ptr::read_volatile(low_addr) };
-    // SAFETY: same.
-    let high = unsafe { core::ptr::read_volatile(high_addr) };
+impl Clock
+{
+    /// The address of the register at `offset`, inside the mapped page.
+    fn register(&self, offset: usize) -> *mut u32
+    {
+        assert!(offset < WINDOW_BYTES && offset.is_multiple_of(4));
+        // Inside the mapped page: no saturation.
+        self.base_va.saturating_add(offset as u64) as *mut u32
+    }
+}
 
-    u64::from(low) | (u64::from(high) << 32)
+impl Registers for Clock
+{
+    fn read(&mut self, offset: usize) -> u32
+    {
+        // SAFETY: the address is in the page mapped for the process's lifetime,
+        // naturally aligned.
+        unsafe { core::ptr::read_volatile(self.register(offset)) }
+    }
+
+    fn write(&mut self, offset: usize, value: u32)
+    {
+        // SAFETY: as for the read; the page is mapped writable.
+        unsafe { core::ptr::write_volatile(self.register(offset), value) };
+    }
+}
+
+impl AlarmClock for Clock
+{
+    fn quiet(&mut self) -> bool
+    {
+        goldfish_rtc::quiet(self)
+    }
+
+    fn arm(&mut self, delay_ms: u64) -> bool
+    {
+        goldfish_rtc::arm(self, delay_ms)
+    }
 }
 
 // ── Service loop ───────────────────────────────────────────────────────────
 
 /// The reply to an admitted read of the clock: the device's time, read now.
-fn epoch_reply(base_va: u64) -> IpcMessage
+fn epoch_reply(clock: &mut Clock) -> IpcMessage
 {
-    let ns = read_epoch_ns(base_va);
+    let ns = goldfish_rtc::epoch_ns(clock);
     IpcMessage::builder(rtc_errors::SUCCESS)
         .word(0, ns / 1000)
         .build()
@@ -106,7 +139,7 @@ fn epoch_reply(base_va: u64) -> IpcMessage
 
 /// Serve the class. A read passes `clock`, the gate of the register page, so
 /// none reaches the device while the system sleeps.
-fn service_loop(service_ep: u64, ipc_buf: *mut u64, clock: &Gate<u64>) -> !
+fn service_loop(service_ep: u64, ipc_buf: *mut u64, clock: &Gate<Clock>) -> !
 {
     std::os::seraph::log!("ready");
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
@@ -128,7 +161,7 @@ fn service_loop(service_ep: u64, ipc_buf: *mut u64, clock: &Gate<u64>) -> !
         {
             Ok(admitted) => match admitted.op()
             {
-                rtc_labels::Op::GetEpochTime => clock.pass(|&mut base_va| epoch_reply(base_va)),
+                rtc_labels::Op::GetEpochTime => clock.pass(epoch_reply),
             },
             Err(refused) => refused.reply(),
         });
@@ -170,8 +203,8 @@ fn main() -> !
     // arena, owned for the process's lifetime, and `bootstrap` admits only a
     // page-aligned range of at most one page, whose cap devmgr carves to the
     // page end, so the whole-region mapping stays inside it: VA no Rust
-    // object or IPC page occupies. `read_epoch_ns` reaches the mapping only
-    // through raw `read_volatile`, never a reference, and the reservation
+    // object or IPC page occupies. `Clock` reaches the mapping only
+    // through raw volatile accesses, never a reference, and the reservation
     // stays held for the process's lifetime (`mmio_map` § Safety).
     let mapped =
         unsafe { std::os::seraph::mmio_map_funded(info.self_aspace, mmio_cap, base_va, 1) };
@@ -181,8 +214,9 @@ fn main() -> !
         syscall::thread_exit();
     }
 
-    let clock = Arc::new(Gate::new(base_va));
-    let control = Control::new(Arc::clone(&clock), Refuses);
+    let clock = Arc::new(Gate::new(Clock { base_va }));
+    let sleep = Alarm::new(WakeLine::bind(device.wired));
+    let control = Control::new(Arc::clone(&clock), sleep);
     if let Err(e) = driver_power::start(device.endpoints.control, control)
     {
         std::os::seraph::log!(error: "power thread not started, {e}");

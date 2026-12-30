@@ -19,8 +19,8 @@
 
 use ipc::devmgr_labels as labels;
 
-use crate::acpi::FadtBlock;
 use crate::dma::{MapError, check_access};
+use firmware_tables::fadt::FadtBlock;
 
 /// The table a `QUERY_ACPI_TABLE` names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

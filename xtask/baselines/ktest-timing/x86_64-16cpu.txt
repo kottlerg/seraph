@@ -370,7 +370,7 @@ cell	Tier 2	integration::mem_map_retyped_refused	0.001968	PASS
 cell	Tier 2	integration::freed_object_bytes_zeroed	0.002045	PASS
 cell	Tier 2	integration::retype_over_mapped_refused	0.002119	PASS
 cell	Tier 2	integration::mmio_revoke_unmaps	0.026555	PASS
-cell	Tier 2	integration::mmio_spill_withdrawn	0.001931	PASS
+cell	Tier 2	integration::mmio_mappings_bounded	0.001931	PASS
 cell	Tier 2	integration::range_copy_lineage	0.004643	PASS
 cell	Tier 2	integration::arena_reclaim	0.007285	PASS
 cell	Tier 2	integration::irq_shared_line	0.158083	PASS

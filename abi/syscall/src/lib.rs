@@ -365,11 +365,10 @@ pub const CAP_INFO_CSPACE_CAPACITY: u64 = 5;
 pub const CAP_INFO_CSPACE_USED: u64 = 6;
 
 /// `CSpace` only — bytes available to back new slot pages, the pages of the
-/// `CSpace`'s body arena (the objects a split, an `Mmio`, `IoPort`, or
-/// `Interrupt` copy, or a spilled `Mmio` mapping record funded by this `CSpace`
-/// needs; see
-/// [`cspace_topup_pages`]), and the three pages of the port-binding table of a
-/// thread bound to it, taken at the thread's first `ioport_bind`.
+/// `CSpace`'s body arena (the objects a split or an `Mmio`, `IoPort`, or
+/// `Interrupt` copy funded by this `CSpace` needs; see [`cspace_topup_pages`]),
+/// and the three pages of the port-binding table of a thread bound to it, taken
+/// at the thread's first `ioport_bind`.
 ///
 /// Returns the current value of `CSpaceKernelObject::cspace_growth_budget_bytes`.
 /// Calling on a non-`CSpace` slot returns [`SyscallError::InvalidArgument`].
@@ -860,11 +859,18 @@ pub const SYS_MEMORY_WRITE: u64 = 83;
 /// `core/kernel/docs/syscalls.md` § `SYS_MEMORY_COPY` (84) and § Continued
 /// Syscalls.
 pub const SYS_MEMORY_COPY: u64 = 84;
+/// System: enter the machine's sleep state, returning 0 after the wake. The
+/// caller names the authority and one operand and no address: on x86-64 an
+/// `IoPort` or `Mmio` capability that covers the sleep control register and
+/// the operand [`sleep_operand`] packs, on RISC-V an `SbiControl` capability
+/// carrying [`RIGHTS_SBI_SUSPEND`] and the operand 0. See
+/// `core/kernel/docs/syscalls.md` § `SYS_SYSTEM_SLEEP` (85).
+pub const SYS_SYSTEM_SLEEP: u64 = 85;
 
 /// One past the highest syscall number. The kernel bounds its dispatch table by
 /// it, so a syscall numbered at or above it raises it. A number below it that
 /// no constant here names is vacant and answers `UnknownSyscall`.
-pub const SYSCALL_NR_BOUND: u64 = SYS_MEMORY_COPY + 1;
+pub const SYSCALL_NR_BOUND: u64 = SYS_SYSTEM_SLEEP + 1;
 
 // ── Performance counters ─────────────────────────────────────────────────────
 //
@@ -1145,8 +1151,8 @@ pub enum SyscallError
     /// blocked syscall. `SYS_ASPACE_HOLD` also returns it when a hold of
     /// its caller's own space reaches the caller while it waits (the hold it
     /// asked for is undone).
-    /// `SYS_CAP_REVOKE` also returns it at its liveness backstop, and its entry
-    /// in core/kernel/docs/syscalls.md gives the state the backstop leaves.
+    /// `SYS_CAP_REVOKE` also returns it while it has more to do, and the caller
+    /// makes the call again (core/kernel/docs/syscalls.md).
     Interrupted = -16,
     /// A structural per-object ceiling was reached (e.g. a `CSpace`'s
     /// directory is full, or the object a new capability or a retype would
@@ -1361,11 +1367,10 @@ pub const CSPACE_IPC_RECV_RESERVE: u64 = MSG_CAP_SLOTS_MAX as u64;
 pub const CSPACE_SLOTS_PER_PAGE: u64 = 56;
 
 /// Capability bodies one page of a `CSpace`'s body arena holds: the objects a
-/// Memory split, an `Mmio`, `IoPort`, or `Interrupt` derivation, or a spilled
-/// `Mmio` mapping record funded by the `CSpace` needs, one 128-byte chunk
-/// each, past the page's header chunk. Each arena page spends one page of
-/// [`CAP_INFO_CSPACE_BUDGET`]; a funder that knows how many bodies it will
-/// make sizes its donation with this.
+/// Memory split or an `Mmio`, `IoPort`, or `Interrupt` derivation funded by the
+/// `CSpace` needs, one 128-byte chunk each, past the page's header chunk. Each
+/// arena page spends one page of [`CAP_INFO_CSPACE_BUDGET`]; a funder that
+/// knows how many bodies it will make sizes its donation with this.
 pub const CSPACE_BODIES_PER_PAGE: u64 = 31;
 
 /// Most pages of a `CSpace`'s growth budget ([`CAP_INFO_CSPACE_BUDGET`]) a
@@ -1381,10 +1386,9 @@ pub const IOPORT_BINDING_TABLE_PAGES: u64 = 3;
 /// `headroom` is the `CSpace`'s general headroom
 /// (`CAP_INFO_CSPACE_CAPACITY - CAP_INFO_CSPACE_USED - CSPACE_IPC_RECV_RESERVE`)
 /// and `budget_bytes` its [`CAP_INFO_CSPACE_BUDGET`]. The body arena takes
-/// whole pages from the same budget as slot pages, for the objects a Memory split, an
-/// `Mmio`, `IoPort`, or `Interrupt` derivation, or a spilled `Mmio` mapping record
-/// needs: headroom
-/// of one page beyond `slots` keeps a page for it after `slots` allocations
+/// whole pages from the same budget as slot pages, for the objects a Memory
+/// split or an `Mmio`, `IoPort`, or `Interrupt` derivation needs: headroom of
+/// one page beyond `slots` keeps a page for it after `slots` allocations
 /// drawn from the budget, and a budget of a page keeps one when the slots come
 /// from pages already in use. A thread's first `ioport_bind` takes three more
 /// pages from its `CSpace`'s budget, which this floor does not cover. The
@@ -1424,8 +1428,8 @@ const _: () = assert!(
 /// when `SYS_IPC_REPLY` cannot deliver the server's reply intact: rejected
 /// before delivery (caller's `CSpace` cannot accept reply caps, server
 /// cap-slot lookup failed, malformed IPC buffer), or the reply-cap transfer
-/// refused after the caller was claimed (a reply cap slot went stale, was
-/// repeated, or is pinned by an in-flight `SYS_CAP_REVOKE`) — in the latter case this
+/// refused after the caller was claimed (a reply cap slot went stale or was
+/// repeated) — in the latter case this
 /// label replaces the already-staged reply. The caller un-parks with this label so it can
 /// surface a graceful failure instead of dead-locking. Reserved by the kernel; servers
 /// must not produce this label themselves.
@@ -1723,9 +1727,14 @@ pub const RIGHTS_IOPORT_USE: u64 = 1 << 0;
 /// admits (RISC-V only).
 pub const RIGHTS_SBI_RESET: u64 = 1 << 0;
 
-// Bits 1 and 2 are reserved: `SYS_SBI_CALL` never forwards the SBI System Suspend
-// (SUSP) or CPPC extension, and no other extension's right takes either bit
-// (docs/capability-model.md § `SbiControl`).
+/// `SbiControl`: may put the machine to sleep with [`SYS_SYSTEM_SLEEP`] (RISC-V
+/// only). It forwards no call: `SYS_SBI_CALL` never forwards the SBI System
+/// Suspend (SUSP) extension, whatever rights the capability carries.
+pub const RIGHTS_SBI_SUSPEND: u64 = 1 << 1;
+
+// Bit 2 is reserved: `SYS_SBI_CALL` never forwards the CPPC extension, and no
+// other extension's right takes the bit (docs/capability-model.md
+// § `SbiControl`).
 
 /// `SbiControl`: may forward the read-only SBI Base calls the kernel floor admits
 /// (RISC-V only).
@@ -1734,6 +1743,43 @@ pub const RIGHTS_SBI_BASE: u64 = 1 << 3;
 // Bits 4 and 5 are reserved: `SYS_SBI_CALL` never forwards the SBI Debug Console
 // (DBCN) or Performance Monitoring Unit (PMU) extension, and no other extension's
 // right takes either bit (docs/capability-model.md § `SbiControl`).
+
+// SYS_SYSTEM_SLEEP operand (x86-64) ──
+
+/// The largest `SLP_TYP` value: the field is three bits wide (ACPI 6.5
+/// § 4.8.3.2.1 and § 4.8.3.7).
+const SLEEP_TYPE_MAX: u8 = 7;
+
+/// Bit of a [`SYS_SYSTEM_SLEEP`] operand at which `SLP_TYPb` starts;
+/// `SLP_TYPa` starts at bit 0.
+const SLEEP_TYPE_B_SHIFT: u32 = 8;
+
+/// The x86-64 [`SYS_SYSTEM_SLEEP`] operand: `type_a` (`SLP_TYPa`) in bits 0
+/// to 2 and `type_b` (`SLP_TYPb`) in bits 8 to 10, the two values of the
+/// firmware's `\_Sx` package, or `None` when one is above 7. [`sleep_types`]
+/// reads them back.
+#[must_use]
+pub const fn sleep_operand(type_a: u8, type_b: u8) -> Option<u64>
+{
+    if type_a > SLEEP_TYPE_MAX || type_b > SLEEP_TYPE_MAX
+    {
+        return None;
+    }
+    Some(type_a as u64 | ((type_b as u64) << SLEEP_TYPE_B_SHIFT))
+}
+
+/// The `(SLP_TYPa, SLP_TYPb)` an x86-64 [`SYS_SYSTEM_SLEEP`] operand holds, or
+/// `None` when a bit outside the two is set.
+#[must_use]
+pub const fn sleep_types(operand: u64) -> Option<(u8, u8)>
+{
+    let [type_a, type_b, rest @ ..] = operand.to_le_bytes();
+    if type_a > SLEEP_TYPE_MAX || type_b > SLEEP_TYPE_MAX || !matches!(rest, [0, 0, 0, 0, 0, 0])
+    {
+        return None;
+    }
+    Some((type_a, type_b))
+}
 
 // SYS_SBI_CALL return registers ──
 
@@ -2992,7 +3038,7 @@ mod tests
             // IoPort
             &[RIGHTS_IOPORT_USE],
             // SbiControl
-            &[RIGHTS_SBI_RESET, RIGHTS_SBI_BASE],
+            &[RIGHTS_SBI_RESET, RIGHTS_SBI_SUSPEND, RIGHTS_SBI_BASE],
             // EntropyControl
             &[RIGHTS_ENTROPY_CONTRIBUTE],
             // KernelLog
@@ -3055,6 +3101,29 @@ mod tests
         let mut bad = buf;
         bad[16..24].copy_from_slice(&(((KLOG_LINE_MAX as u64) + 1) << 16).to_le_bytes());
         assert_eq!(kernel_log_records(&bad[..off]).count(), 0);
+    }
+
+    // Defect guarded: the two sleep types swapped or cut between the caller and
+    // the kernel, or an operand bit neither has taken without a refusal.
+    #[test]
+    fn a_sleep_operand_round_trips_and_refuses_every_other_bit()
+    {
+        for type_a in 0..=7
+        {
+            for type_b in 0..=7
+            {
+                let operand = sleep_operand(type_a, type_b).unwrap();
+                assert_eq!(sleep_types(operand), Some((type_a, type_b)));
+            }
+        }
+        assert_eq!(sleep_operand(5, 0), Some(5));
+        assert_eq!(sleep_operand(0, 1), Some(0x100));
+        assert_eq!(sleep_operand(8, 0), None);
+        assert_eq!(sleep_operand(0, 8), None);
+        for bit in (3..8).chain(11..64)
+        {
+            assert_eq!(sleep_types(1 << bit), None, "bit {bit}");
+        }
     }
 
     // Defect guarded: a firmware value with its most significant bit set (a

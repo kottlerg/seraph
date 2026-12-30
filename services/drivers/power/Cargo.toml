@@ -22,6 +22,9 @@ ipc = { path = "../../../shared/ipc" }
 [target.'cfg(target_os = "seraph")'.dependencies]
 # The default `RecvGuard` diagnostic hook (`log_recv_failure`).
 recv-pool = { path = "../../../shared/recv-pool" }
+# The alarm's interrupt line: its binding, its acknowledgement, and the
+# notification it signals.
+syscall = { path = "../../../shared/syscall" }
 
 [lints]
 workspace = true

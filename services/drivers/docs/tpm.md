@@ -16,7 +16,7 @@ while either is good ([core/kernel/docs/entropy.md](../../../core/kernel/docs/en
 ([shared/hwrng-protocol/README.md](../../../shared/hwrng-protocol/README.md)): it answers
 `READ(n)` with bytes from the TPM, and `entropyd` reads it as it reads every member and
 contributes the bytes ([services/entropyd/README.md](../../entropyd/README.md) § Operation). The
-driver holds the TPM's registers and no kernel authority, and sends no command but the two below:
+driver holds the TPM's registers and no kernel authority, and sends no command but the three below:
 it reads no PCR, holds no key, and takes no part in measured boot.
 
 ---
@@ -88,7 +88,7 @@ response buffer, then requests `goIdle` and relinquishes the locality.
 
 ## Commands
 
-Both commands carry no sessions (`TPM_ST_NO_SESSIONS`) and one `u16` parameter, and every
+Every command carries no sessions (`TPM_ST_NO_SESSIONS`) and one `u16` parameter, and every
 field is big-endian (TPM 2.0 Library, Part 3):
 
 - `TPM2_GetRandom` (`TPM_CC_GetRandom`, `0x17B`) asks for `bytesRequested` bytes. A TPM
@@ -98,7 +98,9 @@ field is big-endian (TPM 2.0 Library, Part 3):
   size and the size of its `TPM2B_DIGEST` agree, and the digest holds no more than was asked.
 - `TPM2_Startup(TPM_SU_CLEAR)` (`0x144`) is sent once, when `TPM2_GetRandom` answers
   `TPM_RC_INITIALIZE`: no firmware started the TPM. A start-up answered `TPM_RC_INITIALIZE`
-  found the TPM started by another party, and the read goes on.
+  found the TPM started by another party, and the read goes on. After a sleep the driver sends
+  `TPM2_Startup(TPM_SU_STATE)` instead (§ System Sleep).
+- `TPM2_Shutdown(TPM_SU_STATE)` (`TPM_CC_Shutdown`, `0x145`) is sent before a system sleep.
 
 A TPM that answers `TPM_RC_RETRY` (busy), `TPM_RC_TESTING` (its self-tests run, as they can
 after a start-up) or `TPM_RC_YIELDED`, or returns no bytes, is asked again after a pause. Any
@@ -130,6 +132,25 @@ it has sent, which stay in its own address space until they are overwritten.
 
 ---
 
+## System Sleep
+
+A sleep takes the TPM's power, and a TPM keeps its PCRs and its volatile state through it only when
+it is told beforehand (TPM 2.0 Library, Part 1, § Shutdown and Startup).
+
+- **`SUSPEND`** sends `TPM2_Shutdown(TPM_SU_STATE)` once the read in flight has ended, again while
+  the TPM answers that it is busy, within `SHUTDOWN_WAIT` (3 s), which with the 10 s the read may
+  take stays below devmgr's 15 s. It is the last command before the sleep: a command after it can
+  cost the TPM what it saved, and the gate holds every read back. A TPM that does not take it
+  refuses the sleep, since every key sealed to its PCRs would be lost at the wake
+  ([services/drivers/tpm/README.md](../tpm/README.md) § System Sleep gives what an operator sees).
+- **`RESUME`** asks for one random byte, which it discards, within `PROBE_WAIT`. A TPM that answers
+  `TPM_RC_INITIALIZE` was started by no firmware, and is sent `TPM2_Startup(TPM_SU_STATE)` and asked
+  again. A TPM that refuses that start-up saved nothing, or lost it, and fails the `RESUME`: a
+  `TPM_SU_CLEAR` in its place would hide that its PCRs are gone. After an abort the TPM kept its
+  power and answers at once.
+
+---
+
 ## Service
 
 The driver serves `hwrng_protocol::READ` on its service endpoint as
@@ -143,19 +164,21 @@ and the first `READ` answered with bytes, and, at debug, the probe's success.
 
 ## Testing
 
-The library (`src/lib.rs` and its modules) holds everything the driver does with the window, and
-its host tests run it against a simulated TPM 2.0 behind a FIFO window and a CRB window
-(`src/sim.rs`): the interface id, both interfaces' transactions, the start-up on
-`TPM_RC_INITIALIZE`, the retried codes, the per-call limit, the bounds, malformed responses, and
-CRB buffers outside the window. The bootloader's host tests cover the `TPM2` table's seed.
+The library (`src/lib.rs` and its modules) holds everything the driver does with the window, and its
+host tests run it against a simulated TPM 2.0 behind a FIFO window and a CRB window (`src/sim.rs`):
+the interface id, both interfaces' transactions, the start-up on `TPM_RC_INITIALIZE`, the retried
+codes, the per-call limit, the bounds, malformed responses, CRB buffers outside the window, and the
+shutdown and start-up around a loss of power. The bootloader's host tests cover the `TPM2` table's
+seed.
 
-`cargo xtask test tpm` (x86-64) boots the default boot set once with QEMU's `tpm-tis` device
-and once with `tpm-crb`, each backed by `swtpm` on a fresh state, and passes when the driver
-names the interface, answers its first `READ` with bytes, and `entropyd` has a contribution
-from it accepted ([docs/testing.md](../../../docs/testing.md#tpm-tpm-case) § TPM). On real
-hardware, an x86-64 machine whose firmware enables a TPM 2.0 and reports it with start method 6
-or 7 binds the driver the same way: a discrete TPM on the FIFO interface, or a firmware TPM on the
-CRB interface with its buffers in locality 0.
+`cargo xtask test tpm` (x86-64) boots the default boot set once with QEMU's `tpm-tis` device and
+once with `tpm-crb`, each backed by `swtpm` on a fresh state, and passes when the driver names the
+interface, answers its first `READ` with bytes, `entropyd` has a contribution from it accepted, and
+it resumes and answers a `READ` after a sleep that was aborted
+([docs/testing.md](../../../docs/testing.md#tpm-tpm-case) § TPM). On real hardware, an x86-64
+machine whose firmware enables a TPM 2.0 and reports it with start method 6 or 7 binds the driver
+the same way: a discrete TPM on the FIFO interface, or a firmware TPM on the CRB interface with its
+buffers in locality 0.
 
 ---
 

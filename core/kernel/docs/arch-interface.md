@@ -47,7 +47,7 @@ core/kernel/src/arch/
 │   ├── syscall.rs  ├── cpu.rs      ├── console.rs    ├── trap_frame.rs
 │   ├── gdt.rs      ├── idt.rs      ├── ioapic.rs     ├── fpu.rs
 │   ├── platform.rs ├── ap_trampoline.rs ├── entropy.rs ├── speculation.rs
-│   ├── pmu.rs      └── shadow_stack.rs
+│   ├── pmu.rs      ├── shadow_stack.rs └── sleep.rs
 └── riscv64/
     ├── mod.rs      ├── aia.rs      # APLIC (MSI mode) and IMSIC
     ├── aia_encoding.rs # AIA register-map arithmetic; no arch-module deps
@@ -55,7 +55,8 @@ core/kernel/src/arch/
     ├── syscall.rs  ├── cpu.rs      ├── console.rs    ├── trap_frame.rs
     ├── gdt.rs      ├── idt.rs      ├── sbi.rs        ├── fpu.rs
     ├── platform.rs ├── ap_trampoline.rs ├── entropy.rs ├── speculation.rs
-    ├── shadow_stack.rs ├── pmu.rs     ├── sse.rs        # SBI SSE: hardlockup delivery
+    ├── shadow_stack.rs ├── pmu.rs     ├── sleep.rs
+    ├── sse.rs      # SBI SSE: hardlockup delivery
     └── encoding.rs # F/D/V, page/tick math, PTE permissions; no arch-module deps
 ```
 
@@ -328,8 +329,9 @@ functions map words to words and touch no table but where a group is named:
   joined, written whole, and read for its accessed state. These functions take the leaf table. Their
   defaults make every page a group of its own, which is x86-64's case.
 
-`mm::page_table` flushes no TLB. An edit returns what it changed, and the address space makes the
-invalidation it owes ([memory-internals.md](memory-internals.md) § SMP TLB Shootdown).
+`UserTables` flushes no TLB: its functions return what they changed. `mm::page_table::Edit` calls
+them, and settles the invalidation they owe with the address space's own
+([memory-internals.md](memory-internals.md) § Edits of an Address Space).
 
 ### Paging Features and Memory Types
 
@@ -622,9 +624,12 @@ returns for the claimed identity of the hart's IMSIC row, which `dispatch_extern
 identity the IPIs hold in every file is claimed first and has no entry a source can take).
 
 **Delivery destination.** Each routed line is delivered to one CPU, chosen when the line is
-routed: the boot CPUs in turn, by logical index (`irq::next_target_cpu`), so device
-interrupts spread over the CPUs rather than all landing on the boot CPU. A message-signaled
-target takes its CPU the same way at its mint. On x86-64 the turn skips CPUs with no free device
+routed: the boot CPU, the one that stays up when the machine goes to sleep
+([power-management.md](../../../docs/power-management.md) § An event that arrives before the
+sleep), or, when that cannot take the line, the next CPU in turn (`irq::line_target_cpu`). A
+message-signaled target takes the CPUs in turn at its mint, by logical index
+(`irq::next_target_cpu`), so messages, which a PCI device uses where it can, spread over the CPUs.
+What a CPU can take is one rule for both. On x86-64 the turn skips CPUs with no free device
 vector, and, with interrupt remapping off, CPUs whose APIC id is `0xFF` or above: an I/O APIC
 redirection entry cannot name a wider id in physical destination mode, and `0xFF` is the
 broadcast id, which delivers to every CPU; a compatibility-format message address has the same
@@ -634,7 +639,7 @@ above; `IRQ_REMAP_ON_EXTENDED` places a source on any APIC id. On RISC-V the tur
 skips CPUs whose IMSIC file has no free identity, and the line's APLIC source targets an
 identity in the chosen hart's supervisor-level IMSIC file, so exactly one hart takes and
 claims it. The line's route chooses the CPU, and the line keeps it until it is released, once
-neither a route holder nor a binding remains; the next route takes the next CPU in turn.
+neither a route holder nor a binding remains; the next route chooses afresh.
 
 Per-CPU table allocation that exists on one architecture only (on x86-64 the GDT/TSS, AP IST
 stacks, NMI-backtrace storage, and the device-vector rows; on RISC-V each CPU's IMSIC identity
@@ -1263,6 +1268,46 @@ impl TrapFrame {
 
 ---
 
+## `sleep` — `arch::current::sleep`
+
+What `SYS_SYSTEM_SLEEP` ([syscalls.md](syscalls.md) § `SYS_SYSTEM_SLEEP`) asks of the architecture.
+The order of the checks is neutral (`syscall::sleep`).
+
+```rust
+/// Phase 6: decide whether the platform can sleep. x86-64 accepts the handover's sleep
+/// registers, or drops them with one line naming the defect (`SleepRegisters::check`, against
+/// the memory map and the apertures Phase 7 mints from); RISC-V reads none of them and probes
+/// the firmware for SUSP.
+pub unsafe fn init(
+    record: &SleepRegisters,
+    map: &[MemoryMapEntry],
+    apertures: impl Iterator<Item = (u64, u64)>,
+);
+
+/// The operand word decoded, or `None` when a bit it does not define is set. x86-64: the two
+/// `SLP_TYP` values. RISC-V: empty, from 0.
+pub struct Operand;
+pub fn operand(word: u64) -> Option<Operand>;
+
+/// The capability that authorises a sleep, resolved and held for the call. x86-64: `IoPort`
+/// with Use, or `Mmio` with Map and Write. RISC-V: `SbiControl` with Suspend.
+pub struct Authority;
+pub unsafe fn authority(cspace: *mut CSpace, handle: u64) -> Result<Authority, SyscallError>;
+
+/// Whether `init` found a way to sleep.
+pub fn can_sleep() -> bool;
+
+/// Whether the authority covers the whole sleep control register; always on RISC-V, which has
+/// none.
+pub fn covers(authority: &Authority) -> bool;
+
+/// Enter the sleep. Returns `NotSupported`, having written nothing and called no firmware,
+/// until the architecture has a resume path.
+pub fn enter(operand: Operand) -> Result<u64, SyscallError>;
+```
+
+---
+
 ## Module-level constants and free functions — `arch::current::*`
 
 Cross-architecture items that live directly on the arch module rather than in a per-concern
@@ -1502,5 +1547,3 @@ equally clearly.
 [Syscall Interface Specification](syscalls.md),
 [Device Management](../../../docs/device-management.md),
 [Platform Requirements](../../../docs/platform-requirements.md)
-
-

@@ -19,7 +19,7 @@
 
 use syscall_abi::SystemInfoType;
 
-use crate::unit::{sent_children, sent_payer};
+use crate::unit::{revoke_calls, sent_children, sent_payer};
 use crate::{TestContext, TestResult, run_test};
 
 /// Rounds of each size; the least count of each step is its cost. Rounds differ
@@ -46,6 +46,7 @@ type Rounds = fn(&TestContext, u32) -> Result<TestResult, &'static str>;
 pub fn run_all(ctx: &TestContext)
 {
     run_test!("icount::sent_children", judge(ctx, sent_children::rounds));
+    run_test!("icount::revoke_calls", judge(ctx, revoke_calls::rounds));
     run_test!("icount::sent_payer", judge(ctx, sent_payer::rounds));
     crate::arch::run_icount(ctx);
 }

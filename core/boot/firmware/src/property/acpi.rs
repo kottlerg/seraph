@@ -4,22 +4,25 @@
 // core/boot/firmware/src/property/acpi.rs
 
 //! The ACPI readings' contract: each MADT structure, RHCT node, SSDT, TPM2,
-//! DMAR unit and SPCR reads as ACPI 6.5 § 5.2.12, the RHCT (ACPI 6.6
+//! DMAR unit, FADT and SPCR reads as ACPI 6.5 § 5.2.12, the RHCT (ACPI 6.6
 //! § 5.2.37), QEMU's VMGENID SSDT, the TCG ACPI Specification, Intel VT-d 4.1
 //! § 8.3 and the SPCR lay it out, and the walks over them (the MADT's AIA
 //! controllers, the RHCT's nodes, the SSDTs' VMGENID) combine their steps as
 //! their documents say.
 
-use boot_protocol::{AplicDomain, AplicDomains, ImsicLayout};
+use boot_protocol::{AplicDomain, AplicDomains, ImsicLayout, SleepRegister};
 use firmware_tables::acpi::madt_structures;
 use firmware_tables::dmar::{DrhdUnit, drhd_units};
+use firmware_tables::fadt;
 
-use super::{byte, le16, le32, le64};
+use super::{byte, bytes_at, le16, le32, le64};
+use crate::acpi::is_facs;
 use crate::acpi::{
     IoApic, MadtAia, aplic_structure, drhd_register_window, file_on_layout, find_vgia, imsic_base,
     imsic_structure, lapic_override, madt_aia, madt_cpu_id, madt_cpu_ids, madt_entries,
     madt_io_apic, madt_lapic_base, pick_vmgenid, rhct_hart_caps, rhct_node, rhct_node_isa,
-    rintc_imsic_file, spcr_mmio_base, ssdt_vmgenid, tpm2_register_window, vmgenid_guid,
+    rintc_imsic_file, sleep_registers, spcr_mmio_base, ssdt_vmgenid, tpm2_register_window,
+    vmgenid_guid,
 };
 use crate::isa::{HART_CAP_NAMES, isa_string_has_ext};
 
@@ -28,7 +31,8 @@ use crate::isa::{HART_CAP_NAMES, isa_string_has_ext};
 const PLATFORM_TPM: (u64, u64) = (0xfed4_0000, 0x5000);
 
 /// Check every ACPI reading on `input`, read as a MADT structure (its first
-/// byte the type), a MADT, an RHCT, an SSDT, a TPM2, a DMAR and an SPCR.
+/// byte the type), a MADT, an RHCT, an SSDT, a TPM2, a DMAR, a FADT, a FACS
+/// and an SPCR.
 ///
 /// # Panics
 ///
@@ -48,6 +52,7 @@ pub(crate) fn acpi_holds(input: &[u8])
     {
         drhd_holds(&unit);
     }
+    sleep_holds(input);
     spcr_holds(input);
 }
 
@@ -500,6 +505,64 @@ pub(crate) fn drhd_holds(unit: &DrhdUnit)
         .filter(|&size| unit.register_base.checked_add(size).is_some())
         .map(|size| (unit.register_base, size));
     assert_eq!(drhd_register_window(unit), window);
+}
+
+/// Check the sleep record of `table` as a FADT: the parts
+/// `firmware_tables::fadt` gives, each proven there, all of them or none; and
+/// `table` as a FACS: its signature, and a length of 64 or more at 4.
+///
+/// # Panics
+///
+/// When the reading breaks its contract.
+pub(crate) fn sleep_holds(table: &[u8])
+{
+    let record = sleep_registers(table);
+    let facs = fadt::fadt_facs_phys(table);
+    let register = |r: fadt::FixedRegister| SleepRegister {
+        address: r.address,
+        space: if r.space == fadt::Space::Io { 1 } else { 2 },
+        reserved: 0,
+    };
+    let port = |port: u16| SleepRegister {
+        address: u64::from(port),
+        space: 1,
+        reserved: 0,
+    };
+    let none = SleepRegister {
+        address: 0,
+        space: 0,
+        reserved: 0,
+    };
+    let pm1 = fadt::fadt_pm1_control(table);
+    let control = fadt::fadt_sleep_register(table, fadt::SleepRegister::Control);
+    let status = fadt::fadt_sleep_register(table, fadt::SleepRegister::Status);
+    let expected = match (facs, pm1, control, status)
+    {
+        (Some(facs), Some(pm1), ..) => (1, port(pm1.a), pm1.b.map_or(none, port), none, facs),
+        (Some(facs), None, Some(control), Some(status)) =>
+        {
+            (2, register(control), none, register(status), facs)
+        }
+        _ => (0, none, none, none, 0),
+    };
+    assert_eq!(record.reserved, 0);
+    assert_eq!(
+        (
+            record.kind,
+            record.control,
+            record.control_b,
+            record.status,
+            record.facs
+        ),
+        expected,
+        "the sleep record judged against the FADT's registers and FACS"
+    );
+    let is_table = bytes_at(table, 0) == Some(*b"FACS");
+    assert_eq!(
+        is_facs(table),
+        is_table && le32(table, 4).is_some_and(|len| len >= 64),
+        "a FACS judged by its signature and length"
+    );
 }
 
 /// Check the SPCR's MMIO base.

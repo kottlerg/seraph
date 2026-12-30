@@ -77,6 +77,7 @@ mod log_lint;
 mod markdown;
 mod path_account;
 mod path_record;
+mod proof_runs;
 mod qemu;
 mod qemu_gdb;
 mod qmp;

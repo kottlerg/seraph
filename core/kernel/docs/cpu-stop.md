@@ -126,16 +126,18 @@ page, the same start request (INIT and SIPI on x86-64, `hart_start` on riscv64),
 
 ## Interrupts
 
-A stopped CPU keeps the interrupt sources that were routed to it. One that a device raises
-meanwhile is lost, or stays accepted at a controller that waits for its acknowledgement, and the
-kernel cannot tell which. So a CPU that starts again signals the receivers of every source it
-serves once, wired lines and message targets alike (`irq::redeliver`), as a delivery of each would,
-before it enters its idle loop. A line is masked by it until its receivers acknowledge. On x86-64 an
-I/O APIC entry whose delivery was accepted and never served still waits for an EOI, which the CPU's
-own local APIC cannot give, since the start cleared the vector from it; the CPU gives it at the I/O
-APIC, before it signals (`ioapic::release_lost`). A receiver can
-therefore be signalled when its device raised nothing, which the interrupt contract allows
-([docs/device-management.md](../../../docs/device-management.md) § Interrupt Delivery).
+A stopped CPU keeps the interrupt sources that were routed to it: message targets, and a wired line
+only when the boot CPU had no room for it, since every other line goes there
+([docs/power-management.md](../../../docs/power-management.md) § An event that arrives before the
+sleep). One that a device raises meanwhile is lost, or stays accepted at a controller that waits for
+its acknowledgement, and the kernel cannot tell which. So a CPU that starts again signals the
+receivers of every source it serves once, wired lines and message targets alike (`irq::redeliver`),
+as a delivery of each would, before it enters its idle loop. A line is masked by it until its
+receivers acknowledge. On x86-64 an I/O APIC entry whose delivery was accepted and never served
+still waits for an EOI, which the CPU's own local APIC cannot give, since the start cleared the
+vector from it; the CPU gives it at the I/O APIC, before it signals (`ioapic::release_lost`). A
+receiver can therefore be signalled when its device raised nothing, which the interrupt contract
+allows ([docs/device-management.md](../../../docs/device-management.md) § Interrupt Delivery).
 
 A source that is routed while the CPU is stopped goes to another CPU.
 

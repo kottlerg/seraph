@@ -168,6 +168,8 @@ struct KeptDriver
     /// Its consumer declined its restart, which only the root filesystem's
     /// does of a disk: without it the system ends.
     root_disk: bool,
+    /// Its interrupt line can wake the machine.
+    wakes: bool,
 }
 
 /// One served driver, as the first step reads it.
@@ -179,6 +181,7 @@ struct Found
     at: Option<Address>,
     table: Option<bind::MsixTable>,
     root_disk: bool,
+    wakes: bool,
 }
 
 /// Every ECAM window, mapped whole.
@@ -515,6 +518,7 @@ impl Open
                     None => None,
                 },
                 root_disk: driver.root_disk,
+                wakes: driver.wakes,
             });
         }
         let phase = Phase::new(badge, found.iter().map(|d| (d.badge, d.kept))).ok()?;
@@ -743,9 +747,22 @@ impl phase::Machine for Moves<'_, '_, '_>
         let answer = self.ask(driver.power, &msg, SUSPEND_MS);
         let suspended = match &answer
         {
-            Some(reply) if reply.label == power::SUCCESS => Suspended::Quiet {
-                alarm: reply.words().first() == Some(&power::ALARM_SET),
-            },
+            Some(reply) if reply.label == power::SUCCESS =>
+            {
+                let set = reply.words().first() == Some(&power::ALARM_SET);
+                if set && !driver.wakes
+                {
+                    std::os::seraph::log!(
+                        warn: "sleep: {:?} device {}: alarm set on a line not marked to wake \
+                               the machine",
+                        driver.class,
+                        id
+                    );
+                }
+                Suspended::Quiet {
+                    alarm: set && driver.wakes,
+                }
+            }
             Some(_) => Suspended::Refused,
             None => Suspended::Missed,
         };
@@ -959,6 +976,7 @@ impl Registry
                         .as_ref()
                         .and_then(bind::PciDeviceCaps::msix_table),
                     root_disk: kept == Some(Kept::Block) && driver.declined,
+                    wakes: driver.platform_caps.as_ref().is_some_and(|caps| caps.wakes),
                 });
             }
         }

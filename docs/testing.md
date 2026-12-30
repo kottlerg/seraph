@@ -517,6 +517,7 @@ rootfs/system/config/svcmgr/
 │   ├── timed.svc             # timed publishing timed.test; co-staged with svctest
 │   ├── acpid.svc             # acpid publishing acpid.deny, acpid.power.test; co-staged
 │   ├── debug-echo.svc        # debug-port fixture; staged by `debug-port` case
+│   ├── device-sleep.svc      # svctest's `device-sleep` role; staged by `tpm` case
 │   ├── hotplug-check.svc     # hotplug fixture; staged by `hotplug` case
 │   ├── hotplug-check-disk.svc # hotplug fixture's disk mode; staged by `hotplug` case
 │   ├── pstore-writer.svc     # pstore-writer fixture; staged by `pstore-logd` case
@@ -1485,7 +1486,7 @@ The procedure passes when all three hold. The core-death write itself, pwrmgr's 
 `SLEEP_CONTROL_REG`, is not run: no route kills a core member on real hardware, since no core
 service carries a hook that could make it die (§ Core death), and the `shutdown` case's death boots
 run on q35. Host tests cover what the write depends on: devmgr's sleep registers read from a
-hardware-reduced FADT (`services/devmgr/firmware`), the value written
+hardware-reduced FADT (`shared/firmware-tables`), the value written
 (`ipc::acpid_labels::sleep_control_value`), acpid's writes (`acpid::power`) and pwrmgr's reading of
 the `QUERY_SLEEP` answer (`pwrmgr::power_off`).
 
@@ -2132,16 +2133,21 @@ of the local and release host runs (Coverage tiers below).
 
 ### TPM (`tpm` case)
 
-The TPM 2.0 driver ([services/drivers/docs/tpm.md](../services/drivers/docs/tpm.md)) binds only
-on a machine whose firmware reports a TPM, and the reference boot set has none: the CI runners
-have no TPM emulator, and a TPM in every boot would make `swtpm` a requirement of every launch.
-`cargo xtask test tpm` (x86_64; QEMU's TPM devices sit in the PC Client TPM range, which the
-riscv64 `virt` machine does not decode) boots the default boot set twice, each time with a TPM 2.0
-backed by an `swtpm` emulator the command starts on a fresh state directory:
+The TPM 2.0 driver ([services/drivers/docs/tpm.md](../services/drivers/docs/tpm.md)) binds only on a
+machine whose firmware reports a TPM, and the reference boot set has none: the CI runners have no
+TPM emulator, and a TPM in every boot would make `swtpm` a requirement of every launch.
+`cargo xtask test tpm` (x86_64; QEMU's TPM devices sit in the PC Client TPM range, which the riscv64
+`virt` machine does not decode) boots the default boot set twice, each time with a TPM 2.0 backed by
+an `swtpm` emulator the command starts on a fresh state directory, with the `device-sleep` recipe
+staged. Its fixture, a role of svctest, waits for the `hwrng` driver, takes the device phase of a
+system sleep up to the block driver's refusal, and aborts it
+([power-management.md](power-management.md#devices) § Devices):
 
 1. Boot with QEMU's `tpm-tis` device, the FIFO interface, and wait for the TPM driver's
    `FIFO interface found` line, its `first READ answered` line, and entropyd's
-   `entropy contribution accepted:` line naming `hwrng ordinal 0`.
+   `entropy contribution accepted:` line naming `hwrng ordinal 0`, the TPM driver's `resumed` line,
+   which it logs only when the TPM took `TPM2_Shutdown(STATE)` before, and the fixture's
+   `hwrng read=16` line, a read the TPM answered after the abort.
 2. Boot again with `tpm-crb`, the CRB interface, and wait for the same lines with
    `CRB interface found` in place of the first.
 
@@ -2310,7 +2316,7 @@ to the tiers below.
 |---|---|---|---|
 | Canonical | `build-test.yml` | every push / PR: the cells its change owes ([conventions.md § CI Gating](conventions.md#ci-gating)) | full arch × profile × harness at the fixed defaults, and the `bench` cell (Cells below) |
 | Burn-in | `burnin.yml` | manual dispatch on any ref, one on `master` for each release | each canonical arch × profile × harness `run --runs` boot × 20 iterations, 2-way parallel (no `crasher` co-staging, `memhog`, `reserve-creator` and `stopsrc` co-staged in the svctest cell, the svctest boots headless in both profiles, no `cargo xtask test` case or cell boots) |
-| Proofs and fuzz | `kani-fuzz.yml` | every push to `master` (a newer push cancels an older push's run), manual dispatch; no schedule; gates no merge ([conventions.md § CI Gating](conventions.md#ci-gating)) | every bounded proof whose pass no run of the repository stored at the same inputs (the `kani` jobs, [Bounded verification](#bounded-verification)), and every fuzz target ([Fuzzing](#fuzzing)) |
+| Proofs and fuzz | `kani-fuzz.yml` | every push to `master` (one run at a time; a newer push replaces a waiting run, never one that started), manual dispatch; no schedule; gates no merge ([conventions.md § CI Gating](conventions.md#ci-gating)) | every bounded proof whose pass no run of the repository stored at the same inputs (the `kani` jobs, [Bounded verification](#bounded-verification)), and every fuzz target ([Fuzzing](#fuzzing)) |
 | Local host runs | developer host, commands below | REQUIRED for a PR whose own diff changes the CPU-count surface, the memory surface, or a device surface, or that states a concurrency-fix purpose as Repeat count defines it and makes a non-inert change (see Boundary surface, Memory surface, Device surfaces, and Repeat count below; a stated concurrency-fix purpose owes the boundary set on its own), once per PR (see When the runs are owed below) | CPU-count and memory variations CI runners cannot reach, and the device cells CI does not boot |
 | Release host runs | local host, commands below | once for each release, on `master` | every boundary below (riscv64 16 and 128 harts; x86_64 16 and 128 vCPUs) in the debug and the release profile, the userspace boundary boots, the memory variation, the large-memory cell, the one-CPU cell, and every device cell, whatever the release's PRs touched (see Release host runs below) |
 
@@ -2568,7 +2574,7 @@ or body):
   and `sync_instruction_fetch`, which on riscv64 asks every hart for a `fence.i` through SBI
   RFENCE;
 - the TLB-shootdown broadcast: `shootdown`, `shootdown_range`, `service_shootdowns`,
-  `shootdown_remote`, and `needs_remote_shootdown`.
+  `invalidate` (an edit's, in `address_space.rs`), and `needs_remote_shootdown`.
 
 A changed line that only uses a listed type is not on the surface: an import of it, a signature
 or type annotation that names it, a read or write of one of its fields, or a call of one of its
@@ -2637,7 +2643,7 @@ S="$S|enable_x2apic_this_cpu|X2APIC_ENABLED|x2apic_supported|x2apic_enabled"
 S="$S|x2apic_wrmsr_fence|ICR_IDLE_BUDGET_US|WaitTimer|PassClock|AckLadder|spin_until"
 S="$S|MAX_SPINS_PER_UNIT|ACK_[A-Z_]+_US"
 S="$S|handle_ipi|sync_instruction_fetch"
-S="$S|shootdown(_range|_remote)?|service_shootdowns|needs_remote_shootdown"
+S="$S|shootdown(_range)?|invalidate|service_shootdowns|needs_remote_shootdown"
 git diff -W "$B" <head> -- . ':(exclude)*.md' | grep -E "^\+\+\+ |\b($S)\b"
 ```
 
@@ -2876,7 +2882,7 @@ the cells of every surface a non-inert line of its own diff is on.
 | Surface | Files, directories, and items | Cells it owes |
 |---|---|---|
 | Shared: devmgr, the VirtIO core, the IRQ delivery path, and the devmgr protocol | `services/devmgr/` and the firmware-table formats it decodes with (`shared/firmware-tables/`), `services/drivers/virtio/core/`, `services/drivers/power/`, `core/kernel/src/irq.rs`, `core/kernel/src/arch/x86_64/ioapic.rs`, `core/kernel/src/arch/riscv64/aia.rs`, `core/kernel/src/arch/riscv64/aia_encoding.rs`, `core/kernel/src/arch/x86_64/msi.rs`, and `core/kernel/src/arch/x86_64/remap.rs`; the IRQ syscalls (`sys_irq_register`, `sys_irq_ack`, `sys_irq_msg_alloc`, `sys_irq_route`, and `sys_irq_remap`) and the kernel's Interrupt object (`InterruptObject`); the device-interrupt routing and entry (`route_device_irq`, `unroute_device_irq`, `irq_line_count`, `dispatch_device_irq`, the message-signaled targets' slots (`alloc_message_target`, `free_message_target`, and the slot entry a delivery reads, `slot_entry`), and, on x86_64, `irq_dispatch`, `common_irq_trampoline`, `device_irq_stubs`, `ioapics_into`, `select_ioapics`, and the allocation of the per-CPU device-vector rows the routes and targets take (`init_vector_storage`)); the interrupt-remapping switch and the entries it needs (`set_remap`, `remap_entry`, and `remap_handles`); the interrupt controller's acknowledge, mask, and unmask (by definition alone: `acknowledge`, `mask`, and `unmask` in `core/kernel/src/arch/*/interrupts.rs`); the riscv64 external-interrupt dispatch and claim (`dispatch_external`), the allocation of the IMSIC identity rows the routes and targets take (`init_eid_storage`), and the interrupt id range `SYS_IRQ_REGISTER` admits (`MIN_IRQ_ID` and `MAX_IRQ_ID`); and the devmgr protocol modules, as files (`shared/ipc/src/devmgr_labels.rs`, `shared/ipc/src/devmgr_errors.rs`, `shared/ipc/src/devmgr_dma_labels.rs`, `shared/ipc/src/devmgr_dma_errors.rs`, `shared/ipc/src/driver_power_labels.rs`, and `shared/ipc/src/device_info_kind.rs`); and the launchers' IOMMU attachment and the irqchip it decides (`Iommu`, `virtio_property`, `RISCV_IOMMU_DEVICE`, `X86_IOMMU_DEVICE`, `X86_IOMMU_DEVICE_DMA_ONLY`, `InterruptRemapping`, `X86Irqchip`, `X86_MACHINE_SPLIT_IRQCHIP`, and `X86_MACHINE_KVM_IRQCHIP`) | every device cell |
-| Storage-wide: vfsd, the storage protocol, and xtask's disk tooling | `services/vfsd/` (its GPT crate, `services/vfsd/gpt/`, included), the storage statement's crate `shared/storage-statement/`, `xtask/src/disk.rs`, its GPT writer `xtask/src/gpt.rs`, its FAT writer `xtask/src/fat.rs`, and `xtask/src/commands/mkdisk.rs`; the protocol modules between vfsd, the filesystem drivers, and the block drivers, as files (`shared/ipc/src/vfsd_labels.rs`, `shared/ipc/src/vfsd_errors.rs`, `shared/ipc/src/fs_labels.rs`, `shared/ipc/src/fs_errors.rs`, `shared/ipc/src/blk_labels.rs`, and `shared/ipc/src/blk_errors.rs`); and the launchers' disk devices and options (`blk_device`, `drive_arg`, `disk_cache`, `DISK_CACHE_NO_FLUSH`, `check_block_size`, `SecondDisk`, `disk_block_size`, `second_disk` and the `second_disk_*` options, `second_src`, `second_dst`, `second_line`, `DiskLine`, `SecondSlot`, `FIRST_DISK_SLOT`, `SECOND_DISK_SLOT`, `SHARED_LINE_FIRST_DISK_SLOT`, `MOVED_DISK_SLOT`, `first_disk_slot`, `SECOND_DISK_LOCATION`, `BlockSize`, and `split_data`) | every storage cell |
+| Storage-wide: vfsd, the storage protocol, and xtask's disk tooling | `services/vfsd/` (its GPT crate, `services/vfsd/gpt/`, included), the storage statement's crate `shared/storage-statement/`, `xtask/src/disk.rs`, its GPT writer `xtask/src/gpt.rs`, its FAT writer `xtask/src/fat.rs`, and `xtask/src/commands/mkdisk.rs`; the protocol modules between vfsd, the filesystem drivers, and the block drivers, as files (`shared/ipc/src/vfsd_labels.rs`, `shared/ipc/src/vfsd_errors.rs`, `shared/ipc/src/fs_labels.rs`, `shared/ipc/src/fs_errors.rs`, `shared/ipc/src/blk_labels.rs`, `shared/ipc/src/blk_errors.rs`, and `shared/ipc/src/blk_region.rs`); and the launchers' disk devices and options (`blk_device`, `drive_arg`, `disk_cache`, `DISK_CACHE_NO_FLUSH`, `check_block_size`, `SecondDisk`, `disk_block_size`, `second_disk` and the `second_disk_*` options, `second_src`, `second_dst`, `second_line`, `DiskLine`, `SecondSlot`, `FIRST_DISK_SLOT`, `SECOND_DISK_SLOT`, `SHARED_LINE_FIRST_DISK_SLOT`, `MOVED_DISK_SLOT`, `first_disk_slot`, `SECOND_DISK_LOCATION`, `BlockSize`, and `split_data`) | every storage cell |
 | virtio-blk | `services/drivers/virtio/blk/` | every storage cell, and no-iommu |
 | fatfs | `services/fs/fat/` and `services/fs/session/` | 4kn |
 | virtio-input | `services/drivers/virtio/input/` | no-iommu |
@@ -2886,7 +2892,7 @@ the cells of every surface a non-inert line of its own diff is on.
 | PCI Express hotplug | the fixture and the host test that drive it (`services/fixtures/hotplug-check/` and `xtask/src/commands/test/hotplug.rs`), and the launchers' hotplug ports (`hotplug_port_args`, `HOTPLUG_PORT_DEVICE`, `HOTPLUG_PORT_ID`, `HOTPLUG_DISK_PORT_DEVICE`, `HOTPLUG_DISK_PORT_ID`, `X86_NATIVE_HOTPLUG_GLOBAL`, `HotplugControl`, `HotplugPort`, `PortDisk`, `PORT_DISK_ID`, `PORT_DISK_NODE`, `PORT_DISK_LOCATION`, `port_disk_properties`, `port_disk_block_size`, `boot_disk_behind_port`, and `EDU_DMA_MASK`) and QMP's `blockdev-add`, `device_add` and `device_del` (`blockdev_add_raw`, `blockdev_add_raw_message`, `device_add`, `device_add_message`, `Property`, `device_del`, `device_del_message`, `device_del_request`, and `device_deleted`); and acpid's side of the firmware's ACPI PCI hotplug, which only the hotplug cell's firmware boot drives: its hotplug module (`services/acpid/src/hotplug.rs`), whose `HotplugSlots`, `HotplugJob`, and `HotplugNote` the server and the host hold, and the slots start-up hands to the evaluation thread (`hotplug_slots`); the hotplug thread and the evaluation thread's handling of a hotplug `Notify` and of a hotplug job's end (`HotplugServer`, `start_hotplug`, `route_hotplug_notes`, `ask_hotplug`, `end_hotplug_job`, `run_hotplug_methods`, and `Work::Hotplug`); the host's keeping of a hotplug `Notify` (`take_hotplug_notes`, and by definition alone: `notify` in `services/acpid/src/platform.rs`); and the `ACPI_HOTPLUG` call (`acpi_hotplug`) | hotplug |
 | framebuffer, and the GOP framebuffer's path to it | `services/drivers/framebuffer/`, `core/boot/src/framebuffer.rs`, and `core/kernel/src/framebuffer.rs`, and the glyph chain every framebuffer renderer resolves through, `shared/text/` and `shared/font/`; the bootloader's GOP query and boot console (`query_gop` and `init_framebuffer`), the boot-protocol and init-protocol framebuffer records (`FramebufferInfo` and `InitFramebufferInfo`), and the kernel's console rebase and direct-map placement of the framebuffer (`rebase_framebuffer` and `framebuffer_above`), whose present-framebuffer paths only a boot with a GOP takes; and the launchers' display attachment (`QemuDisplay` and `display_args`) | framebuffer |
 | serial, the RTC drivers, the IOMMU drivers, and the other test-only drivers | `services/drivers/serial/`, `services/drivers/cmos/`, `services/drivers/goldfish-rtc/`, `services/drivers/iommu/`, and `services/drivers/test-fault/` | none: the canonical cells boot their devices (Driver coverage above), and the no-iommu cell runs no IOMMU driver |
-| TPM 2.0, and the bootloader's seed of its registers | `services/drivers/tpm/`, its class protocol crate (`shared/hwrng-protocol/`), which the virtio-rng row lists too, the host test that drives it (`xtask/src/commands/test/tpm.rs`), and the launchers' TPM attachment (`Tpm`, `TpmInterface`, and `tpm_args`); and the bootloader's `TPM2` table seed, which only a boot with a TPM takes (`tpm2_register_window`, `tpm_register_window`, `TPM2_OFF_CONTROL_AREA`, `TPM2_OFF_START_METHOD`, `TPM2_MIN_LEN`, `TPM2_START_FIFO`, and `TPM2_START_CRB`) | tpm |
+| TPM 2.0, and the bootloader's seed of its registers | `services/drivers/tpm/`, its class protocol crate (`shared/hwrng-protocol/`), which the virtio-rng row lists too, the host test that drives it and the recipe of its fixture (`xtask/src/commands/test/tpm.rs` and `rootfs/system/config/svcmgr/tests/device-sleep.svc`), and the launchers' TPM attachment (`Tpm`, `TpmInterface`, and `tpm_args`); and the bootloader's `TPM2` table seed, which only a boot with a TPM takes (`tpm2_register_window`, `tpm_register_window`, `TPM2_OFF_CONTROL_AREA`, `TPM2_OFF_START_METHOD`, `TPM2_MIN_LEN`, `TPM2_START_FIFO`, and `TPM2_START_CRB`) | tpm |
 | The boot-entropy path of `virtio-rng-pci` | the bootloader's draw (`step5c_fetch_boot_entropy`, `BootEntropy`, and `take_rng_seed`) | none: the canonical cells boot it (Driver coverage above) |
 | The CPU's CET shadow stacks, the kernel's x86_64 shadow-stack path | `core/kernel/src/arch/x86_64/shadow_stack.rs`, the host test that drives it and its gdbstub client (`xtask/src/commands/test/cet.rs` and `xtask/src/qemu_gdb.rs`), and the launchers' pin of the guest CPU's `cet-ss` property (`X86ShadowStack`); every use of the module (`shadow_stack`) and of the Thread slot's shadow-stack page (`shadow_page`, `shadow_offset`, and `set_shadow_stack_pages`); the per-CPU and boot shadow-stack pages (`shadow_on_boot_cpu`, `make_shadow_pages`, `idle_shadow_pages`, `cpu_shadow_pages`, and `idle_saved_state`); the direct-map encoding and its retry (`mm::stack_guard`'s `shadow_entry`, `new_shadow_stack_page`, and `kernel_write_fault_is_spurious`); the code that runs on the supervisor shadow stack at every entry from user mode, or decides whether shadow stacks are on (`seraph_enter_from_user`, `__x86_indirect_thunk_r11`, `rewrites_returns`, and `RETURN_REWRITING`); and the paths shadow stacks check or switch (by definition alone: the x86_64 `switch`, `syscall_entry`, and `page_fault_handler`, and `mm::stack_guard`'s `hole` and `close`) | cet |
 | The hart's Zicfiss shadow stacks, the kernel's riscv64 shadow-stack path | `core/kernel/src/arch/riscv64/shadow_stack.rs`, the host test that drives it (`xtask/src/commands/test/zicfiss.rs`), and the launchers' `zicfiss` property (`RiscvZicfiss`) | none: the canonical riscv64 cells boot it, the `zicfiss` case among them |
@@ -2930,10 +2936,11 @@ git diff --stat "$B" <head> -- services/devmgr/ shared/firmware-tables/ \
     core/kernel/src/arch/x86_64/shadow_stack.rs xtask/src/commands/test/cet.rs \
     xtask/src/qemu_gdb.rs shared/ipc/src/devmgr_labels.rs shared/ipc/src/devmgr_errors.rs \
     shared/ipc/src/devmgr_dma_labels.rs shared/ipc/src/devmgr_dma_errors.rs \
+    shared/ipc/src/blk_region.rs \
     shared/ipc/src/device_info_kind.rs shared/ipc/src/vfsd_labels.rs shared/ipc/src/vfsd_errors.rs \
     shared/ipc/src/fs_labels.rs shared/ipc/src/fs_errors.rs shared/ipc/src/blk_labels.rs \
     shared/ipc/src/blk_errors.rs shared/ipc/src/test_dma_labels.rs services/drivers/tpm/ \
-    xtask/src/commands/test/tpm.rs
+    xtask/src/commands/test/tpm.rs rootfs/system/config/svcmgr/tests/device-sleep.svc
 D='sys_irq_(register|ack|msg_alloc|route|remap)|(un)?route_device_irq|irq_line_count'
 D="$D|dispatch_device_irq|set_remap|remap_entry|remap_handles"
 D="$D|irq_dispatch|common_irq_trampoline|device_irq_stubs|ioapics_into|select_ioapics"
@@ -3415,7 +3422,7 @@ fails as the search did, on any host. The run exits non-zero.
 
 | Tier | Where | When | Runs |
 |---|---|---|---|
-| Master | CI, the `fuzz` job of `kani-fuzz.yml` | every push to `master` (a newer push cancels an older push's run) and manual dispatch; it gates no merge, and a failure is a defect of `master`, recorded and fixed before the release ([conventions.md § CI Gating](conventions.md#ci-gating)) | `cargo xtask fuzz --self-test`, then every target side by side, as many as the runner has CPUs, each for the default 200,000 executions from seed 0, from the checked-in inputs alone, under a wall-clock cap of 16 minutes |
+| Master | CI, the `fuzz` job of `kani-fuzz.yml` | every push to `master` (one run at a time; a newer push replaces a waiting run, never one that started) and manual dispatch; it gates no merge, and a failure is a defect of `master`, recorded and fixed before the release ([conventions.md § CI Gating](conventions.md#ci-gating)) | `cargo xtask fuzz --self-test`, then every target side by side, as many as the runner has CPUs, each for the default 200,000 executions from seed 0, from the checked-in inputs alone, under a wall-clock cap of 16 minutes |
 | Pull request | developer host | a pull request whose change reaches a target: the target, its checked-in inputs, or the code of a crate it fuzzes, the engine, the targets' crate or the fuzz driver, as `cargo xtask cells` lists them (`==> local fuzz runs owed`), which leaves out a file the change alters in comment and blank lines alone (§ Coverage tiers, Documentation-only and comment-only changes) | `cargo xtask fuzz <target>` for each, at the default count, reported with its outcome and head in the PR body's `## Validation` section; no CI run of a pull request fuzzes |
 | Campaign | CI, `fuzz.yml` | a manual dispatch, one on `master` for each release | every target for 30 minutes, one job per target side by side, from a seed that changes each run, over the checked-in inputs and the target's working corpus of an earlier run when the Actions cache still holds one; failing inputs upload as an artifact |
 | Local | developer host | at will | `cargo xtask fuzz <target>` with `--runs` or `--time` |
@@ -3477,27 +3484,29 @@ and it closes with every harness's verdict and verification time, then the ten s
 calls on every push to `master` and each manual dispatch
 ([build-system.md](build-system.md#continuous-integration) § Continuous Integration). No pull
 request's run and no push run of `build-test.yml` holds a proof job: the proofs gate no merge, a
-newer push to `master` cancels an older push's run, and a failure is a defect of `master`, recorded
-and fixed before the release ([conventions.md](conventions.md#ci-gating) § CI Gating). A `plan` job
-selects the jobs (`cargo xtask kani --plan`): every crate that holds a harness, each one job or one
-job a shard (below), less each job whose pass a run of this repository stored at the same inputs
-(Stored passes below), at most four `prove` jobs side by side. An input of every proof is Cargo's
-configuration, the toolchain pin, the command's own source, which holds the Kani pin, the arguments
-and the judge, and `kani.yml`, whose `prove` job runs the command and stores its pass. The workspace
-manifest and lock file count by each crate's share of them (a lock entry its build resolves, or a
-line of the manifest other than its member lists), and a crate a source of whose closure reads the
-file (`include!`, `include_str!`, `include_bytes!` or `#[path]`) takes it whole. `cargo xtask kani
---since <commit>` selects, of the crates that hold a harness, those the change since the commit can
-affect: a crate whose own package, a workspace package in its dependency closure (Markdown aside),
-or a file those read, the change touches, every crate when it touches an input of every proof, and,
-for a change to `kani-fuzz.yml`, which calls the jobs, the crate with the fewest harnesses. A run
-of `kani-fuzz.yml` passes no `--since`, so a change to it proves nothing again: its call is
-exercised by the next run that owes a `prove` job, or at once by a dispatch with `kani-prove-all`. A
-run that owes no job runs no `prove` job and says so in a notice. The `kani-result` job judges the
-jobs: it fails when the plan failed, or a `prove` job failed, ran past its timeout or was cancelled.
-A pull request proves locally each harness it adds or changes, and each whose property its change
-changes (Local sizing, below). A release needs a passing run of `master`'s newest tip
-([conventions.md](conventions.md#release-production) § Release Production, step 2).
+newer push to `master` waits for the run in progress and cancels none that started, and a failure is
+a defect of `master`, recorded and fixed before the release
+([conventions.md](conventions.md#ci-gating) § CI Gating). A `plan` job selects the jobs (`cargo
+xtask kani --plan`): every crate that holds a harness, each one job or one job a shard (below), less
+each job whose pass a run of this repository stored at the same inputs (Stored passes below), at
+most four `prove` jobs side by side. An input of every proof is Cargo's configuration, the toolchain
+pin, the command's own source, which holds the Kani pin, the arguments and the judge, and
+`kani.yml`, whose `prove` job runs the command and stores its pass. The workspace manifest and lock
+file count by each crate's share of them (a lock entry its build resolves, or a line of the manifest
+other than its member lists), and a crate a source of whose closure reads the file (`include!`,
+`include_str!`, `include_bytes!` or `#[path]`) takes it whole. `cargo xtask kani --since <commit>`
+selects, of the crates that hold a harness, those the change since the commit can affect: a crate
+whose own package, a workspace package in its dependency closure (Markdown aside), or a file those
+read, the change touches, every crate when it touches an input of every proof, and, for a change to
+`kani-fuzz.yml`, which calls the jobs, the crate with the fewest harnesses. A run of `kani-fuzz.yml`
+passes no `--since`, so a change to it proves nothing again: its call is exercised by the next run
+that owes a `prove` job, or at once by a dispatch with `kani-prove-all`. A run that owes no job runs
+no `prove` job and says so in a notice. The `kani-result` job judges the jobs: it fails when the
+plan failed, or a `prove` job failed, ran past its timeout or was cancelled. A pull request proves
+locally each harness it adds or changes, and each whose property its change changes, as `cargo xtask
+cells` lists them (`==> local proof runs owed`; Local sizing, below). A release needs a passing run
+of `master`'s newest tip ([conventions.md](conventions.md#release-production) § Release Production,
+step 2).
 
 **Shards.** A crate whose harnesses' verification times sum to more than about 10 minutes on CI's
 runner is proved in several jobs, its shards: the fewest that keep each shard's sum under 450 s by
@@ -3564,15 +3573,14 @@ A pass is kept 90 days, the longest GitHub keeps an artifact of a public reposit
 uses it does not store it again: each job in use is proved again once a quarter, when its pass
 expires. Expiry is the only way a pass is lost, and it costs a run, never a verdict.
 
-**Stored parts.** A `prove` job that failed or was cancelled, as a newer push to `master` cancels
-the older push's run, stores the harnesses that passed before it ended, as the artifact
-`kani-part-<key>` of its key: a harness is written once its outcome is final, so a proof stopped
-mid-way or one a timeout overturns is never stored. A later job with the same key (`--reuse-parts`,
-when the plan runs with `--skip-passed`) reads the newest five such parts, under the same trust rule
-as a pass, and proves only the harnesses of its shard that none holds; its pass, stored once every
-harness is covered, names each reused harness with the run that proved it, and its summary gives the
-counts of harnesses reused and proved. A part a job writes carries the harnesses it reused, so the
-newest part holds every harness of the key known to pass.
+**Stored parts.** A `prove` job that failed or was cancelled stores the harnesses that passed before
+it ended, as the artifact `kani-part-<key>` of its key: a harness is written once its outcome is
+final, so a proof stopped mid-way or one a timeout overturns is never stored. A later job with the
+same key (`--reuse-parts`, when the plan runs with `--skip-passed`) reads the newest five such
+parts, under the same trust rule as a pass, and proves only the harnesses of its shard that none
+holds; its pass, stored once every harness is covered, names each reused harness with the run that
+proved it, and its summary gives the counts of harnesses reused and proved. A part a job writes
+carries the harnesses it reused, so the newest part holds every harness of the key known to pass.
 
 **Trust boundary of a pass.** A stored pass is a claim by a workflow run of this repository, on any
 of its branches: anyone who can push a branch to the repository can store one, the trust that

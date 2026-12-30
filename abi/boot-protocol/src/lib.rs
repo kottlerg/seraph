@@ -219,7 +219,11 @@ pub use layout::{direct_map_ceiling, max_ram_address, mmio_direct_map_regions};
 ///     kernel keeps for restarting an application processor. Removed
 ///     `RECLAIM_FLAG_LATE`; every bit of [`ReclaimRange::flags`] is reserved. No
 ///     layout change.
-pub const BOOT_PROTOCOL_VERSION: u32 = 33;
+/// v34: Added `sleep` ([`SleepRegisters`]), appended to `BootInfo`: the
+///     registers a system sleep is entered through and the address of the
+///     Firmware ACPI Control Structure, which the bootloader decodes from the
+///     FADT; all zero when the firmware names no way to sleep.
+pub const BOOT_PROTOCOL_VERSION: u32 = 34;
 
 // ── Memory map ───────────────────────────────────────────────────────────────
 
@@ -1396,6 +1400,248 @@ impl PstoreRegion
     }
 }
 
+// ── System sleep (protocol version 34) ───────────────────────────────────────
+
+/// [`SleepRegisters::kind`] of a platform with no way to sleep; every other
+/// field is then zero.
+pub const SLEEP_KIND_NONE: u32 = 0;
+
+/// [`SleepRegisters::kind`] of ACPI fixed hardware: `control` is
+/// `PM1a_CNT_BLK`, `control_b` is `PM1b_CNT_BLK` or none, each a 16-bit
+/// register in the I/O space, and `status` is none.
+pub const SLEEP_KIND_FIXED: u32 = 1;
+
+/// [`SleepRegisters::kind`] of hardware-reduced ACPI: `control` is
+/// `SLEEP_CONTROL_REG` and `status` is `SLEEP_STATUS_REG`, each an 8-bit
+/// register in either space, and `control_b` is none.
+pub const SLEEP_KIND_REDUCED: u32 = 2;
+
+/// [`SleepRegister::space`] of a field that names no register.
+pub const SLEEP_SPACE_NONE: u32 = 0;
+
+/// [`SleepRegister::space`] of a register in the I/O space.
+pub const SLEEP_SPACE_IO: u32 = 1;
+
+/// [`SleepRegister::space`] of a register in memory.
+pub const SLEEP_SPACE_MEMORY: u32 = 2;
+
+/// Bytes of the Firmware ACPI Control Structure (FACS) that hold its fields:
+/// the least length, and the alignment, ACPI 6.5 § 5.2.10 gives it.
+pub const FACS_BYTES: u64 = 64;
+
+/// Where one sleep register lies.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SleepRegister
+{
+    /// The port, or the physical address; zero for none.
+    pub address: u64,
+    /// `SLEEP_SPACE_*`.
+    pub space: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+impl SleepRegister
+{
+    /// No register.
+    pub const NONE: Self = Self {
+        address: 0,
+        space: SLEEP_SPACE_NONE,
+        reserved: 0,
+    };
+
+    /// The register at port `port`.
+    #[must_use]
+    pub const fn io(port: u64) -> Self
+    {
+        Self {
+            address: port,
+            space: SLEEP_SPACE_IO,
+            reserved: 0,
+        }
+    }
+
+    /// The register at physical address `address`.
+    #[must_use]
+    pub const fn memory(address: u64) -> Self
+    {
+        Self {
+            address,
+            space: SLEEP_SPACE_MEMORY,
+            reserved: 0,
+        }
+    }
+
+    /// Whether this is a register of `width` bytes at a non-zero multiple of
+    /// `width`: in the I/O space, all of it at or below port 0xFFFF; in
+    /// memory, outside every RAM entry of `map`.
+    fn is_register(&self, width: u64, map: &[MemoryMapEntry]) -> bool
+    {
+        const PORT_END: u64 = 0x1_0000;
+        let Some(end) = self.address.checked_add(width)
+        else
+        {
+            return false;
+        };
+        self.reserved == 0
+            && self.address != 0
+            && self.address.is_multiple_of(width)
+            && match self.space
+            {
+                SLEEP_SPACE_IO => end <= PORT_END,
+                SLEEP_SPACE_MEMORY => !meets_ram(map, self.address, end),
+                _ => false,
+            }
+    }
+}
+
+/// Whether `[base, end)` shares an address with an entry of `map` that is not
+/// [`MemoryType::Reserved`]: the RAM and the ACPI tables, over which the kernel
+/// mints capabilities by the map.
+fn meets_ram(map: &[MemoryMapEntry], base: u64, end: u64) -> bool
+{
+    map.iter().any(|e| {
+        e.memory_type != MemoryType::Reserved
+            && e.physical_base < end
+            && base < e.physical_base.saturating_add(e.size)
+    })
+}
+
+/// How the machine enters a system sleep on x86-64: the registers and the
+/// FACS the FADT names (docs/power-management.md § The Sleep Entry). The
+/// kernel takes them from here alone, so no caller names one and the kernel
+/// reads no ACPI table. The riscv64 kernel sleeps through the SBI and reads
+/// none of it.
+///
+/// All zero when the FADT, a register the kind needs, or the FACS is absent
+/// or malformed.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SleepRegisters
+{
+    /// `SLEEP_KIND_*`.
+    pub kind: u32,
+    /// Zero.
+    pub reserved: u32,
+    /// The sleep control register: the one a caller's capability covers.
+    pub control: SleepRegister,
+    /// The second control register, written with the first, or
+    /// [`SleepRegister::NONE`].
+    pub control_b: SleepRegister,
+    /// The sleep status register, or [`SleepRegister::NONE`].
+    pub status: SleepRegister,
+    /// Physical address of the FACS, which holds the address the firmware
+    /// resumes at.
+    pub facs: u64,
+}
+
+/// Why the kernel refuses a [`SleepRegisters`] (`SleepRegisters::check`).
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepDefect
+{
+    /// An unknown kind, or a nonzero `reserved`.
+    UnknownKind = 0,
+    /// A register the kind needs is absent, misaligned, past its space or in
+    /// RAM, or one the kind does not have is present.
+    BadRegister = 1,
+    /// The FACS is absent, not aligned to [`FACS_BYTES`], or not below the
+    /// highest RAM address, past which the direct map does not reach.
+    BadFacs = 2,
+    /// The FACS shares an address with memory or an aperture that a boot
+    /// capability is minted over.
+    FacsExposed = 3,
+}
+
+impl SleepRegisters
+{
+    /// The record of a platform with no way to sleep.
+    pub const NONE: Self = Self {
+        kind: SLEEP_KIND_NONE,
+        reserved: 0,
+        control: SleepRegister::NONE,
+        control_b: SleepRegister::NONE,
+        status: SleepRegister::NONE,
+        facs: 0,
+    };
+
+    /// Whether the bootloader found a way to sleep.
+    #[must_use]
+    pub const fn is_present(&self) -> bool
+    {
+        self.kind != SLEEP_KIND_NONE
+    }
+
+    /// The bytes, or ports, the control register spans.
+    #[must_use]
+    pub const fn control_width(&self) -> u64
+    {
+        if self.kind == SLEEP_KIND_FIXED { 2 } else { 1 }
+    }
+
+    /// Check a present record against the memory map `map` and `minted`, the
+    /// physical ranges `(base, size)` the kernel mints boot capabilities over
+    /// apart from the map: the MMIO apertures, the RSDP's page and the device
+    /// tree, which can lie in [`MemoryType::Reserved`] memory.
+    ///
+    /// # Errors
+    /// The first [`SleepDefect`] the record carries, in the order the
+    /// variants are declared.
+    pub fn check(
+        &self,
+        map: &[MemoryMapEntry],
+        mut minted: impl Iterator<Item = (u64, u64)>,
+    ) -> Result<(), SleepDefect>
+    {
+        if self.reserved != 0
+        {
+            return Err(SleepDefect::UnknownKind);
+        }
+        let width = self.control_width();
+        let registers = match self.kind
+        {
+            SLEEP_KIND_FIXED =>
+            {
+                self.control.space == SLEEP_SPACE_IO
+                    && self.control.is_register(width, map)
+                    && (self.control_b == SleepRegister::NONE
+                        || (self.control_b.space == SLEEP_SPACE_IO
+                            && self.control_b.is_register(width, map)))
+                    && self.status == SleepRegister::NONE
+            }
+            SLEEP_KIND_REDUCED =>
+            {
+                self.control.is_register(width, map)
+                    && self.control_b == SleepRegister::NONE
+                    && self.status.is_register(width, map)
+            }
+            _ => return Err(SleepDefect::UnknownKind),
+        };
+        if !registers
+        {
+            return Err(SleepDefect::BadRegister);
+        }
+        let facs = self.facs;
+        let facs_end = facs
+            .checked_add(FACS_BYTES)
+            .filter(|&end| end <= max_ram_address(map))
+            .ok_or(SleepDefect::BadFacs)?;
+        if facs == 0 || !facs.is_multiple_of(FACS_BYTES)
+        {
+            return Err(SleepDefect::BadFacs);
+        }
+        if meets_ram(map, facs, facs_end)
+            || minted.any(|(base, size)| {
+                base < facs_end && facs < base.saturating_add(size) && size != 0
+            })
+        {
+            return Err(SleepDefect::FacsExposed);
+        }
+        Ok(())
+    }
+}
+
 // ── BootInfo ─────────────────────────────────────────────────────────────────
 
 /// Boot information structure populated by the bootloader and passed to the
@@ -1627,6 +1873,13 @@ pub struct BootInfo
     /// topology. The kernel checks its shape at Phase 4 and takes a block that
     /// fails the check as no topology.
     pub numa: NumaInfo,
+
+    // ── System sleep (added in protocol version 34) ───────────────────────────
+    /// How the machine enters a system sleep ([`SleepRegisters`]), or
+    /// [`SleepRegisters::NONE`]. The x86-64 kernel checks it at Phase 6
+    /// ([`SleepRegisters::check`]); a record that fails is dropped whole, and
+    /// the machine then has no way to sleep.
+    pub sleep: SleepRegisters,
 }
 
 // Hard size budget: the bootloader writes `BootInfo` into one page, and the
@@ -1808,6 +2061,165 @@ mod tests
         assert_eq!(core::mem::size_of::<NumaInfo>(), 32);
         assert_eq!(core::mem::size_of::<NumaRange>(), 24);
         assert_eq!(core::mem::size_of::<PstoreRegion>(), 24);
+        assert_eq!(core::mem::size_of::<SleepRegister>(), 16);
+        assert_eq!(core::mem::size_of::<SleepRegisters>(), 64);
+    }
+
+    /// RAM to 2 GiB with a reserved page at `0x7FEB_1000` that holds the FACS.
+    fn sleep_map() -> [MemoryMapEntry; 3]
+    {
+        let entry = |physical_base, size, memory_type| MemoryMapEntry {
+            physical_base,
+            size,
+            memory_type,
+        };
+        [
+            entry(0, 0x7FEB_1000, MemoryType::Usable),
+            entry(0x7FEB_1000, 0x1000, MemoryType::Reserved),
+            entry(0x7FEB_2000, 0x14_E000, MemoryType::AcpiReclaimable),
+        ]
+    }
+
+    /// Fixed hardware with both control registers, its FACS in `sleep_map`.
+    const FIXED: SleepRegisters = SleepRegisters {
+        kind: SLEEP_KIND_FIXED,
+        control: SleepRegister::io(0x604),
+        control_b: SleepRegister::io(0x704),
+        facs: 0x7FEB_1000,
+        ..SleepRegisters::NONE
+    };
+
+    /// Hardware-reduced, a register in each space.
+    const REDUCED: SleepRegisters = SleepRegisters {
+        kind: SLEEP_KIND_REDUCED,
+        control: SleepRegister::memory(0xFEA0_0201),
+        status: SleepRegister::io(0x405),
+        facs: 0x7FEB_1000,
+        ..SleepRegisters::NONE
+    };
+
+    #[test]
+    fn sleep_registers_of_either_kind_pass_the_check()
+    {
+        let map = sleep_map();
+        // Apertures that end at the FACS or start at its end do not hold it.
+        let apertures = [(0x7FEB_0000, 0x1000), (0x7FEB_1040, 0x1000)];
+        assert_eq!(FIXED.check(&map, apertures.into_iter()), Ok(()));
+        assert_eq!(REDUCED.check(&map, apertures.into_iter()), Ok(()));
+        let single = SleepRegisters {
+            control_b: SleepRegister::NONE,
+            ..FIXED
+        };
+        assert_eq!(single.check(&map, core::iter::empty()), Ok(()));
+        assert_eq!((FIXED.control_width(), REDUCED.control_width()), (2, 1));
+        assert!(FIXED.is_present() && !SleepRegisters::NONE.is_present());
+    }
+
+    // Defect caught: a register the kernel would write in RAM, past the I/O
+    // space or in the wrong space, taken from a malformed handover.
+    #[test]
+    fn a_sleep_register_no_kind_gives_is_refused()
+    {
+        let map = sleep_map();
+        let check = |record: SleepRegisters| record.check(&map, core::iter::empty());
+        let unknown = SleepRegisters { kind: 3, ..FIXED };
+        assert_eq!(check(unknown), Err(SleepDefect::UnknownKind));
+        let reserved = SleepRegisters {
+            reserved: 1,
+            ..FIXED
+        };
+        assert_eq!(check(reserved), Err(SleepDefect::UnknownKind));
+        let tagged = SleepRegister {
+            reserved: 1,
+            ..SleepRegister::io(0x604)
+        };
+        for control in [
+            SleepRegister::NONE,
+            SleepRegister::io(0),
+            SleepRegister::io(0x605),
+            SleepRegister::io(0x1_0000),
+            SleepRegister::memory(0xFEA0_0200),
+            tagged,
+        ]
+        {
+            let record = SleepRegisters { control, ..FIXED };
+            assert_eq!(check(record), Err(SleepDefect::BadRegister), "{control:?}");
+            if control != SleepRegister::NONE
+            {
+                let record = SleepRegisters {
+                    control_b: control,
+                    ..FIXED
+                };
+                assert_eq!(check(record), Err(SleepDefect::BadRegister), "{control:?}");
+            }
+        }
+        for register in [
+            SleepRegister::NONE,
+            SleepRegister::io(0x1_0000),
+            SleepRegister::memory(0x1000),
+            SleepRegister::memory(u64::MAX),
+        ]
+        {
+            let control = SleepRegisters {
+                control: register,
+                ..REDUCED
+            };
+            assert_eq!(
+                check(control),
+                Err(SleepDefect::BadRegister),
+                "{register:?}"
+            );
+            let status = SleepRegisters {
+                status: register,
+                ..REDUCED
+            };
+            assert_eq!(check(status), Err(SleepDefect::BadRegister), "{register:?}");
+        }
+        // A register the kind does not have.
+        let status = SleepRegisters {
+            status: SleepRegister::io(0x405),
+            ..FIXED
+        };
+        assert_eq!(check(status), Err(SleepDefect::BadRegister));
+        let second = SleepRegisters {
+            control_b: SleepRegister::io(0x406),
+            ..REDUCED
+        };
+        assert_eq!(check(second), Err(SleepDefect::BadRegister));
+    }
+
+    // Defect caught: a FACS, which holds the address the firmware resumes at,
+    // in memory a capability is minted over, or out of the direct map.
+    #[test]
+    fn a_facs_out_of_reach_or_in_a_minted_range_is_refused()
+    {
+        let map = sleep_map();
+        let at = |facs| SleepRegisters { facs, ..FIXED }.check(&map, core::iter::empty());
+        for facs in [0, 0x7FEB_1020, 0x8000_0000, 0xFFFF_FFFF_FFFF_FFC0]
+        {
+            assert_eq!(at(facs), Err(SleepDefect::BadFacs), "{facs:#x}");
+        }
+        for facs in [0x1000, 0x7FEB_0FC0, 0x7FEB_2000]
+        {
+            assert_eq!(at(facs), Err(SleepDefect::FacsExposed), "{facs:#x}");
+        }
+        for aperture in [
+            (0x7FEB_1000, 0x1000),
+            (0x7FEB_103F, 1),
+            (0x7FEB_0000, 0x1001),
+        ]
+        {
+            assert_eq!(
+                FIXED.check(&map, core::iter::once(aperture)),
+                Err(SleepDefect::FacsExposed),
+                "{aperture:x?}"
+            );
+        }
+        // An empty aperture holds nothing.
+        assert_eq!(
+            FIXED.check(&map, core::iter::once((0x7FEB_1010, 0))),
+            Ok(())
+        );
     }
 
     /// A present region at 1 MiB with the one `Loaded` entry that holds it.

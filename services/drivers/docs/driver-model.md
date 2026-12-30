@@ -62,9 +62,10 @@ when it exits on its own.
    § Message-Signaled Interrupts).
 6. A block driver and an IOMMU driver MUST declare themselves on the core path at startup, before
    they serve a request (`procmgr_labels::DECLARE_NO_CORE`, sent on their own procmgr cap): the
-   crash service writes a core to the root filesystem through the block driver beneath it, whose
-   every transfer devmgr maps through the IOMMU driver, so a core of either would wait on the
-   driver it describes, and the declaration tells the crash service to write none
+   crash service writes a core to the root filesystem through the block driver beneath it, and that
+   filesystem's mount waits for devmgr to map its transfer buffers through the IOMMU driver, so a
+   core of either could wait on the driver it describes, and the declaration tells the crash service
+   to write none
    ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Label 26: `DECLARE_NO_CORE`).
    vfsd, each filesystem driver and devmgr declare themselves the same way.
 7. A driver SHOULD use shared library crates (e.g. `services/drivers/virtio/core/`) where

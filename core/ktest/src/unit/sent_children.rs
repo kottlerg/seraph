@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use ipc::IpcMessage;
 use syscall::{
-    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, cap_move, cap_revoke,
+    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, cap_move, cap_revoke_all,
     thread_exit, thread_set_affinity, thread_sleep,
 };
 use syscall_abi::{RIGHTS_ALL, RIGHTS_EP_GRANT, RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND_GRANT};
@@ -214,7 +214,7 @@ fn round(ctx: &TestContext, children: u32) -> Result<Costs, &'static str>
     moved.take();
 
     // The children followed each move, and the delete left them to the root.
-    cap_revoke(root.0).map_err(|_| "sent_children: revoke the root failed")?;
+    cap_revoke_all(root.0).map_err(|_| "sent_children: revoke the root failed")?;
     if !children.all_gone()?
     {
         return Err("sent_children: a child left the reach of the root's revoke");

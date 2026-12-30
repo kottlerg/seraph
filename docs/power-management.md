@@ -8,17 +8,27 @@ architecture's test proves.
 
 ## Implementation Status
 
-Design intent; not yet implemented: every statement about a sleep in this document but those of
-§ Before the sleep and § After the wake about devmgr's device phase. No path suspends the system
-today. devmgr takes the device phase on request, and nothing but svctest requests it; the kept
-drivers refuse their `SUSPEND` until each has hooks of its own, so every phase ends in an abort. The
-kernel can stop an application processor and start it again
-([core/kernel/docs/cpu-stop.md](../core/kernel/docs/cpu-stop.md)), which no sleep uses yet. The
-launch of a machine that can sleep exists, `cargo xtask run --suspend`
-([build-system.md](build-system.md) § QEMU and Firmware). The statements about what exists already
-(the driver restart, the IOMMU driver restart, the interrupt debt, S5, the power button) describe
-the code, and each links the document that owns it. § Evidence records what QEMU does, as measured
-with a throwaway EFI program that enters the sleep state itself; no Seraph code has slept.
+No path suspends the system today. Three parts of one exist:
+
+- The call, `SYS_SYSTEM_SLEEP` ([syscalls.md](../core/kernel/docs/syscalls.md)
+  § `SYS_SYSTEM_SLEEP`), with its authority, the order of its checks, the handover of the sleep
+  registers and the delivery of every wired line to the boot CPU. It makes every check of § The
+  Sleep Entry and § An event that arrives before the sleep that needs no other CPU stopped, and then
+  refuses with `NotSupported` where the machine would go to sleep, on both architectures, until the
+  architecture's resume path exists ([#1933](https://github.com/kottlerg/seraph/issues/1933) on
+  riscv64, [#1934](https://github.com/kottlerg/seraph/issues/1934) on x86-64).
+- The stop of an application processor and its start again
+  ([cpu-stop.md](../core/kernel/docs/cpu-stop.md)), which no sleep uses yet.
+- devmgr's device phase, § Before the sleep and § After the wake. devmgr takes it on request, and
+  nothing but svctest requests it; the `tpm` and `rtc` drivers suspend and resume, and the `block`
+  driver refuses its `SUSPEND` until it has hooks of its own, so every phase ends in an abort.
+
+Design intent; not yet implemented: every other statement about a sleep in this document. The launch
+of a machine that can sleep exists, `cargo xtask run --suspend` ([build-system.md](build-system.md)
+§ QEMU and Firmware). The statements about what exists already (the driver restart, the IOMMU driver
+restart, the interrupt debt, S5, the power button) describe the code, and each links the document
+that owns it. § Evidence records what QEMU does, as measured with a throwaway EFI program that
+enters the sleep state itself; no Seraph code has slept.
 
 The work is v0.1.9's: the kernel ([#1930](https://github.com/kottlerg/seraph/issues/1930) to
 [#1934](https://github.com/kottlerg/seraph/issues/1934)), devmgr and the drivers
@@ -86,7 +96,11 @@ arguments are:
 No argument is an address, a register or a register's value apart from those. The kernel takes the
 addresses of the sleep registers (`PM1a_CNT_BLK` and `PM1b_CNT_BLK`, or `SLEEP_CONTROL_REG` and
 `SLEEP_STATUS_REG`) and of the Firmware ACPI Control Structure (FACS) from the boot handover, where
-the bootloader puts them from the FADT, so the kernel parses no ACPI table. It writes the resume
+the bootloader puts them from the FADT (`BootInfo.sleep`), so the kernel parses no ACPI table; it
+takes the record whole or drops it, and then the machine has no sleep
+([initialization.md](../core/kernel/docs/initialization.md) § Phase 6). The PM1 registers are those
+of the FADT's 32-bit fields, which devmgr's capabilities cover and acpid writes for S5, so firmware
+that fills only the `X_` fields has neither S5 nor S3 through PM1. It writes the resume
 address itself, its own startup page, into the FACS just before the entry, or passes it to SUSP,
 and clears it from the FACS on the wake and on a refusal. No capability is ever minted over the
 FACS or the startup page.
@@ -406,11 +420,14 @@ source is armed when its line is enabled at the interrupt controller, and enable
 sleeps, as the machine enters SUSP. ACPI's wake-capable mark on an interrupt descriptor is the
 firmware's statement that its suspend state honours it, and a line without the mark counts as no
 wake source, the RTC's included. A device no firmware table describes, as the RTC of QEMU's `virt`,
-comes from the machine's platform description table ([driver-binding.md](driver-binding.md)
-§ Platform Description Tables), whose interrupt entry gains the same mark. A machine that describes
-its devices by a device tree alone states it with the `wakeup-source` property; Seraph takes no
-device but the PCI host bridge from a device tree today, so its wake sources come with its devices,
-whenever those are read, and by the same rule.
+comes from the machine's platform description table ([driver-binding.md](driver-binding.md) §
+Platform Description Tables), whose interrupt entry carries the same mark. On fixed hardware the
+RTC's alarm reaches the wake logic without its line, so the mark is the FADT's: its flags say
+whether the machine has the fixed hardware (`HW_REDUCED_ACPI` clear) and whether the alarm is its
+fixed RTC event (`FIX_RTC` clear), which by the specification wakes the machine from S3. A machine
+that describes its devices by a device tree alone states it with the `wakeup-source` property;
+Seraph takes no device but the PCI host bridge from a device tree today, so its wake sources come
+with its devices, whenever those are read, and by the same rule.
 
 **When the firmware offers less.** acpid and the RTC's driver each answer with what they armed.
 pwrmgr refuses a request that asks for a delay when no alarm was set, and a request without one
@@ -459,8 +476,8 @@ parts:
    wake source that is an interrupt, on both architectures. A masked line could not report a wake
    in any case.
 
-**Every wired line is delivered to the boot CPU**, from the moment it is routed, where today it
-takes the next CPU in turn as a message does. The last check sees only what reaches the CPU that
+**Every wired line is delivered to the boot CPU**, from the moment it is routed, where a message
+takes the next CPU in turn. The last check sees only what reaches the CPU that
 stays, and on riscv64 only an interrupt that reaches the sleeping hart wakes it. A line cannot be
 moved at the sleep instead: with interrupt remapping on, its entry names a handle computed from its
 CPU, whose remapping entry only devmgr has written (`core/kernel/src/irq.rs` § Routes), so a moved

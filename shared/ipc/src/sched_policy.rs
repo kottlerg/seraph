@@ -86,7 +86,8 @@ pub const INIT_LOGD_PRIORITY: u8 = 26;
 
 /// Boot-critical device drivers, the boot tier of a boot module's
 /// declaration: virtio-blk (root-disk path) and the IOMMU driver; also
-/// devmgr's DMA thread, which virtio-blk blocks on for every transfer.
+/// devmgr's DMA thread, which a client of virtio-blk waits on for each region
+/// it registers.
 pub const BOOT_DRIVER_PRIORITY: u8 = 26;
 
 /// Non-boot-critical device drivers, every driver started from the root

@@ -24,6 +24,7 @@
 
 use std::collections::VecDeque;
 use std::os::seraph::process::ArgvEnvCap;
+use std::os::seraph::thread::BuilderExt as _;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,11 @@ use crate::worker;
 /// Number of active worker threads. A concurrency knob that bounds no
 /// capacity: a queued job waits for the next free worker.
 pub const ACTIVE_WORKER_COUNT: usize = 2;
+
+/// Stack an active worker touches at its start (`BuilderExt::spawn_backed`):
+/// one page, since the spawn is made that way for its wait
+/// ([`WorkerPool::new`]) and not for the stack.
+const WORKER_STACK_TOUCH_BYTES: usize = 4096;
 
 /// How often a wait for a child's bootstrap round looks at the child's death
 /// queue and the clock ([`WorkHandle::wait_for_round`]): how long the wait
@@ -45,7 +51,7 @@ const ROUND_BOUND: Duration = Duration::from_millis(ipc::bootstrap::ROUNDS_BOUND
 /// `bootstrap::reply_round` when its REQUEST arrives on the worker-owned
 /// bootstrap endpoint.
 ///
-/// Handing an order to the pool hands over its two caps: from then on the
+/// Handing an order to the pool hands over its caps: from then on the
 /// pool either delivers them to the child (the bootstrap round moves them
 /// out of vfsd's `CSpace`) or deletes them — [`submit_bootstrap`] when its
 /// list cannot grow, the bootstrap worker when a round fails, and
@@ -54,11 +60,15 @@ pub struct BootstrapOrder
 {
     /// Badge the child carries on its REQUEST; identifies which order to fill.
     pub badge: u64,
-    /// Partition-scoped (badged) SEND cap on virtio-blk's service endpoint.
-    pub blk: u64,
-    /// Service-endpoint cap with `RIGHTS_ALL` for the new fatfs instance.
-    pub service: u64,
+    /// The caps of the round, in its order
+    /// (`services/fs/docs/fs-driver-protocol.md` § Bootstrap caps): the
+    /// partition-scoped (badged) `SEND` on virtio-blk's service endpoint, and
+    /// the new fatfs instance's receive and mint caps on its own.
+    pub caps: BootstrapCaps,
 }
+
+/// The caps of one fatfs child's bootstrap round.
+pub type BootstrapCaps = [u64; 3];
 
 /// Spawn a process from a caller-resolved file cap via procmgr, issuing
 /// `procmgr_labels::CREATE_FROM_FILE` and `START_PROCESS` from a worker
@@ -201,8 +211,7 @@ impl WorkHandle<bool>
 pub struct PendingBootstrap
 {
     pub badge: u64,
-    pub blk: u64,
-    pub service: u64,
+    pub caps: BootstrapCaps,
     pub channel: Channel<bool>,
 }
 
@@ -266,6 +275,12 @@ impl WorkerPool
     /// Create the bootstrap endpoint, spawn the bootstrap worker and the
     /// active worker pool, and return the pool. Returns `None` if endpoint
     /// allocation or any thread spawn fails.
+    ///
+    /// Every active worker has registered with procmgr when this returns
+    /// (runtime/ruststd/README.md § Backed thread stacks), so `ATTACH_PROCESS`
+    /// lists the active workers before any thread vfsd spawns later. svctest
+    /// finds them by that order
+    /// (`services/svctest/src/phases/vfsd_sessions.rs`).
     pub fn new() -> Option<Self>
     {
         let bootstrap_ep = std::os::seraph::create_endpoint()?;
@@ -284,7 +299,9 @@ impl WorkerPool
             let aw_bootstrap = bootstrap_state.clone();
             std::thread::Builder::new()
                 .name("vfsd-worker-active".into())
-                .spawn(move || worker::active_loop(&aw_active, &aw_bootstrap))
+                .spawn_backed::<WORKER_STACK_TOUCH_BYTES, _, _>(move || {
+                    worker::active_loop(&aw_active, &aw_bootstrap);
+                })
                 .ok()?;
         }
 
@@ -329,7 +346,7 @@ impl WorkerPool
             drop(q);
             let _ = syscall::cap_delete(order.file_cap);
             let _ = syscall::cap_delete(order.badged_creator);
-            delete_bootstrap_caps(order.bootstrap.blk, order.bootstrap.service);
+            delete_bootstrap_caps(order.bootstrap.caps);
             return None;
         }
         q.push_back(ActiveJob {
@@ -378,11 +395,7 @@ impl WorkerPool
 /// memory), after deleting the order's caps.
 pub fn submit_bootstrap(
     state: &Mutex<BootstrapState>,
-    BootstrapOrder {
-        badge,
-        blk,
-        service,
-    }: BootstrapOrder,
+    BootstrapOrder { badge, caps }: BootstrapOrder,
 ) -> Option<WorkHandle<bool>>
 {
     let channel = new_channel();
@@ -390,13 +403,12 @@ pub fn submit_bootstrap(
     if st.pending.try_reserve(1).is_err()
     {
         drop(st);
-        delete_bootstrap_caps(blk, service);
+        delete_bootstrap_caps(caps);
         return None;
     }
     st.pending.push(PendingBootstrap {
         badge,
-        blk,
-        service,
+        caps,
         channel: channel.clone(),
     });
     drop(st);
@@ -454,7 +466,7 @@ pub fn abandon_bootstrap(state: &Mutex<BootstrapState>, badge: u64, handle: Work
 {
     if let Some(pending) = take_pending_by_badge(state, badge)
     {
-        delete_bootstrap_caps(pending.blk, pending.service);
+        delete_bootstrap_caps(pending.caps);
         return;
     }
     let _ = handle.wait();
@@ -469,9 +481,11 @@ pub fn take_pending_by_badge(state: &Mutex<BootstrapState>, badge: u64)
     Some(st.pending.swap_remove(i))
 }
 
-/// Delete the two caps of a bootstrap order that never reached its child.
-pub fn delete_bootstrap_caps(blk: u64, service: u64)
+/// Delete the caps of a bootstrap order that never reached its child.
+pub fn delete_bootstrap_caps(caps: BootstrapCaps)
 {
-    let _ = syscall::cap_delete(blk);
-    let _ = syscall::cap_delete(service);
+    for cap in caps
+    {
+        let _ = syscall::cap_delete(cap);
+    }
 }

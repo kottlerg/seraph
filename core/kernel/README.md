@@ -66,6 +66,7 @@ core/kernel/
 │   │   │   ├── speculation.rs  # Bound mask (cmp/sbb), opaque identity, enumeration, controls
 │   │   │   ├── mitigation.rs   # Transient-execution controls: selection, MSRs, thunks; host-tested
 │   │   │   ├── shadow_stack.rs # CET supervisor shadow stacks: decision, tokens, pages, enable
+│   │   │   ├── sleep.rs        # Sleep registers, the capability over them, the sleep's entry
 │   │   │   └── vulnerability.rs # Transient-execution table (CPUID, ARCH_CAPABILITIES); host-tested
 │   │   └── riscv64/            # RISC-V implementation
 │   │       ├── mod.rs
@@ -89,6 +90,7 @@ core/kernel/
 │   │       ├── console.rs      # Early serial (ns16550 MMIO UART) output
 │   │       ├── entropy.rs      # Zkr seed CSR hardware RNG; cycle counter for jitter
 │   │       ├── shadow_stack.rs # Zicfiss supervisor shadow stacks: decision, pages, enable
+│   │       ├── sleep.rs        # SBI System Suspend: probe, right, the sleep's entry
 │   │       └── speculation.rs  # Bound mask (sltu/neg), opaque identity, no-op enumeration
 │   ├── mm/                     # Memory management subsystem
 │   │   ├── mod.rs
@@ -96,7 +98,10 @@ core/kernel/
 │   │   ├── direct_map.rs       # Lock-free edits of single direct-map pages; the 2 MiB split
 │   │   ├── frame_map.rs        # Per-frame user-mapping counts (the retype/map boundary)
 │   │   ├── icache.rs           # Instruction-fetch sync for user code written through data paths
-│   │   ├── page_table.rs       # The page-table algorithm, over an entry format
+│   │   ├── page_table/         # The page-table algorithm, over an entry format
+│   │   │   ├── mod.rs          # The walk, the entry format's contract, the tables' operations
+│   │   │   ├── edit.rs         # The one path that changes a live user space's tables
+│   │   │   └── tree.rs         # Host tests' page-table tree
 │   │   ├── paging.rs           # Phase 3 kernel page tables and the direct physical map
 │   │   ├── address_space.rs    # Virtual address space objects and lifecycle
 │   │   ├── init.rs             # Boot memory-map parsing; seeds the buddy allocator
@@ -116,7 +121,12 @@ core/kernel/
 │   │   ├── freed_ref.rs        # The reference a freed slot held, marked when it carried Receive
 │   │   ├── derivation.rs       # Derivation tree, revocation algorithm
 │   │   ├── drain.rs            # CSpace teardown drain: splices dying slots out of the tree
-│   │   ├── ioport_bindings.rs  # Per-thread I/O-port binding table and its withdrawal
+│   │   ├── ioport_bindings.rs  # Per-thread I/O-port binding table, the threads an object binds
+│   │   ├── mmio_mappings.rs    # The mappings an Mmio object records
+│   │   ├── unfinished.rs       # Revokes that have not ended, what derives pay towards them
+│   │   ├── owed/               # What a freed capability owes, and the count an answer waits for
+│   │   │   ├── mod.rs          # A hold's batch, its settling, the count of releases under way
+│   │   │   └── model.rs        # Host test: the paths that free capabilities, at every interleaving
 │   │   ├── hosted.rs           # Teardowns a delete left in the middle: their list and owners
 │   │   ├── object/             # Kernel objects
 │   │   │   ├── mod.rs          # Object headers and wrappers, page pools, releases
@@ -176,6 +186,7 @@ core/kernel/
 │       ├── mem.rs              # Memory syscall implementations
 │       ├── pmu.rs              # SYS_PMU_CONFIGURE, SYS_PMU_BIND
 │       ├── sbi.rs              # SYS_SBI_CALL (riscv64)
+│       ├── sleep.rs            # SYS_SYSTEM_SLEEP: the order of its checks
 │       ├── sysinfo.rs          # SYS_SYSTEM_INFO
 │       └── thread.rs           # Thread lifecycle and control syscalls
 └── docs/
@@ -249,12 +260,14 @@ mappings an Mmio object records; `object/teardown.rs` implements the steps of a 
 order is the crate `kernel-teardown`'s ([`core/kernel/teardown`](teardown/README.md)); `hosted.rs`
 holds the teardowns a delete left in the middle, for its thread or the reaper to go on with, and
 `reaper.rs` is that thread's queue and loop; `ioport_bindings.rs` records each thread's I/O-port
-bindings and withdraws those made through a freed IoPort object; `registry.rs` is the RAM-sized
-arena that maps each `CSpaceId` to its live CSpace and epoch; `retype.rs` is the allocator that
-carves kernel objects out of Memory-cap backing; `sub_range.rs` is the part of a range capability
-`SYS_CAP_DERIVE` gives the child; `transfer.rs` moves a capability, with its derived children, to
-another slot — the mechanism behind `SYS_CAP_MOVE` and IPC capability transfer. See
-[`docs/capability-internals.md`](docs/capability-internals.md).
+bindings and withdraws those made through a freed IoPort object; `mmio_mappings.rs` records the
+mappings made through an Mmio object; `unfinished.rs` lists the revokes that have not ended, which
+every derive pays towards; `owed/` settles what a freed capability owes and counts it for the
+revokes that wait; `registry.rs` is the RAM-sized arena that maps each `CSpaceId` to its live CSpace
+and epoch; `retype.rs` is the allocator that carves kernel objects out of Memory-cap backing;
+`sub_range.rs` is the part of a range capability `SYS_CAP_DERIVE` gives the child; `transfer.rs`
+moves a capability, with its derived children, to another slot — the mechanism behind `SYS_CAP_MOVE`
+and IPC capability transfer. See [`docs/capability-internals.md`](docs/capability-internals.md).
 
 ### `entropy/`
 

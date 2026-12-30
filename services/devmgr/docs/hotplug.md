@@ -297,20 +297,19 @@ removal.
 
 The control thread runs the removal job (`firmware::hotplug::remove`), in this order:
 
-1. it withdraws the driver of each live record on the slot's buses
-   (`Registry::withdraw_at`): the driver is taken out of its class, its tombstone left and the
-   class's watchers signalled, and withdrawn through the order of
-   [responsibilities.md](responsibilities.md#withdrawing-a-driver) § Withdrawing a Driver. That
-   withdraws its DMA and has the IOMMU block the device, clears Bus Master Enable, revokes the
-   driver's copies of the device's BAR caps, disables its message-signaled vectors and clears
-   their remapping entries, resets and destroys the driver, and releases its held memory only once
-   the device is blocked or confirmed quiet. Each of its device's BAR caps (its `Mmio` resources'
-   and its MSI-X table's) is deleted once every copy derived from it is revoked, and the
-   range it covered given back to the held BAR pages (`PciDeviceCaps::release`), joined there with
-   each adjacent held span inside its BAR's pages (`bind::return_bar`); the pages of a cap whose
-   copies cannot be revoked, or that the table cannot record, are not given back, logged, and are
-   lost for the boot. A withdrawal asks the driver nothing, so a driver that does not answer cannot
-   delay it;
+1. it withdraws the driver of each live record on the slot's buses (`Registry::withdraw_at`): the
+   driver is taken out of its class, its tombstone left and the class's watchers signalled, and
+   withdrawn through the order of [responsibilities.md](responsibilities.md#responsibilities) §
+   Responsibilities. That destroys the driver, withdraws its DMA and has the IOMMU block the device,
+   clears Bus Master Enable, revokes the driver's copies of the device's BAR caps, disables its
+   message-signaled vectors and clears their remapping entries, resets the device, and releases the
+   driver's held memory only once the device is blocked or confirmed quiet. Each of its device's BAR
+   caps (its `Mmio` resources' and its MSI-X table's) is deleted once every copy derived from it is
+   revoked, and the range it covered given back to the held BAR pages (`PciDeviceCaps::release`),
+   joined there with each adjacent held span inside its BAR's pages (`bind::return_bar`); the pages
+   of a cap whose copies cannot be revoked, or that the table cannot record, are not given back,
+   logged, and are lost for the boot. A withdrawal asks the driver nothing, so a driver that does
+   not answer cannot delay it;
 2. it quiesces each of those functions (`firmware::hotplug::quiesce`): memory decode and Bus
    Master Enable off, Interrupt Disable set, so a function with no driver answers at none of its
    BARs either;

@@ -166,31 +166,32 @@ whatever owns them next. A DMA-capable driver's frames therefore return to
 memmgr's free pool only after its device's DMA is confirmed stopped, whether the driver died on
 its own or devmgr withdrew it:
 
-1. **Bus mastering off.** devmgr clears the function's Bus Master Enable (bit 2 of the Command
+1. **Driver stopped.** devmgr destroys the driver (`DESTROY_PROCESS`), and procmgr replies once no
+   thread of it runs or will run again, so a driver withdrawn while it runs loses its device only
+   after its last instruction and ends without a fault. Its frames stay held (step 4).
+2. **Bus mastering off.** devmgr clears the function's Bus Master Enable (bit 2 of the Command
    register) through a configuration-page capability it keeps and never delegates, and reads the
-   register back. While the bit is clear the function issues no memory or I/O request of its own,
-   so it performs no DMA and signals no MSI (PCI Local Bus Specification r3.0 § 6.2.2; PCI Express
-   Base Specification r4.0 § 7.5.1.1.3). The driver holds no configuration-space capability, so
-   it cannot set the bit again, and devmgr needs neither the driver's cooperation nor a way to
-   stop its threads.
-   The read-back is also what confirms the DMA already issued has landed. On PCI Express a
-   Completion does not pass a Posted Request in the same direction unless its Relaxed Ordering
-   or ID-Based Ordering attribute lets it, and neither does here: a Configuration Request carries
-   neither attribute (PCI Express Base Specification r4.0 § 2.2.7), its Completion copies its
-   Request's attributes (§ 2.2.9), and ID-Based Ordering would let it pass only a Posted Request
-   of another Requester, while the function's own writes carry its ID (§ 2.4.1). So the
-   read-back's Completion reaches the processor only after every memory write the function
-   posted before it. Conventional PCI orders a read's
-   completion behind earlier posted writes the same way (PCI Local Bus Specification r3.0
+   register back. While the bit is clear the function issues no memory or I/O request of its own, so
+   it performs no DMA and signals no MSI (PCI Local Bus Specification r3.0 § 6.2.2; PCI Express Base
+   Specification r4.0 § 7.5.1.1.3). The driver holds no configuration-space capability, so nothing
+   it passed on can set the bit again, and devmgr needs no cooperation of the driver. The read-back
+   is also what confirms the DMA already issued has landed. On PCI Express a Completion does not
+   pass a Posted Request in the same direction unless its Relaxed Ordering or ID-Based Ordering
+   attribute lets it, and neither does here: a Configuration Request carries neither attribute (PCI
+   Express Base Specification r4.0 § 2.2.7), its Completion copies its Request's attributes (§
+   2.2.9), and ID-Based Ordering would let it pass only a Posted Request of another Requester, while
+   the function's own writes carry its ID (§ 2.4.1). So the read-back's Completion reaches the
+   processor only after every memory write the function posted before it. Conventional PCI orders a
+   read's completion behind earlier posted writes the same way (PCI Local Bus Specification r3.0
    Appendix E).
-2. **Device taken and reset.** devmgr then revokes the driver's BAR capabilities, sets the
-   function's Command Interrupt Disable bit through the configuration page it keeps, revokes every
-   copy of its Interrupt capabilities, and runs the reset the driver's declaration names (the VirtIO
-   status reset, a PCI Express Function Level Reset, or none), waiting for a VirtIO reset to be
-   confirmed for at most `RESET_TIMEOUT` (5 s) and for a Function Level Reset `FLR_COMPLETION_MS`
+3. **Device taken and reset.** devmgr then revokes every copy of the driver's BAR capabilities, sets
+   the function's Command Interrupt Disable bit through the configuration page it keeps, revokes
+   every copy of its Interrupt capabilities, and runs the reset the driver's declaration names (the
+   VirtIO status reset, a PCI Express Function Level Reset, or none), waiting for a VirtIO reset to
+   be confirmed for at most `RESET_TIMEOUT` (5 s) and for a Function Level Reset `FLR_COMPLETION_MS`
    (100 ms). A device whose declaration names no reset, or one the device does not offer, is never
    confirmed quiet.
-3. **Memory freed.** procmgr holds back the `PROCESS_DIED` of a driver devmgr created with
+4. **Memory freed.** procmgr holds back the `PROCESS_DIED` of a driver devmgr created with
    `CREATE_DMA_HOLD`, however the driver died, so memmgr keeps its frames on the driver's record,
    out of the pool. devmgr releases the hold (`RELEASE_HOLD`) only when the IOMMU blocked the
    device, or when the Bus Master Enable read-back is clear, every BAR copy is revoked and the
@@ -276,13 +277,13 @@ A driver programs its device only with the device address of a DMA mapping of th
   BAR revocation and the reset all confirm; otherwise it keeps both for the rest of the boot,
   beside the driver's quarantined record.
 
-Where an IOMMU confines the device, devmgr's first act on taking it from its driver is to withdraw
+Where an IOMMU confines the device, devmgr's first act once the driver is stopped is to withdraw
 the device's DMA authorisation (§ DMA Authorisation), which blocks the device in the IOMMU (the
 IOMMU driver's `BLOCK`) before Bus Master Enable is cleared. A device the IOMMU blocks can no
 longer reach the driver's frames, so devmgr releases the hold once the block is in place, whether
 or not the Bus Master Enable read-back, the BAR revocation and the reset confirm; with no IOMMU
 confining the device, or a block the IOMMU driver did not complete, the release waits on all three
-as step 3 states.
+as step 4 states.
 
 The steps, their owners, and their bounds are specified in
 [services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md#responsibilities)
@@ -787,18 +788,18 @@ derivation it revokes when it withdraws the driver (devmgr's
   exclusivity costs no device a cap in practice.
 - **Acknowledge.** `SYS_IRQ_ACK` clears its own binding's debt and unmasks the line only when no
   binding owes one; a repeated acknowledgement changes nothing.
-- **Unbind.** A binding goes when its Interrupt object is freed (its capability deleted, revoked,
-  or torn down with its holder's CSpace); the line is unmasked when the remaining bindings owe
-  nothing, stays routed and masked while a route holder remains with no binding, and is released at
-  its controller once neither a holder nor a binding remains. A bound binding holds a reference on
-  its Notification, so deleting the Notification's capabilities leaves the binding in place until
-  its Interrupt object rebinds or is freed. A driver that
-  dies while its device asserts a level-triggered line leaves the device asserting with no
-  receiver to clear it, so the line's other receivers are signalled again on each unmask; devmgr
-  ends that by setting the function's Interrupt Disable bit, and running its declared reset, when it
-  withdraws the device's driver
-  ([services/drivers/docs/driver-model.md](../services/drivers/docs/driver-model.md#withdrawal)
-  § Withdrawal).
+- **Unbind.** A binding goes when its Interrupt object is freed (its capability deleted, revoked, or
+  torn down with its holder's CSpace); the line is unmasked when the remaining bindings owe nothing,
+  stays routed and masked while a route holder remains with no binding, and is released at its
+  controller once neither a holder nor a binding remains. A bound binding holds a reference on its
+  Notification, so deleting the Notification's capabilities leaves the binding in place until its
+  Interrupt object rebinds or is freed. A driver that dies, or is destroyed, while its device
+  asserts a level-triggered line leaves the device asserting with no receiver to clear it, so the
+  line's other receivers are signalled again on each unmask; devmgr ends that by setting the
+  function's Interrupt Disable bit, and running its declared reset, when it withdraws the device's
+  driver
+  ([services/drivers/docs/driver-model.md](../services/drivers/docs/driver-model.md#withdrawal) §
+  Withdrawal).
 
 The contract is specified in [core/kernel/docs/syscalls.md](../core/kernel/docs/syscalls.md) §
 `SYS_IRQ_ROUTE`, § `SYS_IRQ_REGISTER` and § `SYS_IRQ_ACK`. On riscv64 the line's APLIC source mode

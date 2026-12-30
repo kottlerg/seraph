@@ -48,6 +48,9 @@ pub enum Kind
     Await,
     /// Writes, or reads and writes.
     Store,
+    /// Compares, and writes when the values are the same; [`exchanged`] says
+    /// which, and one that wrote becomes a [`Self::Store`].
+    Exchange,
 }
 
 impl Kind
@@ -763,6 +766,28 @@ pub fn spin_loop()
             on,
             kind: Kind::Load,
             ready: Ready::Written(since),
+        }
+    });
+}
+
+/// The running CPU's last step, an exchange of `object`, gave `answer`. One that
+/// wrote nothing is a read, for a busy-wait that repeats it and for one it would
+/// end.
+pub fn exchanged<V>(object: usize, answer: &Result<V, V>)
+{
+    world::with_explorer(|explorer| {
+        let at = explorer.events.len() - 1;
+        let event = &mut explorer.events[at];
+        let cpu = event.cpu;
+        if answer.is_ok()
+        {
+            event.op.kind = Kind::Store;
+            explorer.reads[cpu].clear();
+            explorer.turn[cpu] = None;
+        }
+        else
+        {
+            explorer.reads[cpu].push((object, at));
         }
     });
 }

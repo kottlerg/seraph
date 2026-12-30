@@ -169,7 +169,7 @@
 //! interrupts disabled, the notification's lock, under it, as the send needs
 //! them, a wait set's lock (`wait_set::waitset_notify`, for a notification that
 //! is a wait set's member) and a timed waiter's sleep-list lock
-//! (`ipc::claim_waiter`), and the scheduler's spinlocks. Those,
+//! (`ipc::cancel_timed_entry`), and the scheduler's spinlocks. Those,
 //! and on x86-64 `IOAPIC_LOCK` at the mask and the EOI, are every lock a
 //! delivery takes inside its gate, which bounds a change's wait for it
 //! (`Hardware::wait_out`).

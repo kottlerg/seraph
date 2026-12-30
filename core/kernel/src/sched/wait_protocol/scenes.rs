@@ -20,7 +20,7 @@ const CALL: Act = Act::Call { for_ticks: 0 };
 const RECEIVE: Act = Act::Receive { for_ticks: 0 };
 const REPLY_RECEIVE: Act = Act::ReplyReceive { for_ticks: 0 };
 
-const WHOLE: Runs = Runs::Every(4000);
+const WHOLE: Runs = Runs::Every(10_000);
 const DRAWN: Runs = Runs::Drawn(300);
 
 /// A scene, and sets of what its threads are told that some run ends in.

@@ -48,7 +48,7 @@
 use core::sync::atomic::Ordering::Relaxed;
 use std::collections::HashMap;
 
-use super::{ParkRecord, RecvParkSlot, RecvQueue, Refusal, Settle};
+use super::{ParkRecord, RecvParkSlot, RecvQueue, Refusal, Settle, Stays};
 use crate::sched::thread::ThreadControlBlock;
 
 /// CPUs, slots per CPU, endpoints, and Receive capabilities of the modelled
@@ -1602,7 +1602,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             // A Release store after the pin's: modelled as reaching memory at
             // once, which keeps the two in program order as TSO does.
             let mut word = ns.load_slot(a, cpu, idx);
-            word.real(|sw| sw.end_pin(stamp));
+            word.real(|sw| sw.end_pin(stamp, Stays::No));
             ns.store(a, Store::Slot { cpu, idx, word }, Order::SeqCst);
             Pc::Done
         }

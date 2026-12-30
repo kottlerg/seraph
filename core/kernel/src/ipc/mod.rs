@@ -23,7 +23,8 @@
 //! [`interrupt_waiters_batch`]), and the batching of the drains that release
 //! every waiter of a source ([`drain_in_batches`]).
 
-use crate::sched::thread::ThreadControlBlock;
+use crate::sched::thread::{IpcThreadState, ThreadControlBlock, WaitResult};
+use crate::sched::wait_word::{Met, Named};
 
 /// FIFO of the threads parked on an endpoint (its send queue, and the list
 /// under its receive queue), a notification, an event queue, or a wait set:
@@ -137,6 +138,111 @@ impl WaitQueue
         head
     }
 
+    /// The thread behind `tcb`, or null when it is the newest.
+    ///
+    /// # Safety
+    /// `tcb` is on this queue; the source lock is held.
+    pub(crate) unsafe fn after(&self, tcb: *mut ThreadControlBlock) -> *mut ThreadControlBlock
+    {
+        if core::ptr::eq(tcb, self.tail)
+        {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: tcb is a live queued TCB under the held lock.
+        unsafe { (*tcb).ipc_wait_next.unwrap_or_default() }
+    }
+
+    /// The thread before `tcb`, or null when it is the longest-waiting.
+    ///
+    /// # Safety
+    /// As for [`Self::after`].
+    pub(crate) unsafe fn before(&self, tcb: *mut ThreadControlBlock) -> *mut ThreadControlBlock
+    {
+        // SAFETY: the queue's TCBs are live under the held lock.
+        if core::ptr::eq(tcb, unsafe { self.head() })
+        {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: tcb is a live queued TCB under the held lock.
+        unsafe { (*tcb).ipc_wait_prev }
+    }
+
+    /// End the wait of the first thread on this queue that waits, take it off, and
+    /// remove its deadline. Returns it, or null when no thread on the queue waits.
+    /// The threads before it whose waits are over are taken off too, but for those
+    /// that somebody else is about to take off
+    /// (core/kernel/docs/wait-protocol.md § Design Intent).
+    ///
+    /// The caller leaves the thread its deposit and its result, and wakes it.
+    ///
+    /// # Safety
+    /// The source lock is held, and no sleep-list lock.
+    pub(crate) unsafe fn end_first_wait(&mut self) -> *mut ThreadControlBlock
+    {
+        // SAFETY: the source lock is held (contract).
+        let mut at = unsafe { self.head() };
+        while !at.is_null()
+        {
+            // SAFETY: at is on this queue, whose lock is held.
+            let next = unsafe { self.after(at) };
+            // SAFETY: as above, and no sleep-list lock is held (contract).
+            if unsafe { self.end_wait_of(at) }
+            {
+                return at;
+            }
+            at = next;
+        }
+        core::ptr::null_mut()
+    }
+
+    /// End the wait of `tcb`, take it off, and remove its deadline; or, when its
+    /// wait is over, take it off unless somebody else is about to. Returns whether
+    /// this ended the wait: the caller then owes the thread its wake.
+    ///
+    /// # Safety
+    /// `tcb` is on this queue; the source lock is held, and no sleep-list lock.
+    pub(crate) unsafe fn end_wait_of(&mut self, tcb: *mut ThreadControlBlock) -> bool
+    {
+        // SAFETY: a queue links only live TCBs; the word is atomic.
+        let wait = unsafe { &(*tcb).wait };
+        match wait.meet()
+        {
+            Met::Waiting =>
+            {
+                // SAFETY: tcb is on this queue, whose lock is held.
+                unsafe { self.unlink(tcb) };
+                // SAFETY: this ended the wait of tcb, not woken yet; no sleep-list
+                // lock is held (contract).
+                unsafe { cancel_timed_entry(tcb) };
+                true
+            }
+            Met::Over =>
+            {
+                // SAFETY: as for a live wait.
+                unsafe { self.unlink(tcb) };
+                wait.unlinked();
+                false
+            }
+            Met::Leaving => false,
+        }
+    }
+
+    /// Take off `tcb`, whose wait is over, unless somebody else is about to.
+    ///
+    /// # Safety
+    /// `tcb` is on this queue, and the source lock is held.
+    pub(crate) unsafe fn pass_over(&mut self, tcb: *mut ThreadControlBlock)
+    {
+        // SAFETY: a queue links only live TCBs; the word is atomic.
+        let wait = unsafe { &(*tcb).wait };
+        if wait.leave()
+        {
+            // SAFETY: tcb is on this queue, whose lock is held.
+            unsafe { self.unlink(tcb) };
+            wait.unlinked();
+        }
+    }
+
     /// The newest thread, or null when empty.
     pub fn newest(&self) -> *mut ThreadControlBlock
     {
@@ -212,49 +318,17 @@ impl WaitQueue
     }
 }
 
-/// Claim `tcb`, just removed from a source's [`WaitQueue`] under the source
-/// lock, for a wake that deposits `value`: pin it (`wake_in_flight`, cleared
-/// by the caller's `enqueue_and_wake`), store `value` in `wakeup_value`, and
-/// remove a timed waiter's sleep-list entry in the same critical section
-/// (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants,
-/// invariant 7).
-/// The removal from the queue is the episode claim; a cancelling claimer
-/// stamps the park afterwards.
-///
-/// # Safety
-/// The caller holds the source lock and has just removed `tcb`, a valid
-/// parked TCB, from the source's queue.
-pub(crate) unsafe fn claim_waiter(tcb: *mut ThreadControlBlock, value: u64)
-{
-    // SAFETY: tcb is valid and claimed per the caller contract.
-    unsafe {
-        (*tcb)
-            .wake_in_flight
-            .store(1, core::sync::atomic::Ordering::Release);
-    }
-    // SAFETY: tcb is valid and claimed per the caller contract, so this
-    // claimant is the only writer of wakeup_value.
-    unsafe { (*tcb).wakeup_value = value };
-    // SAFETY: tcb's park episode was just claimed and has not woken; no
-    // sleep-list lock is held (the source lock is not one).
-    unsafe { cancel_timed_entry(tcb) };
-}
-
-/// Remove the sleep-list entry of a timed park whose episode the caller just
-/// claimed, after the claim and before the wake; a park with no deadline (an
-/// untimed one, or one the timer already popped) has none to remove
+/// Remove the sleep-list entry of a wait the caller has ended, before its wake:
+/// the thread may then begin another. A wait with no deadline, or one the timer
+/// took off the list, has none to remove
 /// (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants,
 /// invariant 7).
 ///
 /// # Safety
-/// `tcb` is a valid TCB whose park episode the caller has just claimed (by a
-/// removal from a source queue under the source lock, by a claim of a parked
-/// receiver's slot record, or by a claim of the server's `reply_tcb`), and
-/// has not yet woken; no sleep-list lock is held.
+/// `tcb` is a valid TCB whose wait the caller has ended by the exchange of its
+/// word, and has not yet woken; no sleep-list lock is held.
 pub(crate) unsafe fn cancel_timed_entry(tcb: *mut ThreadControlBlock)
 {
-    // Acquire: a 0 the timer pop stored (Release) orders its snapshot of the
-    // binding before the caller's later writes to it.
     // SAFETY: tcb is valid per the caller contract.
     let deadline = unsafe {
         (*tcb)
@@ -263,36 +337,30 @@ pub(crate) unsafe fn cancel_timed_entry(tcb: *mut ThreadControlBlock)
     };
     if deadline != 0
     {
-        // SAFETY: tcb is live, kept so by the caller's claim; a sleep-list
+        // SAFETY: tcb is live, kept so by the wake the caller owes; a sleep-list
         // lock is a leaf and not held (contract).
         unsafe { crate::sched::sleep_list_remove(tcb) };
     }
 }
 
-/// Arm the sleep-list entry of `tcb`'s just-committed timed park with
-/// `deadline`, under the source lock that has held `tcb` queued since its push,
-/// so no claim can have run yet (core/kernel/docs/thread-lifecycle-and-sleep.md
-/// § Sleep List Invariants, invariant 8). The sleep list has no capacity to
-/// exhaust, so the arm always lists the entry. `wait` names the wait in the
-/// debug assertion.
+/// List the running thread `tcb` in its CPU's sleep list with `deadline`, for the
+/// wait it has begun and not yet committed
+/// (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants,
+/// invariant 8). The timer can end the wait from here on. The list has no capacity
+/// to exhaust. An event that ended the wait before this, which none can at an
+/// object whose lock the thread has held since it was linked, leaves the thread
+/// unlisted.
 ///
 /// # Safety
-/// `tcb` is the running caller, committed `Blocked` on a source whose lock the
-/// caller holds; no scheduler or sleep-list lock is held.
-pub(crate) unsafe fn arm_timed_park(tcb: *mut ThreadControlBlock, deadline: u64, wait: &str)
+/// `tcb` is the running caller, which has begun a wait; no scheduler or sleep-list
+/// lock is held.
+pub(crate) unsafe fn arm_timed_park(tcb: *mut ThreadControlBlock, deadline: u64)
 {
-    // SAFETY: tcb is the running caller per the contract, not yet claimable
-    // (its source's lock is held).
+    // SAFETY: tcb is the running caller, and is in no sleep list (contract).
     unsafe { crate::sched::arm_sleep_deadline(tcb, deadline) };
-    // SAFETY: tcb is the running parker's own live TCB; no sleep-list lock is
+    // SAFETY: tcb is the running thread's own live TCB; no sleep-list lock is
     // held (contract).
-    let added = unsafe { crate::sched::sleep_list_add(tcb) };
-    // Every canceller clears the deadline only after claiming the waiter under
-    // the source lock, which the caller holds with tcb still queued.
-    debug_assert!(
-        added.is_ok(),
-        "{wait}: timed arm cancelled under the source lock"
-    );
+    let _ = unsafe { crate::sched::sleep_list_add(tcb) };
 }
 
 /// Waiters a multi-waiter drain ([`drain_in_batches`]) releases per hold of
@@ -371,13 +439,13 @@ fn run_batches(
     }
 }
 
-/// Take one batch of emptying `queue` for the destruction of its source: pop
-/// at most [`DRAIN_BATCH_WAITERS`] waiters, claim each
-/// ([`claim_waiter`], value 0), stamp its park `INTERRUPTED`, and wake it,
-/// all in the caller's hold of the source lock
-/// (core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5, the
-/// multi-waiter drain). Returns whether a waiter is left, which stays queued
-/// and unclaimed until the next batch, as in [`drain_in_batches`].
+/// Take one batch of emptying `queue` for the destruction of its source: end the
+/// waits of at most [`DRAIN_BATCH_WAITERS`] threads, leave each
+/// [`WaitResult::Interrupted`], and wake it, all in the caller's hold of the source
+/// lock (core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5, the
+/// multi-waiter drain). Returns whether a thread is left on the queue: one that
+/// still waits, for the next batch, or one whose wait is over and which is about to
+/// be taken off, for which the caller waits by its next batches.
 ///
 /// # Safety
 /// The caller holds the source lock that owns `queue`, and no other lock; the
@@ -388,361 +456,172 @@ pub(crate) unsafe fn interrupt_waiters_batch(queue: *mut WaitQueue) -> bool
     let waiters = unsafe { &mut *queue };
     for _ in 0..DRAIN_BATCH_WAITERS
     {
-        if waiters.is_empty()
+        // SAFETY: the source lock is held, and no sleep-list lock (contract).
+        let tcb = unsafe { waiters.end_first_wait() };
+        if tcb.is_null()
         {
-            return false;
+            break;
         }
-        // SAFETY: source lock held, and the queue not empty.
-        let tcb = unsafe { waiters.pop() };
-        // SAFETY: tcb was just popped under the held source lock, which is its
-        // episode claim.
-        unsafe { claim_waiter(tcb, 0) };
-        // SAFETY: the pop under the source lock is the episode's exclusive
-        // claim, and this is its one stamp.
-        unsafe {
-            crate::sched::thread::stamp_park_deposit(
-                tcb,
-                crate::sched::thread::PARK_DISPOSITION_INTERRUPTED,
-            );
-        }
-        // SAFETY: tcb is a valid TCB, pinned by the claim's wake_in_flight.
+        // SAFETY: this ended the wait of tcb, which it has not woken.
+        unsafe { crate::sched::thread::leave_result(tcb, WaitResult::Interrupted) };
+        // SAFETY: tcb is a valid TCB, kept by the wake it is owed.
         let cpu = unsafe { crate::sched::select_target_cpu(tcb) };
-        // SAFETY: tcb is valid and claimed, cpu came from select_target_cpu,
-        // and the lock order source → sched_lock → run-queue lock allows the
-        // wake here.
+        // SAFETY: this ended the wait of tcb, cpu came from select_target_cpu, and
+        // the lock order source → sched_lock → run-queue lock allows the wake
+        // here.
         unsafe { crate::sched::enqueue_and_wake(tcb, cpu) };
     }
     !waiters.is_empty()
 }
 
-/// A parked thread's source lock held together with that thread's
-/// `sched_lock`, as [`lock_bound_source`] returns them. [`Self::unlock`]
-/// releases both.
-pub(crate) struct BoundSource
-{
-    source_lock: *const crate::sync::Spinlock,
-    source_saved: u64,
-    tcb: *mut ThreadControlBlock,
-    sched_saved: u64,
-}
-
-impl BoundSource
-{
-    /// Release the source lock, then the thread's `sched_lock`. The source
-    /// lock's saved state is the disabled one, and the `sched_lock`'s the
-    /// caller's own, whichever lock was taken first, so interrupts stay
-    /// disabled until both are released.
-    ///
-    /// # Safety
-    /// `self` came from [`lock_bound_source`], and both locks are still held.
-    pub(crate) unsafe fn unlock(self)
-    {
-        // SAFETY: source_lock is the lock of a source that is not freed while
-        // tcb's sched_lock is held, and both are held (caller contract).
-        let source_lock = unsafe { &*self.source_lock };
-        // SAFETY: the source lock is held; paired with its acquisition in
-        // lock_bound_source or lock_bound_source_bounded.
-        unsafe { source_lock.unlock_raw(self.source_saved) };
-        // SAFETY: tcb is a valid TCB whose sched_lock is held (caller
-        // contract).
-        let sched_lock = unsafe { &(*self.tcb).sched_lock };
-        // SAFETY: sched_lock is held; its saved state is the caller's, from the
-        // first lock_raw in lock_bound_source or lock_bound_source_bounded.
-        unsafe { sched_lock.unlock_raw(self.sched_saved) };
-    }
-}
-
-/// Lock the IPC source that `tcb`'s park binding names, provided the binding
-/// is still `(ipc_state, blocked_on)` — and, with `park_seq`, still that
-/// park. Returns the source lock and `tcb`'s `sched_lock` held, or `None`,
-/// holding none, when the binding no longer matches: the park was claimed or
-/// ended, and its claimant owns the binding's retirement.
-///
-/// The binding is the only path a canceller or a dying thread's drain has to
-/// the source, and nothing pins the source through it. A binding observed
-/// under the bound thread's `sched_lock` names a source that is not yet freed,
-/// for as long as that lock is held: a source's teardown claims each queued
-/// waiter in its drain, and the claim's `enqueue_and_wake` nulls the binding
-/// under the waiter's `sched_lock` before the source is freed; and a waker
-/// that claimed the thread and released the source lock before its
-/// `enqueue_and_wake` keeps the source alive until that wake nulls the
-/// binding — a syscall through its pin ([`crate::syscall::PinnedCap`]),
-/// `waitset_notify` through
-/// the notifying source's lock that the wait set's teardown must take, and a
-/// canceller or a drain through the `sched_lock` it holds across its claim
-/// and its binding clear (the sleep timer's expiry of a timed IPC park is such
-/// a canceller, `syscall::thread::cancel_for_timeout`, which comes here for
-/// the expiry each tick's retry round waits for), and a receive's
-/// refused reply rebind (`endpoint::bind_next_sender`) through
-/// the same hold (`sched::commit_reply_rebind_under_local_lock`), device IRQ
-/// delivery through the reference its binding holds on the Notification, which
-/// an unbind or a rebind releases only once it has waited the delivery out
-/// (`irq::unregister`, `irq::register`), fault delivery through its pin
-/// on the endpoint (`ipc::fault::fault_dispatch`), the death post through
-/// the observer binding's reference on its `EventQueue`, and the kernel log's
-/// reader signal through `klog`'s `BINDING_LOCK`, held across its wake, which
-/// the Notification's deallocation and a rebind take before the free
-/// (`klog::forget_notification`).
-///
-/// The source lock orders before the `sched_lock`
-/// (core/kernel/docs/scheduling-internals.md § Lock Hierarchy), so it is never
-/// waited for under it: under the `sched_lock` that observed the binding,
-/// this takes a ticket on the source lock ([`Spinlock::take_ticket`], which
-/// never waits). A ticket served at once holds both locks. Otherwise the
-/// `sched_lock` is released, interrupts staying disabled, the ticket is
-/// waited for with no other lock held, so a holder ahead of it that wants
-/// `tcb`'s `sched_lock` (a drain's or a waker's `enqueue_and_wake`) finds it
-/// free, and the `sched_lock` is then taken under the source lock, in the
-/// canonical order, and the binding read again. The source stays allocated
-/// while the ticket waits with no `sched_lock` held: the ticket was taken
-/// before the binding's nulling, which comes before the source's free, and
-/// every source's free first waits out the tickets on its lock
-/// ([`wait_out_bound_tickets`]), so the ticket is served, and released here,
-/// before the storage goes.
-///
-/// No pass repeats. The wait is the ticket queue's: at most one holder per
-/// other CPU ahead of the ticket, each one hold of the source lock, whose
-/// length the source's own paths bound (a drain releases it between batches),
-/// plus the two `sched_lock` holds, with interrupts disabled throughout, as
-/// for any acquisition of the source lock. A source that callers keep busy
-/// does not defer it past the holders queued when it took its ticket.
-///
-/// `ipc_state` must be a source-blocking state: `BlockedOnSend` or
-/// `BlockedOnRecv` (an `EndpointState`), `BlockedOnNotification`,
-/// `BlockedOnEventQueue`, or `BlockedOnWaitSet`; any other returns `None`.
-///
-/// [`Spinlock::take_ticket`]: crate::sync::Spinlock::take_ticket
+/// Queue the running thread `caller` as the newest waiter of the object `at`, until
+/// `deadline` when that is not zero, and commit its wait `ipc`
+/// ([`crate::sched::commit_wait`]). The caller of this drops the object's lock, goes
+/// to `schedule()` and finishes the wait ([`finish_wait`]).
 ///
 /// # Safety
-/// `tcb` must be a valid TCB. The caller must hold no IPC source lock, no
-/// `sched_lock`, no per-CPU scheduler lock, and no sleep-list lock; it MAY
-/// hold a registry list lock, which orders before all of them.
-pub(crate) unsafe fn lock_bound_source(
-    tcb: *mut ThreadControlBlock,
-    ipc_state: crate::sched::thread::IpcThreadState,
-    blocked_on: *mut u8,
-    park_seq: Option<u32>,
-) -> Option<BoundSource>
+/// `at` is live, the object `ipc` names, and its lock is held, with no other lock.
+/// `caller` is the running thread's TCB, whose last wait it has finished.
+pub(crate) unsafe fn wait_at(
+    at: *mut source::SourceHeader,
+    caller: *mut ThreadControlBlock,
+    ipc: IpcThreadState,
+    deadline: u64,
+)
 {
-    if blocked_on.is_null()
+    // SAFETY: caller is the running thread, which waits for nothing (contract).
+    unsafe { crate::sched::thread::begin_wait(caller, Named::InQueue) };
+    // SAFETY: at is live and its lock held (contract).
+    let waiters = unsafe { &mut (*at).waiters };
+    // SAFETY: caller is a valid TCB on no queue (contract).
+    unsafe { waiters.push(caller) };
+    if deadline != 0
     {
-        return None;
+        // SAFETY: caller has begun its wait; no scheduler or sleep-list lock is
+        // held (contract).
+        unsafe { arm_timed_park(caller, deadline) };
     }
+    // SAFETY: caller is the running thread and has begun the wait that this names.
+    // With either answer it goes to schedule().
+    let _ = unsafe { crate::sched::commit_wait(caller, ipc, at.cast()) };
+}
+
+/// Finish the last wait of the running thread `tcb`, which has come back from its
+/// `schedule()`, and return its result. After this nothing names the thread for that
+/// wait, and it may begin another.
+///
+/// Every wait that [`crate::sched::commit_wait`] committed ends with this one call.
+///
+/// # Safety
+/// `tcb` is the running thread's TCB. Interrupts are masked, and no lock is held.
+#[inline]
+pub(crate) unsafe fn finish_wait(tcb: *mut ThreadControlBlock) -> WaitResult
+{
+    // SAFETY: tcb is valid (contract); the word is atomic.
+    if !unsafe { (*tcb).wait.is_idle() }
+    {
+        // SAFETY: the contract is this callee's.
+        unsafe { be_let_go(tcb) };
+    }
+    // SAFETY: tcb is the running thread's (contract).
+    unsafe { crate::sched::thread::read_result(tcb) }
+}
+
+/// [`finish_wait`] of a thread that a queue or a server still names for its wait
+/// that is over: it leaves the queue, or takes itself back from the server, and
+/// waits for another CPU that is doing so.
+///
+/// # Safety
+/// As for [`finish_wait`].
+#[cold]
+#[inline(never)]
+unsafe fn be_let_go(tcb: *mut ThreadControlBlock)
+{
     // SAFETY: tcb is valid (contract).
+    let wait = unsafe { &(*tcb).wait };
+    // SAFETY: as above.
     let sched_lock = unsafe { &(*tcb).sched_lock };
-    // SAFETY: the caller holds no sched_lock or scheduler lock (contract);
-    // the flags go to an unlock_raw on every path, or to the returned
-    // BoundSource.
-    let sched_saved = unsafe { sched_lock.lock_raw() };
-    // SAFETY: tcb is valid and its sched_lock is held.
-    let source_lock = unsafe { bound_source_lock(tcb, ipc_state, blocked_on, park_seq) };
-    let Some(source_lock) = source_lock
+    // SAFETY: the caller holds no lock (contract); paired with the unlock below.
+    let saved = unsafe { sched_lock.lock_raw() };
+    // SAFETY: tcb is valid, and its sched_lock is held.
+    let (ipc, object) = unsafe { crate::sched::thread::binding_of(tcb) };
+    if wait.is_bound()
+    {
+        // SAFETY: the wait is over, and tcb's sched_lock is held; the thread's
+        // commit wrote the binding.
+        unsafe { endpoint::take_caller_back(tcb) };
+    }
+    // SAFETY: paired with the lock_raw above.
+    unsafe { sched_lock.unlock_raw(saved) };
+    if wait.leave()
+    {
+        // SAFETY: this marked tcb as leaving the queue of the object its binding
+        // names; no lock is held.
+        unsafe { leave_queue(tcb, ipc, object) };
+    }
+    if !wait.is_idle()
+    {
+        crate::sched::spin_site_enter(crate::sched::SPIN_SITE_WAIT_LET_GO);
+        while !wait.is_idle()
+        {
+            crate::sync::spin_loop();
+        }
+        crate::sched::spin_site_exit();
+    }
+}
+
+/// Take `tcb`, which the caller has marked as leaving, off the queue of
+/// `blocked_on`, the object that its binding named with `ipc_state` when its wait
+/// ended. The end of that object waits for this, so the object lives until this
+/// drops its lock.
+///
+/// # Safety
+/// `tcb` is a valid TCB, and the caller's exchange set the mark. The caller holds no
+/// lock but a registry list's.
+pub(crate) unsafe fn leave_queue(
+    tcb: *mut ThreadControlBlock,
+    ipc_state: IpcThreadState,
+    blocked_on: *mut u8,
+)
+{
+    // SAFETY: a queue of blocked_on links tcb, so it lives.
+    let Some(lock) = (unsafe { source_lock_of(ipc_state, blocked_on) })
     else
     {
-        // SAFETY: paired with the lock_raw above.
-        unsafe { sched_lock.unlock_raw(sched_saved) };
-        return None;
+        debug_assert!(
+            false,
+            "leave_queue: a linked thread is bound as {ipc_state:?}"
+        );
+        return;
     };
-    // SAFETY: the binding names the source under the held sched_lock, so the
-    // source is not yet freed (see above).
-    let source = unsafe { &*source_lock };
-    // SAFETY: the ticket is waited for on every path below and the lock
-    // released, by this function or by the returned BoundSource.
-    let ticket = unsafe { source.take_ticket() };
-    if source.ticket_served(&ticket)
-    {
-        // SAFETY: the ticket came from take_ticket on this lock, with
-        // interrupts disabled since, and is served, so this returns at once;
-        // its flags go to the returned BoundSource.
-        let source_saved = unsafe { source.wait_ticket(ticket) };
-        return Some(BoundSource {
-            source_lock,
-            source_saved,
-            tcb,
-            sched_saved,
-        });
-    }
-    // Queued behind another holder: wait with the sched_lock released, so a
-    // holder ahead that wants it can finish. Interrupts stay disabled, as the
-    // queued ticket needs; the caller's flags are restored by the last
-    // release below or by the returned BoundSource.
-    // SAFETY: the sched_lock is held; its flags, sched_saved, are restored by
-    // a later unlock_raw.
-    unsafe { sched_lock.release_lock_only() };
-    // SAFETY: the ticket came from take_ticket on this lock, interrupts have
-    // stayed disabled, and the source stays allocated until the ticket is
-    // served and released (wait_out_bound_tickets, see above). The flags it
-    // returns are the disabled state the ticket saved.
-    let source_saved = unsafe { source.wait_ticket(ticket) };
-    // The canonical order, source → sched_lock. Its flags are the disabled
-    // state too: the caller's, sched_saved, are restored by the last release,
-    // the sched_lock's, here or in BoundSource::unlock.
-    // SAFETY: interrupts stay disabled until the release that restores
-    // sched_saved.
-    let _ = unsafe { sched_lock.lock_raw() };
-    // The binding is read again: while the ticket waited, a waker or another
-    // canceller may have claimed the park, and the thread parked anew.
-    // SAFETY: tcb is valid and its sched_lock is held.
-    let still = unsafe { bound_source_lock(tcb, ipc_state, blocked_on, park_seq) };
-    if still.is_some()
-    {
-        return Some(BoundSource {
-            source_lock,
-            source_saved,
-            tcb,
-            sched_saved,
-        });
-    }
-    // SAFETY: the sched_lock is held; interrupts stay disabled.
-    unsafe { sched_lock.unlock_raw(source_saved) };
-    // SAFETY: the ticket's hold, released with the caller's flags. The source
-    // is still allocated: its free waits this hold out.
-    unsafe { source.unlock_raw(sched_saved) };
-    None
+    // SAFETY: as above: until tcb is off, which this does under the lock.
+    let lock = unsafe { &*lock };
+    // SAFETY: the caller holds no lock that orders after this one; paired below.
+    let saved = unsafe { lock.lock_raw() };
+    // SAFETY: tcb is valid, and the held lock is that of the object it is at.
+    let linked = unsafe { unlink_waiter(tcb, ipc_state, blocked_on) };
+    debug_assert!(linked, "leave_queue: no queue links the thread that leaves");
+    // SAFETY: tcb is valid; its owner waits for this last touch.
+    unsafe { &(*tcb).wait }.unlinked();
+    // SAFETY: paired with the lock_raw above.
+    unsafe { lock.unlock_raw(saved) };
 }
 
-/// The lock of the source `tcb`'s park binding names, when the binding is
-/// still `(ipc_state, blocked_on)` and, with `park_seq`, still that park;
-/// `None` otherwise, or for a state that blocks on no source.
+/// Wait out every ticket taken on the lock of a source being freed. A wait set's
+/// teardown takes one under the set's lock while its member names the source
+/// ([`wait_set::wait_set_drop`]), so before the source's teardown vacates that
+/// member, and waits for it with no lock held. The one acquisition this makes, after
+/// the vacating, queues behind it, so the ticket is served, and released, before
+/// this returns. The dealloc of every source kind, and of a wait set, calls it right
+/// before the storage is freed.
 ///
 /// # Safety
-/// `tcb` must be a valid TCB whose `sched_lock` the caller holds.
-unsafe fn bound_source_lock(
-    tcb: *mut ThreadControlBlock,
-    ipc_state: crate::sched::thread::IpcThreadState,
-    blocked_on: *mut u8,
-    park_seq: Option<u32>,
-) -> Option<*const crate::sync::Spinlock>
-{
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "every access reads a park-binding field of tcb, which the held sched_lock \
-                  serialises"
-    )]
-    // SAFETY: the binding pair and park_seq are read under sched_lock, which
-    // serialises their writers.
-    let bound = unsafe {
-        (*tcb).ipc_state == ipc_state
-            && core::ptr::eq((*tcb).blocked_on_object, blocked_on)
-            && park_seq.is_none_or(|seq| {
-                (*tcb).park_seq.load(core::sync::atomic::Ordering::Relaxed) == seq
-            })
-    };
-    if !bound
-    {
-        return None;
-    }
-    // SAFETY: the binding names blocked_on under the held sched_lock, so the
-    // source is not yet freed (lock_bound_source).
-    unsafe { source_lock_of(ipc_state, blocked_on) }
-}
-
-/// Wait out every ticket taken on the lock of a source being freed: the
-/// tickets [`lock_bound_source`] took under the `sched_lock` of a thread
-/// whose binding named the source, and waits for with no lock held. Each
-/// was taken before that binding's nulling, and every binding to the source
-/// is null by the time its teardown has drained it, so the one acquisition
-/// this makes after the drain is queued behind each of them, and they are
-/// served, and released, before it returns. A wait set's teardown takes such
-/// a ticket too, under the set's lock while its member names the source
-/// ([`wait_set::wait_set_drop`]), so before the source's teardown vacates
-/// that member, and this acquisition, after the vacating, queues behind it.
-/// The dealloc of every source kind, and of a wait set, calls it right before
-/// the storage is freed.
-///
-/// # Safety
-/// `lock` is the lock of a source whose teardown has drained it, so no
-/// binding names it; the caller holds no lock ordered after it.
-pub(crate) unsafe fn wait_out_bound_tickets(lock: &crate::sync::Spinlock)
+/// `lock` is the lock of a source whose teardown has drained it; the caller holds
+/// no lock ordered after it.
+pub(crate) unsafe fn wait_out_tickets(lock: &crate::sync::Spinlock)
 {
     // SAFETY: the caller holds no lock ordered after this one (contract).
     unsafe { lock.wait_out() };
-}
-
-/// What [`lock_bound_source_bounded`] found.
-pub(crate) enum BoundLock
-{
-    /// The binding still names the park, and both locks are held.
-    Held(BoundSource),
-    /// The binding no longer names the park; no lock is held. The park was
-    /// claimed or ended, and its claimant owns the binding's retirement.
-    Unbound,
-    /// The source lock was contended on every try; no lock is held, and the
-    /// binding named the park at the last try.
-    Contended,
-}
-
-/// [`lock_bound_source`] with at most `tries` try-locks of the source in
-/// place of its ticket, for a caller that must not queue behind the source's
-/// holders: the sleep-list timer's expiry
-/// (`syscall::thread::cancel_for_timeout`), which runs in interrupt context
-/// on every CPU's tick and carries a contended expiry to a later tick. Each
-/// tick queues behind one source's holders at most once, for the expiry it
-/// has carried longest, through [`lock_bound_source`]. Each
-/// try re-reads the binding under `tcb`'s `sched_lock` and try-locks the
-/// source under it; a try-lock succeeds only while no ticket on the source is
-/// outstanding, so on contention both locks are dropped and the next try
-/// repeats. `tries` is at least 1.
-///
-/// # Safety
-/// As for [`lock_bound_source`].
-pub(crate) unsafe fn lock_bound_source_bounded(
-    tcb: *mut ThreadControlBlock,
-    ipc_state: crate::sched::thread::IpcThreadState,
-    blocked_on: *mut u8,
-    park_seq: Option<u32>,
-    tries: u32,
-) -> BoundLock
-{
-    debug_assert!(tries >= 1, "lock_bound_source_bounded: no try");
-    if blocked_on.is_null()
-    {
-        return BoundLock::Unbound;
-    }
-    for left in (0..tries).rev()
-    {
-        // SAFETY: tcb is valid (contract).
-        let sched_lock = unsafe { &(*tcb).sched_lock };
-        // SAFETY: lock_raw is paired with an unlock_raw on every path, or
-        // handed to the returned BoundSource.
-        let sched_saved = unsafe { sched_lock.lock_raw() };
-        // SAFETY: tcb is valid and its sched_lock is held.
-        let source_lock = unsafe { bound_source_lock(tcb, ipc_state, blocked_on, park_seq) };
-        let Some(source_lock) = source_lock
-        else
-        {
-            // SAFETY: paired with the lock_raw above.
-            unsafe { sched_lock.unlock_raw(sched_saved) };
-            return BoundLock::Unbound;
-        };
-        // SAFETY: source_lock is the live source's lock (bound, above).
-        let source_lock_ref = unsafe { &*source_lock };
-        // SAFETY: on Some, the saved flags go to the returned BoundSource,
-        // whose unlock passes them to unlock_raw.
-        if let Some(source_saved) = unsafe { source_lock_ref.try_lock_raw() }
-        {
-            return BoundLock::Held(BoundSource {
-                source_lock,
-                source_saved,
-                tcb,
-                sched_saved,
-            });
-        }
-        // Contended: back off with neither lock held, so a holder of the
-        // source lock that needs this thread's sched_lock can finish.
-        // SAFETY: paired with the lock_raw above.
-        unsafe { sched_lock.unlock_raw(sched_saved) };
-        if left == 0
-        {
-            break;
-        }
-        // A pause, not a wait for another CPU.
-        for _ in 0..64
-        {
-            core::hint::spin_loop();
-        }
-    }
-    BoundLock::Contended
 }
 
 /// The lock of the source `blocked_on` points at, for the source-blocking
@@ -758,7 +637,7 @@ pub(crate) unsafe fn lock_bound_source_bounded(
               guarantees its alignment"
 )]
 pub(crate) unsafe fn source_lock_of(
-    ipc_state: crate::sched::thread::IpcThreadState,
+    ipc_state: IpcThreadState,
     blocked_on: *mut u8,
 ) -> Option<*const crate::sync::Spinlock>
 {
@@ -770,9 +649,7 @@ pub(crate) unsafe fn source_lock_of(
 }
 
 /// Remove `tcb` from the queue of the source it is parked on, and republish
-/// what the source derives from that queue. Returns whether it was there: for a
-/// canceller the claim of the wait, and `false` when a waker or another
-/// canceller claimed it first.
+/// what the source derives from that queue. Returns whether it was there.
 ///
 /// # Safety
 /// `tcb` is a valid TCB. For a source-blocking `ipc_state`, `blocked_on` is
@@ -784,12 +661,10 @@ pub(crate) unsafe fn source_lock_of(
 )]
 pub(crate) unsafe fn unlink_waiter(
     tcb: *mut crate::sched::thread::ThreadControlBlock,
-    ipc_state: crate::sched::thread::IpcThreadState,
+    ipc_state: IpcThreadState,
     blocked_on: *mut u8,
 ) -> bool
 {
-    use crate::sched::thread::IpcThreadState;
-
     match ipc_state
     {
         IpcThreadState::BlockedOnSend =>

@@ -539,24 +539,43 @@ pub unsafe fn waitset_notify(ws: *mut WaitSetState, member_idx: u16)
         return;
     };
 
-    // Snapshot under ws.lock, release, then enqueue_and_wake — see
-    // core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5.
-    // Claim the head waiter for wake before releasing ws.lock; dealloc's
-    // BlockedOnWaitSet unlink takes ws.lock and spins on wake_in_flight
-    // (#160), cleared by enqueue_and_wake.
-    // SAFETY: ws.lock held.
-    let waiter = unsafe { ws.header.waiters.pop() };
-    // SAFETY: waiter is the valid parked TCB just removed from the queue under
-    // the held ws.lock.
-    unsafe { crate::ipc::claim_waiter(waiter, badge) };
-    // SAFETY: waiter is a valid TCB, pinned by the claim's wake_in_flight.
-    let target_cpu = unsafe { crate::sched::select_target_cpu(waiter) };
+    // SAFETY: ws.lock is held, and no sleep-list lock.
+    let wake = unsafe { end_first_wait(ws, badge) };
 
     // SAFETY: paired with lock_raw above.
     unsafe { ws.header.lock.unlock_raw(saved) };
 
-    // SAFETY: waiter remains valid; enqueue_and_wake commits state under sched.lock.
-    unsafe { crate::sched::enqueue_and_wake(waiter, target_cpu) };
+    if let Some((waiter, target_cpu)) = wake
+    {
+        // SAFETY: end_first_wait ended the wait of waiter, which this wakes on the
+        // CPU it chose.
+        unsafe { crate::sched::enqueue_and_wake(waiter, target_cpu) };
+    }
+}
+
+/// End the wait of the first thread that waits on `ws`, if any, with `badge`, and
+/// choose the CPU of its wake, which the caller makes once it has dropped
+/// `ws.lock` (core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5).
+///
+/// # Safety
+/// `ws.lock` is held, and no sleep-list lock.
+unsafe fn end_first_wait(
+    ws: &mut WaitSetState,
+    badge: u64,
+) -> Option<(*mut ThreadControlBlock, usize)>
+{
+    // SAFETY: the contract is this callee's.
+    let waiter = unsafe { ws.header.waiters.end_first_wait() };
+    if waiter.is_null()
+    {
+        return None;
+    }
+    // SAFETY: this ended the wait of waiter, whose TCB the wake it is owed keeps, so
+    // it alone writes the deposit.
+    unsafe { (*waiter).wakeup_value = badge };
+    // SAFETY: waiter is a valid TCB, as above.
+    let target_cpu = unsafe { crate::sched::select_target_cpu(waiter) };
+    Some((waiter, target_cpu))
 }
 
 /// Block `caller` until any member becomes ready, or return the next pending badge.
@@ -566,15 +585,15 @@ pub unsafe fn waitset_notify(ws: *mut WaitSetState, member_idx: u16)
 /// - Else, if a registered member's source is level-ready, queues it and
 ///   returns `Some(badge)` for it without blocking
 ///   (core/kernel/docs/ipc-internals.md § Wait Path, Wait Set, step 3).
-/// - Otherwise queues `caller` behind any threads already waiting, commits
-///   the park (a refused commit dequeues it again), and returns `None`: the
-///   caller went through the park commit and must reach `schedule()`, then
-///   read `caller.wakeup_value`. A committed timed wait (non-zero
-///   `deadline`) is armed on the sleep list in the same critical section.
+/// - Otherwise queues `caller` behind any threads already waiting, until
+///   `deadline` when that is not zero ([`crate::ipc::wait_at`]), and returns
+///   `None`: the caller must reach `schedule()`, finish the wait, and then read
+///   `caller.wakeup_value`.
 ///
 /// # Safety
-/// `ws` must be a valid pointer. Acquires the wait set's internal
-/// `Spinlock` for the duration; no caller-side locks are required.
+/// `ws` must be a valid pointer, and `caller` the running thread, whose last wait
+/// it has finished. Acquires the wait set's internal `Spinlock` for the duration;
+/// the caller holds no lock.
 pub unsafe fn waitset_wait(
     ws: *mut WaitSetState,
     caller: *mut ThreadControlBlock,
@@ -597,55 +616,15 @@ pub unsafe fn waitset_wait(
     }
 
     // Nothing ready — block caller.
-    //
-    // Clear context_saved before making the thread visible as a waiter.
-    // See core/kernel/docs/scheduling-internals.md § Atomic Ordering
-    // Invariants (`context_saved`).
-    // SAFETY: caller is a valid TCB; context_saved is AtomicU32.
+    // SAFETY: ws is live and its lock held; caller is the running thread
+    // (contract).
     unsafe {
-        (*caller)
-            .context_saved
-            .store(0, core::sync::atomic::Ordering::Relaxed);
-    }
-    // SAFETY: caller is a valid TCB on no queue; ws.lock held.
-    unsafe { ws.header.waiters.push(caller) };
-    let blocked_on = core::ptr::addr_of_mut!(*ws).cast::<u8>();
-    // SAFETY: caller is a valid TCB; ws.lock held excludes other waiter writes.
-    let committed = unsafe {
-        crate::sched::commit_blocked_under_local_lock(
+        crate::ipc::wait_at(
+            &raw mut ws.header,
             caller,
             IpcThreadState::BlockedOnWaitSet,
-            blocked_on,
-        )
-    };
-    if committed != crate::sched::ParkCommit::Committed
-    {
-        // Refused park; dequeue the caller again (ws.lock held since publish).
-        // Stamping per core/kernel/docs/ipc-internals.md § Park Dispositions
-        // and Episodes (refused-commit rollbacks).
-        // SAFETY: caller was pushed above; ws.lock held throughout.
-        unsafe { ws.header.waiters.remove(caller) };
-        if committed == crate::sched::ParkCommit::RefusedCancel
-        {
-            // SAFETY: caller is a valid TCB; episode owned per the above.
-            unsafe {
-                crate::sched::thread::stamp_park_deposit(
-                    caller,
-                    crate::sched::thread::PARK_DISPOSITION_INTERRUPTED,
-                );
-            }
-        }
-        // SAFETY: caller is a valid TCB; context_saved is AtomicU32.
-        unsafe {
-            (*caller)
-                .context_saved
-                .store(1, core::sync::atomic::Ordering::Relaxed);
-        }
-    }
-    else if deadline != 0
-    {
-        // SAFETY: caller committed Blocked; ws.lock held since the push.
-        unsafe { crate::ipc::arm_timed_park(caller, deadline, "waitset_wait") };
+            deadline,
+        );
     }
     // SAFETY: paired with lock_raw above.
     unsafe { ws.header.lock.unlock_raw(saved) };
@@ -786,26 +765,15 @@ unsafe fn install_member(ws: *mut WaitSetState, source: Source, badge: u64) -> R
         unsafe { ws.header.lock.unlock_raw(saved) };
         return Err(());
     };
-    // Snapshot the wake; enqueue_and_wake runs after unlock per
-    // core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5.
-    // Claim the head waiter for wake (#160).
-    let deferred_wake = wake.map(|badge| {
-        // SAFETY: ws.lock held.
-        let waiter = unsafe { ws.header.waiters.pop() };
-        // SAFETY: waiter is the valid parked TCB just removed from the queue
-        // under the held ws.lock.
-        unsafe { crate::ipc::claim_waiter(waiter, badge) };
-        // SAFETY: waiter is a valid TCB, pinned by the claim's wake_in_flight.
-        let target_cpu = unsafe { crate::sched::select_target_cpu(waiter) };
-        (waiter, target_cpu)
-    });
+    // SAFETY: ws.lock is held, and no sleep-list lock.
+    let deferred_wake = wake.and_then(|badge| unsafe { end_first_wait(ws, badge) });
 
     // SAFETY: paired with lock_raw above.
     unsafe { ws.header.lock.unlock_raw(saved) };
 
     if let Some((waiter, target_cpu)) = deferred_wake
     {
-        // SAFETY: waiter remains valid.
+        // SAFETY: as in waitset_notify.
         unsafe { crate::sched::enqueue_and_wake(waiter, target_cpu) };
     }
     Ok(idx)
@@ -850,8 +818,8 @@ pub unsafe fn waitset_remove(ws: *mut WaitSetState, source: Source) -> Result<()
 const DETACH_BATCH_MEMBERS: u32 = 16;
 
 /// Tear down `ws`, whose last reference is gone: detach every member from
-/// its source, then wake every blocked waiter with its park stamped
-/// `PARK_DISPOSITION_INTERRUPTED`. A call does one batch of either and returns
+/// its source, then wake every blocked waiter with the result
+/// `Interrupted`. A call does one batch of either and returns
 /// whether something is left; `*from`, which starts at 0, is the member the
 /// next call goes on with. The set's teardown frees it afterwards.
 ///
@@ -863,7 +831,7 @@ const DETACH_BATCH_MEMBERS: u32 = 16;
 /// ([`Spinlock::take_ticket`], which never waits), which keeps the source
 /// allocated until its release: the source's teardown vacates the member
 /// under `ws.lock`, after this ticket, and waits out the tickets on its lock
-/// before the free (`ipc::wait_out_bound_tickets`). A ticket served at once
+/// before the free (`ipc::wait_out_tickets`). A ticket served at once
 /// holds both locks, and the member is detached. Otherwise `ws.lock` is
 /// released, interrupts staying disabled, the ticket is waited for with no
 /// other lock held, so a holder ahead of it that wants `ws.lock` (a
@@ -965,9 +933,8 @@ pub unsafe fn wait_set_drop(ws: *mut WaitSetState, from: &mut usize) -> bool
         "wait_set_drop: a member or a ready entry outlived the detach walk"
     );
 
-    // Under ws.lock claim and wake a batch of the blocked waiters
-    // with their parks stamped INTERRUPTED (the destroyed wait set cancels the
-    // wait; `SYS_WAIT_SET_WAIT` returns Interrupted). No reference is left
+    // Under ws.lock wake a batch of the blocked waiters, whose
+    // `SYS_WAIT_SET_WAIT` returns Interrupted. No reference is left
     // to wait on the set through, so no waiter joins meanwhile.
     // SAFETY: ws.lock is held, and no other lock; the wait set is live until
     // the caller's free.

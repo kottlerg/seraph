@@ -3,23 +3,21 @@
 
 // core/kernel/src/sched/wait_protocol/model/word.rs
 
-//! The wait protocol with its claim apart from the queues: the design of
-//! `core/kernel/docs/wait-protocol.md` § Design Intent, not what the kernel
-//! does.
+//! How a wait ends: by one exchange on a word of its thread, apart from the
+//! queue that links the thread.
 //!
-//! One exchange on a word of the thread ends its wait. An event at the source
-//! makes it under the source's lock and takes the thread off the queue in the
-//! same hold; any other event makes it with no lock of the source. Who made it
-//! then takes the thread off the queue, but a timer leaves that to the thread.
-//! So a queue holds threads whose wait is over. One hold takes [`PAST`] of them
-//! off, and an event that finds more leaves what it brought at the object
-//! first, where a thread that comes takes it in place of a link. It then has
-//! only the threads to look at that were there when it came.
+//! An event at the source makes the exchange under the source's lock and takes
+//! the thread off the queue in the same hold; any other event makes it with no
+//! lock of the source. Who made it then takes the thread off the queue, but a
+//! timer leaves that to the thread. So a queue holds threads whose wait is over.
+//! One hold takes [`PAST`] of them off, and an event that finds more leaves what
+//! it brought at the object first, where a thread that comes takes it in place of
+//! a link. It then has only the threads to look at that were there when it came.
 
 use super::super::stand::{On, Told};
 use super::{
-    Aim, Broken, Do, Mode, Owed, Phase, Place, Queue, Rule, Run, Step, Switch, T, THREADS, Taken,
-    Taking, Thread, Wait, Whose, small,
+    Aim, Broken, CPUS, Do, LATE, Mode, Owed, Phase, Place, Queue, Rule, Run, Step, Switch, T,
+    THREADS, TRIES, Taken, Taking, Thread, Wait, Whose, small, takes,
 };
 
 /// The most waits that are over one hold takes off a queue: the least, for the
@@ -40,13 +38,10 @@ impl Taking<'_>
     pub fn waiting(&self, queue: Queue) -> Vec<T>
     {
         let mut waiters = self.s.linked(queue);
-        if self.model.by_word()
-        {
-            waiters.retain(|&at| {
-                let th = &self.s.threads[usize::from(at)];
-                th.phase == Phase::Waiting && !th.held
-            });
-        }
+        waiters.retain(|&at| {
+            let th = &self.s.threads[usize::from(at)];
+            th.phase == Phase::Waiting && !th.held
+        });
         waiters
     }
 
@@ -54,23 +49,15 @@ impl Taking<'_>
     pub fn must_quit(&self, at: T) -> bool
     {
         let th = &self.s.threads[usize::from(at)];
-        th.linked.is_some() && self.model.by_word() && self.model.keeps(Rule::QuitBeforeNext)
+        th.linked.is_some() && self.model.keeps(Rule::QuitBeforeNext)
             || th.bound && self.model.keeps(Rule::AwaitServer)
     }
 
     /// A server took `caller` off its reply link.
-    pub fn off_link(&mut self, caller: T, taken: Taken) -> Step
+    pub fn off_link(&mut self, caller: T, taken: Taken)
     {
-        if !self.model.by_word()
-        {
-            self.claim(caller)?;
-            self.th(caller).lent = false;
-            self.end_call(caller, taken);
-            return Ok(());
-        }
         let own = Do::Own(caller, self.th(caller).number, taken);
         self.then(&[own]);
-        Ok(())
     }
 
     /// The server that `caller` waits for.
@@ -83,7 +70,7 @@ impl Taking<'_>
         }
     }
 
-    /// What a server that claimed `caller` does next.
+    /// What a server that ended the wait of `caller` does next.
     fn end_call(&mut self, caller: T, taken: Taken)
     {
         let dropped = Do::Ended(caller, self.unanswered(caller));
@@ -100,19 +87,7 @@ impl Taking<'_>
                 Do::Seek(for_ticks, Some(caller)),
             ]),
             Taken::Dropped => self.then(&[dropped, Do::Wake(caller, Place::Any)]),
-            Taken::Orphaned =>
-            {
-                let wake = Do::Wake(caller, Place::Elsewhere);
-                if self.model.by_word()
-                {
-                    self.then(&[dropped, wake]);
-                }
-                else
-                {
-                    let server = self.server_of(caller);
-                    self.then(&[dropped, Do::Unbind(caller, server), wake]);
-                }
-            }
+            Taken::Orphaned => self.then(&[dropped, Do::Wake(caller, Place::Elsewhere)]),
         }
     }
 
@@ -136,8 +111,7 @@ impl Taking<'_>
         let mut over = self.s.linked(queue);
         over.retain(|&at| {
             let th = &self.s.threads[usize::from(at)];
-            let is_over = self.model.by_word() && th.phase != Phase::Waiting;
-            is_over && seen & bit(at) != 0 && !th.held && !(th.leaving && spares)
+            th.phase != Phase::Waiting && seen & bit(at) != 0 && !th.held && !(th.leaving && spares)
         });
         over
     }
@@ -419,7 +393,7 @@ impl Taking<'_>
     /// there is none.
     pub fn strike_later(&mut self, queue: Queue, aim: Aim) -> bool
     {
-        if !self.model.by_word() || self.model.keeps(Rule::ClaimInHold)
+        if self.model.keeps(Rule::ClaimInHold)
         {
             return false;
         }
@@ -503,7 +477,7 @@ impl Taking<'_>
             return Err(Broken::Freed);
         }
         let live = th.phase == Phase::Waiting;
-        if live && th.number | 1 != number | 1
+        if live && th.number != number
         {
             return Err(Broken::WrongWait);
         }
@@ -633,16 +607,26 @@ impl Taking<'_>
                 {
                     return Err(Broken::Freed);
                 }
-                let awaits = self.model.keeps(Rule::AwaitRecord);
-                let th = self.th(at);
-                if th.held && awaits
+                if !self.model.keeps(Rule::WaitInTurn)
                 {
-                    return Ok(false);
+                    self.then(&[Do::TryLeave(at, queue, 1)]);
+                    return Ok(true);
                 }
-                th.linked = None;
-                th.leaving = false;
+                return Ok(self.take_away(at));
             }
-            _ => unreachable!("no step of a claim by the word"),
+            Do::TryLeave(at, queue, tries) =>
+            {
+                if self.source_busy()
+                {
+                    if tries > TRIES
+                    {
+                        return Err(Broken::Unbounded);
+                    }
+                    self.either(|s| s.then(&[Do::TryLeave(at, queue, tries + 1)]));
+                }
+                return Ok(self.take_away(at));
+            }
+            _ => unreachable!("no step of a wait's end by the word"),
         }
         Ok(true)
     }
@@ -676,6 +660,21 @@ impl Taking<'_>
         Ok(())
     }
 
+    /// Take `at`, whose wait is over, off its queue, unless a call has its record
+    /// in hand: then not yet.
+    fn take_away(&mut self, at: T) -> bool
+    {
+        let awaits = self.model.keeps(Rule::AwaitRecord);
+        let th = self.th(at);
+        if th.held && awaits
+        {
+            return false;
+        }
+        th.linked = None;
+        th.leaving = false;
+        true
+    }
+
     /// Mark that `at`, whose wait is over, goes to leave its queue: it does so
     /// next, or who ended its wait does it for it. False when it is in none.
     pub fn leave_queue(&mut self, at: T) -> bool
@@ -691,7 +690,7 @@ impl Taking<'_>
         true
     }
 
-    /// Under the claimed caller's lock: take its turn back, and take it off
+    /// Under the lock of the caller whose wait is over: take its turn back, and take it off
     /// the reply link unless its server has.
     fn recall(&mut self, at: T) -> Step
     {
@@ -713,9 +712,19 @@ impl Taking<'_>
         Ok(())
     }
 
+    /// Whether another CPU may hold a source's lock, or the object's own thread
+    /// keeps it busy.
+    fn source_busy(&self) -> bool
+    {
+        (0..CPUS)
+            .filter(|&cpu| cpu != self.cpu)
+            .filter_map(|cpu| self.s.next_of(cpu))
+            .any(|step| takes(step).is_some() || step == Do::Hog)
+    }
+
     /// Take the due deadlines off this CPU's list, and end each wait that no
     /// event has ended.
-    pub fn pop_by_word(&mut self) -> Step
+    pub fn pop(&mut self) -> Step
     {
         let now = self.s.cpus[self.cpu].now;
         for at in 0..small(THREADS)
@@ -724,6 +733,16 @@ impl Taking<'_>
             let th = self.th(at);
             if !th.listed || usize::from(th.timer) != cpu || th.deadline > now
             {
+                continue;
+            }
+            let late = th.deadline + LATE < now;
+            if !self.model.keeps(Rule::TimerTakesNoLock) && self.source_busy()
+            {
+                if late
+                {
+                    return Err(Broken::Unbounded);
+                }
+                // The lock is busy: again at the next tick.
                 continue;
             }
             self.drop_deadline(at);
@@ -763,10 +782,10 @@ impl Taking<'_>
 
     /// The end of `at`: its wait ends and it is marked as exited in one hold of
     /// its lock.
-    pub fn kill_by_word(&mut self, at: T) -> Step
+    pub fn kill(&mut self, at: T) -> Step
     {
         self.tear_down(at);
-        if !self.model.keeps(Rule::CancelBeforeExit) || !self.cancel_by_word(at, Mode::Kill)?
+        if !self.model.keeps(Rule::CancelBeforeExit) || !self.cancel(at, Mode::Kill)?
         {
             self.exit(at);
         }
@@ -775,7 +794,7 @@ impl Taking<'_>
 
     /// End the wait of `at` under its own lock, unless an event has. Whether
     /// the claim is left to another step.
-    pub fn cancel_by_word(&mut self, at: T, mode: Mode) -> Result<bool, Broken>
+    pub fn cancel(&mut self, at: T, mode: Mode) -> Result<bool, Broken>
     {
         let spares = self.model.keeps(Rule::UpcallSparesCalls);
         let th = self.th(at);

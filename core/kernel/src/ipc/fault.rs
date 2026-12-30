@@ -19,9 +19,7 @@
 //! syscall's `InvalidAddress` for a copy.
 //!
 //! A change of the binding of an in-flight delivery's class
-//! ([`publish_bindings`], then [`redeliver_in_flight`], run by
-//! `SYS_THREAD_SET_FAULT_HANDLER`)
-//! cancels that delivery, and [`fault_dispatch`] makes it again under the
+//! ([`publish_bindings`], run by `SYS_THREAD_SET_FAULT_HANDLER`) cancels that delivery, and [`fault_dispatch`] makes it again under the
 //! binding current when the faulting thread next runs; with none bound then,
 //! the fault takes the unhandled outcome.
 //!
@@ -43,7 +41,7 @@ use core::sync::atomic::Ordering;
 use core::sync::atomic::{AtomicPtr, AtomicU64};
 
 use crate::cap::object::{EndpointObject, KernelObjectHeader};
-use crate::sched::thread::{IpcThreadState, ThreadControlBlock, ThreadState};
+use crate::sched::thread::{IpcThreadState, ThreadControlBlock};
 
 /// [`ThreadControlBlock::fault_outcome`] value: no disposition committed yet.
 pub const FAULT_OUTCOME_PENDING: u8 = 0;
@@ -55,7 +53,7 @@ pub const FAULT_OUTCOME_RESUME: u8 = 1;
 /// restartable syscall fails.
 pub const FAULT_OUTCOME_KILL: u8 = 2;
 /// [`ThreadControlBlock::fault_outcome`] value: the binding changed while the
-/// delivery was in flight, or its park commit was refused;
+/// delivery was in flight, or something else ended its wait before a reply;
 /// [`fault_dispatch`] delivers the fault again under the binding current then
 /// (docs/fault-handling.md § Delivery, Resume, and Kill).
 pub const FAULT_OUTCOME_REDELIVER: u8 = 3;
@@ -391,7 +389,7 @@ unsafe fn open_redirect(tcb: *mut ThreadControlBlock, class: usize)
 
 /// Arm `tcb`'s in-flight markers for a delivery of `class`:
 /// `fault_outcome = Pending`, so a stale prior disposition cannot be mistaken
-/// for this delivery's (the single wake-claim winner overwrites it), and
+/// for this delivery's (the event that ends the wait overwrites it), and
 /// `in_fault_delivery`, so a dequeuing `endpoint_recv` parks the thread
 /// `BlockedOnFault` (not `BlockedOnReply`), with `fault_delivery_class`
 /// naming the class, and `fault_rebound` clear, so only a change of the
@@ -425,7 +423,7 @@ unsafe fn arm_delivery(tcb: *mut ThreadControlBlock, class: usize)
 
 /// Whether a fault delivery through `tcb`'s binding for `class` is in
 /// flight: opened by [`pin_binding`], or by [`open_redirect`] for a redirect
-/// of a delivery of `class`, and given no disposition yet by a wake claim.
+/// of a delivery of `class`, and given no disposition yet.
 ///
 /// # Safety
 /// `tcb` must be a valid TCB whose `sched_lock` the caller holds.
@@ -544,12 +542,17 @@ impl Drop for InheritedBindings
 /// Each published endpoint's reference passes from the caller to the
 /// binding. Returns the replaced endpoints, whose references pass to the
 /// caller to release outside every lock (null for an unselected or unbound
-/// class), and the class of a delivery in flight under a replaced binding
-/// that changed (another endpoint or badge), for which the caller then runs
-/// [`redeliver_in_flight`]. A thread has at most one delivery in flight, so
-/// at most one class is returned. The same hold marks that delivery
-/// (`fault_rebound`), so one that ends without a park, its endpoint having no
-/// receiver, is delivered again by the faulting thread itself.
+/// class).
+///
+/// The same hold cancels a delivery in flight under a replaced binding that
+/// changed (another endpoint or badge), so the faulting thread makes it again
+/// under the binding current when it next runs ([`FAULT_OUTCOME_REDELIVER`]). A
+/// thread has at most one delivery in flight. When the thread is blocked, this
+/// ends its wait, unless a reply or another event has ended it, and returns what
+/// the caller wakes it with once it holds no lock, before it releases the
+/// endpoints. When the thread has yet to block, the mark `fault_rebound` has it
+/// end the wait at its commit ([`delivery_rebound`]), or deliver again when its
+/// endpoint had no receiver ([`close_unparked_delivery`]).
 ///
 /// # Safety
 /// `tcb` must be a valid TCB the caller pins; the caller holds no lock.
@@ -558,10 +561,13 @@ pub unsafe fn publish_bindings(
     tcb: *mut ThreadControlBlock,
     selected: [bool; FAULT_CLASSES],
     new: [Binding; FAULT_CLASSES],
-) -> ([*mut EndpointObject; FAULT_CLASSES], Option<usize>)
+) -> (
+    [*mut EndpointObject; FAULT_CLASSES],
+    Option<crate::sched::Abandoned>,
+)
 {
     let mut old = [core::ptr::null_mut(); FAULT_CLASSES];
-    let mut redeliver = None;
+    let mut cancelled = None;
     // SAFETY: tcb valid per contract.
     let sched_lock = unsafe { &(*tcb).sched_lock };
     // SAFETY: lock_raw paired with the unlock_raw below.
@@ -590,12 +596,14 @@ pub unsafe fn publish_bindings(
             // SAFETY: tcb is valid; fault_rebound is written under the held
             // sched_lock.
             unsafe { (*tcb).fault_rebound = true };
-            redeliver = Some(class);
+            // SAFETY: tcb is valid, and its sched_lock is the only lock held; the
+            // caller wakes it.
+            cancelled = unsafe { crate::sched::abandon_wait(tcb) };
         }
     }
     // SAFETY: paired with the lock_raw above.
     unsafe { sched_lock.unlock_raw(saved) };
-    (old, redeliver)
+    (old, cancelled)
 }
 
 /// Release the endpoint references `eps` holds (null entries skipped),
@@ -622,7 +630,7 @@ pub unsafe fn release_endpoints(eps: [*mut EndpointObject; FAULT_CLASSES])
 /// handler replies or the delivery is cancelled. Returns the disposition.
 ///
 /// Each delivery reads the binding once ([`deliver_once`]). A delivery that a
-/// binding change or a refused park commit cancelled
+/// binding change cancelled, or whose wait something else ended before a reply
 /// ([`FAULT_OUTCOME_REDELIVER`]) is made again under
 /// the binding current then, in this loop rather than by a return to user
 /// mode, so a trap-type exception whose saved instruction pointer is already
@@ -640,10 +648,10 @@ pub unsafe fn release_endpoints(eps: [*mut EndpointObject; FAULT_CLASSES])
 /// endpoint the reply named ([`take_redirect`]), in flight under the class of
 /// the delivery redirected, so a change of that class's binding cancels it
 /// and the next pass goes back to that binding. Every pass parks, unless its
-/// endpoint has no receiver, which ends the loop, and only a binding change,
-/// a refused park commit, the one forward, or a handler's redirecting reply
-/// re-runs one, so the loop is iterative and bounded by the binder's changes,
-/// the wakes that refuse a park, and the handlers' replies.
+/// endpoint has no receiver, which ends the loop, and only a binding change, an
+/// abandoned wait, the one forward, or a handler's redirecting reply re-runs one,
+/// so the loop is iterative and bounded by the binder's changes, the events that
+/// end a wait, and the handlers' replies.
 ///
 /// # Preconditions
 /// - `tcb.trap_frame` already points at the canonical register frame the handler
@@ -761,7 +769,8 @@ unsafe fn dispatch(
                     Forward::None => KillCause::BindingCleared,
                 });
             }
-            // KILL, or a PENDING a spurious wake left: a cancelled delivery.
+            // KILL: a cancelled delivery. PENDING, which no event leaves, is taken
+            // the same way.
             _ => return FaultOutcome::Kill(KillCause::Cancelled),
         }
     }
@@ -809,7 +818,7 @@ enum Route
 /// # Safety
 /// `tcb` is the current CPU's running thread, resumed by the wake of a reply
 /// that committed [`FAULT_OUTCOME_REDIRECTED`], which wrote `fault_redirect`
-/// and `ipc_msg` as the winner of the episode's reply claim before the wake.
+/// and `ipc_msg` as the one that ended its wait before the wake.
 #[cfg(not(test))]
 unsafe fn take_redirect(tcb: *mut ThreadControlBlock) -> Option<Route>
 {
@@ -832,7 +841,7 @@ unsafe fn take_redirect(tcb: *mut ThreadControlBlock) -> Option<Route>
 ///
 /// # Safety
 /// `tcb` is the current CPU's running thread, resumed by the wake of that
-/// reply, which wrote `ipc_msg` as the winner of the episode's reply claim
+/// reply, which wrote `ipc_msg` as the one that ended its wait
 /// before the wake; nothing writes it after that claim.
 #[cfg(not(test))]
 unsafe fn reply_reason(tcb: *mut ThreadControlBlock) -> Option<u64>
@@ -865,7 +874,7 @@ unsafe fn reply_reason(tcb: *mut ThreadControlBlock) -> Option<u64>
 /// the delivery and before the park's `schedule()` (the pin-before-park rule,
 /// core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 10): a
 /// release that drops the endpoint's last reference runs its teardown, whose
-/// send-queue drain claims this thread with a kill outcome when it is still
+/// send-queue drain ends this thread's wait with a kill outcome when it is still
 /// queued there.
 ///
 /// # Safety
@@ -908,17 +917,6 @@ unsafe fn deliver_once(
     };
     // SAFETY: ep_obj is pinned by the delivery's reference.
     let ep_state = unsafe { ep_obj.as_ref().state };
-
-    // Open the park episode (the fault protocol's disposition stays in
-    // fault_outcome, which pin_binding armed; the episode counter is the
-    // shared debug spurious-resume tripwire; see
-    // core/kernel/docs/ipc-internals.md § Park Dispositions and Episodes).
-    #[cfg(debug_assertions)]
-    // SAFETY: tcb is the running thread; the counter is its own until the
-    // delivery below makes it wakeable.
-    unsafe {
-        (*tcb).park_episode.fetch_add(1, Ordering::Relaxed);
-    }
 
     // Build the fault message in place, in the thread's own ipc_msg, which
     // endpoint_call sends: words 0..=3 are the fault, and word 4
@@ -973,14 +971,13 @@ unsafe fn deliver_once(
         // SAFETY: woken_handler returned by endpoint_call; valid TCB.
         let magic = unsafe { (*woken_handler).magic };
         debug_assert_eq!(magic, crate::sched::thread::TCB_MAGIC);
-        // A committed park makes the hint Sync: this thread's schedule() below
+        // A blocked caller makes the hint Sync: this thread's schedule() below
         // follows before any return to user mode, so the handler may run here.
-        // SAFETY: woken_handler is a valid TCB, pinned by the wake_in_flight
-        // claim endpoint_call took; a Sync hint's caller is this running
-        // thread, its park committed.
+        // SAFETY: woken_handler is a valid TCB, kept so by the wake that this
+        // call owes it; a Sync hint's caller is this running thread, blocked.
         let target = unsafe { crate::sched::select_wake_target(woken_handler, None, hint) };
-        // SAFETY: woken_handler is valid and claimed, target came from
-        // select_wake_target, and no scheduler lock is held.
+        // SAFETY: woken_handler is valid, its wait ended by the call; target came
+        // from select_wake_target, and no scheduler lock is held.
         unsafe { crate::sched::enqueue_and_wake_at(woken_handler, target) };
     }
     // else: no handler waiting; we are queued on the endpoint's send queue as
@@ -988,46 +985,31 @@ unsafe fn deliver_once(
 
     // Drop the delivery's pin before parking (rule 10): the park's binding now
     // keeps this thread reachable, and a release that frees the endpoint runs
-    // its teardown here, which claims this thread if it is still queued.
+    // its teardown here, which ends this thread's wait if it is still queued.
     // SAFETY: the delivery's reference (pin_binding's, or the one the redirect
     // route handed over) is owned here; fault delivery on
     // the faulting thread with interrupts disabled, before its park, is the
     // stable-CPU context release_ref's # Safety lists; no lock is held.
     unsafe { crate::cap::object::release_ref(ep_obj.cast::<KernelObjectHeader>()) };
 
-    // Yield the CPU — the current thread is now blocked (or, on the rare
-    // rollback of a concurrent teardown, already Exited and not re-enqueued).
+    // Yield the CPU: the current thread is blocked, or its wait was over at its
+    // commit.
     // SAFETY: scheduler initialised; fault context.
     unsafe {
         crate::sched::schedule(crate::sched::Requeue::IfRunnable);
     }
+    // SAFETY: tcb is the running thread, back from the schedule() of its wait, with
+    // interrupts disabled and no lock held. A delivery has its result in
+    // fault_outcome.
+    let _ = unsafe { crate::ipc::finish_wait(tcb) };
 
-    // Resumed. Read the disposition the wake-claim winner committed. A value
-    // other than an explicit Resume or Redeliver is treated as Kill by the
-    // caller — this defensively covers a spurious wake leaving the outcome at
-    // `Pending`.
-    // SAFETY: tcb still valid after resume.
+    // The disposition left by the event that ended the wait.
+    // SAFETY: tcb is the running thread's TCB; the field is atomic.
     let outcome = unsafe { (*tcb).fault_outcome.load(Ordering::Acquire) };
-    // Spurious-resume tripwire: every legitimate fault wake stamps the
-    // episode at its claim site; a mismatch means this resume was produced by
-    // nothing that owed it (the #352-class leaked wake). The Kill fallback
-    // keeps release behavior fail-closed.
-    #[cfg(debug_assertions)]
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "every access reads a field of tcb, the running thread's own TCB"
-    )]
-    // SAFETY: tcb still valid after resume.
-    unsafe {
-        let park = (*tcb).park_episode.load(Ordering::Relaxed);
-        let deposit = (*tcb).deposit_episode.load(Ordering::Relaxed);
-        debug_assert!(
-            deposit == park,
-            "fault_dispatch: spurious resume tid={} park_episode={park} \
-             deposit_episode={deposit} outcome={outcome}",
-            (*tcb).thread_id,
-        );
-    }
+    debug_assert!(
+        outcome != FAULT_OUTCOME_PENDING,
+        "fault_dispatch: a delivery ended with no outcome"
+    );
     // SAFETY: tcb is the running thread, with no lock held.
     unsafe { close_delivery(tcb) };
     outcome
@@ -1056,9 +1038,8 @@ unsafe fn close_delivery(tcb: *mut ThreadControlBlock)
 /// Close `tcb`'s fault delivery that ended without a park, as
 /// [`close_delivery`] does, and return whether a binding change cancelled it
 /// while it was in flight (`fault_rebound`, which [`publish_bindings`] sets
-/// under the same lock). No wake claim can take an unparked delivery, so the
-/// binder's [`redeliver_in_flight`] stamps nothing for it: the faulting
-/// thread itself delivers the fault again under the binding current then.
+/// under the same lock): the faulting thread itself then delivers the fault again
+/// under the binding current then.
 ///
 /// # Safety
 /// `tcb` must be the current CPU's running thread, with no lock held.
@@ -1085,317 +1066,21 @@ unsafe fn close_unparked_delivery(tcb: *mut ThreadControlBlock) -> bool
     rebound
 }
 
-/// Cancel the fault delivery of `class` in flight on `tcb` for a change of
-/// that class's binding, so the faulting thread delivers it again under the
-/// binding current when it next runs ([`FAULT_OUTCOME_REDELIVER`]).
-/// `SYS_THREAD_SET_FAULT_HANDLER` (through `apply_bindings`) calls it after
-/// a change whose own [`publish_bindings`] hold found a delivery of that class
-/// in flight ([`delivery_in_flight`]).
-///
-/// Each pass re-reads the delivery under `tcb`'s `sched_lock` and ends when
-/// none is in flight: a wake claim gave it a disposition first (a handler's
-/// reply, a teardown, or a cancel), which stands. A delivery whose
-/// park has committed is claimed with the claim every other canceller takes
-/// ([`claim_fault_park`]); a won claim stamps the redelivery and wakes the
-/// thread. A faulting thread that has opened its delivery but not yet
-/// committed its park is running on another CPU with interrupts disabled,
-/// inside a delivery that blocks on nothing, so the pass waits for that
-/// commit (interrupts enabled, preemption disabled; spin site
-/// `fault:rebind`), or for the delivery's end without a park, when its
-/// endpoint has no receiver: the faulting thread then reads the change
-/// [`publish_bindings`] marked and delivers the fault again itself
-/// ([`close_unparked_delivery`]), and the pass finds none in flight.
-///
-/// A delivery opened under the new binding after the change's hold can be
-/// the one cancelled here, when the old delivery's disposition and a second
-/// fault land between that hold and the claim; it is then made again under
-/// the same binding, a duplicate message and no change of outcome.
+/// Whether `tcb`, which commits a wait, delivers a fault or an upcall whose
+/// binding has changed since the delivery began ([`publish_bindings`]): the thread
+/// then ends the wait itself, and makes the delivery again.
 ///
 /// # Safety
-/// `tcb` must be a valid TCB the caller pins, other than the calling
-/// thread's; the caller holds no lock; `class < FAULT_CLASSES`.
-#[cfg(not(test))]
-pub unsafe fn redeliver_in_flight(tcb: *mut ThreadControlBlock, class: usize)
+/// `tcb` is a valid TCB whose `sched_lock` the caller holds.
+pub unsafe fn delivery_rebound(tcb: *mut ThreadControlBlock) -> bool
 {
-    let mut spinning: Option<u64> = None;
-    loop
-    {
-        // SAFETY: tcb valid per contract; no lock held.
-        let done = match unsafe { in_flight_park(tcb, class) }
-        {
-            Some((ThreadState::Blocked, ipc_state, blocked_on, park_seq)) =>
-            {
-                // SAFETY: tcb valid; no lock held.
-                unsafe { claim_fault_park(tcb, ipc_state, blocked_on, park_seq) }
-            }
-            // Opened but not yet parked: wait for the park's commit.
-            Some((ThreadState::Running, ..)) => false,
-            // None in flight, or a teardown gave it its disposition.
-            _ => true,
-        };
-        if done
-        {
-            break;
-        }
-        if spinning.is_none()
-        {
-            crate::percpu::preempt_disable();
-            // SAFETY: ring 0; restored below.
-            spinning = Some(unsafe { crate::arch::current::cpu::save_and_disable_interrupts() });
-            // SAFETY: ring 0; IDT loaded; preempt disabled.
-            unsafe { crate::arch::current::interrupts::enable() };
-            crate::sched::spin_site_enter(crate::sched::SPIN_SITE_FAULT_REBIND);
-        }
-        crate::sync::spin_loop();
-    }
-    if let Some(saved_int) = spinning
-    {
-        crate::sched::spin_site_exit();
-        // SAFETY: saved_int from save_and_disable_interrupts above.
-        unsafe { crate::arch::current::cpu::restore_interrupts(saved_int) };
-        crate::percpu::preempt_enable();
-    }
-}
-
-/// Snapshot `tcb`'s `(state, ipc_state, blocked_on_object, park_seq)` under
-/// its `sched_lock` while a fault delivery of `class` is in flight on it
-/// ([`delivery_in_flight`]); `None` when none is.
-///
-/// # Safety
-/// `tcb` must be a valid TCB; the caller holds no lock.
-#[cfg(not(test))]
-unsafe fn in_flight_park(
-    tcb: *mut ThreadControlBlock,
-    class: usize,
-) -> Option<(ThreadState, IpcThreadState, *mut u8, u32)>
-{
-    // SAFETY: tcb valid per contract.
-    let sched_lock = unsafe { &(*tcb).sched_lock };
-    // SAFETY: lock_raw paired with the unlock_raw below.
-    let saved = unsafe { sched_lock.lock_raw() };
-    // SAFETY: tcb is valid and its sched_lock is held.
-    let in_flight = unsafe { delivery_in_flight(tcb, class) };
-    let snap = if in_flight
-    {
-        #[expect(
-            clippy::multiple_unsafe_ops_per_block,
-            reason = "every access reads a Scheduling field of tcb, which the held sched_lock \
-                      serialises"
-        )]
-        // SAFETY: tcb valid per contract; the Scheduling fields are read under
-        // sched_lock, their owner.
-        let fields = unsafe {
-            (
-                (*tcb).state,
-                (*tcb).ipc_state,
-                (*tcb).blocked_on_object,
-                (*tcb).park_seq.load(Ordering::Relaxed),
-            )
-        };
-        Some(fields)
-    }
-    else
-    {
-        None
-    };
-    // SAFETY: paired with the lock_raw above.
-    unsafe { sched_lock.unlock_raw(saved) };
-    snap
-}
-
-/// Claim `tcb`'s fault park, snapshotted as `(ipc_state, blocked_on,
-/// park_seq)`, for a redelivery, and wake the thread on a win. Returns `true`
-/// when the claim was won, or when the park is not one this claim can take
-/// (nothing to cancel); `false` when the park changed or the claim was lost,
-/// for the caller's next pass to re-read.
-///
-/// A queued delivery is claimed by [`claim_queued_fault`], a received one by
-/// [`claim_received_fault`]: the claims `cancel_ipc_block` takes, so this
-/// claim and every other claimant of the park exclude one another. A won
-/// claim stamps [`FAULT_OUTCOME_REDELIVER`] and the episode, clears the park
-/// binding inside the same hold (rule 7 of
-/// core/kernel/docs/scheduling-internals.md § Lock Hierarchy: no later reader
-/// of the binding may reach the endpoint or the handler once neither holds
-/// the thread), and wakes the thread through its `wake_in_flight` pin: the
-/// one the reply binding set, or, for a queued delivery, one taken inside the
-/// claim.
-///
-/// # Safety
-/// `tcb` must be a valid TCB the caller pins; the caller holds no lock.
-#[cfg(not(test))]
-unsafe fn claim_fault_park(
-    tcb: *mut ThreadControlBlock,
-    ipc_state: IpcThreadState,
-    blocked_on: *mut u8,
-    park_seq: u32,
-) -> bool
-{
-    let won = match ipc_state
-    {
-        IpcThreadState::BlockedOnSend =>
-        {
-            // SAFETY: tcb valid; no lock held (contract).
-            unsafe { claim_queued_fault(tcb, blocked_on, park_seq) }
-        }
-        IpcThreadState::BlockedOnFault if !blocked_on.is_null() =>
-        {
-            // SAFETY: tcb valid; no lock held (contract); blocked_on non-null.
-            unsafe { claim_received_fault(tcb, blocked_on) }
-        }
-        // Not a fault park this claim can take (a fault binding with no
-        // endpoint among them): nothing to cancel.
-        IpcThreadState::BlockedOnFault
-        | IpcThreadState::None
-        | IpcThreadState::BlockedOnRecv
-        | IpcThreadState::BlockedOnReply
-        | IpcThreadState::BlockedOnNotification
-        | IpcThreadState::BlockedOnEventQueue
-        | IpcThreadState::BlockedOnWaitSet => return true,
-    };
-    if won
-    {
-        // SAFETY: the claim is won and the wake_in_flight pin keeps tcb
-        // allocated until enqueue_and_wake clears it.
-        let target_cpu = unsafe { crate::sched::select_target_cpu(tcb) };
-        // SAFETY: tcb is valid and claimed, target_cpu came from
-        // select_target_cpu, and no lock is held.
-        unsafe { crate::sched::enqueue_and_wake(tcb, target_cpu) };
-    }
-    won
-}
-
-/// Claim a queued fault delivery (`BlockedOnSend` on the endpoint
-/// `blocked_on`) by its send-queue unlink under the endpoint's lock, reached
-/// through [`crate::ipc::lock_bound_source`] gated on `park_seq`. On a win,
-/// stamp the redelivery and take the `wake_in_flight` pin for the caller's
-/// wake. Returns whether the claim was won.
-///
-/// # Safety
-/// `tcb` must be a valid TCB the caller pins; the caller holds no lock.
-#[cfg(not(test))]
-unsafe fn claim_queued_fault(
-    tcb: *mut ThreadControlBlock,
-    blocked_on: *mut u8,
-    park_seq: u32,
-) -> bool
-{
-    // SAFETY: tcb valid; no lock held (contract).
-    let held = unsafe {
-        crate::ipc::lock_bound_source(
-            tcb,
-            IpcThreadState::BlockedOnSend,
-            blocked_on,
-            Some(park_seq),
-        )
-    };
-    let Some(held) = held
-    else
-    {
-        return false;
-    };
-    #[expect(
-        clippy::cast_ptr_alignment,
-        reason = "blocked_on_object stores a type-erased pointer; the original allocation \
-                  guarantees alignment"
-    )]
-    let ep = blocked_on.cast::<crate::ipc::endpoint::EndpointState>();
-    // SAFETY: `held` holds ep.lock on the live endpoint the binding names.
-    let send = unsafe { &mut (*ep).header.waiters };
-    // SAFETY: ep.lock is held, and tcb is a valid TCB.
-    let unlinked = unsafe { send.remove(tcb) };
-    if unlinked
-    {
-        // SAFETY: `held` holds ep.lock on the live endpoint.
-        let ep = unsafe { &*ep };
-        // SAFETY: ep.lock is held.
-        unsafe { ep.refresh_send_ready() };
-        // SAFETY: `held` holds tcb's sched_lock, and the unlink under ep.lock
-        // is the park's exclusive claim.
-        unsafe { stamp_redeliver(tcb) };
-        // SAFETY: tcb is a valid TCB the caller pins.
-        unsafe { (*tcb).wake_in_flight.store(1, Ordering::Release) };
-    }
-    // SAFETY: `held` came from lock_bound_source and both its locks are held.
-    unsafe { held.unlock() };
-    unlinked
-}
-
-/// Claim a received fault delivery (`BlockedOnFault` on the handler TCB
-/// `blocked_on`) by the CAS of the handler's `reply_tcb`, under `tcb`'s
-/// `sched_lock` with a `blocked_on_object` re-read (the CLOSURE LEMMA of
-/// core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership). On a
-/// win, stamp the redelivery; the `wake_in_flight` pin the reply binding set
-/// stands for the caller's wake. Returns whether the claim was won.
-///
-/// # Safety
-/// `tcb` must be a valid TCB the caller pins; the caller holds no lock;
-/// `blocked_on` is non-null.
-#[cfg(not(test))]
-unsafe fn claim_received_fault(tcb: *mut ThreadControlBlock, blocked_on: *mut u8) -> bool
-{
-    #[expect(
-        clippy::cast_ptr_alignment,
-        reason = "blocked_on_object stores a type-erased pointer; the original allocation \
-                  guarantees alignment"
-    )]
-    let server = blocked_on.cast::<ThreadControlBlock>();
-    // SAFETY: tcb valid per contract.
-    let sched_lock = unsafe { &(*tcb).sched_lock };
-    // SAFETY: lock_raw paired with the unlock_raw below.
-    let saved = unsafe { sched_lock.lock_raw() };
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
-        reason = "every access reads a Scheduling field of tcb, which the held sched_lock \
-                  serialises"
+        reason = "both reads are of delivery markers of tcb, which its held sched_lock serialises"
     )]
-    // SAFETY: tcb valid; the binding is re-read under this client's
-    // sched_lock, its owner.
-    let bound = unsafe {
-        (*tcb).state == ThreadState::Blocked
-            && (*tcb).ipc_state == IpcThreadState::BlockedOnFault
-            && core::ptr::eq((*tcb).blocked_on_object, blocked_on)
-    };
-    // The redelivered faulter gets its turn back and claims the binding, the
-    // last access to the server.
-    // SAFETY: the binding of tcb to server is re-read above under tcb's held
-    // sched_lock.
-    let won = bound && unsafe { crate::sched::turn::claim_as_caller(server, tcb) };
-    if won
-    {
-        // SAFETY: tcb's sched_lock is held, and the CAS win is the park's
-        // exclusive claim.
-        unsafe { stamp_redeliver(tcb) };
-    }
-    // SAFETY: paired with the lock_raw above.
-    unsafe { sched_lock.unlock_raw(saved) };
-    won
-}
-
-/// Stamp a won fault-park claim for redelivery and retire the park binding.
-///
-/// # Safety
-/// The caller holds `tcb`'s `sched_lock` and the park's exclusive claim.
-#[cfg(not(test))]
-unsafe fn stamp_redeliver(tcb: *mut ThreadControlBlock)
-{
-    // SAFETY: tcb is a valid TCB whose park claim the caller holds
-    // (contract).
+    // SAFETY: tcb is valid, and its sched_lock is held (contract).
     unsafe {
-        (*tcb)
-            .fault_outcome
-            .store(FAULT_OUTCOME_REDELIVER, Ordering::Release);
-    }
-    // SAFETY: the caller holds the park's exclusive claim (contract).
-    unsafe { crate::sched::thread::stamp_deposit_episode(tcb) };
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "every access writes the park binding of tcb, which the held sched_lock \
-                  serialises"
-    )]
-    // SAFETY: caller contract; the binding pair is written under sched_lock.
-    unsafe {
-        (*tcb).ipc_state = IpcThreadState::None;
-        (*tcb).blocked_on_object = core::ptr::null_mut();
+        (*tcb).in_fault_delivery && (*tcb).fault_rebound
     }
 }
 

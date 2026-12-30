@@ -28,7 +28,6 @@ use syscall::SyscallError;
 #[cfg(not(test))]
 use super::{current_tcb, lookup_cap, lookup_receiver};
 #[cfg(not(test))]
-#[cfg(not(test))]
 use crate::cap::CSpace;
 #[cfg(not(test))]
 use crate::cap::slot::{CapTag, EpRights, EqRights, NtfRights, WsRights};
@@ -40,6 +39,8 @@ use crate::cap::transfer::MoveKind;
 use crate::ipc::message::Message;
 #[cfg(not(test))]
 use crate::mm::user_span::UserPage;
+#[cfg(not(test))]
+use crate::sched::thread::WaitResult;
 #[cfg(not(test))]
 use crate::uaccess::{words_as_bytes, words_as_bytes_mut};
 #[cfg(not(test))]
@@ -326,8 +327,8 @@ unsafe fn prevalidate_sender_caps(cs: *mut CSpace, handles: &[u64]) -> Result<bo
 /// owes an end).
 ///
 /// Runs once the call's other checks have passed, that the called endpoint has
-/// a receiver among them, and before the caller's park episode opens, since it
-/// opens interrupt windows. One refusal can still follow it: the last Receive
+/// a receiver among them, and before the caller's wait begins, since it opens
+/// interrupt windows. One refusal can still follow it: the last Receive
 /// capability of the called endpoint goes during the drain, and the call
 /// returns `NoReceiver` with the receives ended.
 ///
@@ -623,14 +624,14 @@ unsafe fn transfer_caps(
 
 /// [`transfer_caps`] between two threads both live for the whole call, whose
 /// `CSpace` identities are copied here: the path for a sender and a receiver
-/// neither of which a canceller can free meanwhile. A sender a receive bound
+/// neither of which can be freed meanwhile. A sender a receive bound
 /// is not one of them; `sys_ipc_recv` passes the identity `BoundSender`
 /// copied under `ep.lock` to [`transfer_caps`] instead.
 ///
 /// # Safety
 /// `src_tcb` and `dst_tcb` must be valid TCBs for the duration of the call:
-/// the running thread, a thread a won reply claim pins, or one a
-/// `wake_in_flight` pin keeps. [`transfer_caps`]'s contract holds.
+/// the running thread, or one whose wait the running thread has ended and which it
+/// has yet to wake. [`transfer_caps`]'s contract holds.
 #[cfg(not(test))]
 unsafe fn transfer_caps_between_threads(
     kind: MoveKind,
@@ -654,12 +655,10 @@ unsafe fn transfer_caps_between_threads(
 /// with the destination handles, so it publishes them when it resumes.
 ///
 /// Runs in the caller's context: the caller's `CSpace` is live (it is the
-/// running thread) and `server_tcb` is pinned by the `wake_in_flight` claim
-/// `endpoint_call` set with its claim, under `ep.lock` or, on the local claim
-/// of a receiver parked in this CPU's slot, under no lock (not yet enqueued, so
-/// it cannot run). Doing the move here keeps the server's resumed
-/// `sys_ipc_recv` off the hazardous path of re-deriving the caller from
-/// `reply_tcb`, which a concurrent `cancel_ipc_block` /
+/// running thread), and `server_tcb`, whose wait `endpoint_call` ended, is kept by
+/// the wake that the call owes it (not yet made, so it cannot run). Doing the move
+/// here keeps the server's resumed `sys_ipc_recv` off the hazardous path of
+/// re-deriving the caller from `reply_tcb`, which an event from outside or
 /// `dealloc_object(Thread)` can clear to null or free. The server found
 /// worst-case headroom before blocking, and a move that finds less, since other
 /// transfers into the same `CSpace` took it, grows the `CSpace`. On failure —
@@ -667,11 +666,11 @@ unsafe fn transfer_caps_between_threads(
 /// is received through between the send and
 /// this transfer, or its object reaches the reference ceiling meanwhile — the
 /// message is delivered without caps (the sender keeps them; the transfer fails
-/// atomically) rather than stranding the already-parked caller.
+/// atomically) rather than stranding the caller, which already waits.
 ///
 /// # Safety
-/// `caller_tcb` must be the running thread; `server_tcb` a valid TCB pinned by
-/// `wake_in_flight` and not yet enqueued, whose `ipc_msg` holds the call's
+/// `caller_tcb` must be the running thread; `server_tcb` a valid TCB whose wait the
+/// call ended and which it has not yet woken, whose `ipc_msg` holds the call's
 /// message. No lock may be held (the `transfer_caps` contract).
 #[cfg(not(test))]
 unsafe fn deliver_call_caps(
@@ -679,16 +678,16 @@ unsafe fn deliver_call_caps(
     server_tcb: *mut crate::sched::thread::ThreadControlBlock,
 )
 {
-    // SAFETY: server_tcb is pinned and not yet enqueued (so it cannot be
-    // running); the pin's holder, this call, owns its ipc_msg.
+    // SAFETY: server_tcb is owed its wake by this call (so it cannot be running),
+    // which owns its ipc_msg until then.
     let handles = unsafe { (*server_tcb).ipc_msg.caps() };
     if handles.is_empty()
     {
         return;
     }
     let mut dst_handles = [0u64; MSG_CAP_SLOTS_MAX];
-    // SAFETY: caller_tcb is the running caller; server_tcb a valid TCB
-    // pinned by wake_in_flight; this function's caller holds no lock.
+    // SAFETY: caller_tcb is the running caller; server_tcb a valid TCB that is
+    // owed its wake; this function's caller holds no lock.
     let transferred = unsafe {
         transfer_caps_between_threads(
             MoveKind::Call,
@@ -707,93 +706,58 @@ unsafe fn deliver_call_caps(
     }
 }
 
-/// Open a `sys_ipc_call` park episode: reset the reply disposition and
-/// (debug) advance the episode counter. Must run while the calling thread
-/// still owns its wake fields — claimability begins only when
-/// `endpoint_call` publishes `reply_tcb` or links the caller on the send
-/// queue, so no deposit site can race these stores. See
-/// core/kernel/docs/ipc-internals.md § Park Dispositions and Episodes.
-///
-/// # Safety
-/// `tcb` must be the current thread's valid TCB, about to enter
-/// `endpoint_call`.
+/// The answer of a call whose wait ended with `result`: `Ok` when the reply, or the
+/// sentinel of one that failed, is in the thread's `ipc_msg`. `WouldBlock` for a
+/// timed call that expired, `NoReceiver` when the endpoint's last capability with
+/// the Receive right went while the call was queued, and `Interrupted` when the
+/// call was dropped. A call that no event has left a result for fails too, rather
+/// than answer with the call's own message.
 #[cfg(not(test))]
-unsafe fn open_call_episode(tcb: *mut crate::sched::thread::ThreadControlBlock)
+fn answer_of_call(result: WaitResult) -> Result<(), SyscallError>
 {
-    // SAFETY: tcb is the running caller; fields are unclaimable until
-    // endpoint_call publishes them.
-    unsafe { crate::sched::thread::open_park_episode(tcb) };
-    #[cfg(debug_assertions)]
-    // SAFETY: tcb is the running caller's valid TCB.
-    unsafe { &(*tcb).park_episode }.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    debug_assert!(
+        result != WaitResult::Delivered,
+        "sys_ipc_call: a call ended with no result"
+    );
+    match result
+    {
+        WaitResult::Reply => Ok(()),
+        WaitResult::Delivered => Err(SyscallError::Interrupted),
+        WaitResult::Interrupted | WaitResult::TimedOut | WaitResult::NoReceiver =>
+        {
+            answer_of_wait(result)
+        }
+    }
 }
 
-/// Consume the reply disposition the park episode's wake-claim winner
-/// stamped. `Ok(())` means a REPLY deposit is present and `ipc_msg` is
-/// readable; `Err(WouldBlock)` means a timed call expired; `Err(NoReceiver)`
-/// means the endpoint's last capability with the Receive right went while the
-/// call was queued; `Err(Interrupted)`
-/// covers a cancelled episode (stop, server dealloc, teardown) and —
-/// fail-closed — a spurious resume with no deposit at all. The Acquire pairs with the stamp's Release, ordering the deposit
-/// payload before the caller's `ipc_msg` reads. Reading `ipc_msg` without
-/// this gate was the #352 variant-B shape: a cancel/dealloc wake (or a
-/// spurious resume) surfaced stale `ipc_msg` bytes to userspace as a
-/// successful reply, clobbering the `Interrupted` the canceller deposited.
+/// The answer of any other wait that ended with `result`: `Ok` when what the thread
+/// waited for was delivered, and what else ended the wait otherwise.
+#[cfg(not(test))]
+fn answer_of_wait(result: WaitResult) -> Result<(), SyscallError>
+{
+    match result
+    {
+        WaitResult::Delivered | WaitResult::Reply => Ok(()),
+        WaitResult::Interrupted => Err(SyscallError::Interrupted),
+        WaitResult::TimedOut => Err(SyscallError::WouldBlock),
+        WaitResult::NoReceiver => Err(SyscallError::NoReceiver),
+    }
+}
+
+/// Give up the CPU for the wait the running thread `tcb` has begun and committed,
+/// and return its result once it is over (`ipc::finish_wait`).
 ///
 /// # Safety
-/// `tcb` must be the current thread's valid TCB, resuming from a
-/// `sys_ipc_call` park episode.
+/// `tcb` is the running thread's TCB, in syscall context with interrupts disabled
+/// and no lock held, and its wait is committed.
 #[cfg(not(test))]
-unsafe fn consume_call_disposition(
-    tcb: *mut crate::sched::thread::ThreadControlBlock,
-) -> Result<(), SyscallError>
+#[inline]
+unsafe fn wait_out(tcb: *mut crate::sched::thread::ThreadControlBlock) -> WaitResult
 {
-    // SAFETY: tcb valid per caller contract.
-    let disposition = unsafe {
-        (*tcb)
-            .park_disposition
-            .load(core::sync::atomic::Ordering::Acquire)
-    };
-    // Spurious-resume tripwire (#361): every legitimate wake stamps the
-    // episode at its claim site; a stale or missing stamp means this resume
-    // was produced by nothing that owed it (#352-class leaked wake).
-    #[cfg(debug_assertions)]
-    {
-        // SAFETY: tcb valid per caller contract.
-        let park = unsafe { &(*tcb).park_episode }.load(core::sync::atomic::Ordering::Relaxed);
-        // SAFETY: tcb valid per caller contract.
-        let deposit =
-            unsafe { &(*tcb).deposit_episode }.load(core::sync::atomic::Ordering::Relaxed);
-        debug_assert!(
-            deposit == park,
-            "sys_ipc_call: spurious resume tid={} park_episode={park} \
-             deposit_episode={deposit} disposition={disposition}",
-            // SAFETY: tcb valid per caller contract.
-            unsafe { (*tcb).thread_id },
-        );
-    }
-    if disposition == crate::sched::thread::PARK_DISPOSITION_REPLY
-    {
-        return Ok(());
-    }
-    // A timed call's expiry claimed the episode (send or reply phase).
-    if disposition == crate::sched::thread::PARK_DISPOSITION_TIMED_OUT
-    {
-        return Err(SyscallError::WouldBlock);
-    }
-    // The endpoint's drain released the queued call: no receiver is left.
-    if disposition == crate::sched::thread::PARK_DISPOSITION_NO_RECEIVER
-    {
-        return Err(SyscallError::NoReceiver);
-    }
-    // INTERRUPTED, or NONE (no deposit at all — spurious resume; the debug
-    // tripwire above has already named it). Fail closed: Interrupted is
-    // strictly better than surfacing stale ipc_msg bytes as a success.
-    debug_assert!(
-        disposition == crate::sched::thread::PARK_DISPOSITION_INTERRUPTED,
-        "sys_ipc_call: resume with disposition={disposition} (no deposit)",
-    );
-    Err(SyscallError::Interrupted)
+    // SAFETY: scheduler initialised; called from syscall context.
+    unsafe { crate::sched::schedule(crate::sched::Requeue::IfRunnable) };
+    // SAFETY: tcb is the running thread, back from its schedule(); no lock is held.
+    unsafe { crate::ipc::finish_wait(tcb) }
 }
 
 /// The scheduler deadline of a call bounded by `timeout_ms`: `0`, no
@@ -811,7 +775,7 @@ fn call_deadline(timeout_ms: u32) -> u64
     }
 }
 
-/// The steps a call owes after its park: its endpoint pin's release, and the
+/// The steps a call owes once its wait has begun: its endpoint pin's release, and the
 /// yield, to the server its wake reserved (`sched::schedule_passing`) or
 /// through `schedule()`. The ordering of [`finish_call`], over a trait so a
 /// host model drives it.
@@ -861,7 +825,7 @@ pub(crate) trait CallFinish
 ///
 /// # Safety
 /// Syscall context with interrupts disabled and no lock held, the calling
-/// thread's park committed; `passed` is a reservation of this syscall's wake,
+/// thread's wait committed; `passed` is a reservation of this syscall's wake,
 /// with no `schedule()` since.
 #[inline]
 pub(crate) unsafe fn finish_call<F: CallFinish>(f: &mut F, passed: Option<F::Passed>)
@@ -929,7 +893,7 @@ impl CallFinish for KernelCallFinish
     #[inline]
     unsafe fn switch_to(&mut self, passed: Self::Passed)
     {
-        // SAFETY: the reservation of this syscall's wake, the caller's park
+        // SAFETY: the reservation of this syscall's wake, the caller's wait
         // committed, with no schedule() since (finish_call's contract).
         unsafe { crate::sched::schedule_passing(passed) };
     }
@@ -1045,7 +1009,7 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
     // Stage the message in place, in this thread's own ipc_msg: endpoint_call
     // copies its valid part into a waiting server, or leaves it there for the
     // receive that binds this caller from the send queue.
-    // SAFETY: tcb is the running thread outside any park, so it owns its
+    // SAFETY: tcb is the running thread outside any wait, so it owns its
     // ipc_msg: no other thread reads or writes it before endpoint_call
     // publishes the call.
     let msg = unsafe { &mut (*tcb).ipc_msg };
@@ -1076,17 +1040,12 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
             {
                 return Err(SyscallError::NoReceiver);
             }
-            // SAFETY: cspace_ptr validated above; no lock is held, and no park
-            // episode is open.
+            // SAFETY: cspace_ptr validated above; no lock is held, and the thread
+            // waits for nothing.
             unsafe { end_carried_receives(cspace_ptr, handles) }?;
         }
         msg.set_caps(handles);
     }
-
-    // Open the park episode while this thread still owns its wake fields
-    // (claimability begins only inside endpoint_call).
-    // SAFETY: tcb is the running caller.
-    unsafe { open_call_episode(tcb) };
 
     let deadline = call_deadline(timeout_ms);
 
@@ -1112,11 +1071,11 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
         // The server was already blocked in recv: endpoint_call completed the
         // rendezvous. Move any caps in this caller's context before waking the
         // server, so its resumed recv only publishes the results and never
-        // re-derives this caller from reply_tcb (which a concurrent
-        // cancel/dealloc of the caller can clear to null or free). See
+        // re-derives this caller from reply_tcb (which an event from outside or a
+        // dealloc of the caller can clear to null or free). See
         // `deliver_call_caps`.
-        // SAFETY: tcb is the running caller; woken_server is a valid TCB pinned
-        // by its wake_in_flight claim until its wake below, holding
+        // SAFETY: tcb is the running caller; woken_server is a valid TCB, kept by
+        // the wake it is owed, which follows below, and holds
         // the message endpoint_call copied; endpoint_call released ep.lock, so
         // no lock is held.
         unsafe {
@@ -1128,18 +1087,17 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
             unsafe { (*woken_server).magic },
             crate::sched::thread::TCB_MAGIC
         );
-        // A committed park makes the hint Sync: this thread's schedule() below
+        // A blocked caller makes the hint Sync: this thread's schedule() below
         // follows before any return to user mode, so the server may run here,
         // and a pass here is reserved for that schedule() to switch to.
         // SAFETY: woken_server returned by endpoint_call; is valid TCB; a Sync
-        // hint's caller is this running thread, its park committed.
+        // hint's caller is this running thread, blocked.
         let target = unsafe { crate::sched::select_wake_target(woken_server, None, hint) };
         debug_assert!(target.cpu < crate::sched::MAX_CPUS);
         if hint == crate::sched::WakeHint::Sync && target.link == crate::sched::WakeLink::Front
         {
-            // SAFETY: woken_server is a valid TCB, pinned by the bind's claim;
-            // target, a pass, came from select_wake_target with Sync, this
-            // thread's park committed; a reservation goes to finish_call
+            // SAFETY: woken_server is a valid TCB, owed this wake; target, a pass,
+            // came from select_wake_target with Sync, this thread blocked; a reservation goes to finish_call
             // below, which settles it (schedule_passing, or link_passed_now
             // before a last release's teardown) with interrupts disabled from
             // the reservation until then.
@@ -1154,32 +1112,32 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
     }
     else if let crate::ipc::endpoint::CallRendezvous::NoReceiver = result
     {
-        // No thread can receive on the endpoint again; nothing was queued or
-        // parked, and `slot`'s pin drops on return.
+        // No thread can receive on the endpoint again; no wait began, and `slot`'s
+        // pin drops on return.
         return Err(SyscallError::NoReceiver);
     }
 
     // Release the endpoint pin before the yield (the pin-before-park rule of
-    // `PinnedCap`): the park's binding now keeps this thread reachable, and
-    // the endpoint's drain claims it if no capability with the Receive right
-    // is left. Then yield CPU — the current thread is now Blocked — to the
-    // reserved server when the rules run it next.
+    // `PinnedCap`): what names this thread for its wait now keeps it reachable, and
+    // the endpoint's drain ends its wait if no capability with the Receive right
+    // is left. Then yield the CPU, to the reserved server when the rules run it
+    // next.
     // SAFETY: syscall context with interrupts disabled and no lock held; a
-    // reservation in passed is this syscall's wake above, this thread's park
+    // reservation in passed is this syscall's wake above, this thread's wait
     // committed, with no schedule() since.
     unsafe { finish_call(&mut KernelCallFinish { pin: Some(slot) }, passed) };
 
-    // On resume: consume the disposition the episode's wake-claim winner
-    // stamped; only a REPLY deposit makes ipc_msg readable.
-    // SAFETY: tcb still valid after resume.
-    unsafe { consume_call_disposition(tcb) }?;
+    // Only a reply makes ipc_msg readable.
+    // SAFETY: tcb is the running thread, back from the yield of its wait; no lock
+    // is held.
+    answer_of_call(unsafe { crate::ipc::finish_wait(tcb) })?;
 
     // Deliver the reply, which the replier (sys_ipc_reply after
     // endpoint_reply) wrote in this thread's ipc_msg: its data words and cap
     // results, in this thread's own address space.
-    // SAFETY: tcb still valid; the replier wrote ipc_msg before the REPLY
-    // disposition consumed above, and no other thread writes it until this
-    // one parks again, so the shared reference lives through no write.
+    // SAFETY: tcb still valid; the replier wrote ipc_msg before its wake, and no
+    // other thread writes it until this one waits again, so the shared reference
+    // lives through no write.
     let reply = unsafe { &(*tcb).ipc_msg };
     let counts = deliver_message(tf, buf, reply);
     tf.set_ipc_call_return(0, reply.label, counts);
@@ -1251,12 +1209,11 @@ enum Received
 {
     /// A caller was waiting and is bound to the receiver.
     Bound(crate::ipc::endpoint::BoundSender),
-    /// No caller was waiting and the receiver's park committed: its
-    /// `schedule()` blocks it.
+    /// No caller was waiting and the receiver waits: its `schedule()` blocks it.
     Parked,
-    /// No caller was waiting and the receiver's park was refused: its
+    /// No caller was waiting, and the receiver's wait was over at its commit: its
     /// `schedule()` does not block it.
-    ParkRefused,
+    WaitOver,
 }
 
 /// The syscall a [`receive_on`] belongs to.
@@ -1271,8 +1228,7 @@ enum ReceiveOf
 }
 
 /// The receive step of `SYS_IPC_RECV` on `ep_state`: [`Received`] when a
-/// caller was waiting or `tcb` parked on the recv queue (or its park was
-/// refused), `Err(WouldBlock)` for an empty try-once, `Err(NoReceiver)` when
+/// caller was waiting or `tcb` waits on the endpoint, `Err(WouldBlock)` for an empty try-once, `Err(NoReceiver)` when
 /// no capability with the Receive right on the endpoint is left, and
 /// `Err(Interrupted)` when one is but `cap`, the one the syscall resolved, has
 /// left its slot or a call that carries it has ended its receives.
@@ -1300,10 +1256,10 @@ unsafe fn receive_on(
     of: ReceiveOf,
 ) -> Result<Received, SyscallError>
 {
-    // Before the receive's park: a claimant of a park in a slot finds tcb
-    // through the slot record, whose SeqCst publish orders this store before
-    // the claim; one of a queued park dequeues tcb under ep.lock, whose release
-    // after the link does.
+    // Before the receive's wait: a call that takes tcb from a slot finds it
+    // through the slot's record, whose SeqCst publish orders this store before
+    // that; one that takes it from the queue holds ep.lock, whose release after
+    // the link does.
     // SAFETY: tcb is the running thread (the caller's contract), and the mark
     // is an atomic.
     unsafe {
@@ -1336,7 +1292,7 @@ unsafe fn receive_on(
         Ok(bound) => Ok(Received::Bound(bound)),
         Err(crate::ipc::endpoint::RecvMiss::NoSender) if try_once => Err(SyscallError::WouldBlock),
         Err(crate::ipc::endpoint::RecvMiss::NoSender) => Ok(Received::Parked),
-        Err(crate::ipc::endpoint::RecvMiss::ParkRefused) => Ok(Received::ParkRefused),
+        Err(crate::ipc::endpoint::RecvMiss::WaitOver) => Ok(Received::WaitOver),
         Err(crate::ipc::endpoint::RecvMiss::NoReceiver) => Err(SyscallError::NoReceiver),
         Err(crate::ipc::endpoint::RecvMiss::Interrupted) => Err(SyscallError::Interrupted),
     }
@@ -1395,12 +1351,8 @@ pub fn sys_ipc_recv(tf: UserFrame) -> Result<u64, SyscallError>
     // live while it runs; tcb is the running thread; no lock is held.
     unsafe { preallocate_receive(tcb, cspace_ptr) }?;
 
-    // Open the park episode before the recv-queue link can publish.
-    // SAFETY: tcb is the running caller, not yet claimable.
-    unsafe { crate::sched::thread::open_park_episode(tcb) };
-
     // SAFETY: ep_state is the state of the Endpoint `slot` pins until the drop
-    // before the park below (or the return of the immediate delivery); tcb is
+    // before the yield below (or the return of the immediate delivery); tcb is
     // the running thread (current_tcb above); no scheduler lock and no ep.lock
     // held.
     let result = unsafe { receive_on(ep_state, cap, tcb, timeout_ms, ReceiveOf::Recv) }?;
@@ -1412,10 +1364,9 @@ pub fn sys_ipc_recv(tf: UserFrame) -> Result<u64, SyscallError>
     if let Received::Bound(bound) = result
     {
         // A caller was waiting; deliver message immediately. The caller's TCB
-        // is not read from here on: once the endpoint lock dropped, a
-        // canceller (a timed call's expiry, a teardown) may have
-        // claimed the binding and woken it, and it may have exited and been
-        // freed. Its message was copied into this thread's ipc_msg, and its
+        // is not read from here on: an event from outside (a timed call's expiry,
+        // the caller's end) may have ended its wait, and it may have exited and
+        // been freed. Its message was copied into this thread's ipc_msg, and its
         // CSpace identity into `bound`, under the lock.
         //
         // Transfer caps from caller to server (if any). The pre-allocation
@@ -1439,13 +1390,13 @@ pub fn sys_ipc_recv(tf: UserFrame) -> Result<u64, SyscallError>
     // else: No caller; server is now Blocked on recv queue. Yield.
 
     // Release the endpoint pin before parking (the pin-before-park rule of
-    // `PinnedCap`); a drain of the endpoint claims this receiver when its
+    // `PinnedCap`); a drain of the endpoint ends this receive when its
     // capability leaves its slot or is sent in a call.
     drop(slot);
 
-    // SAFETY: tcb is the running receiver, whose receive parked it (or had its
-    // park refused) in this syscall; tf is its own frame and server_buf its
-    // IPC buffer; no lock is held; a receive makes no reservation.
+    // SAFETY: tcb is the running receiver, whose receive committed a wait in this
+    // syscall; tf is its own frame and server_buf its IPC buffer; no lock is held; a
+    // receive makes no reservation.
     unsafe { deliver_after_park(tf, tcb, server_buf, None) }
 }
 
@@ -1493,23 +1444,22 @@ unsafe fn preallocate_receive(
     })
 }
 
-/// The end of a receive that bound no caller: block at `schedule()` (which
-/// returns at once when the park was refused or already woken), then report
-/// the park's cancellation or deliver the message a waking caller deposited.
+/// The end of a receive that bound no caller: block at `schedule()` (which returns
+/// at once when the wait is over), then report what else ended the wait, or deliver
+/// the message a waking caller deposited.
 ///
 /// # Errors
-/// `Interrupted` (an upcall cancelled the park, or the endpoint's receives were
-/// ended as its capability left its slot or was sent, and others are left),
-/// `WouldBlock` (a timed receive expired), and `NoReceiver` (the endpoint's
-/// last capability with the Receive right went).
+/// `Interrupted` (an upcall ended the wait, or the endpoint's receives were ended
+/// as its capability left its slot or was sent, and others are left), `WouldBlock`
+/// (a timed receive expired), and `NoReceiver` (the endpoint's last capability with
+/// the Receive right went).
 ///
 /// # Safety
-/// `tcb` must be the running thread, whose receive in this syscall opened a
-/// park episode and parked it (or had the park refused); `tf` its own frame,
-/// running in its own address space, and `server_buf` its IPC buffer; no lock
-/// may be held. `passed`, when given, is the reservation of a
-/// [`wake_passing`](crate::sched::wake_passing) this thread made after its
-/// park committed in this syscall, with no `schedule()` since and interrupts
+/// `tcb` must be the running thread, whose receive in this syscall committed a wait;
+/// `tf` its own frame, running in its own address space, and `server_buf` its IPC
+/// buffer; no lock may be held. `passed`, when given, is the reservation of a
+/// [`wake_passing`](crate::sched::wake_passing) this thread made after it blocked in
+/// this syscall, with no `schedule()` since and interrupts
 /// disabled throughout.
 #[cfg(not(test))]
 #[expect(
@@ -1525,42 +1475,30 @@ unsafe fn deliver_after_park(
     passed: Option<crate::sched::PassedThread>,
 ) -> Result<u64, SyscallError>
 {
-    if let Some(caller) = passed
+    let result = if let Some(caller) = passed
     {
         // SAFETY: the reservation of this syscall's reply wake, made after
-        // this thread's park committed, with no schedule() since (contract).
+        // this thread blocked, with no schedule() since (contract).
         unsafe { crate::sched::schedule_passing(caller) };
+        // SAFETY: tcb is the running thread, back from the yield of its wait; no
+        // lock is held.
+        unsafe { crate::ipc::finish_wait(tcb) }
     }
     else
     {
-        // SAFETY: scheduler initialized; called from syscall context.
-        unsafe { crate::sched::schedule(crate::sched::Requeue::IfRunnable) };
-    }
-
-    // A cancellation claim (an upcall or a teardown while parked, or one that
-    // refused the park commit) stamped the episode INTERRUPTED, as the
-    // endpoint's interrupt drain did (a Receive capability that a receive came
-    // through went or was sent, others are left); its recv-queue drain (none is
-    // left) stamped it NO_RECEIVER, and a timed receive's expiry TIMED_OUT;
-    // consume it before the ipc_msg read — publishing the stale message into
-    // the server's userspace buffer as a success was the #363 recv surface.
-    // SAFETY: tcb still valid after resume.
-    match unsafe { crate::sched::thread::consume_park_cancel(tcb) }
-    {
-        crate::sched::thread::ParkCancel::None =>
-        {}
-        crate::sched::thread::ParkCancel::Interrupted => return Err(SyscallError::Interrupted),
-        crate::sched::thread::ParkCancel::TimedOut => return Err(SyscallError::WouldBlock),
-        crate::sched::thread::ParkCancel::NoReceiver => return Err(SyscallError::NoReceiver),
-    }
+        // SAFETY: tcb is the running thread, its wait committed; no lock is held.
+        unsafe { wait_out(tcb) }
+    };
+    // Before the ipc_msg read: with any other result the message is a stale one.
+    answer_of_wait(result)?;
 
     // On resume, deliver the message the waking caller copied into ipc_msg.
     //
     // The caller-side `sys_ipc_call` already performed any cap move in its own
     // context (where its CSpace is provably live) and replaced ipc_msg's
     // handles with the DESTINATION cap handles. We MUST NOT re-derive the
-    // caller from reply_tcb to move caps here: a concurrent cancel/dealloc of
-    // the caller may have cleared the slot to null or freed the caller, and
+    // caller from reply_tcb to move caps here: an event from outside, or a dealloc
+    // of the caller, may have cleared the slot to null or freed the caller, and
     // dereferencing it crashes under SMP load. We only publish the
     // already-moved results. See the server-was-waiting branch of
     // `sys_ipc_call`.
@@ -1638,9 +1576,9 @@ unsafe fn deliver_received(
 /// The endpoint lookup and the receive's cap-slot pre-allocation come first,
 /// and their errors reply nothing and leave the binding. Then the reply runs
 /// ([`deposit_reply`]); its errors return without receiving, and leave no
-/// binding (a claimed caller is woken with the failure sentinel). Then the
+/// binding (the caller is woken with the failure sentinel). Then the
 /// receive runs, and only then is the caller woken: with [`WakeHint::Sync`]
-/// when the receive parked, since the server then blocks, and with
+/// when the receive waits, since the server then blocks, and with
 /// [`WakeHint::WakerRuns`] otherwise, since the server runs on. A caller
 /// placed on the server's CPU at the server's rank or above runs before the
 /// server returns to user mode. A fault-blocked caller is woken the same way,
@@ -1696,25 +1634,22 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
     let Replied { caller, returned } =
         unsafe { deposit_reply(tf, tcb, label, data_count, cap_count) }?;
 
-    // Open the park episode before the recv-queue link can publish.
-    // SAFETY: tcb is the running caller, not yet claimable.
-    unsafe { crate::sched::thread::open_park_episode(tcb) };
     // SAFETY: ep_state is the state of the Endpoint `slot` pins until the drop
     // below; tcb is the running thread; no scheduler lock and no ep.lock held.
     let received = unsafe { receive_on(ep_state, cap, tcb, timeout_ms, ReceiveOf::ReplyRecv) };
     drop(slot);
 
-    // The deferred wake. The claim pinned the caller until now, so its level
-    // is read before the wake, after which it may run and exit elsewhere. A
-    // parked receive's wake may reserve the caller for the schedule() of
+    // The deferred wake. That it is owed has kept the caller until now, so its
+    // level is read before the wake, after which it may run and exit elsewhere. A
+    // waiting receive's wake may reserve the caller for the schedule() of
     // deliver_after_park below.
     let hint =
         crate::sched::fair::reply_hint(returned, || matches!(received, Ok(Received::Parked)));
     let (runs_first, passed) = if hint == crate::sched::WakeHint::Sync
     {
-        // SAFETY: caller is pinned by the claim; its deposit is stamped, and
-        // this is its wake. tcb is the running thread, the waker, its park
-        // committed in this syscall, and its pin dropped before this wake;
+        // SAFETY: the reply ended the caller's wait and left its result, and this
+        // is its wake. tcb is the running thread, the waker, blocked in this
+        // syscall, and its pin dropped before this wake;
         // its schedule() follows in deliver_after_park, which takes the
         // reservation, with interrupts disabled from the reservation until
         // then.
@@ -1722,9 +1657,8 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
     }
     else
     {
-        // SAFETY: caller is pinned by the claim; its deposit is stamped, and
-        // this is its wake. tcb is the running thread, the waker, which runs
-        // on.
+        // SAFETY: the reply ended the caller's wait and left its result, and this
+        // is its wake. tcb is the running thread, the waker, which runs on.
         (unsafe { wake_replied(caller, tcb, hint) }, None)
     };
 
@@ -1735,7 +1669,7 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
     {
         Ok(Received::Bound(bound)) =>
         {
-            debug_assert!(passed.is_none(), "a reservation without a parked receive");
+            debug_assert!(passed.is_none(), "a reservation without a waiting receive");
             // SAFETY: as in sys_ipc_recv's immediate delivery: tcb is the
             // running receiver, whose ipc_msg holds the bound message; no
             // lock is held.
@@ -1745,18 +1679,17 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
             unsafe { deliver_received(tf, tcb, server_buf) };
             Ok(0)
         }
-        Ok(Received::Parked | Received::ParkRefused) =>
+        Ok(Received::Parked | Received::WaitOver) =>
         {
-            // SAFETY: tcb is the running receiver, whose receive parked it (or
-            // had its park refused) in this syscall; tf is its own frame and
-            // server_buf its IPC buffer; no lock is held; passed is the
-            // reservation of the reply wake above, made only for a parked
-            // receive (its Sync hint).
+            // SAFETY: tcb is the running receiver, whose receive committed a wait in
+            // this syscall; tf is its own frame and server_buf its IPC buffer; no
+            // lock is held; passed is the reservation of the reply wake above, made
+            // only for a blocked receiver (its Sync hint).
             return unsafe { deliver_after_park(tf, tcb, server_buf, passed) };
         }
         Err(e) =>
         {
-            debug_assert!(passed.is_none(), "a reservation without a parked receive");
+            debug_assert!(passed.is_none(), "a reservation without a waiting receive");
             Err(e)
         }
     };
@@ -1771,8 +1704,8 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
     result
 }
 
-/// Wake `caller`, whose reply deposit the running server `server` has
-/// stamped, placed by `hint`, leaving this CPU out when the server outranks
+/// Wake `caller`, whose wait the running server `server` has ended by its reply,
+/// placed by `hint`, leaving this CPU out when the server outranks
 /// an RT caller and runs on ([`reply_wake_exclusion`]); a fair caller is
 /// passed onto it whatever the server's class. Returns whether the
 /// server must yield to it before returning to user mode: the wake is
@@ -1788,8 +1721,8 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
 /// [`reply_wake_exclusion`]: crate::sched::reply_wake_exclusion
 ///
 /// # Safety
-/// `caller` must be pinned by `server`'s won reply claim, its deposit
-/// stamped, and this its only wake; `server` the running thread. The hint's
+/// `caller` is a thread whose wait `server`'s reply ended, its result left, and this
+/// the one wake it is owed; `server` the running thread. The hint's
 /// contract ([`select_wake_target`](crate::sched::select_wake_target)) holds.
 ///
 /// [`WakeHint::WakerRuns`]: crate::sched::WakeHint::WakerRuns
@@ -1826,19 +1759,19 @@ pub(crate) unsafe fn wake_replied(
         && !crate::sched::run_queue::outranks(server_level, caller_level)
 }
 
-/// [`wake_replied`] for a server whose receive parked in its
+/// [`wake_replied`] for a server whose receive blocked it in its
 /// `SYS_IPC_REPLY_RECV` ([`WakeHint::Sync`]): no CPU is left out, as
 /// [`reply_wake_exclusion`] leaves none for that hint, and a pass on this CPU
 /// is reserved for the server's `schedule()`
-/// ([`wake_passing`](crate::sched::wake_passing)). No server yields after
-/// its park, so there is no `runs_first` answer.
+/// ([`wake_passing`](crate::sched::wake_passing)). A server that blocks yields to
+/// nobody, so there is no `runs_first` answer.
 ///
 /// [`reply_wake_exclusion`]: crate::sched::reply_wake_exclusion
 ///
 /// # Safety
-/// `caller` must be pinned by the running server's won reply claim, its
-/// deposit stamped, and this its only wake; the server's receive parked it in
-/// this syscall, and a returned reservation goes to [`deliver_after_park`]'s
+/// `caller` is a thread whose wait the running server's reply ended, its result
+/// left, and this the one wake it is owed; the server's receive blocked it in this
+/// syscall, and a returned reservation goes to [`deliver_after_park`]'s
 /// `schedule_passing` with interrupts disabled until then.
 ///
 /// [`WakeHint::Sync`]: crate::sched::WakeHint::Sync
@@ -1852,8 +1785,8 @@ pub(crate) unsafe fn wake_replied_passing(
         unsafe { crate::sched::select_reply_target(caller, None, crate::sched::WakeHint::Sync) };
     if target.link == crate::sched::WakeLink::Front
     {
-        // SAFETY: caller is pinned by the claim; target, a pass, came from
-        // select_wake_target with Sync, the waker's park committed (contract).
+        // SAFETY: caller is owed this wake; target, a pass, came from
+        // select_wake_target with Sync, the waker blocked (contract).
         unsafe { crate::sched::wake_passing(caller, target) }
     }
     else
@@ -1865,14 +1798,14 @@ pub(crate) unsafe fn wake_replied_passing(
     }
 }
 
-/// A reply [`deposit_reply`] deposited: the claimed caller, whose wake the
+/// A reply [`deposit_reply`] deposited: the caller, whose wake the
 /// syscall owes, and how the reply found the caller's turn when it moved it
 /// back.
 #[cfg(not(test))]
 struct Replied
 {
-    /// The caller, a `SYS_IPC_CALL` caller or a fault-blocked thread, pinned
-    /// by the won claim until its wake.
+    /// The caller, a `SYS_IPC_CALL` caller or a fault-blocked thread, kept by the
+    /// wake that it is owed.
     caller: *mut crate::sched::thread::ThreadControlBlock,
     /// What [`return_turn`](crate::sched::turn::return_turn) found: the
     /// wake sends a caller whose turn ran out to the tail.
@@ -1880,11 +1813,12 @@ struct Replied
 }
 
 /// The reply of `SYS_IPC_REPLY` and `SYS_IPC_REPLY_RECV` as the running
-/// server `tcb`: claim the binding, deposit the reply in the claimed caller
+/// server `tcb`: take the bound caller and end its wait
+/// (`ipc::endpoint::endpoint_reply`), deposit the reply in it
 /// ([`reply_to_call`] for a `SYS_IPC_CALL` caller, [`reply_to_fault`] for a
-/// fault-blocked thread), each deposit stamped whatever its outcome
+/// fault-blocked thread), each with a result whatever its outcome
 /// ([`sys_ipc_reply`] describes the protocol), and move the caller's turn
-/// back, all past the claim in [`finish_reply`]. Returns the caller and what
+/// back, all of it in [`finish_reply`]. Returns the caller and what
 /// the turn's move found, the caller's wake left to the syscall, which places
 /// it by what the server does next.
 ///
@@ -1899,8 +1833,8 @@ struct Replied
 /// # Safety
 /// `tcb` must be the calling thread's valid TCB and `tf` its frame, in
 /// syscall context with no lock held. The returned caller must be woken
-/// with `enqueue_and_wake` before the syscall returns: its `wake_in_flight`
-/// pin holds its teardown until then.
+/// with `enqueue_and_wake` before the syscall returns: its teardown waits for
+/// that wake.
 #[cfg(not(test))]
 #[expect(
     clippy::inline_always,
@@ -1916,19 +1850,16 @@ unsafe fn deposit_reply(
     cap_count: usize,
 ) -> Result<Replied, SyscallError>
 {
-    // Claim the binding first. `endpoint_reply` CASes `reply_tcb` from the
-    // bound caller to null; a canceller or a dealloc of either thread that
-    // loses to it leaves the caller to this reply, and the caller's
-    // `dealloc_object(Thread)` waits on its `wake_in_flight` pin, which only
-    // this reply's wake clears. Every read of the caller below therefore
-    // follows the claim.
+    // End the caller's wait first. From then on it is kept by the wake this reply
+    // owes it; before, an event from outside could take it back, and free it. So
+    // every read of the caller below follows this.
     // SAFETY: tcb is the calling thread's valid TCB; no scheduler or endpoint
     // lock is held.
     let Some(caller) = (unsafe { crate::ipc::endpoint::endpoint_reply(tcb) })
     else
     {
-        // No caller is bound (none pending, or a canceller already claimed
-        // it, handing its turn back before its claim). A payload or cap check
+        // No caller is bound (none pending, or an event from outside has ended its
+        // wait, and it has its turn back). A payload or cap check
         // that fails still reports its own error (the documented precedence);
         // otherwise the missing reply capability. The checks stage into the
         // replier's own ipc_msg, which the running thread owns and whose last
@@ -1954,7 +1885,8 @@ unsafe fn deposit_reply(
     Ok(Replied { caller, returned })
 }
 
-/// The steps of a reply past its won claim: the deposit for the claimed
+/// The steps of a reply past its claim, the end of the caller's wait by
+/// `ipc::endpoint::endpoint_reply`: the deposit for the claimed
 /// caller's kind, the move of the caller's turn back, and the wake of a
 /// caller whose reply failed. The ordering of [`finish_reply`], over a trait
 /// so a host model drives it.
@@ -1969,13 +1901,13 @@ trait ReplyFinish
     /// # Safety
     /// [`finish_reply`]'s.
     unsafe fn is_fault(&self) -> bool;
-    /// The deposit for a fault-blocked thread ([`reply_to_fault`]), stamped
+    /// The deposit for a fault-blocked thread ([`reply_to_fault`]), made
     /// whatever its outcome.
     ///
     /// # Safety
     /// [`finish_reply`]'s.
     unsafe fn deposit_fault(&mut self) -> Result<(), Self::Error>;
-    /// The deposit for a `SYS_IPC_CALL` caller ([`reply_to_call`]), stamped
+    /// The deposit for a `SYS_IPC_CALL` caller ([`reply_to_call`]), made
     /// whatever its outcome.
     ///
     /// # Safety
@@ -1987,7 +1919,7 @@ trait ReplyFinish
     /// # Safety
     /// [`finish_reply`]'s.
     unsafe fn return_turn(&mut self) -> crate::sched::turn::Returned;
-    /// Wake the caller of a failed reply, its failure deposit stamped, with
+    /// Wake the caller of a failed reply, its failure deposit made, with
     /// no hint (`WakeHint::None`).
     ///
     /// # Safety
@@ -2035,7 +1967,7 @@ unsafe fn finish_reply<R: ReplyFinish>(r: &mut R)
     let returned = unsafe { r.return_turn() };
     if let Err(e) = deposited
     {
-        // SAFETY: as above; the deposit is stamped and the turn moved back.
+        // SAFETY: as above; the deposit is made and the turn moved back.
         unsafe { r.wake_failed() };
         return Err(e);
     }
@@ -2118,7 +2050,7 @@ impl ReplyFinish for KernelReply
     #[inline]
     unsafe fn wake_failed(&mut self)
     {
-        // SAFETY: caller pinned by the claim, its deposit stamped, and this
+        // SAFETY: caller pinned by the claim, its deposit made, and this
         // its only wake; server is the running thread. A WakeHint::None wake
         // never asks the server to yield.
         let must_yield =
@@ -2136,17 +2068,17 @@ impl ReplyFinish for KernelReply
 /// caller and move the capabilities ([`stage_call_reply`]), or, on any
 /// failure, replace what was staged with the synthetic
 /// `IPC_REPLY_TRANSFER_FAILED` reply (the sentinel label, zero data, zero
-/// caps); then stamp the deposit REPLY either way. The caller's wake is
+/// caps); then leave the result `Reply` either way. The caller's wake is
 /// [`deposit_reply`]'s on a failure and the syscall's otherwise.
 ///
 /// # Errors
-/// [`stage_call_reply`]'s, with the sentinel deposited and stamped.
+/// [`stage_call_reply`]'s, with the sentinel deposited.
 ///
 /// # Safety
 /// `server` must be the calling thread's valid TCB and `tf` its frame, in
 /// syscall context with no lock held; `caller` is the parked
-/// `SYS_IPC_CALL` caller whose reply claim it won inside `endpoint_reply`,
-/// pinned by that claim, which makes this the episode's only deposit.
+/// `SYS_IPC_CALL` caller whose wait it ended inside `endpoint_reply`, which makes
+/// this the only deposit.
 #[cfg(not(test))]
 #[expect(
     clippy::inline_always,
@@ -2179,18 +2111,10 @@ unsafe fn reply_to_call(
     }
     // Deposit complete (label and data words for the caller's return and
     // message registers or its own IPC buffer write on resume, sys_ipc_call;
-    // cap results for its cap-handle write; or the sentinel alone): stamp
-    // REPLY. The claim, the reply_tcb CAS won inside endpoint_reply, makes
-    // this the episode's only depositor; the stamp's Release orders the
-    // ipc_msg writes before the resume's reads.
-    // SAFETY: caller is pinned by the claim, whose winner is the episode's
-    // only depositor.
-    unsafe {
-        crate::sched::thread::stamp_park_deposit(
-            caller,
-            crate::sched::thread::PARK_DISPOSITION_REPLY,
-        );
-    }
+    // cap results for its cap-handle write; or the sentinel alone). The wake takes
+    // the caller's sched_lock after these writes, so its resume reads them.
+    // SAFETY: the reply ended the caller's wait, and has not yet woken it.
+    unsafe { crate::sched::thread::leave_result(caller, WaitResult::Reply) };
     staged
 }
 
@@ -2274,9 +2198,8 @@ unsafe fn stage_call_reply(
 /// capability names, in the server's `CSpace`, the endpoint the fault goes to
 /// next ([`stage_redirect`]).
 ///
-/// The reply binding is claimed before anything reads the caller: the won
-/// claim is what keeps the caller's TCB live (its `wake_in_flight` pin waits
-/// for this reply's wake), so every payload, capability, or destination
+/// The reply ends the caller's wait before anything reads the caller: the wake it
+/// then owes is what keeps the caller's TCB live, so every payload, capability, or destination
 /// failure after it consumes the binding and wakes the caller with the
 /// failure sentinel. With no caller bound, the payload and capability checks
 /// still run, so their errors keep precedence over `InvalidCapability`
@@ -2311,8 +2234,8 @@ pub fn sys_ipc_reply(tf: UserFrame) -> Result<u64, SyscallError>
     debug_assert_eq!(unsafe { (*caller).magic }, crate::sched::thread::TCB_MAGIC);
     // The reply has given the caller back its turn, and the server runs on.
     let hint = crate::sched::fair::reply_hint(returned, || false);
-    // SAFETY: caller pinned by the claim, its deposit stamped, and this its
-    // only wake; tcb is the running thread, the waker, which runs on.
+    // SAFETY: the reply ended the caller's wait and left its result, and this is
+    // the one wake it is owed; tcb is the running thread, the waker, which runs on.
     if unsafe { wake_replied(caller, tcb, hint) }
     {
         // The caller waits on this CPU at the server's rank or above: yield
@@ -2337,15 +2260,15 @@ pub fn sys_ipc_reply(tf: UserFrame) -> Result<u64, SyscallError>
 /// an unreadable word deposits no reason rather than failing the reply. A
 /// REDIRECT reply's one cap is resolved in `server`'s `CSpace`
 /// ([`stage_redirect`]); a refusal takes the unhandled outcome and returns its
-/// error. The outcome is recorded for the fault helper and the deposit
-/// stamped; the faulter's wake is left to [`finish_reply`] and the syscall, as
+/// error. The outcome is recorded for the fault helper;
+/// the faulter's wake is left to [`finish_reply`] and the syscall, as
 /// a `SYS_IPC_CALL` caller's is, and it resumes in `fault_dispatch`, not with a syscall value.
-/// The won `reply_tcb` CAS means no canceller also wakes the faulter, so
-/// recording the outcome here is race-free.
+/// The reply ended the faulter's wait, so nobody else wakes it, and recording the
+/// outcome here is race-free.
 ///
 /// # Errors
 /// [`stage_redirect`]'s, for a refused REDIRECT reply, with the unhandled
-/// outcome recorded and the deposit stamped; [`finish_reply`] then wakes the
+/// outcome recorded; [`finish_reply`] then wakes the
 /// faulter, as it wakes the caller of a failed `SYS_IPC_REPLY`, since the
 /// syscall returns the error without a wake.
 ///
@@ -2400,9 +2323,6 @@ unsafe fn reply_to_fault(
     };
     // SAFETY: caller pinned by the claim.
     unsafe { &(*caller).fault_outcome }.store(outcome, core::sync::atomic::Ordering::Release);
-    // SAFETY: caller pinned by the claim; the episode's exclusive claim is the
-    // reply_tcb CAS won inside endpoint_reply.
-    unsafe { crate::sched::thread::stamp_deposit_episode(caller) };
     result
 }
 
@@ -2692,13 +2612,9 @@ pub fn sys_notification_wait(tf: UserFrame) -> Result<u64, SyscallError>
         return Ok(0);
     }
 
-    // Open the park episode before the caller can be queued as a waiter.
-    // SAFETY: tcb is the running caller, not yet claimable.
-    unsafe { crate::sched::thread::open_park_episode(tcb) };
-
     // A timed wait is armed on the sleep list inside notification_wait's
     // sig.lock critical section, so the syscall never locks the notification
-    // again once the caller is a claimable waiter.
+    // again once the caller is queued.
     let deadline = if timeout_ms == 0
     {
         0
@@ -2719,49 +2635,33 @@ pub fn sys_notification_wait(tf: UserFrame) -> Result<u64, SyscallError>
     }
 
     // Release the notification pin before parking (the pin-before-park rule
-    // of `PinnedCap`); the notification's dealloc drain claims this waiter if
+    // of `PinnedCap`); the notification's dealloc drain ends this wait if
     // this was the last reference.
     drop(slot);
 
-    // Yield CPU.
-    // SAFETY: scheduler initialized; called from syscall context.
-    unsafe {
-        crate::sched::schedule(crate::sched::Requeue::IfRunnable);
-    }
-
-    // A cancellation claim (an upcall or a teardown while parked, or one that
-    // refused the park commit) stamped the episode INTERRUPTED, and the timer's expiry
-    // stamped it TIMED_OUT; consume the stamp before reading the deposit —
-    // the resume otherwise surfaces a stale 0-bits success.
-    // SAFETY: tcb still valid after resume.
-    let cancel = unsafe { crate::sched::thread::consume_park_cancel(tcb) };
+    // Yield the CPU until the wait is over.
+    // SAFETY: tcb is the running thread, its wait committed; no lock is held.
+    let result = unsafe { wait_out(tcb) };
     debug_assert!(
-        cancel != crate::sched::thread::ParkCancel::NoReceiver,
-        "sys_notification_wait: NO_RECEIVER stamped on a notification park"
+        result != WaitResult::NoReceiver,
+        "sys_notification_wait: a notification has no receiver to lose"
     );
-    if cancel == crate::sched::thread::ParkCancel::Interrupted
-    {
-        // SAFETY: tcb validated above.
-        unsafe {
-            (*tcb).wakeup_value = 0;
-        }
-        return Err(SyscallError::Interrupted);
-    }
 
-    // On resume, either `notification_send` stored delivered bits in
-    // wakeup_value, or the timer's expiry claimed the park and stamped it
-    // TIMED_OUT, depositing nothing: a timeout returns success with no bits
-    // (`notification_send` rejects zero-bit sends, so 0 bits is never a
-    // delivery). Both paths remove any sleep-list entry (and its deadline) as
-    // part of claiming the wake.
-    let bits = if cancel == crate::sched::thread::ParkCancel::TimedOut
+    // A send left its bits in wakeup_value. A timeout leaves nothing there, and
+    // returns success with no bits (`notification_send` rejects zero-bit sends, so
+    // 0 bits is never a delivery).
+    let bits = match result
     {
-        0
-    }
-    else
-    {
-        // SAFETY: tcb still valid after resume; wakeup_value set by the waker.
-        unsafe { (*tcb).wakeup_value }
+        WaitResult::Delivered =>
+        {
+            // SAFETY: tcb is the running thread, which owns its wake fields.
+            unsafe { (*tcb).wakeup_value }
+        }
+        WaitResult::TimedOut => 0,
+        WaitResult::Interrupted | WaitResult::Reply | WaitResult::NoReceiver =>
+        {
+            return Err(SyscallError::Interrupted);
+        }
     };
     // SAFETY: tcb validated above.
     unsafe {
@@ -2848,9 +2748,9 @@ pub fn sys_event_post(tf: UserFrame) -> Result<u64, SyscallError>
 ///
 /// On success returns `0` in rax/a0, the entry's payload word in the secondary
 /// return register (rdx/a1), and its tag word in the tertiary one (rsi/a2).
-/// The disambiguation between "data wake" and "timer wake" uses the park's
-/// disposition (`PARK_DISPOSITION_TIMED_OUT`, stamped by the timer's expiry)
-/// rather than an in-band sentinel on `wakeup_value`, because event payloads
+/// The disambiguation between "data wake" and "timer wake" uses the wait's result
+/// (`WaitResult::TimedOut`, left by the timer) rather than an in-band sentinel on
+/// `wakeup_value`, because event payloads
 /// may be any `u64` including 0. An upcall to the caller, or the
 /// destruction of the event queue while the caller is parked, returns
 /// `Interrupted`. Blocked receivers queue in arrival order and each post wakes
@@ -2896,13 +2796,9 @@ pub fn sys_event_recv(tf: UserFrame) -> Result<u64, SyscallError>
         };
     }
 
-    // Open the park episode before the caller can be queued as a waiter.
-    // SAFETY: tcb is the running caller, not yet claimable.
-    unsafe { crate::sched::thread::open_park_episode(tcb) };
-
     // A bounded wait is armed on the sleep list inside event_queue_recv's
     // eq.lock critical section, so the syscall never locks the queue again
-    // once the caller is a claimable waiter.
+    // once the caller is queued.
     let deadline = if timeout_ms == 0
     {
         0
@@ -2921,58 +2817,38 @@ pub fn sys_event_recv(tf: UserFrame) -> Result<u64, SyscallError>
         return Ok(0);
     }
 
-    // Queue was empty; `event_queue_recv` queued `tcb` on `eq.waiters` (or a
-    // refused commit rolled the park back — both outcomes resolve
-    // through `schedule()` below).
+    // The queue was empty, and `event_queue_recv` committed this thread's wait.
 
     // Release the event-queue pin before parking (the pin-before-park rule
-    // of `PinnedCap`); the queue's dealloc drain claims this waiter if this
+    // of `PinnedCap`); the queue's dealloc drain ends this wait if this
     // was the last reference.
     drop(slot);
 
-    // Yield CPU.
-    // SAFETY: scheduler initialized; called from syscall context.
-    unsafe {
-        crate::sched::schedule(crate::sched::Requeue::IfRunnable);
-    }
-
-    // A cancellation claim stamped the episode INTERRUPTED, and the timer's
-    // expiry stamped it TIMED_OUT; consume the stamp before the deposit read
-    // so a cancelled or expired timed wait never returns a stale payload.
-    // SAFETY: tcb still valid after resume.
-    let cancel = unsafe { crate::sched::thread::consume_park_cancel(tcb) };
+    // Yield the CPU until the wait is over.
+    // SAFETY: tcb is the running thread, its wait committed; no lock is held.
+    let result = unsafe { wait_out(tcb) };
     debug_assert!(
-        cancel != crate::sched::thread::ParkCancel::NoReceiver,
-        "sys_event_recv: NO_RECEIVER stamped on an event-queue park"
+        result != WaitResult::NoReceiver,
+        "sys_event_recv: an event queue has no receiver to lose"
     );
 
-    // On resume, exactly one of three outcomes: `event_queue_post` stored an
-    // entry in `wakeup_value` and `wakeup_tag`, a cancellation stamped
-    // INTERRUPTED, or the timer's expiry stamped TIMED_OUT. The claim of each
-    // removes any sleep-list entry (and its deadline).
-    // SAFETY: tcb still valid after resume; the waker's writes precede the
-    // wake.
+    // A post left its entry in `wakeup_value` and `wakeup_tag`, whose words are
+    // stale after any other end of the wait.
+    // SAFETY: tcb still valid after resume; the post's writes precede the wake.
     let payload = unsafe { (*tcb).wakeup_value };
     // SAFETY: as for wakeup_value above.
     let tag = unsafe { (*tcb).wakeup_tag };
     let entry = crate::ipc::event_queue::EventEntry { payload, tag };
     // SAFETY: tcb still valid after resume; the resuming syscall clears its
-    // wake fields with no lock, before the thread can park again (the fields'
+    // wake fields with no lock, before the thread can wait again (the fields'
     // ownership rule).
     unsafe { (*tcb).wakeup_value = 0 };
     // SAFETY: as for wakeup_value above.
     unsafe { (*tcb).wakeup_tag = 0 };
 
-    match cancel
-    {
-        crate::sched::thread::ParkCancel::Interrupted => Err(SyscallError::Interrupted),
-        crate::sched::thread::ParkCancel::TimedOut => Err(SyscallError::WouldBlock),
-        crate::sched::thread::ParkCancel::None | crate::sched::thread::ParkCancel::NoReceiver =>
-        {
-            set_event_return(tf, entry);
-            Ok(0)
-        }
-    }
+    answer_of_wait(result)?;
+    set_event_return(tf, entry);
+    Ok(0)
 }
 
 /// Write a received event entry into `SYS_EVENT_RECV`'s return registers:
@@ -3228,10 +3104,6 @@ pub fn sys_wait_set_wait(tf: UserFrame) -> Result<u64, SyscallError>
         return Ok(0);
     }
 
-    // Open the park episode before the caller can be queued as a waiter.
-    // SAFETY: tcb is the running caller, not yet claimable.
-    unsafe { crate::sched::thread::open_park_episode(tcb) };
-
     let deadline = if timeout_ms == 0
     {
         0
@@ -3251,37 +3123,19 @@ pub fn sys_wait_set_wait(tf: UserFrame) -> Result<u64, SyscallError>
     }
 
     // Release the wait-set pin before parking (the pin-before-park rule of
-    // `PinnedCap`); the wait set's dealloc drain claims this waiter if this
+    // `PinnedCap`); the wait set's dealloc drain ends this wait if this
     // was the last reference.
     drop(ws_slot);
 
-    // SAFETY: scheduler initialized; called from syscall context.
-    unsafe {
-        crate::sched::schedule(crate::sched::Requeue::IfRunnable);
-    }
-
-    // A cancellation claim stamped the episode INTERRUPTED, and a timed wait's
-    // expiry TIMED_OUT; consume it before the deposit read so a cancelled or
-    // expired wait cannot surface a stale badge.
-    // SAFETY: tcb still valid after resume.
-    let cancel = unsafe { crate::sched::thread::consume_park_cancel(tcb) };
-    if cancel != crate::sched::thread::ParkCancel::None
-    {
-        // SAFETY: tcb validated above.
-        unsafe {
-            (*tcb).wakeup_value = 0;
-        }
-        return Err(
-            if cancel == crate::sched::thread::ParkCancel::TimedOut
-            {
-                SyscallError::WouldBlock
-            }
-            else
-            {
-                SyscallError::Interrupted
-            },
-        );
-    }
+    // Yield the CPU until the wait is over.
+    // SAFETY: tcb is the running thread, its wait committed; no lock is held.
+    let result = unsafe { wait_out(tcb) };
+    debug_assert!(
+        result != WaitResult::NoReceiver,
+        "sys_wait_set_wait: a wait set has no receiver to lose"
+    );
+    // Before the badge is read: it is stale after any other end of the wait.
+    answer_of_wait(result)?;
 
     // On resume, waitset_notify stored the badge in wakeup_value.
     // SAFETY: tcb still valid after resume; wakeup_value set by waitset_notify.

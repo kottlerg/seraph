@@ -446,13 +446,10 @@ pub fn check_stall()
 
 /// Signal the bound notification, if any, and wake the waiter it released.
 ///
-/// The wake runs under [`BINDING_LOCK`]: the send claims the waiter and leaves
-/// its park binding naming the notification, which only the wake nulls, and
-/// the binding holds no reference on the notification. Inside the section, the
-/// wake comes before a deallocation's [`forget_notification`], or a rebind's
-/// store, that the section orders before the notification is freed, so no
-/// canceller reads a binding that names a freed notification
-/// (`crate::ipc::lock_bound_source`).
+/// The send runs under [`BINDING_LOCK`], which keeps the notification allocated:
+/// the binding holds no reference on it, and its deallocation clears the binding
+/// under this lock first ([`forget_notification`]). The wake needs no notification,
+/// and comes after.
 ///
 /// # Safety
 /// Interrupts are disabled, and the caller holds no lock.
@@ -462,7 +459,6 @@ unsafe fn signal_reader()
     // SAFETY: released below. notification_send takes, under it, the
     // notification's lock and, for a notification in a wait set, the wait
     // set's lock and the woken waiter's sched_lock and a CPU's scheduler
-    // lock, and the wake takes the waiter's sched_lock and a CPU's scheduler
     // lock; the caller holds no lock, and no holder of those takes
     // BINDING_LOCK.
     let saved = unsafe { BINDING_LOCK.lock_raw() };
@@ -479,20 +475,18 @@ unsafe fn signal_reader()
         // (forget_notification).
         unsafe { crate::ipc::notification::notification_send(sig, bits) }
     };
+    // SAFETY: paired with lock_raw above.
+    unsafe { BINDING_LOCK.unlock_raw(saved) };
     if let Some(tcb) = woken
     {
-        // Woken before BINDING_LOCK is released, so the notification stays
-        // allocated until the wake has nulled the waiter's binding (the
-        // function's doc).
-        // SAFETY: tcb is the waiter notification_send claimed for wake; the
+        // SAFETY: tcb is the waiter whose wait notification_send ended, which the
+        // wake it is owed keeps allocated; the
         // waker is the timer tick or the idle loop, not a thread, so the wake
         // takes no hint.
         let target_cpu = unsafe { crate::sched::select_target_cpu(tcb) };
         // SAFETY: tcb and target_cpu are valid; as in irq's signal.
         unsafe { crate::sched::enqueue_and_wake(tcb, target_cpu) };
     }
-    // SAFETY: paired with lock_raw above.
-    unsafe { BINDING_LOCK.unlock_raw(saved) };
 }
 
 /// Bind `sig` as the reader's notification, signalled with `bits`, replacing
@@ -546,14 +540,12 @@ mod tests
 {
     use super::*;
 
-    // Defect caught: the reader's signal woke the waiter its send claimed after
-    // releasing BINDING_LOCK, so a deallocation's forget_notification could
-    // pass before the wake nulled the waiter's binding, and a canceller then
-    // took a ticket on the freed notification's lock through that binding.
-    // signal_reader runs only in the kernel, so the order is read from its
-    // source.
+    // Defect caught: the reader's signal sent to the notification it read from the
+    // binding after it released BINDING_LOCK, which a deallocation's
+    // forget_notification could pass first. signal_reader runs only in the kernel,
+    // so the order is read from its source.
     #[test]
-    fn the_readers_signal_wakes_its_waiter_under_the_binding_lock()
+    fn the_readers_signal_sends_under_the_binding_lock()
     {
         let src = include_str!("mod.rs");
         let start = src
@@ -566,10 +558,10 @@ mod tests
                 .unwrap_or_else(|| panic!("signal_reader holds {what}"))
         };
         let lock = at("BINDING_LOCK.lock_raw()");
+        let read = at("BINDING_SIG.load");
         let send = at("notification_send(sig, bits)");
-        let wake = at("enqueue_and_wake(tcb, target_cpu)");
         let unlock = at("BINDING_LOCK.unlock_raw(saved)");
-        assert!(lock < send && send < wake && wake < unlock);
+        assert!(lock < read && read < send && send < unlock);
         assert_eq!(body.matches("unlock_raw").count(), 1);
     }
 

@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// core/kernel/src/sched/wait_protocol/design.rs
+// core/kernel/src/sched/wait_protocol/rules.rs
 
-//! The design of `core/kernel/docs/wait-protocol.md` § Design Intent against the
-//! kernel's: a wait ended by one exchange on a word of the thread, apart from
-//! its queue.
+//! The rules that no past defect gave the protocol: those that the end of a wait
+//! by one word of its thread needs, each with a scene that breaks a guarantee
+//! without it. And the scenes in which waits that are over stand in the way.
 
 use super::conform::Kinds;
-use super::defects::DEFECTS;
-use super::model::{Broken, Claims, Do, Model, Queue, Rule};
-use super::scenes::TABLES;
+use super::model::{Broken, Do, Explored, Model, Queue, Rule};
 use super::stand::{Act, Does, On, Only, Scene};
 use crate::host::Runs;
 
@@ -22,55 +20,14 @@ const fn on(on: usize, acts: &'static [Act]) -> Does
     Does { on, acts }
 }
 
-/// Explore the scene under both designs: each keeps the guarantees, and the
-/// threads are told the same. The kinds of step the claim by the word takes.
-fn compare(name: &str, model: Model) -> Kinds
+/// Explore the scene, in which each guarantee holds.
+fn keeps(name: &str, model: Model) -> Explored
 {
-    let mut kinds = Kinds::new();
-    let [by_queue, by_word] = [Claims::ByQueue, Claims::ByWord].map(|claims| {
-        match (Model { claims, ..model }).explore(STATES)
-        {
-            Ok(explored) =>
-            {
-                kinds = explored.kinds;
-                explored.ends
-            }
-            Err((broken, way)) => panic!("{name}: {claims:?} breaks {broken:?}:\n{way}"),
-        }
-    });
-    let new: Vec<_> = by_word.difference(&by_queue).collect();
-    let gone: Vec<_> = by_queue.difference(&by_word).collect();
-    assert!(
-        new.is_empty() && gone.is_empty(),
-        "{name}: only by the word {new:?}, only by the queue {gone:?}"
-    );
-    kinds
-}
-
-#[test]
-fn a_claim_by_the_word_ends_every_scene_alike()
-{
-    std::thread::scope(|s| {
-        for cases in TABLES
-        {
-            s.spawn(move || {
-                for case in cases
-                {
-                    compare(case.name, Model::of(case.scene));
-                }
-            });
-        }
-        s.spawn(|| {
-            for case in DEFECTS
-            {
-                let model = Model {
-                    preempts: case.preempts,
-                    ..Model::of(case.scene)
-                };
-                compare(&format!("{:?}", case.without), model);
-            }
-        });
-    });
+    match model.explore(STATES)
+    {
+        Ok(explored) => explored,
+        Err((broken, way)) => panic!("{name}: breaks {broken:?}:\n{way}"),
+    }
 }
 
 const fn scene(ticks: &'static [usize], threads: &'static [Does]) -> Scene
@@ -295,11 +252,11 @@ fn a_wait_that_is_over_keeps_no_other_waiting()
     let taken: Vec<Kinds> = std::thread::scope(|s| {
         let scenes: Vec<_> = PASSED
             .iter()
-            .map(|&(name, model)| s.spawn(move || compare(name, model)))
+            .map(|&(name, model)| s.spawn(move || keeps(name, model).kinds))
             .collect();
         let ended = scenes.into_iter().map(std::thread::ScopedJoinHandle::join);
         ended
-            .map(|kinds| kinds.expect("the scene ends alike"))
+            .map(|kinds| kinds.expect("the scene keeps the guarantees"))
             .collect()
     });
     let past = [Queue::Notification, Queue::Events, Queue::Send].map(|queue| Do::Past(queue, 0));
@@ -319,45 +276,7 @@ fn a_wait_that_is_over_keeps_no_other_waiting()
     }
 }
 
-/// The rules of the kernel's claim that the word leaves nothing to do: they are
-/// about the lock of an object that an event from outside has to find, and
-/// about a caller off its queue that no server has yet.
-const FALL_AWAY: &[Rule] = &[
-    Rule::RebindUnderLock,
-    Rule::TicketPinsSource,
-    Rule::WakeUnderMember,
-    Rule::WaitInTurn,
-    Rule::CarryInTurn,
-];
-
-/// Without any other of these rules, its scene still breaks a guarantee.
-#[test]
-fn a_claim_by_the_word_keeps_the_other_rules_of_the_past_defects()
-{
-    let fixes = |rule: &Rule| DEFECTS.iter().any(|case| case.without == *rule);
-    assert!(FALL_AWAY.iter().all(fixes), "a rule with no scene");
-    for case in DEFECTS
-    {
-        let without = Model {
-            preempts: case.preempts,
-            claims: Claims::ByWord,
-            without: Some(case.without),
-            ..Model::of(case.scene)
-        };
-        let falls_away = FALL_AWAY.contains(&case.without);
-        match without.explore(STATES)
-        {
-            Ok(_) => assert!(falls_away, "{:?} is of no use", case.without),
-            Err((broken, way)) =>
-            {
-                assert!(!falls_away, "{:?}: {broken:?}:\n{way}", case.without);
-            }
-        }
-    }
-}
-
-/// A rule that a claim apart from the queue needs, and a scene that breaks
-/// without it.
+/// A rule, and a scene that breaks a guarantee without it.
 struct Need
 {
     rule: Rule,
@@ -760,14 +679,8 @@ fn a_stopped_cpu_keeps_its_threads_and_no_other_waits_for_it()
         for &(name, model) in STOPS
         {
             s.spawn(move || {
-                compare(name, model);
-                let by_word = Model {
-                    claims: Claims::ByWord,
-                    ..model
-                };
-                let explored = by_word.explore(STATES).expect("it was just explored");
                 assert!(
-                    explored.kept,
+                    keeps(name, model).kept,
                     "{name}: the CPU stops with nothing of its own"
                 );
             });
@@ -988,9 +901,8 @@ fn no_claimant_ends_another_wait_than_the_one_it_found()
                 s.spawn(move || {
                     let model = Model::of(scene);
                     let name = format!("{name}, and a wait at {at}");
-                    compare(&name, model);
+                    keeps(&name, model);
                     let without = Model {
-                        claims: Claims::ByWord,
                         without: Some(rule),
                         ..model
                     };
@@ -1013,14 +925,13 @@ fn no_claimant_ends_another_wait_than_the_one_it_found()
 }
 
 #[test]
-fn a_claim_by_the_word_needs_each_of_its_rules()
+fn a_guarantee_breaks_without_each_rule()
 {
     for need in NEEDS
     {
         let model = need.model;
-        compare(&format!("{:?}", need.rule), model);
+        keeps(&format!("{:?}", need.rule), model);
         let without = Model {
-            claims: Claims::ByWord,
             without: Some(need.rule),
             ..model
         };

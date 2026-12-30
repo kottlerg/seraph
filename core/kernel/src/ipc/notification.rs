@@ -116,8 +116,8 @@ impl NotificationState
 /// Deliver `bits` to `sig`.
 ///
 /// ORs the given bits into the notification bitmask. If threads are blocked
-/// waiting, claims the head waiter with every pending bit and removes it from
-/// the queue.
+/// waiting, ends the wait of the first with every pending bit and removes it
+/// from the queue.
 ///
 /// Returns `Some(*mut TCB)` if a thread was woken (caller must enqueue it).
 ///
@@ -154,45 +154,34 @@ pub unsafe fn notification_send(
     // SAFETY: lock serialises wakeup; paired with unlock_raw below.
     let saved = unsafe { sig.header.lock.lock_raw() };
 
-    let result = if !sig.header.waiters.is_empty()
+    // With no bits, a wait or a concurrent send has already taken ours: the
+    // threads queued have been waiting all along, and no wait ends without a bit
+    // (core/kernel/docs/ipc-internals.md § Send Path step 5b). Only a holder of the
+    // lock clears bits, so those read here are there to take below.
+    let waiter = if sig.header.waiters.is_empty() || sig.bits.load(Ordering::Relaxed) == 0
     {
-        // Swap all pending bits (including ours) to zero and deliver them.
-        let delivered = sig.bits.swap(0, Ordering::Relaxed);
+        core::ptr::null_mut()
+    }
+    else
+    {
+        // SAFETY: sig.lock is held, and no sleep-list lock.
+        let waiter = unsafe { sig.header.waiters.end_first_wait() };
+        sig.refresh_observer();
+        waiter
+    };
 
-        if delivered == 0
-        {
-            // A newly arriving notification_wait or a concurrent send
-            // already claimed our bits. The queued waiters were already
-            // waiting; do NOT touch them (delivering wakeup_value=0 would be
-            // a spurious wake, since 0-bit sends are rejected). See
-            // core/kernel/docs/ipc-internals.md § Send Path step 5b.
-            None
-        }
-        else
-        {
-            // SAFETY: sig.lock held.
-            let waiter = unsafe { sig.header.waiters.pop() };
-            // Claim the head waiter for wake before releasing sig.lock: a
-            // concurrent dealloc_object(Thread) takes sig.lock in its unlink
-            // path and then spins on wake_in_flight, so it cannot free `waiter`
-            // before the caller's enqueue_and_wake
-            // (core/kernel/docs/scheduling-internals.md § Cross-CPU TCB
-            // Ownership). A timed waiter's sleep-list entry goes with it
-            // (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
-            // Invariants, invariant 7).
-            // SAFETY: waiter is the valid TCB just removed from the queue under
-            // sig.lock.
-            let magic = unsafe { (*waiter).magic };
-            debug_assert!(
-                magic == crate::sched::thread::TCB_MAGIC,
-                "notification_send: waiter TCB magic corrupt — use-after-free?"
-            );
-            // SAFETY: waiter was just removed from the queue under the held
-            // sig.lock.
-            unsafe { crate::ipc::claim_waiter(waiter, delivered) };
-            sig.refresh_observer();
-            Some(waiter)
-        }
+    let result = if !waiter.is_null()
+    {
+        // SAFETY: the wake that this owes the waiter keeps its TCB valid.
+        let magic = unsafe { (*waiter).magic };
+        debug_assert!(
+            magic == crate::sched::thread::TCB_MAGIC,
+            "notification_send: waiter TCB magic corrupt — use-after-free?"
+        );
+        // Every pending bit, ours included.
+        // SAFETY: this ended the wait of waiter, so it alone writes the deposit.
+        unsafe { (*waiter).wakeup_value = sig.bits.swap(0, Ordering::Relaxed) };
+        Some(waiter)
     }
     else if let Some((set, member)) = sig.link.get()
     {
@@ -216,8 +205,8 @@ pub unsafe fn notification_send(
 
 /// Take the kernel log's binding and the wait set that holds it, if any, off
 /// `sig` ([`detach_dying_source`](crate::ipc::wait_set::detach_dying_source)),
-/// and wake one batch of the threads blocked on it with their parks stamped
-/// `Interrupted`; returns whether one is left.
+/// and wake one batch of the threads blocked on it with the result
+/// `Interrupted`; returns whether a thread is left on its queue.
 ///
 /// Called by the teardown of a notification whose last reference is gone, until
 /// none is left. An IRQ binding holds a reference on the notification it names,
@@ -231,19 +220,12 @@ pub unsafe fn notification_drop(sig: *mut NotificationState) -> bool
 {
     // The kernel log's binding holds no reference: it is cleared
     // before the state is freed, so the timer tick's signal never
-    // reaches a freed notification, and its wake of a waiter the
-    // signal claimed has nulled that waiter's binding. It takes
+    // reaches a freed notification. It takes
     // the binding's lock only when the binding names this state.
     crate::klog::forget_notification(sig);
 
-    // Each waiter is claimed under sig.lock, as notification_send claims
-    // (#160), and, as a multi-waiter drain, also woken under it, a
-    // batch at a time (core/kernel/docs/scheduling-internals.md
-    // § Lock Hierarchy rule 5), so a concurrent dealloc(waiter)
-    // BlockedOnNotification unlink (which takes sig.lock and spins
-    // on wake_in_flight) cannot free a TCB before its
-    // enqueue_and_wake commits. No reference is left to park on
-    // the notification through, so no waiter joins meanwhile.
+    // No reference is left to park on the notification through, so no waiter joins
+    // meanwhile.
     // SAFETY: sig is live (contract).
     let lock = unsafe { &(*sig).header.lock };
     // SAFETY: the returned flags are passed to the unlock_raw below.
@@ -258,8 +240,11 @@ pub unsafe fn notification_drop(sig: *mut NotificationState) -> bool
     // SAFETY: sig.lock is held, and no other lock; sig is live until the
     // caller's free.
     let left = unsafe { crate::ipc::interrupt_waiters_batch(waiters) };
-    // SAFETY: sig is live, and sig.lock, held, serialises the observer.
-    unsafe { (*sig).refresh_observer() };
+    if !left
+    {
+        // SAFETY: sig is live, and sig.lock, held, serialises the observer.
+        unsafe { (*sig).refresh_observer() };
+    }
     // SAFETY: `saved` is this hold's flags.
     unsafe { lock.unlock_raw(saved) };
     left
@@ -288,19 +273,19 @@ pub unsafe fn notification_has_waiter(sig: *mut NotificationState) -> bool
 /// Wait for at least one bit in `sig` to be set.
 ///
 /// Reads and clears the bitmask atomically. If the result is non-zero,
-/// returns `Ok(bits)` immediately (no blocking). If zero, stores `caller`
-/// at the tail of the waiters and commits the park; a refused commit dequeues
-/// the caller again. Either way returns `Err(())`, and the caller must then
-/// call the scheduler to yield the CPU. A committed timed wait (non-zero
-/// `deadline`) is armed on the sleep list in the same critical section.
+/// returns `Ok(bits)` immediately (no blocking). If zero, queues `caller` as the
+/// newest waiter, until `deadline` when that is not zero ([`crate::ipc::wait_at`]),
+/// and returns `Err(())`: the caller must then call the scheduler and finish the
+/// wait.
 ///
 /// # Dekker ordering
-/// The waiter is registered and `link.observed` set before the bits swap; the
+/// `link.observed` is set before the bits swap; the
 /// fence pairing with `notification_send` is specified in
 /// `core/kernel/docs/scheduling-internals.md` § Atomic Ordering Invariants.
 ///
 /// # Safety
-/// `sig` and `caller` must be valid pointers.
+/// `sig` must be a valid pointer to a live `NotificationState`. `caller` is the
+/// running thread, whose last wait it has finished; no lock is held.
 pub unsafe fn notification_wait(
     sig: *mut NotificationState,
     caller: *mut ThreadControlBlock,
@@ -313,21 +298,9 @@ pub unsafe fn notification_wait(
     // SAFETY: lock serialises send/wait; paired with unlock_raw below.
     let saved = unsafe { sig.header.lock.lock_raw() };
 
-    // Pre-clear context_saved before queueing the waiter; see
-    // core/kernel/docs/scheduling-internals.md § Atomic Ordering Invariants
-    // (`context_saved`) and § Cross-CPU TCB Ownership.
-    // SAFETY: caller TCB is valid; context_saved is AtomicU32.
-    unsafe {
-        (*caller)
-            .context_saved
-            .store(0, core::sync::atomic::Ordering::Relaxed);
-    }
-
-    // Register the waiter and set link.observed before the bits swap (Dekker
-    // wait half); see core/kernel/docs/scheduling-internals.md § Atomic Ordering
-    // Invariants.
-    // SAFETY: caller is a valid TCB on no queue; sig.lock held.
-    unsafe { sig.header.waiters.push(caller) };
+    // Set link.observed before the bits swap (Dekker wait half); see
+    // core/kernel/docs/scheduling-internals.md § Atomic Ordering Invariants. The
+    // queue itself is read only under sig.lock.
     sig.link.observed.store(1, Ordering::Relaxed);
 
     // Dekker fence: pairs with the SeqCst fence in notification_send.
@@ -337,60 +310,21 @@ pub unsafe fn notification_wait(
     let bits = sig.bits.swap(0, Ordering::Relaxed);
     if bits != 0
     {
-        // Bits were available — undo the waiter registration and restore
-        // context_saved (thread never actually blocked).
-        // SAFETY: caller was pushed above; sig.lock held throughout.
-        unsafe { sig.header.waiters.remove(caller) };
         sig.refresh_observer();
-        // SAFETY: caller TCB is valid; context_saved is AtomicU32.
-        unsafe {
-            (*caller)
-                .context_saved
-                .store(1, core::sync::atomic::Ordering::Relaxed);
-        }
         // SAFETY: paired with lock_raw above.
         unsafe { sig.header.lock.unlock_raw(saved) };
         return Ok(bits);
     }
 
-    let blocked_on = core::ptr::addr_of_mut!(*sig).cast::<u8>();
-    // SAFETY: caller TCB valid; sig.lock excludes concurrent waiter writes.
-    let committed = unsafe {
-        crate::sched::commit_blocked_under_local_lock(
+    // SAFETY: sig is live and its lock held; caller is the running thread
+    // (contract).
+    unsafe {
+        crate::ipc::wait_at(
+            &raw mut sig.header,
             caller,
             IpcThreadState::BlockedOnNotification,
-            blocked_on,
-        )
-    };
-    if committed != crate::sched::ParkCommit::Committed
-    {
-        // Refused park; dequeue the caller again (sig.lock held since publish).
-        // Stamping per core/kernel/docs/ipc-internals.md § Park Dispositions and
-        // Episodes (refused-commit rollbacks).
-        // SAFETY: caller was pushed above; sig.lock held throughout.
-        unsafe { sig.header.waiters.remove(caller) };
-        sig.refresh_observer();
-        if committed == crate::sched::ParkCommit::RefusedCancel
-        {
-            // SAFETY: caller TCB is valid; episode owned per the above.
-            unsafe {
-                crate::sched::thread::stamp_park_deposit(
-                    caller,
-                    crate::sched::thread::PARK_DISPOSITION_INTERRUPTED,
-                );
-            }
-        }
-        // SAFETY: caller TCB is valid; context_saved is AtomicU32.
-        unsafe {
-            (*caller)
-                .context_saved
-                .store(1, core::sync::atomic::Ordering::Relaxed);
-        }
-    }
-    else if deadline != 0
-    {
-        // SAFETY: caller committed Blocked; sig.lock held since the push.
-        unsafe { crate::ipc::arm_timed_park(caller, deadline, "notification_wait") };
+            deadline,
+        );
     }
 
     // SAFETY: paired with lock_raw above.

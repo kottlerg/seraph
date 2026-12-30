@@ -36,10 +36,14 @@
 //!   claim takes the record meanwhile, and a holder of the endpoint's lock
 //!   that meets it waits for the outcome, so no call takes a receive that its
 //!   capability had ceased to cover before the call.
-//! - `stamp | PARK_PINNING`: a call on the owning CPU won the record without
-//!   the endpoint's lock and is setting the receiver's `wake_in_flight` pin;
-//!   it stores zero next. A removal under the lock waits for it, so a dying
-//!   receiver's dealloc never misses the pin.
+//! - `stamp | PARK_PINNING`: a claimant won the record and is ending the
+//!   receiver's wait by the exchange of its word (`sched::wait_word`): a call on
+//!   the owning CPU, without the endpoint's lock, or a holder of that lock. It
+//!   stores zero next, or the live stamp again when somebody is about to take
+//!   the receiver off: the record then stays for them, and the endpoint's end
+//!   waits for that. A removal under the lock and the owner's eviction wait for
+//!   the pin, so a receiver that leaves goes on only once the call is done with
+//!   it (core/kernel/docs/wait-protocol.md).
 //! - `stamp | PARK_TRANSIT`: the owning CPU is moving the record's receiver to
 //!   the receive queue it names (an eviction, to free the slot for another
 //!   endpoint). It links the receiver under that endpoint's lock, unless a
@@ -98,6 +102,10 @@ use crate::sync::atomic::{
 
 use super::WaitQueue;
 use crate::sched::thread::ThreadControlBlock;
+#[cfg(test)]
+#[cfg(not(kani))]
+use crate::sched::wait_word::Mark;
+use crate::sched::wait_word::Met;
 
 /// Slots in each CPU's [`RecvParkTable`]: the endpoints a CPU keeps a parked
 /// receiver for at once.
@@ -135,8 +143,8 @@ const PARK_TRANSIT: u64 = 1 << 63;
 /// receiver to the endpoint's queue, and no lock holder takes it again.
 const PARK_TAKEN: u64 = 1 << 62;
 
-/// The stamp bit of a record a lock-free claimant won and is pinning: the
-/// claimant stores zero once the receiver's `wake_in_flight` pin is set.
+/// The stamp bit of a record a claimant has in hand: the claimant stores zero, or
+/// the live stamp again, once it has made the exchange of the receiver's wait word.
 const PARK_PINNING: u64 = 1 << 61;
 
 /// The stamp bit of a record its receiver has published and not yet settled:
@@ -164,6 +172,26 @@ impl Settle
     {
         if waits() { Self::Live } else { Self::Retracted }
     }
+}
+
+/// Whether a receiver a claimant had in hand stays in its slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stays
+{
+    No,
+    /// Its wait is over, and whoever marked it as leaving takes it off.
+    Yes,
+}
+
+/// How a slot holds a receiver, for the host tests.
+#[cfg(test)]
+#[cfg(not(kani))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Held
+{
+    Here,
+    /// A claimant has won the record, and has yet to end the receiver's wait.
+    InHand,
 }
 
 /// Why a receive that holds its endpoint's lock may neither take a caller nor
@@ -269,21 +297,25 @@ impl RecvParkSlot
     }
 
     /// Whether the slot holds `receiver` for a call to find: in a live record,
-    /// or one in transit that no lock holder took. A call that won the record
-    /// has the receiver once it pinned it. For the host tests, between the
-    /// CPUs' steps; a proof's build has none (`crate::host`).
+    /// or one in transit that no lock holder took. A call that won the record has
+    /// it in hand until it has made the exchange of the receiver's word. For the
+    /// host tests, between the CPUs' steps; a proof's build has none
+    /// (`crate::host`).
     #[cfg(test)]
     #[cfg(not(kani))]
-    pub fn holds(&self, receiver: &ThreadControlBlock) -> bool
+    pub fn holds(&self, receiver: &ThreadControlBlock) -> Option<Held>
     {
         let stamp = self.stamp.peek();
-        core::ptr::eq(self.receiver.peek(), receiver)
-            && match stamp & PARK_FLAGS
-            {
-                PARK_TRANSIT => true,
-                PARK_PINNING => receiver.wake_in_flight.peek() == 0,
-                _ => live(stamp),
-            }
+        if !core::ptr::eq(self.receiver.peek(), receiver)
+        {
+            return None;
+        }
+        match stamp & PARK_FLAGS
+        {
+            PARK_TRANSIT => Some(Held::Here),
+            PARK_PINNING => (receiver.wait.peek().2 != Mark::None).then_some(Held::InHand),
+            _ => live(stamp).then_some(Held::Here),
+        }
     }
 
     /// Settle the tentative record `stamp` as `how` says. A plain store, since
@@ -342,9 +374,9 @@ impl RecvParkSlot
         (stamp & PARK_TRANSIT != 0).then_some(stamp & !PARK_FLAGS)
     }
 
-    /// Claim the live record `stamp`: empty the slot if it still holds that
-    /// record. The winner owns the receiver's park episode; a loser changes
-    /// nothing.
+    /// Claim the live record `stamp` of a receiver that leaves: empty the slot if
+    /// it still holds that record. The winner has taken the receiver off; a loser
+    /// changes nothing.
     fn claim(&self, stamp: u64) -> bool
     {
         live(stamp)
@@ -354,9 +386,9 @@ impl RecvParkSlot
                 .is_ok()
     }
 
-    /// [`Self::claim`] by a claimant that holds no lock of the endpoint: the
-    /// slot goes to `stamp | PARK_PINNING`, and the winner, once it has pinned
-    /// the receiver, empties it with [`Self::end_pin`].
+    /// Claim the live record `stamp` to end its receiver's wait: the slot goes to
+    /// `stamp | PARK_PINNING`, and the winner alone makes the exchange of the
+    /// receiver's wait word, with [`Self::end_pinned`].
     fn claim_pinning(&self, stamp: u64) -> bool
     {
         live(stamp)
@@ -366,15 +398,58 @@ impl RecvParkSlot
                 .is_ok()
     }
 
-    /// End the pinning claim of `stamp` this claimant won: empty the slot,
-    /// with Release, so a removal that waited for the pin then sees it.
-    fn end_pin(&self, stamp: u64)
+    /// End the pinning claim of `stamp` this claimant won: empty the slot, or put
+    /// the record back when the receiver `stays` for another to take off. Release,
+    /// so a removal that waited for it then sees the exchange.
+    fn end_pin(&self, stamp: u64, stays: Stays)
     {
         debug_assert!(
             self.stamp.load(Relaxed) == stamp | PARK_PINNING,
             "RecvParkSlot::end_pin: the slot holds this claimant's pin"
         );
-        self.stamp.store(0, Release);
+        let left = match stays
+        {
+            Stays::No => 0,
+            Stays::Yes => stamp,
+        };
+        self.stamp.store(left, Release);
+    }
+
+    /// End the wait of `receiver`, whose record `stamp` this claimant has pinned,
+    /// take it off the slot, and return it. Null when its wait is over: it is then
+    /// taken off, or left in its slot for whoever marked it as leaving.
+    ///
+    /// # Safety
+    /// The caller's [`Self::claim_pinning`] of the record of `receiver` won.
+    unsafe fn end_pinned(
+        &self,
+        stamp: u64,
+        receiver: *mut ThreadControlBlock,
+    ) -> *mut ThreadControlBlock
+    {
+        // SAFETY: a receiver leaves its slot, and goes on or is freed, only once
+        // no claimant has its record in hand, so it is a live TCB; the word is
+        // atomic.
+        let wait = unsafe { &(*receiver).wait };
+        match wait.meet()
+        {
+            Met::Waiting =>
+            {
+                self.end_pin(stamp, Stays::No);
+                receiver
+            }
+            Met::Over =>
+            {
+                self.end_pin(stamp, Stays::No);
+                wait.unlinked();
+                core::ptr::null_mut()
+            }
+            Met::Leaving =>
+            {
+                self.end_pin(stamp, Stays::Yes);
+                core::ptr::null_mut()
+            }
+        }
     }
 
     /// Put the live record `stamp` in transit, if the slot still holds it: the
@@ -411,8 +486,8 @@ impl RecvParkSlot
 
     /// Take the record in transit `stamp` (its live stamp with
     /// [`PARK_TRANSIT`]) if no other holder of its endpoint's lock took it:
-    /// the winner owns the receiver's park episode, and the owner links no
-    /// receiver for it.
+    /// the winner takes the receiver off, and the owner links no receiver for it,
+    /// unless the winner puts it back ([`Self::put_back_in_transit`]).
     ///
     /// The caller holds the lock of the endpoint the record names.
     fn take_in_transit(&self, stamp: u64) -> bool
@@ -423,6 +498,19 @@ impl RecvParkSlot
                 .stamp
                 .compare_exchange(stamp, stamp | PARK_TAKEN, AcqRel, Acquire)
                 .is_ok()
+    }
+
+    /// Put back the record in transit `stamp` this holder of its endpoint's lock
+    /// took: its receiver leaves, and is taken off by whoever marked it, so the
+    /// owner links it first. The same hold as the take's, so the owner, which
+    /// links under that lock, has not looked.
+    fn put_back_in_transit(&self, stamp: u64)
+    {
+        debug_assert!(
+            self.stamp.load(Relaxed) == stamp | PARK_TAKEN,
+            "RecvParkSlot::put_back_in_transit: the slot holds this holder's take"
+        );
+        self.stamp.store(stamp, Release);
     }
 }
 
@@ -599,17 +687,31 @@ impl RecvParkTable
 
     /// Put the record `stamp` of slot `index` in transit and return its queue
     /// word and receiver, or `None` when a claim emptied the slot first, which
-    /// the parker then takes as an empty slot. The caller moves the receiver to
-    /// the queue's endpoint ([`RecvQueue::link_evicted`]) and ends the transit
-    /// by its publish into the slot.
+    /// the parker then takes as an empty slot. A claimant that has the record in
+    /// hand is waited out, a wait of two accesses with interrupts off: it may put
+    /// the record back. The caller moves the receiver to the queue's endpoint
+    /// ([`RecvQueue::link_evicted`]) and ends the transit by its publish into the
+    /// slot.
     ///
     /// The caller is this table's CPU, with interrupts off.
     pub fn evict(&self, index: usize, stamp: u64) -> Option<(*mut u8, *mut ThreadControlBlock)>
     {
         let slot = self.slot(index);
+        let stamp = stamp & !PARK_PINNING;
+        while !slot.begin_transit(stamp)
+        {
+            let rec = slot.read();
+            if rec.pinning()
+            {
+                crate::sync::spin_loop();
+            }
+            else if !rec.is_live()
+            {
+                return None;
+            }
+        }
         let rec = slot.read();
-        slot.begin_transit(stamp)
-            .then_some((rec.queue, rec.receiver))
+        Some((rec.queue, rec.receiver))
     }
 
     /// Publish `receiver`, parking on the receive queue `queue` names, in
@@ -664,27 +766,17 @@ impl RecvParkTable
         self.slot(index).settle(stamp, how);
     }
 
-    /// Withdraw this CPU's own record `stamp` from slot `index`: whether the
-    /// parker won it back. A loss means a claimant won the receiver first and
-    /// owns its episode.
+    /// Take the receiver this CPU's slot for `queue` holds, found through
+    /// `hints`, without the endpoint's lock, and end its wait; null when the slot
+    /// holds none, another claimant won it, or its wait is over. The caller owes the
+    /// receiver it gets a wake.
     ///
-    /// The caller is this table's CPU, with interrupts off.
-    pub fn withdraw(&self, index: usize, stamp: u64) -> bool
-    {
-        self.slot(index).claim(stamp)
-    }
-
-    /// Claim the receiver this CPU's slot for `queue` holds, found through
-    /// `hints`, without the endpoint's lock, and pin it for its wake; null
-    /// when the slot holds none or another claimant won it.
-    ///
-    /// Between the claim and the slot's emptying the record is pinning
-    /// ([`PARK_PINNING`]), and a removal under the endpoint's lock spins on it
-    /// ([`RecvQueue::remove`]). That window is three accesses and no call: the
-    /// claim's compare-and-swap, the store of the receiver's `wake_in_flight`,
-    /// which the removal's caller then waits on, and the store that empties
-    /// the slot. It takes no lock, and it runs with interrupts masked, which a
-    /// debug build checks, so the spin is bounded by those two stores.
+    /// Between the claim and the store that ends it the record is in this call's
+    /// hand ([`PARK_PINNING`]), and a removal under the endpoint's lock spins on
+    /// it ([`RecvQueue::remove`]). That window is the claim's compare-and-swap,
+    /// the exchange of the receiver's wait word, and that store. It takes no lock,
+    /// and it runs with interrupts masked, which a debug build checks, so the spin
+    /// is bounded by those accesses.
     ///
     /// # Safety
     /// The caller is this table's CPU, with interrupts masked.
@@ -710,12 +802,8 @@ impl RecvParkTable
         {
             return core::ptr::null_mut();
         }
-        // SAFETY: the claim won the receiver's episode; a published receiver
-        // is a live TCB, whose dealloc first removes it under the endpoint's
-        // lock and so waits out this pinning record.
-        unsafe { (*rec.receiver).wake_in_flight.store(1, Release) };
-        slot.end_pin(rec.stamp);
-        rec.receiver
+        // SAFETY: this won the pinning claim of the record it read.
+        unsafe { slot.end_pinned(rec.stamp, rec.receiver) }
     }
 }
 
@@ -731,7 +819,9 @@ impl RecvParkTable
 ///
 /// The front of the queue can hold receivers whose receives a cut has ended
 /// ([`Self::next_cut`]) and no thread has woken yet: those of a round before the
-/// endpoint's. No call takes one.
+/// endpoint's. No call takes one. The queue and the slots can also hold
+/// receivers whose wait is over, which every claim takes off and goes past
+/// (core/kernel/docs/wait-protocol.md).
 ///
 /// Every method runs under the owning endpoint's `ep.lock` but
 /// [`Self::wait_transits`]. The queue must not move while a thread is on it
@@ -789,16 +879,17 @@ impl RecvQueue
         unsafe { (*tcb).recv_park_slot = core::ptr::null() };
     }
 
-    /// Remove and return the queued receiver a call takes, or null when there is
-    /// none: the longest-waiting one, but none whose receive a cut has ended,
-    /// which `round`, the endpoint's, tells. While ended receivers wait at the
-    /// front for the thread that wakes them, it is the newest, so that no call
-    /// walks past them however many they are. The round is read only when a
-    /// receiver is queued: it is outside the cache line a call reads anyway.
+    /// End the wait of the queued receiver a call takes, take it off, and return
+    /// it, or null when there is none: the longest-waiting one, but none whose
+    /// receive a cut has ended, which `round`, the endpoint's, tells. While ended
+    /// receivers wait at the front for the thread that wakes them, it is the
+    /// newest, so that no call walks past them however many they are. The round is
+    /// read only when a receiver is queued: it is outside the cache line a call
+    /// reads anyway. Receivers met before it whose wait is over are taken off.
     ///
     /// # Safety
-    /// The endpoint's lock is held.
-    pub unsafe fn pop(&mut self, round: &u32) -> *mut ThreadControlBlock
+    /// The endpoint's lock is held, and no sleep-list lock.
+    pub unsafe fn end_wait(&mut self, round: &u32) -> *mut ThreadControlBlock
     {
         // SAFETY: the lock is held (contract).
         let head = unsafe { self.waiting.head() };
@@ -806,50 +897,58 @@ impl RecvQueue
         if head.is_null() || !round_before(unsafe { (*head).recv_round }, *round)
         {
             // SAFETY: forwarded caller contract.
-            return unsafe { self.waiting.pop() };
+            return unsafe { self.waiting.end_first_wait() };
         }
-        let newest = self.waiting.newest();
-        // Rounds never fall along the queue: when the newest is ended, all are.
-        // SAFETY: as for head; the queue is not empty.
-        if round_before(unsafe { (*newest).recv_round }, *round)
+        let mut at = self.waiting.newest();
+        // Rounds never fall along the queue: all before an ended one are ended.
+        // SAFETY: as for head; the walk ends at an ended receiver, which the head
+        // is.
+        while !at.is_null() && !round_before(unsafe { (*at).recv_round }, *round)
         {
-            return core::ptr::null_mut();
+            // SAFETY: at is on this queue; the lock is held.
+            let before = unsafe { self.waiting.before(at) };
+            // SAFETY: as above, and no sleep-list lock is held (contract).
+            if unsafe { self.waiting.end_wait_of(at) }
+            {
+                return at;
+            }
+            at = before;
         }
-        // SAFETY: newest is on this queue; the lock is held.
-        unsafe { self.waiting.remove(newest) };
-        newest
+        core::ptr::null_mut()
     }
 
-    /// Remove and return the longest-waiting queued receiver, whether its
-    /// receive has ended or not, or null when none is queued.
+    /// End the wait of the longest-waiting queued receiver that waits, whether
+    /// its receive was cut or not, take it off, and return it, or null when none
+    /// waits.
     ///
     /// # Safety
-    /// The endpoint's lock is held.
-    pub unsafe fn pop_any(&mut self) -> *mut ThreadControlBlock
+    /// As for [`Self::end_wait`].
+    pub unsafe fn end_any(&mut self) -> *mut ThreadControlBlock
     {
         // SAFETY: forwarded caller contract.
-        unsafe { self.waiting.pop() }
+        unsafe { self.waiting.end_first_wait() }
     }
 
-    /// Claim `tcb` for its removal, a cancel's, an expiry's, or its dealloc's:
-    /// unlink it if it is queued, or claim its slot's record, live or in an
-    /// untaken transit, if the slot still holds one naming this queue.
-    /// Returns whether the claim was won; a loss means another claimant owns
-    /// the episode. A record a lock-free claimant is pinning is waited out
-    /// first, a wait of two stores with interrupts off that takes no lock, so
-    /// the loser sees the pin its dealloc's gate then waits on. No tentative
-    /// record of `tcb` is met: a receiver settles its record before its park's
-    /// commit, which sets the binding the caller read.
+    /// Take off `tcb`, a receiver marked as leaving
+    /// ([`WaitWord::leave`](crate::sched::wait_word::WaitWord::leave)): unlink it
+    /// if it is queued, or claim its slot's record, live or in an untaken transit,
+    /// if the slot still holds one naming this queue. Returns whether it was
+    /// there: until this, the queue or the slot keeps the endpoint, since a claimant
+    /// that meets a leaving receiver leaves it where it is, and the endpoint's end
+    /// waits for it. A record a lock-free call has in hand is waited out
+    /// first, a wait of two accesses with interrupts off that takes no lock, so
+    /// nothing touches `tcb` for this wait once the caller lets it go. No
+    /// tentative record of `tcb` is met: a receiver settles its record before its
+    /// wait's commit, which sets the binding the caller read.
     ///
     /// # Safety
-    /// `tcb` is a valid TCB whose park binding names this queue's endpoint,
-    /// read under its `sched_lock`, which the caller holds with the endpoint's
-    /// lock.
+    /// `tcb` is a valid TCB marked as leaving, whose binding names this queue's
+    /// endpoint, whose lock the caller holds.
     pub unsafe fn remove(&mut self, tcb: *mut ThreadControlBlock) -> bool
     {
         // SAFETY: tcb is valid (contract); its slot pointer is written by tcb
-        // itself before its publish, which precedes the binding read under its
-        // sched_lock, and otherwise under the held endpoint lock.
+        // itself before its publish, which precedes the commit that wrote the
+        // binding, and otherwise under the held endpoint lock.
         let slot = unsafe { (*tcb).recv_park_slot };
         // SAFETY: a non-null slot pointer is a slot of a CPU's table, in the
         // per-CPU slab, which is never freed.
@@ -892,11 +991,11 @@ impl RecvQueue
         }
     }
 
-    /// Claim a receiver published in a slot for this queue, live or in an
-    /// untaken transit, scanning the hinted slot of each of the first `cpus`
-    /// CPUs' tables (`table_of`) through `hints` with `SeqCst` loads, in
-    /// index order; null when none holds one. The winner owns the receiver's
-    /// episode.
+    /// End the wait of a receiver published in a slot for this queue, live or in
+    /// an untaken transit, scanning the hinted slot of each of the first `cpus`
+    /// CPUs' tables (`table_of`) through `hints` with `SeqCst` loads, in index
+    /// order, and return it off its slot; null when none holds one that waits.
+    /// Receivers it meets whose wait is over are taken off.
     ///
     /// # Safety
     /// The endpoint's lock is held; `hints` are its slot hints.
@@ -964,7 +1063,8 @@ impl RecvQueue
             {
                 break;
             };
-            let got = claim_in(table_of(cpu).slot(index), queue);
+            // SAFETY: the endpoint's lock is held (contract).
+            let got = unsafe { claim_in(table_of(cpu).slot(index), queue) };
             if !got.is_null()
             {
                 return got;
@@ -973,9 +1073,8 @@ impl RecvQueue
         core::ptr::null_mut()
     }
 
-    /// The next receiver of the cut of the endpoint's receives, claimed from a
-    /// CPU's slot, or null once the cut is made; the winner owns the receiver's
-    /// episode.
+    /// The next receiver of the cut of the endpoint's receives, taken from a CPU's
+    /// slot with its wait ended, or null once the cut is made.
     ///
     /// The cut ends each receive that waited on the endpoint before the free it
     /// follows, and may end others once. It first takes the receivers in the
@@ -986,7 +1085,7 @@ impl RecvQueue
     /// ends every queued receive at once, however many there are: each is of an
     /// older round. Only then: an eviction may queue a receiver from a slot
     /// before the cut visits it, with the round of the time, and that receive
-    /// must be ended too. A call takes none that is ended ([`Self::pop`]), and
+    /// must be ended too. A call takes none that is ended ([`Self::end_wait`]), and
     /// [`Self::next_ended`] gives their receivers to whoever wakes them.
     ///
     /// Each call visits the CPUs from where the last one stopped, so the whole
@@ -1015,7 +1114,8 @@ impl RecvQueue
             {
                 break;
             };
-            let got = claim_in(table_of(cpu).slot(index), queue);
+            // SAFETY: the endpoint's lock is held (contract).
+            let got = unsafe { claim_in(table_of(cpu).slot(index), queue) };
             if !got.is_null()
             {
                 return got;
@@ -1025,29 +1125,36 @@ impl RecvQueue
         core::ptr::null_mut()
     }
 
-    /// Remove and return the longest-waiting receiver that a cut before the
-    /// round `before` ended, or null when none is left; the winner owns the
-    /// receiver's episode. Two threads that wake the ended receivers of one
-    /// endpoint interleave freely, and a cut meanwhile gives neither more to do:
-    /// each stops at the round it read when it began.
+    /// End the wait of the longest-waiting receiver that a cut before the round
+    /// `before` ended, take it off, and return it, or null when none is left. Two
+    /// threads that wake the ended receivers of one endpoint interleave freely, and
+    /// a cut meanwhile gives neither more to do: each stops at the round it read
+    /// when it began.
     ///
     /// # Safety
-    /// As for [`Self::pop`].
+    /// As for [`Self::end_wait`].
     pub unsafe fn next_ended(&mut self, before: u32) -> *mut ThreadControlBlock
     {
         // SAFETY: the lock is held (contract).
-        let head = unsafe { self.waiting.head() };
+        let mut at = unsafe { self.waiting.head() };
         // SAFETY: a queued receiver is a live TCB, and the lock is held.
-        if head.is_null() || !round_before(unsafe { (*head).recv_round }, before)
+        while !at.is_null() && round_before(unsafe { (*at).recv_round }, before)
         {
-            return core::ptr::null_mut();
+            // SAFETY: at is on this queue; the lock is held.
+            let next = unsafe { self.waiting.after(at) };
+            // SAFETY: as above, and no sleep-list lock is held (contract).
+            if unsafe { self.waiting.end_wait_of(at) }
+            {
+                return at;
+            }
+            at = next;
         }
-        // SAFETY: forwarded caller contract.
-        unsafe { self.pop_any() }
+        core::ptr::null_mut()
     }
 
-    /// Whether a slot of the first `cpus` CPUs' tables holds a receiver
-    /// [`Self::claim_parked`] would claim, or one it would wait for.
+    /// Whether a slot of the first `cpus` CPUs' tables holds a receiver for
+    /// [`Self::claim_parked`] to take off, whose wait may be over, or one it would
+    /// wait for.
     ///
     /// # Safety
     /// As [`Self::claim_parked`].
@@ -1074,11 +1181,11 @@ impl RecvQueue
     /// holder takes its receiver from the slot as well; the record stays in
     /// transit until the CPU's publish.
     ///
-    /// `send` is the endpoint's send queue, which is empty when an untaken
-    /// transit is linked, as a debug build checks: a call that queued after
-    /// the receiver's publish took the record in its scan, and one queued
-    /// before it made the receiver withdraw its record
-    /// (core/kernel/docs/ipc-internals.md § Wait Queues). A record a lock
+    /// `send` is the endpoint's send queue, which is empty when a receiver that
+    /// waits is linked, as a debug build checks: a call that queued after
+    /// the receiver's publish took the record in its scan, unless the receiver
+    /// was leaving, and one queued before it made the receiver withdraw its
+    /// record (core/kernel/docs/ipc-internals.md § Wait Queues). A record a lock
     /// holder took is not linked, and calls that found no receiver since that
     /// take may be queued.
     ///
@@ -1107,11 +1214,13 @@ impl RecvQueue
             return false;
         }
         debug_assert!(
-            send.is_empty(),
-            "RecvQueue::link_evicted: an untaken transit is linked beside a queued caller"
+            // SAFETY: the untaken transit keeps receiver live; the word is atomic.
+            send.is_empty() || !unsafe { (*receiver).wait.is_live() },
+            "RecvQueue::link_evicted: a receiver that waits is linked beside a queued caller"
         );
-        // SAFETY: the untaken transit keeps receiver parked and unclaimed, on
-        // no queue; the lock is held (contract).
+        // SAFETY: the untaken transit keeps receiver live, and on no queue: one
+        // whose wait is over leaves by this record too. The lock is held
+        // (contract).
         unsafe { self.push(receiver, round) };
         table.slot(index).mark_linked(stamp | PARK_TRANSIT);
         true
@@ -1153,14 +1262,44 @@ impl RecvQueue
     }
 }
 
-/// Claim the receiver `slot` holds for `queue`, live or in an untaken transit,
-/// or null when it holds none. A tentative record is waited out first: its
-/// receiver settles it in a bounded number of memory accesses with interrupts
-/// off, and takes no lock meanwhile ([`RecvParkTable::settle`]).
+/// End the wait of the receiver of `rec`, a record in transit the caller has taken,
+/// and return it. Null when its wait is over: it is then let go, or put back for
+/// whoever marked it as leaving.
 ///
+/// # Safety
+/// The caller took the record in transit `rec` of `slot` under the lock of its
+/// endpoint, in the hold it is still in.
+unsafe fn end_in_transit(slot: &RecvParkSlot, rec: &ParkRecord) -> *mut ThreadControlBlock
+{
+    // SAFETY: a receiver leaves a slot, and goes on or is freed, only under the
+    // held lock or by a claim of its record, which is the caller's, so it is a live
+    // TCB; the word is atomic.
+    let wait = unsafe { &(*rec.receiver).wait };
+    match wait.meet()
+    {
+        Met::Waiting => rec.receiver,
+        Met::Over =>
+        {
+            wait.unlinked();
+            core::ptr::null_mut()
+        }
+        Met::Leaving =>
+        {
+            slot.put_back_in_transit(rec.stamp);
+            core::ptr::null_mut()
+        }
+    }
+}
+
+/// Take the receiver `slot` holds for `queue`, live or in an untaken transit,
+/// with its wait ended, or null when it holds none that waits. A tentative record is
+/// waited out first: its receiver settles it in a bounded number of memory accesses
+/// with interrupts off, and takes no lock meanwhile ([`RecvParkTable::settle`]).
+///
+/// # Safety
 /// The caller holds the lock of the endpoint `queue` belongs to.
 #[inline]
-fn claim_in(slot: &RecvParkSlot, queue: *const RecvQueue) -> *mut ThreadControlBlock
+unsafe fn claim_in(slot: &RecvParkSlot, queue: *const RecvQueue) -> *mut ThreadControlBlock
 {
     loop
     {
@@ -1171,16 +1310,18 @@ fn claim_in(slot: &RecvParkSlot, queue: *const RecvQueue) -> *mut ThreadControlB
         }
         if rec.is_live()
         {
-            if slot.claim(rec.stamp)
+            if slot.claim_pinning(rec.stamp)
             {
-                return rec.receiver;
+                // SAFETY: this won the pinning claim of the record it read.
+                return unsafe { slot.end_pinned(rec.stamp, rec.receiver) };
             }
         }
         else if rec.untaken_transit()
         {
             if slot.take_in_transit(rec.stamp)
             {
-                return rec.receiver;
+                // SAFETY: the record was taken under the held lock (contract).
+                return unsafe { end_in_transit(slot, &rec) };
             }
         }
         else if rec.tentative()
@@ -1228,7 +1369,7 @@ mod proofs
 {
     use core::sync::atomic::Ordering::Relaxed;
 
-    use super::{PARK_PINNING, PARK_TAKEN, PARK_TRANSIT, RecvParkSlot, Settle, live};
+    use super::{PARK_PINNING, PARK_TAKEN, PARK_TRANSIT, RecvParkSlot, Settle, Stays, live};
 
     /// A slot whose stamp word holds any value, and that value.
     fn any_slot() -> (RecvParkSlot, u64)
@@ -1270,7 +1411,7 @@ mod proofs
 
     /// A lock holder's take of a record in transit wins only an untaken
     /// transit of a live stamp, once, and leaves it taken, which no claim
-    /// and no second take wins.
+    /// and no second take wins, until it puts it back as it was.
     #[kani::proof]
     fn a_take_in_transit_wins_an_untaken_transit_once()
     {
@@ -1284,10 +1425,16 @@ mod proofs
         assert_eq!(after, if won { held | PARK_TAKEN } else { held });
         let any: u64 = kani::any();
         assert!(!(won && (slot.take_in_transit(any) || slot.claim(any))));
+        if won
+        {
+            slot.put_back_in_transit(stamp);
+            assert_eq!(slot.stamp.load(Relaxed), held);
+        }
     }
 
     /// A pinning claim wins only the live record it names; until its end,
-    /// no claim, transit or take wins the slot, and its end empties it.
+    /// no claim, transit or take wins the slot, and its end empties it or puts
+    /// the record back as it was.
     #[kani::proof]
     fn a_pinning_claim_holds_the_slot_until_its_end()
     {
@@ -1300,8 +1447,9 @@ mod proofs
             assert_eq!(slot.stamp.load(Relaxed), held | PARK_PINNING);
             let any: u64 = kani::any();
             assert!(!slot.claim(any) && !slot.begin_transit(any) && !slot.take_in_transit(any));
-            slot.end_pin(stamp);
-            assert_eq!(slot.stamp.load(Relaxed), 0);
+            let stays: bool = kani::any();
+            slot.end_pin(stamp, if stays { Stays::Yes } else { Stays::No });
+            assert_eq!(slot.stamp.load(Relaxed), if stays { held } else { 0 });
         }
         else
         {
@@ -1358,6 +1506,7 @@ mod tests
     };
     use crate::sched::MAX_CPUS;
     use crate::sched::thread::ThreadControlBlock;
+    use crate::sched::wait_word::{Ender, Mark, Named, WaitWord};
 
     /// The first CPU index of a fixture's tables, for each test that runs at
     /// several: CPUs 0 up, which share a hint byte; CPUs 3 up, across the
@@ -1439,11 +1588,30 @@ mod tests
             })
         }
 
+        fn word(&self, t: usize) -> &WaitWord
+        {
+            // SAFETY: a live fixture TCB, whose word is atomic.
+            unsafe { &(*self.tcbs[t]).wait }
+        }
+
+        /// Have TCB `t` go on after its last wait, if it had one, and begin
+        /// another.
+        fn begin(&self, t: usize)
+        {
+            let word = self.word(t);
+            if word.is_owed()
+            {
+                word.settle();
+            }
+            word.arm(Named::InQueue);
+        }
+
         /// Park TCB `t` on queue `q` from the CPU of table `cpu` as
         /// `endpoint_recv` does with no caller queued, and return where it
         /// went.
         fn park(&mut self, q: usize, t: usize, cpu: usize) -> ParkChoice
         {
+            self.begin(t);
             let tcb = self.tcbs[t];
             let queue = core::ptr::from_ref(&self.queues[q]);
             let choice = self.tables[cpu].choose(queue, &self.hints[q]);
@@ -1543,13 +1711,12 @@ mod tests
             let queue = core::ptr::from_ref(&self.queues[q]);
             // SAFETY: the test's thread stands for the table's CPU.
             let got = unsafe { self.tables[cpu].take_local(queue, &self.hints[q]) };
-            if !got.is_null()
+            let got = self.index_of(got);
+            if let Some(t) = got
             {
-                // SAFETY: got is a fixture TCB.
-                let pin = unsafe { &(*got).wake_in_flight };
-                assert_eq!(pin.load(core::sync::atomic::Ordering::Relaxed), 1);
+                assert_eq!(self.word(t).peek(), (false, true, Mark::None));
             }
-            self.index_of(got)
+            got
         }
 
         /// The locked call's claim on `q` of a receiver in any table's slot.
@@ -1606,15 +1773,25 @@ mod tests
         fn pop(&mut self, q: usize) -> Option<usize>
         {
             // SAFETY: as for claim.
-            let got = unsafe { self.queues[q].pop(&self.rounds[q]) };
+            let got = unsafe { self.queues[q].end_wait(&self.rounds[q]) };
             self.index_of(got)
         }
 
+        /// End the wait of TCB `t` on `q` from outside, as an upcall does, and
+        /// take it off. False when its wait is over.
         fn remove(&mut self, q: usize, t: usize) -> bool
         {
+            self.word(t).end(Ender::Waker).is_some() && self.leave(q, t)
+        }
+
+        /// Take TCB `t`, marked as leaving, off `q`. False when it is off.
+        fn leave(&mut self, q: usize, t: usize) -> bool
+        {
             let tcb = self.tcbs[t];
-            // SAFETY: tcb is a live fixture TCB parked on q.
-            unsafe { self.queues[q].remove(tcb) }
+            // SAFETY: tcb is a live fixture TCB, marked as leaving q.
+            let there = unsafe { self.queues[q].remove(tcb) };
+            self.word(t).unlinked();
+            there
         }
 
         fn hint(&self, q: usize, cpu: usize) -> Option<usize>
@@ -1879,6 +2056,7 @@ mod tests
         assert!(f.queues[0].is_empty());
         // The parker's publish ends the transit.
         let key1 = f.key(1);
+        f.begin(1);
         // SAFETY: tcb 1 is a fixture TCB, parking; the slot is this table's
         // transit.
         let stamp = unsafe { f.tables[0].publish(index, key1, &f.hints[1], f.tcbs[1]) };
@@ -1895,10 +2073,10 @@ mod tests
         let key = f.key(0);
         for waits in [true, false]
         {
+            f.begin(0);
             // SAFETY: tcb 0 is a fixture TCB, parking; the slot is empty.
             let stamp = unsafe { f.tables[0].publish(0, key, &f.hints[0], f.tcbs[0]) };
             assert_eq!(f.local(0, 0), None);
-            assert!(!f.tables[0].withdraw(0, stamp));
             assert!(f.has_parked(0), "a drain waits for the record");
             f.tables[0].settle(0, stamp, Settle::of(|| waits));
             assert_eq!(f.has_parked(0), waits);
@@ -2069,8 +2247,8 @@ mod tests
 
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "an untaken transit is linked beside a queued caller")]
-    fn a_debug_build_refuses_an_untaken_transit_linked_beside_a_queued_caller()
+    #[should_panic(expected = "a receiver that waits is linked beside a queued caller")]
+    fn a_debug_build_refuses_a_receiver_that_waits_linked_beside_a_queued_caller()
     {
         let mut f = Fixture::new(2, 1, 1, 0);
         f.park(0, 0, 0);
@@ -2092,17 +2270,80 @@ mod tests
         assert!(f.queues[0].is_empty());
     }
 
+    // Guards: a call that keeps a leaving receiver it took from an eviction, so
+    // that the endpoint's end does not wait for the thread that takes it off.
     #[test]
-    fn a_withdrawn_record_is_claimed_by_no_call()
+    fn a_leaving_receiver_in_transit_is_put_back_and_linked()
     {
-        let mut f = Fixture::new(1, 1, 1, 0);
+        let mut f = Fixture::new(2, 1, 1, 0);
         f.park(0, 0, 0);
+        assert_eq!(f.word(0).end(Ender::Waker), Some(Named::InQueue));
         let index = f.hint(0, 0).unwrap();
-        assert!(f.tables[0].withdraw(index, 1));
-        assert!(!f.tables[0].withdraw(index, 1));
-        assert_eq!(f.local(0, 0), None);
+        assert!(f.tables[0].evict(index, 1).is_some());
         assert_eq!(f.claim(0), None);
-        assert!(!f.remove(0, 0));
+        assert!(f.has_parked(0));
+        f.queue_caller(0, 1);
+        assert!(f.link_evicted(0, 0, index, 1, 0));
+        assert!(!f.has_parked(0) && !f.queues[0].is_empty());
+        assert!(f.leave(0, 0));
+        assert!(f.queues[0].is_empty());
+    }
+
+    // Guards: a call that wakes a receiver whose wait has timed out, or that
+    // leaves it where the next call meets it again.
+    #[test]
+    fn a_call_goes_past_receivers_whose_wait_is_over_and_takes_them_off()
+    {
+        let over = (false, true, Mark::None);
+        for locked in [false, true]
+        {
+            let mut f = Fixture::new(3, 1, 1, 0);
+            for t in 0..3
+            {
+                f.park(0, t, 0);
+            }
+            for t in 0..2
+            {
+                assert_eq!(f.word(t).end(Ender::Timer), Some(Named::InQueue));
+            }
+            let got = if locked { f.claim(0) } else { f.local(0, 0) };
+            assert_eq!(got, None);
+            assert!(!f.has_parked(0));
+            assert_eq!(f.word(0).peek(), over);
+            assert_eq!(f.pop(0), Some(2));
+            assert_eq!(f.word(1).peek(), over);
+            assert!(f.queues[0].is_empty());
+        }
+    }
+
+    // Guards: a call that lets a receiver go which another thread is about to
+    // take off, so that the other reaches it once it runs or is freed.
+    #[test]
+    fn a_call_leaves_a_leaving_receiver_to_the_thread_that_marked_it()
+    {
+        let leaving = (false, true, Mark::Leaving);
+        for locked in [false, true]
+        {
+            let mut f = Fixture::new(3, 1, 1, 0);
+            for t in 0..3
+            {
+                f.park(0, t, 0);
+            }
+            for t in 0..2
+            {
+                assert_eq!(f.word(t).end(Ender::Waker), Some(Named::InQueue));
+            }
+            let got = if locked { f.claim(0) } else { f.local(0, 0) };
+            assert_eq!(got, None);
+            assert_eq!(f.pop(0), Some(2));
+            assert_eq!([0, 1].map(|t| f.word(t).peek()), [leaving; 2]);
+            // The slot and the queue still have them, which the endpoint's end
+            // waits for.
+            assert!(f.has_parked(0) && !f.queues[0].is_empty());
+            assert!(f.leave(0, 0));
+            assert!(f.leave(0, 1));
+            assert!(!f.has_parked(0) && f.queues[0].is_empty());
+        }
     }
 
     #[test]

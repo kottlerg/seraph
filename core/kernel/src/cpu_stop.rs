@@ -347,8 +347,8 @@ mod live
     ///
     /// # Safety
     /// The idle thread of `cpu`, an application processor, with interrupts
-    /// disabled, no lock held, and nothing held that another CPU waits for
-    /// (`sched::holds_against_stop`).
+    /// disabled, no lock held, and nothing held that another CPU waits for: a
+    /// watchdog dump it is to continue (`sched::dump_owed_here`).
     pub unsafe fn stop_this_cpu(cpu: usize)
     {
         #[expect(

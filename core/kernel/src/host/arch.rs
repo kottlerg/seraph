@@ -123,5 +123,9 @@ pub fn elapsed_us() -> Option<u64>
 }
 
 /// A drain's interrupt window: a CPU of the tests takes its interrupts between
-/// the operations of its thread only, so nothing happens here.
-pub fn interrupt_window() {}
+/// the operations of its thread only. A drain can wait here for another CPU to
+/// take a thread off its queue, so this is one turn of a busy-wait.
+pub fn interrupt_window()
+{
+    crate::sync::spin_loop();
+}

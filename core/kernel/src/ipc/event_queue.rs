@@ -331,9 +331,9 @@ fn ring_step(at: u32, last: u32) -> u32
 /// - If the queue is full, returns `Err(())`.
 ///   Syscall handler maps this to `SyscallError::QueueFull`.
 ///
-/// Between this function's waiter claim and the caller's post-unlock
+/// Between the end of the waiter's wait here and the caller's post-unlock
 /// `enqueue_and_wake`, the wake is half-complete and owned by the in-flight
-/// waker; the claimed thread's only legal continuation is defined in
+/// waker; the thread's only legal continuation is defined in
 /// core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5.
 ///
 /// # Safety
@@ -350,25 +350,22 @@ pub unsafe fn event_queue_post(
     // SAFETY: lock serialises post/recv; paired with unlock_raw below.
     let saved = unsafe { eq.header.lock.lock_raw() };
 
-    // If receivers are blocked, deliver directly to the head without touching
-    // the ring.
-    if !eq.header.waiters.is_empty()
+    // If a receiver waits, deliver directly to the first without touching the
+    // ring.
+    // SAFETY: eq.lock is held, and no sleep-list lock.
+    let waiter = unsafe { eq.header.waiters.end_first_wait() };
+    if !waiter.is_null()
     {
-        // SAFETY: eq.lock held.
-        let waiter = unsafe { eq.header.waiters.pop() };
-        // Claim for wake under eq.lock: dealloc's BlockedOnEventQueue unlink
-        // takes eq.lock and spins on wake_in_flight (#160); a timed waiter's
-        // sleep-list entry goes with it
-        // (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
-        // Invariants, invariant 7).
-        // The tag word rides beside the claim's payload deposit; both are
-        // written under eq.lock before the waker's enqueue_and_wake.
-        // SAFETY: waiter is the valid TCB just removed from the queue under
-        // the held eq.lock.
-        unsafe { crate::ipc::claim_waiter(waiter, entry.payload) };
-        // SAFETY: waiter is valid and claimed, so this waker is the only
-        // writer of its wakeup_tag.
-        unsafe { (*waiter).wakeup_tag = entry.tag };
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "the two words of the deposit in one valid TCB"
+        )]
+        // SAFETY: this ended the wait of waiter, whose TCB the wake it is owed keeps,
+        // so it alone writes the deposit.
+        unsafe {
+            (*waiter).wakeup_value = entry.payload;
+            (*waiter).wakeup_tag = entry.tag;
+        }
         // SAFETY: paired with lock_raw above.
         unsafe { eq.header.lock.unlock_raw(saved) };
         return Ok(Some(waiter));
@@ -434,8 +431,8 @@ fn pop_entry_locked(eq: &mut EventQueueState) -> Option<EventEntry>
 /// behind `SYS_EVENT_RECV`'s `u64::MAX` try-once sentinel.
 ///
 /// Returns `Some(entry)`, or `None` if the ring is empty. Takes NO TCB:
-/// this path is type-incapable of registering a waiter, setting
-/// `wake_in_flight`, or committing `Blocked` — a non-blocking poll must
+/// this path is type-incapable of registering a waiter, beginning a wait, or
+/// committing `Blocked` — a non-blocking poll must
 /// never make the caller wakeable (#352).
 ///
 /// # Safety
@@ -456,14 +453,15 @@ pub unsafe fn event_queue_try_recv(eq: *mut EventQueueState) -> Option<EventEntr
 /// Dequeue the next entry from the event queue.
 ///
 /// - If an entry is available, returns `Ok(entry)`.
-/// - If empty, queues `caller` at the tail of the waiters, arms a non-zero
-///   `deadline` (a timed wait) on the sleep list in the same critical
-///   section, and returns `Err(())`. Syscall handler must call `schedule()`
-///   then read `wakeup_value` and `wakeup_tag`.
+/// - If empty, queues `caller` as the newest waiter, until `deadline` when that
+///   is not zero ([`crate::ipc::wait_at`]), and returns `Err(())`. Syscall
+///   handler must call `schedule()`, finish the wait, and then read
+///   `wakeup_value` and `wakeup_tag`.
 ///
 /// # Safety
-/// `eq` and `caller` must be valid pointers; acquires `eq.lock` internally —
-/// the caller must not hold it.
+/// `eq` must be a valid pointer, and `caller` the running thread, whose last
+/// wait it has finished; acquires `eq.lock` internally — the caller must hold
+/// neither it nor another lock.
 pub unsafe fn event_queue_recv(
     eq: *mut EventQueueState,
     caller: *mut ThreadControlBlock,
@@ -484,56 +482,15 @@ pub unsafe fn event_queue_recv(
     }
 
     // Queue empty — block caller.
-    //
-    // Clear context_saved before making the thread visible as a waiter.
-    // See notification.rs notification_wait for the full rationale.
-    // SAFETY: caller is a valid TCB; context_saved is AtomicU32.
+    // SAFETY: eq is live and its lock held; caller is the running thread
+    // (contract).
     unsafe {
-        (*caller)
-            .context_saved
-            .store(0, core::sync::atomic::Ordering::Relaxed);
-    }
-    // SAFETY: caller is a valid TCB on no queue; eq.lock held.
-    unsafe { eq.header.waiters.push(caller) };
-    let blocked_on = core::ptr::addr_of_mut!(*eq).cast::<u8>();
-    // SAFETY: caller is the current CPU's running thread (sys_event_recv passes
-    // the current TCB); eq.lock excludes other waiter writes.
-    let committed = unsafe {
-        crate::sched::commit_blocked_under_local_lock(
+        crate::ipc::wait_at(
+            &raw mut eq.header,
             caller,
             IpcThreadState::BlockedOnEventQueue,
-            blocked_on,
-        )
-    };
-    if committed != crate::sched::ParkCommit::Committed
-    {
-        // Refused park; dequeue the caller again. eq.lock has been held
-        // across publish/commit/rollback, so the rollback owns the episode.
-        // A teardown or upcall refusal stamps INTERRUPTED; a coalesced-wake
-        // refusal leaves the deposit for the resume to deliver.
-        // SAFETY: caller was pushed above; eq.lock held throughout.
-        unsafe { eq.header.waiters.remove(caller) };
-        if committed == crate::sched::ParkCommit::RefusedCancel
-        {
-            // SAFETY: caller is a valid TCB; episode owned per the above.
-            unsafe {
-                crate::sched::thread::stamp_park_deposit(
-                    caller,
-                    crate::sched::thread::PARK_DISPOSITION_INTERRUPTED,
-                );
-            }
-        }
-        // SAFETY: caller is a valid TCB; context_saved is AtomicU32.
-        unsafe {
-            (*caller)
-                .context_saved
-                .store(1, core::sync::atomic::Ordering::Relaxed);
-        }
-    }
-    else if deadline != 0
-    {
-        // SAFETY: caller committed Blocked; eq.lock held since the push.
-        unsafe { crate::ipc::arm_timed_park(caller, deadline, "event_recv") };
+            deadline,
+        );
     }
     // SAFETY: paired with lock_raw above.
     unsafe { eq.header.lock.unlock_raw(saved) };
@@ -542,32 +499,23 @@ pub unsafe fn event_queue_recv(
 
 /// Detach `eq` from the wait set that holds it, if any
 /// ([`detach_dying_source`](crate::ipc::wait_set::detach_dying_source)), and
-/// wake every thread blocked on it with its park stamped
-/// [`PARK_DISPOSITION_INTERRUPTED`], so its `SYS_EVENT_RECV` returns
-/// `Interrupted`. A call wakes one batch of them, and returns whether one is
-/// left.
+/// wake every thread blocked on it with the result `Interrupted`. A call wakes
+/// one batch of them, and returns whether a thread is left on the queue.
 ///
 /// Called by the teardown of an `EventQueue` whose last reference is gone, until
 /// none is left. The ring buffer lives inline in the surrounding retype
 /// slot and is reclaimed by the caller via `retype_free`; there is
 /// nothing for this function to deallocate.
 ///
-/// [`PARK_DISPOSITION_INTERRUPTED`]: crate::sched::thread::PARK_DISPOSITION_INTERRUPTED
-///
 /// # Safety
 /// `eq` must be a valid pointer to a live `EventQueueState` whose last
 /// reference is gone. Acquires `eq.lock`
-/// internally to claim the waiters; the caller MUST NOT hold it, or any other
+/// internally to end the waits; the caller MUST NOT hold it, or any other
 /// lock.
 pub unsafe fn event_queue_drop(eq: *mut EventQueueState) -> bool
 {
-    // Claim every waiter under eq.lock, as event_queue_post claims (#160),
-    // and, as a multi-waiter drain, wake it under the lock too, a batch at a
-    // time (core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5),
-    // so a concurrent dealloc(waiter) BlockedOnEventQueue unlink (which takes
-    // eq.lock and spins on wake_in_flight) cannot free a TCB before its
-    // enqueue_and_wake commits. No reference is left to receive on the queue
-    // through, so no waiter joins meanwhile.
+    // No reference is left to receive on the queue through, so no waiter joins
+    // meanwhile.
     // SAFETY: eq is a valid pointer (contract).
     let lock = unsafe { &(*eq).header.lock };
     // SAFETY: the returned flags are passed to the unlock_raw below.

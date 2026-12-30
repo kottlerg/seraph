@@ -14,10 +14,10 @@ use syscall_abi::MSG_CAP_SLOTS_MAX;
 
 use crate::{Sessiond, calls, endpoints, logd, trust, vfsd, view};
 
-/// A kind of sessiond thread, each of which takes slots of sessiond's
-/// `CSpace`: each thread but the main one, the stop thread, is spawned
-/// through [`spawn`], naming its kind, and [`THREADS`] counts every kind
-/// in [`Thread::ALL`].
+/// A kind of sessiond thread, each of which takes slots of sessiond's `CSpace`:
+/// each thread but the main one, the stop thread, and the reaper's, which takes
+/// no slot (`crate::ends`), is spawned through [`spawn`], naming its kind, and
+/// [`THREADS`] counts every kind in [`Thread::ALL`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Thread
 {

@@ -10,8 +10,8 @@ A client derives what it likes from a capability a server gave it. The server's 
 capability frees what one `SYS_CAP_REVOKE` covers and returns `Interrupted` while descendants are
 left ([Syscalls](../../core/kernel/docs/syscalls.md) § `SYS_CAP_REVOKE`), so how long the capability
 takes to end is the client's choice. A server's thread that serves other clients therefore makes
-no such revoke itself. It withdraws the client's authority in its own tables, which takes a bounded
-time, and hands the capabilities to a `Reaper`.
+no such revoke to its end itself. It withdraws the client's authority in its own tables, which takes
+a bounded time, and hands the capabilities to a `Reaper`.
 
 `Reaper::start` starts the reaper's one thread, for the process's life, with a function `finish` of
 the server's. The server's threads share the `Reaper`:
@@ -19,22 +19,26 @@ the server's. The server's threads share the `Reaper`:
 | Call | When |
 |---|---|
 | `promise` | Before the server makes the capability. Reserves room for its end, and is refused when the heap cannot grow, so what is made can always be ended. |
-| `withdraw` | The capability was not made after all, or the server deleted it itself. |
+| `withdraw` | The capability was not made after all, or needs no end: the server deleted it itself, or keeps it and its descendants are gone. |
 | `hand` | The capability is to end. Neither fails nor allocates. |
+| `begin` | The capability is to end, and a client rarely derived much from it. Gives the end its first turn on the calling thread, and hands over what that turn left. |
 | `take_done` | The server asks what has ended since. |
 
 A `Reap` is the end of up to `N` capabilities in their order, each deleted (`End::Delete`: what the
-client derived from its own copy stays the client's) or revoked and then deleted (`End::Revoke`).
-The thread carries it on until its capabilities are gone or a call returns `Interrupted`, and an
+client derived from its own copy stays the client's), revoked and then deleted (`End::Revoke`), or
+revoked and kept (`End::Descendants`). A server derives nothing for another client from a
+capability it keeps until that end is finished, since the revoke would take it too. The thread
+carries an end on until its capabilities have ended or a call returns `Interrupted`, and an
 unfinished end goes behind the others. A client that derived a large tree so puts one turn ahead of
 another client's end, not the tree. Any number of ends are under way at once.
 
-`finish` runs on the reaper's thread when the last capability of an end is gone. It does what must
+`finish` runs on the reaper's thread when the last capability of an end has ended. It does what must
 follow the end, such as giving an object's memory back, and returns a report for `take_done`, or
 `None`. An end counts against the promised room until `finish` returned `None` for it or its report
 is taken, so a server that bounds what it promises one client bounds what the reaper owes that
 client. Every other end waits while `finish` runs, so it waits for no client. No lock is held across
-a capability syscall or `finish`.
+a capability syscall, a heap allocation or `finish`, so a thread that must go on while memory is
+short may hand over an end.
 
 The order of the calls, the queue's room and turns, and the thread itself are host-tested, with
 functions in place of the capability syscalls.
@@ -61,6 +65,8 @@ shared/cap-reaper/
 | Consumer | Ends |
 |---|---|
 | [`services/drivers/virtio/blk`](../../services/drivers/virtio/blk/README.md) | The capabilities of ended regions and the endpoints of retired partition grants |
+| [`services/logd`](../../services/logd/README.md) | The copies of the subscription tokens of an ended session's readers |
+| [`services/sessiond`](../../services/sessiond/README.md) | The parents of a session's capabilities, its view service's endpoints, and the endpoints of server profiles, each begun by the thread that ends it |
 | [`services/vfsd`](../../services/vfsd/README.md) | The two halves of each endpoint made for a filesystem driver: its service endpoint and each session's |
 
 ---

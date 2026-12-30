@@ -1029,13 +1029,7 @@ impl Registry
         {
             return;
         };
-        // Kept as a restart keeps them ([`Self::withdraw_dead`]).
-        let platform = driver.platform_caps.take();
-        if let Some(platform) = &platform
-        {
-            platform.take_from_driver();
-        }
-        let teardown = driver.withdraw(held, ipc_buf);
+        let (teardown, platform) = driver.withdraw_keeping_platform(held, ipc_buf);
         match self.admit_restart(driver, teardown, platform, |_| true)
         {
             Ok(()) => std::os::seraph::log!(

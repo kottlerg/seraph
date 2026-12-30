@@ -1317,15 +1317,14 @@ impl Registry
                     post.badge,
                     reason
                 );
-                // A platform record's caps cannot be carved again once
-                // released, so a restart keeps them, taken from the dead
-                // instance, for the next one.
-                let kept = entry.ok().and_then(|()| driver.platform_caps.take());
-                if let Some(kept) = &kept
+                let (teardown, kept) = if entry.is_ok()
                 {
-                    kept.take_from_driver();
+                    driver.withdraw_keeping_platform(held, ipc_buf)
                 }
-                let teardown = driver.withdraw(held, ipc_buf);
+                else
+                {
+                    (driver.withdraw(held, ipc_buf), None)
+                };
                 let restarted = entry.and_then(|()| {
                     self.admit_restart(driver, teardown, kept, |budget| budget.try_charge(now_ns()))
                 });
@@ -2890,43 +2889,52 @@ struct ServedDriver
 
 impl ServedDriver
 {
-    /// Withdraw the driver, live or dead: take its PCI device from it and
-    /// destroy it ([`bind::withdraw_device`]), or destroy a driver with no
-    /// such device through its process handle when devmgr still keeps one (a
-    /// no-op for one procmgr has reaped); then [`Self::release`], the caps on
-    /// its device's BARs given back to the held BAR pages `held`. Returns
-    /// what the withdrawal left ([`bind::withdraw_device`]); a driver with no
+    /// Withdraw the driver, live or dead: destroy it through its process
+    /// handle, when devmgr still keeps one, then take its device from it
+    /// ([`bind::withdraw_device`], [`bind::withdraw_platform`]); then
+    /// [`Self::release`], the caps on its device's BARs given back to the held
+    /// BAR pages `held`. Returns what the withdrawal left; a driver with no
     /// PCI device leaves its device quiet and no DMA hold.
     fn withdraw(&self, held: &mut SpanTable<u64>, ipc_buf: *mut u64) -> Teardown
     {
-        let teardown = if let Some(dev_caps) = &self.dev_caps
-        {
-            bind::withdraw_device(
-                dev_caps,
-                spawn::HeldChild {
-                    process_handle: self.process_handle,
-                    release_token: dev_caps.release_token,
-                },
-                ipc_buf,
-            )
-        }
-        else
-        {
-            if let Some(platform) = &self.platform_caps
-            {
-                platform.take_from_driver();
-            }
-            if self.process_handle != 0
-            {
-                spawn::destroy_child(self.process_handle, ipc_buf);
-            }
-            Teardown {
-                quiet: true,
-                released: true,
-            }
-        };
+        let teardown = self.stop_and_take(ipc_buf);
         self.release(held);
         teardown
+    }
+
+    /// [`Self::withdraw`], but give the caller the caps of the driver's
+    /// platform record, taken from the driver, for the record's next one: they
+    /// cannot be carved again once released.
+    fn withdraw_keeping_platform(
+        &mut self,
+        held: &mut SpanTable<u64>,
+        ipc_buf: *mut u64,
+    ) -> (Teardown, Option<bind::PlatformDeviceCaps>)
+    {
+        let teardown = self.stop_and_take(ipc_buf);
+        let kept = self.platform_caps.take();
+        self.release(held);
+        (teardown, kept)
+    }
+
+    /// Destroy the driver and take its device from it, the first part of
+    /// [`Self::withdraw`].
+    fn stop_and_take(&self, ipc_buf: *mut u64) -> Teardown
+    {
+        let Some(dev_caps) = &self.dev_caps
+        else
+        {
+            return bind::withdraw_platform(
+                self.platform_caps.as_ref(),
+                self.process_handle,
+                ipc_buf,
+            );
+        };
+        let child = spawn::HeldChild {
+            process_handle: self.process_handle,
+            release_token: dev_caps.release_token,
+        };
+        bind::withdraw_device(dev_caps, child, ipc_buf)
     }
 
     /// Release what the registry holds for the driver: its endpoints

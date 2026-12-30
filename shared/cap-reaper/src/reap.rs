@@ -15,11 +15,14 @@ pub enum End
     Delete,
     /// Revoke everything derived from it, then delete it.
     Revoke,
+    /// Revoke everything derived from it, and keep it for the server's next
+    /// use, which waits until this end is finished.
+    Descendants,
 }
 
 /// Up to `N` capabilities that end together, in their order, and what they
 /// were of (`what`), which the reaper's thread hands to the server's `finish`
-/// when the last is gone ([`Reaper::start`]).
+/// when the last has ended ([`Reaper::start`]).
 ///
 /// [`Reaper::start`]: crate::Reaper::start
 #[derive(Debug, PartialEq, Eq)]
@@ -41,8 +44,8 @@ impl<D, const N: usize> Reap<D, N>
         Self { what, caps, at: 0 }
     }
 
-    /// Carry the end on with `revoke` and `delete` until every capability is
-    /// gone, `Ok` with what they were of, or until a call returns
+    /// Carry the end on with `revoke` and `delete` until every capability has
+    /// ended, `Ok` with what they were of, or until a call returns
     /// `Interrupted` with its work unfinished, `Err` with the rest, for a later
     /// turn. Any other error is passed over: the slot names nothing the server
     /// still holds.
@@ -56,8 +59,8 @@ impl<D, const N: usize> Reap<D, N>
         while let Some(&(cap, end)) = self.caps.get(self.at)
         {
             if cap != 0
-                && ((end == End::Revoke && revoke(cap) == interrupted)
-                    || delete(cap) == interrupted)
+                && ((end != End::Delete && revoke(cap) == interrupted)
+                    || (end != End::Descendants && delete(cap) == interrupted))
             {
                 return Err(self);
             }
@@ -153,6 +156,19 @@ pub(crate) mod tests
                 ("delete", 3),
             ]
         );
+    }
+
+    // Defect caught: a capability the server keeps deleted with its
+    // descendants, or its end finished while descendants are left.
+    #[test]
+    fn a_kept_capability_loses_every_descendant_and_stays()
+    {
+        let mut trees = Trees::new(10, &[(1, 15), (2, 0)]);
+        let end = Reap::new((), [(1, End::Descendants), (2, End::Revoke)]);
+        let rest = trees.turn(end).unwrap_err();
+        assert_eq!(trees.slots, [(1, 5), (2, 0)]);
+        assert_eq!(trees.turn(rest), Ok(()));
+        assert_eq!(trees.slots, [(1, 0)]);
     }
 
     // Defect caught: an end that stops for good, or never, at a slot that

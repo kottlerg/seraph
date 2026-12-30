@@ -52,7 +52,7 @@
 //! system sleep and restores it after, bus mastering off until the IOMMU is
 //! back (`sleep`), and bounds the registry requests that hold a worker while
 //! they wait (`waits`) and the jobs the control thread takes in one turn
-//! (`turn`). The contract of the interpretations, the MADT, the
+//! (`turn`), and orders the steps that withdraw a driver (`withdrawal`). The contract of the interpretations, the MADT, the
 //! DMAR's device scopes, the AML walk with its resource templates and the
 //! device tree's ECAM windows, is one property, that of the configuration-space
 //! walk another, that of the acpid requests a third and that of the requests a
@@ -103,6 +103,7 @@ pub mod sleep;
 pub mod turn;
 pub mod waits;
 pub mod watchers;
+pub mod withdrawal;
 pub mod worker_request;
 
 #[cfg(test)]

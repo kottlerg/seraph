@@ -694,8 +694,12 @@ service executes as built, since procmgr verified it.
   with every other holder's and after vfsd's (`next_turn` in
   `services/drivers/virtio/blk/src/main.rs`), and one step of the clean-up of each region or
   grant it ended in turn with every other's (`Reaper` in
-  `shared/cap-reaper/src/reaper.rs`), a device's DMA mappings in devmgr
-  (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`),
+  `shared/cap-reaper/src/reaper.rs`), what was derived from a capability sessiond gave a session,
+  ended likewise past one call (`services/sessiond/src/ends.rs`), the copies a session's reader
+  derived from its log subscription's token, which logd revokes on such a thread too, one step of
+  each ended subscription in turn (`revoke_ended_readers` in `services/logd/src/main.rs`), a
+  device's DMA mappings in devmgr (`MAX_MAPPINGS_PER_DEVICE` in
+  `services/devmgr/firmware/src/dma.rs`),
   the requests that hold one of devmgr's registry workers
   while they wait for its control thread, at most as many of one badge as acpid has threads that
   call it and one fewer in all than the workers (`Waits` in

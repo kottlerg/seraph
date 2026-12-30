@@ -13,6 +13,8 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+# The thread that ends the capabilities others derive from.
+cap-reaper = { path = "../../shared/cap-reaper" }
 # The death queues and the wait set the service threads wait on.
 death-set = { path = "../../shared/death-set" }
 ipc = { path = "../../shared/ipc" }

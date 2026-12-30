@@ -21,7 +21,9 @@ use core::ops::Deref;
 use super::{GROUP_BYTES, PAGE, Root, TableFrames, UserTables, WarmLargeLeaf};
 use crate::arch::current::paging::VA_INVAL_DROPS_TABLE_CACHES;
 use crate::mm::PAGE_SIZE;
-use crate::mm::paging::{EmptyTables, LARGE_PAGE_SIZE, LeafGrant, PageFlags, PagingError};
+use crate::mm::paging::{
+    EmptyTables, LARGE_PAGE_SIZE, LeafGrant, MapOutcome, PageFlags, PagingError,
+};
 
 /// Largest span (in 4 KiB pages) invalidated page by page rather than by a full
 /// flush. Each per-VA invalidation walks the TLB's tags, while a full flush
@@ -142,6 +144,23 @@ enum Owed
     Tables,
     /// A table outside the span's own leaves: a promotion's or a split's.
     Space,
+}
+
+impl Owed
+{
+    /// What the rewrite of one leaf, flushed on this CPU, owes.
+    #[inline]
+    fn by(outcome: MapOutcome) -> Self
+    {
+        if outcome.needs_remote_shootdown()
+        {
+            Self::LeavesElsewhere
+        }
+        else
+        {
+            Self::Nothing
+        }
+    }
 }
 
 /// What a per-VA invalidation drops.
@@ -317,7 +336,11 @@ impl Batch for OneFrame
         empty
     }
 
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "a one-page edit is straight code only when its state never reaches memory, which one call out of line forces"
+    )]
+    #[inline(always)]
     fn release(&mut self, _: Flushed, mut lower: impl FnMut(u64))
     {
         if let Some(phys) = self.0.take()
@@ -502,11 +525,8 @@ impl<'a, S: Edited, F: TableFrames> Edit<'a, S, F, OneFrame>
         let tables = edit.lock();
         let prior = tables.unmap(va);
         space.flush_page(va);
-        if prior.is_some()
-        {
-            edit.debt.owe(Owed::LeavesElsewhere);
-        }
-        edit.release(tables, Owed::LeavesElsewhere);
+        let changed = prior.map_or(Owed::Nothing, |_| Owed::LeavesElsewhere);
+        edit.release(tables, changed, Owed::LeavesElsewhere);
         if let Some(prior) = prior
         {
             edit.release_later(prior);
@@ -573,26 +593,30 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
     }
 
     /// Release the lock before the invalidation the edit owes, which needs none
-    /// of it. While an edit on another CPU has its own invalidation still to
-    /// come, this one owes `found` too, even when it changed nothing another CPU
-    /// can cache: the entries it found can be that edit's, and no CPU may use
+    /// of it: `changed`, for what this hold of the lock changed and has not
+    /// invalidated. While an edit on another CPU has its own invalidation still
+    /// to come, this one owes `found` too, even when it changed nothing another
+    /// CPU can cache: the entries it found can be that edit's, and no CPU may use
     /// what they replaced once this one returns.
+    ///
+    /// `found` covers `changed` in every edit, so one test decides both.
     #[expect(
         clippy::inline_always,
         reason = "a one-page edit is straight code only when its state never reaches memory, which one call out of line forces"
     )]
     #[inline(always)]
-    fn release(&mut self, locked: Locked<'a, S, F>, found: Owed)
+    fn release(&mut self, locked: Locked<'a, S, F>, changed: Owed, found: Owed)
     {
+        debug_assert!(changed <= found);
         let space = self.debt.space;
-        if space.deferring()
+        if changed != Owed::Nothing || space.deferring()
         {
             self.debt.owe(found);
-        }
-        if self.debt.owed != Owed::Nothing && !self.debt.deferred
-        {
-            space.defer();
-            self.debt.deferred = true;
+            if !self.debt.deferred
+            {
+                space.defer();
+                self.debt.deferred = true;
+            }
         }
         drop(locked);
     }
@@ -653,7 +677,7 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
     /// The frame's count rises before the leaf is written, and a replaced
     /// frame's falls after the invalidation. A page not mapped before, or one
     /// whose rights only widen, owes no other CPU anything
-    /// ([`MapOutcome`](crate::mm::paging::MapOutcome)) but what
+    /// ([`MapOutcome`]) but what
     /// [`release`](Self::release) says.
     ///
     /// # Errors
@@ -695,11 +719,7 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
             return Err(());
         };
         space.flush_page(va);
-        if outcome.needs_remote_shootdown()
-        {
-            self.debt.owe(Owed::LeavesElsewhere);
-        }
-        self.release(tables, Owed::LeavesElsewhere);
+        self.release(tables, Owed::by(outcome), Owed::LeavesElsewhere);
         if let Some(prior) = prior
         {
             self.release_later(prior);
@@ -761,7 +781,7 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
                 {
                     space.flush_page(va.wrapping_add(offset));
                 }
-                self.release(tables, Owed::LeavesElsewhere);
+                self.release(tables, Owed::Nothing, Owed::LeavesElsewhere);
                 return true;
             }
         }
@@ -804,11 +824,7 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
         let tables = self.lock();
         let (outcome, may_promote) = tables.protect(va, flags)?;
         self.debt.space.flush_page(va);
-        if outcome.needs_remote_shootdown()
-        {
-            self.debt.owe(Owed::LeavesElsewhere);
-        }
-        self.release(tables, Owed::LeavesElsewhere);
+        self.release(tables, Owed::by(outcome), Owed::LeavesElsewhere);
         Ok(may_promote)
     }
 
@@ -842,7 +858,8 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
         }
         else
         {
-            self.release(locked, Owed::Leaves);
+            let changed = debt.owed;
+            self.release(locked, changed, Owed::Leaves);
         }
         self.finish();
         freed
@@ -875,7 +892,7 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
                 unmapped = unmapped.saturating_add(1);
             }
         }
-        self.release(tables, Owed::Leaves);
+        self.release(tables, self.debt.owed, Owed::Leaves);
         self.finish();
         unmapped
     }
@@ -903,7 +920,7 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
         }
         else
         {
-            self.release(tables, Owed::Leaves);
+            self.release(tables, Owed::Nothing, Owed::Leaves);
         }
         self.finish();
         mapped

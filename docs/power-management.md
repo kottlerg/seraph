@@ -33,8 +33,7 @@ enters the sleep state itself.
 
 The work left is v0.1.9's: the disk tier
 ([#1940](https://github.com/kottlerg/seraph/issues/1940)), acpid and pwrmgr
-([#1941](https://github.com/kottlerg/seraph/issues/1941) and
-[#2605](https://github.com/kottlerg/seraph/issues/2605)), the test cases
+([#1941](https://github.com/kottlerg/seraph/issues/1941)), the test cases
 ([#1942](https://github.com/kottlerg/seraph/issues/1942)) and the wall clock
 ([#72](https://github.com/kottlerg/seraph/issues/72)).
 

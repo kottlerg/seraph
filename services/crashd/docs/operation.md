@@ -86,10 +86,13 @@ Authority). crashd:
 7. declines the fault with the block's id as the decline reason, which the kernel prints on its
    `fault unhandled` line. It declines whatever step 6 ended on: flushed, refused, not answered,
    or out of time;
-8. when the attach named the process, waits until procmgr no longer lists it (`LIST_PROCESSES`,
-   asked every 2 ms, `TEARDOWN_POLL`), for at most 1 s (`TEARDOWN_BOUND`), before it logs anything
-   more. procmgr unlists a process only once it has stopped its threads, so once the process is
-   unlisted none of them runs;
+8. waits until procmgr no longer lists the process (`LIST_PROCESSES`, asked every 2 ms,
+   `TEARDOWN_POLL`), for at most 1 s (`TEARDOWN_BOUND`), before it logs anything more. procmgr
+   unlists a process only once it has stopped its threads, so once the process is unlisted none of
+   them runs. When the attach failed and the fault's badge is a thread's crash badge, which names no
+   listed process, crashd waits instead until the logd instance of step 4 has ended, asking for its
+   token every 20 ms (`OWED_POLL`) within the same 1 s: the process matters to the log only when it
+   is logd;
 9. finishes the block, on its own log cap, under `[crashd]`: it sends the lines logd did not take in
    step 4, from the first on, or the whole block again when the token of step 4 is gone or was not
    got, since the logd instance that took its lines has ended, and waits on the flush barrier until
@@ -491,13 +494,14 @@ when nothing waits on the faulting thread any more; a report whose logging stopp
 deadline passed still writes its core, and the dump's line goes before them. The deadline ends with
 the step, so nothing of one fault's bound reaches the next fault's handling. The teardown wait (step
 8 of [Per Fault](#per-fault)) runs under a call deadline of its own, 1 s (`TEARDOWN_BOUND`), so a
-procmgr that does not reap holds crashd for at most that; its calls carry the time left as the
-report's do. The stack scan reads at most 8 KiB (`STACK_SCAN_BYTES`); a stack page it asks procmgr
-to make resident waits on the swap service for at most `ipc::PENDING_TRIES` pauses, about a second,
-over the whole scan, and none is asked for once the deadline has passed. The log lines crashd writes
-about the holds of one turn of its loop ([Hold](#hold)) run under one deadline of the same 2 s,
-after the replies of that turn, so a write that waits on a stuck driver, or on a service whose own
-fault crashd holds, does not stop crashd serving faults and ending holds.
+procmgr that does not reap, or a logd that was not the process declined, holds crashd for at most
+that; its calls carry the time left as the report's do. The stack scan reads at most 8 KiB
+(`STACK_SCAN_BYTES`); a stack page it asks procmgr to make resident waits on the swap service for at
+most `ipc::PENDING_TRIES` pauses, about a second, over the whole scan, and none is asked for once
+the deadline has passed. The log lines crashd writes about the holds of one turn of its loop
+([Hold](#hold)) run under one deadline of the same 2 s, after the replies of that turn, so a write
+that waits on a stuck driver, or on a service whose own fault crashd holds, does not stop crashd
+serving faults and ending holds.
 
 **While a fault is held.** The held fault can be a thread's of a service crashd calls itself,
 procmgr or logd, whose answer then waits for that hold's end, which crashd makes. So every call

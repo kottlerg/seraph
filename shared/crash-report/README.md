@@ -13,7 +13,7 @@ crash-report/
 ├── README.md
 └── src/
     ├── lib.rs              # Report and its emitter; Arch, Thread, Status, Fault, Image
-    ├── deliver.rs          # deliver: the end of a report's delivery to the log
+    ├── deliver.rs          # deliver, await_end: the end of a report's delivery to the log
     ├── parse.rs            # parse, Block, Defect
     ├── walk.rs             # scan: the stack walk's candidate return addresses
     └── tests.rs            # Host tests
@@ -30,6 +30,7 @@ crash-report/
 | `Report` | One report as crashd fills it; `Report::emit` hands each line of its block to a sink, the end marker counting the field lines. |
 | `BlockLines` | A block's lines and how many the log has taken: `send_until_refused` sends them until the first the log does not take, and `owed` returns that one and the rest, which crashd sends after the decline. |
 | `deliver::deliver` | Finishes a block's delivery through a `deliver::Log`: the lines owed, or the whole block again when the log instance that took its lines has ended, until one instance has taken and written them, within `Bounds`; what is left is `Undelivered`. |
+| `deliver::await_end` | Waits, within a bound, until the log instance that gave a mark has ended, before a report that cannot tell whose fault it declined sends anything more. |
 | `parse(log)` | Every block in a log, by its begin marker, each a `Block`; a field line joins the open block whose id it carries, a repeated line counts once, and copies of a block join into one, defective when they differ. |
 | `Block` | One block read back: `get`, `hex`, `frames`, `is_complete`, and `check`, which returns the first `Defect` against the fields the block's kind, thread, and status require. |
 | `walk::scan` | The aligned stack words inside the image's text, in stack order, up to a limit. |

@@ -892,14 +892,14 @@ service executes as built, since procmgr verified it.
   it: those of its own tree, all of them in turn, and one of each other tree of its class for each
   teardown it makes. The part that grows runs in the fair class, below the services' levels, and
   lasts longer while they are busy. It gives way to them between its syscalls and between two steps
-  of the deletes that free the process's `CSpace` and address space, none of which grows with the
-  capabilities the process held but the step that ends the mappings of an `Mmio` object, which the
-  process needs a device capability for
+  of the deletes that free the process's threads, `CSpace` and address space, none of which grows
+  with the capabilities the process held but the step that ends the mappings of an `Mmio` object,
+  which the process needs a device capability for
   ([capability-internals.md](../core/kernel/docs/capability-internals.md#teardown) § Teardown). So
-  two sessions that end such processes can keep a
-  third session's processes waiting for their teardown, one teardown of each session between two of
-  its own, and a service that ends them can do so to another service, whose restart then waits, by
-  svcmgr's retries, for the memory of its last instance
+  two sessions that end such processes can keep a third session's processes waiting for their
+  teardown, one teardown of each session between two of its own, and a service that ends them can do
+  so to another service, whose restart then waits, by svcmgr's retries, for the memory of its last
+  instance
   ([services/svcmgr/docs/restart-protocol.md](../services/svcmgr/docs/restart-protocol.md)). A
   client's memory stays charged to it until the teardown, so the delay gives it none.
 - A session's compromised view service chooses which verified seal of the profile's leader runs.
@@ -919,12 +919,12 @@ service executes as built, since procmgr verified it.
   unfinished revoke beside each, so a client whose processes end one after another can take half of
   it while procmgr's releases wait for a CPU, and an object left to it then takes twice as long. A
   client that keeps leaving large objects can take that thread's share of a contended CPU, and
-  delays the reclaim of what other processes left behind its own: their memory, and the `NoReceiver`
-  of callers on an endpoint. Its backlog is bounded by the memory it paid for, which stays debited
-  until the reaper has freed it, so it runs out of its own memory and takes none of another's. A
-  holder of real-time priority on every CPU, which no client has by default, can hold the reaper
-  back for as long as it runs
-  ([scheduling-internals.md](../core/kernel/docs/scheduling-internals.md) § Reaper Thread).
+  delays the reclaim of what other processes left behind its own: their memory, the `NoReceiver` of
+  callers on an endpoint, and the return of receivers whose receives a revoke, a move or a call
+  ended. Its backlog is bounded by the memory it paid for, which stays debited until the reaper has
+  freed it, so it runs out of its own memory and takes none of another's. A holder of real-time
+  priority on every CPU, which no client has by default, can hold the reaper back for as long as it
+  runs ([scheduling-internals.md](../core/kernel/docs/scheduling-internals.md) § Reaper Thread).
 - A server that deletes the last capability to an `Mmio` or `IoPort` object a client sent it
   withdraws the mappings and bindings the client made through it, in its own thread, because the
   delete and the revoke of such a capability promise that they are gone. An object holds at most

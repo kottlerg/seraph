@@ -44,8 +44,6 @@ use super::ioport_bindings::BoundThreads;
 use super::mmio_mappings::MmioMappings;
 #[cfg(not(test))]
 use super::mmio_mappings::Place;
-#[cfg(not(test))]
-use super::slot_header::Origin;
 
 #[cfg(not(test))]
 pub mod teardown;
@@ -2771,7 +2769,10 @@ pub struct EndpointObject
     pub state: *mut crate::ipc::endpoint::EndpointState,
     /// The object below or behind this one while a [`CascadeStack`] or the
     /// reaper's queue holds it. The queue can hold an endpoint that still has
-    /// references, whose count the header's link would overwrite.
+    /// references, whose count the header's link would overwrite. Such an
+    /// endpoint can be handed over again meanwhile, and this field, read under
+    /// the queue's lock, says that it is queued: the queue's last object names
+    /// itself, so none on it holds null.
     pub deferred_next: *mut KernelObjectHeader,
 }
 
@@ -2878,92 +2879,54 @@ fn log_self_teardown(tcb: *mut crate::sched::thread::ThreadControlBlock, what: &
     );
 }
 
-/// Release the reference a freed capability slot held on its object, after the
-/// waiters of an endpoint whose last Receive capability it was
-/// ([`end_receives`](crate::ipc::endpoint::end_receives)), and tear the
-/// object down if that was its last reference: here, when the capability was
-/// the freeing side's own, and as [`LastRef::teardown`] does, whose work a
-/// client cannot size, when it had been sent ([`Origin::Sent`]).
+/// Release the reference a freed capability slot held on its object, after what
+/// its endpoint is still owed: the wakes of the receivers whose receives a cut
+/// ended, as many as [`wake_freed`](crate::ipc::endpoint::wake_freed) does with
+/// `wakes`, which is lowered by their number, and the rest by the reaper, and then,
+/// when it was the last Receive capability, the release of every other waiter, which
+/// the reaper makes ([`end_receives`](crate::ipc::endpoint::end_receives)). The
+/// object is torn down if that was its last reference, as [`LastRef::teardown`]
+/// does, whose work a client cannot size.
 ///
-/// The one release of a slot a syscall or the reaper freed, called as the last act
-/// of what the free owes ([`Owed`](crate::cap::owed::Owed)), whose batch says
-/// which references are a sent one's whatever the capability's origin
-/// ([`By`](crate::cap::owed::By)). What a thread made itself it tears down
-/// itself; what it was sent, the reaper does ([`crate::cap::reaper`]). A dying
-/// `CSpace`'s other slots follow the same rule in its own teardown.
+/// The release of a slot that a thread did not make itself, or not for itself: what
+/// a revoke, a move or a call freed, what the reaper did, and what had been sent.
+/// Called as the last act of what the free owes
+/// ([`Owed`](crate::cap::owed::Owed)), whose batch says which references are a sent
+/// one's whatever the capability's origin ([`By`](crate::cap::owed::By)). The
+/// delete of what a thread made itself is its own work
+/// ([`teardown::release_deleted`]). A dying `CSpace`'s other slots follow the same
+/// rule in its own teardown.
 ///
 /// # Safety
 ///
 /// - `freed` carries an outstanding reference the caller owns, which this call
-///   consumes. It owes no receive its end any more ([`FreedRef::owing_no_end`]).
+///   consumes. The receives it owes an end are cut
+///   ([`cut_freed`](crate::ipc::endpoint::cut_freed)).
 /// - The remaining preconditions are [`release_ref`]'s, no `DERIVATION_LOCK`,
 ///   IPC source, per-TCB `sched_lock`, per-CPU scheduler, or sleep-list lock
 ///   held among them.
 #[cfg(not(test))]
-pub unsafe fn release_freed(freed: FreedRef)
+pub unsafe fn release_freed(freed: FreedRef, wakes: &mut u32)
 {
     // The reference held until the release below is the freed slot's own, so
-    // the endpoint outlives the drain whatever another CPU does with a moved
+    // the endpoint outlives the wakes whatever another CPU does with a moved
     // capability.
+    let owed = freed.receives();
     // SAFETY: the slot's reference is still held, and no lock is (contract).
-    if freed.receives().last && unsafe { crate::ipc::endpoint::end_receives(freed) }
+    if owed.used && unsafe { crate::ipc::endpoint::wake_freed(freed, wakes) }
     {
         // The reaper has the reference.
         return;
     }
-    // SAFETY: the caller owns the reference (contract).
-    let Some(last) = (unsafe { LastRef::release(freed.object()) })
-    else
+    // SAFETY: as above.
+    if owed.last && unsafe { crate::ipc::endpoint::end_receives(freed) }
     {
+        // The reaper has the reference.
         return;
-    };
-    if freed.origin() == Origin::Own
-    {
-        // SAFETY: refcount 0, so no capability slot or pin references the
-        // object (a `CSpace` wrapper's arena pages' `owner` aside, which the
-        // teardown allows); no lock is held (contract).
-        unsafe { last.teardown_own() };
     }
-    else
-    {
-        // SAFETY: the preconditions are this function's.
-        unsafe { last.teardown() };
-    }
-}
-
-/// Release the reference of a slot that the delete of `handle` by the running
-/// thread `tcb` freed, as [`release_freed`] does; and when it was the last one,
-/// the caller's own, on a `CSpace` or an address space, run its teardown until it
-/// is over or `stops` says that the call returns
-/// ([`teardown::resume_delete`] goes on with it).
-///
-/// # Safety
-/// As for [`release_freed`]; `tcb` is the running thread, in a syscall.
-#[cfg(not(test))]
-pub unsafe fn release_deleted(
-    freed: FreedRef,
-    tcb: *mut crate::sched::thread::ThreadControlBlock,
-    handle: u64,
-    stops: impl Fn() -> bool,
-) -> teardown::Deleted
-{
-    // SAFETY: the slot's reference keeps the object live.
-    let obj_type = unsafe { freed.object().as_ref() }.obj_type;
-    if freed.origin() != Origin::Own
-        || !matches!(obj_type, ObjectType::CSpaceObj | ObjectType::AddressSpace)
-    {
-        // SAFETY: contract.
-        unsafe { release_freed(freed) };
-        return teardown::Deleted::Done;
-    }
-    // SAFETY: the caller owns the reference (contract).
-    let Some(last) = (unsafe { LastRef::release(freed.object()) })
-    else
-    {
-        return teardown::Deleted::Done;
-    };
-    // SAFETY: refcount 0; the running thread's syscall, with no lock held.
-    unsafe { teardown::delete(last.obj, tcb, handle, stops) }
+    // SAFETY: the caller owns the reference (contract), and its preconditions are
+    // this function's.
+    unsafe { release_ref(freed.object()) };
 }
 
 /// Undo a create: free an object that no slot ever named, with its bytes back in
@@ -2995,7 +2958,7 @@ pub unsafe fn undo_create(obj: NonNull<KernelObjectHeader>)
 ///
 /// As for the kernel variant.
 #[cfg(test)]
-pub unsafe fn release_freed(freed: FreedRef)
+pub unsafe fn release_freed(freed: FreedRef, _wakes: &mut u32)
 {
     // SAFETY: a leaked test header.
     unsafe { freed.object().as_ref().dec_ref() };
@@ -3146,7 +3109,7 @@ impl LastRef
     }
 
     /// Whether the object is a `CSpace` or an address space, to which threads
-    /// are bound.
+    /// are bound, so that its teardown can stop the thread that runs it.
     #[cfg(not(test))]
     fn is_space(&self) -> bool
     {
@@ -3154,45 +3117,6 @@ impl LastRef
         // is never written.
         let obj_type = unsafe { self.obj.as_ref() }.obj_type;
         matches!(obj_type, ObjectType::CSpaceObj | ObjectType::AddressSpace)
-    }
-
-    /// Tear down an object whose last capability was the freeing side's own, with
-    /// what that leaves unreferenced, on this thread to the end, but for a
-    /// `CSpace` or an address space, which the reaper gets: such a teardown can
-    /// stop the thread that runs it, and only a delete has a way to give up its
-    /// CPU in the middle of one ([`release_deleted`]).
-    ///
-    /// # Safety
-    /// The context and lock preconditions of [`release_ref`].
-    #[cfg(not(test))]
-    unsafe fn teardown_own(self)
-    {
-        let teardown = |obj, stack: &mut CascadeStack| {
-            let last = LastRef { obj };
-            if last.is_space()
-            {
-                // SAFETY: refcount 0, on no stack, and exclusively owned (but for a
-                // `CSpace` wrapper's arena-page `owner` back-pointer and an
-                // `AddressSpace`'s bound threads, which the reaper allows); no lock
-                // is held.
-                unsafe { crate::cap::reaper::hand_over(obj) };
-            }
-            // SAFETY: refcount 0; no lock is held.
-            else if unsafe { last.is_owner_sized() }
-            {
-                // SAFETY: as above. No thread, queue or wait set leaves a space
-                // unreferenced.
-                unsafe { dealloc_object(obj) };
-            }
-            else
-            {
-                // SAFETY: as above.
-                unsafe { free_in_place(obj, stack) };
-            }
-        };
-        // No lock is held between two objects, and the caller runs where a window
-        // may open (contract).
-        run_cascade(self.obj, teardown, interrupt_window);
     }
 
     /// Whether the object's teardown is as long as whoever filled it made it:
@@ -3239,44 +3163,6 @@ impl LastRef
             | ObjectType::ArenaPage => false,
         }
     }
-}
-
-/// Finish the teardown of an object the reaper took from its queue: an
-/// endpoint handed over with a live reference has its waiters released and the
-/// reference dropped, and it and every other object is freed once no reference
-/// is left. `pause` runs between two steps of it, holding nothing.
-///
-/// # Safety
-/// The reaper's own thread, with no lock held; `obj` came from
-/// [`crate::cap::reaper::hand_over`] and is on no queue.
-#[cfg(not(test))]
-pub(super) unsafe fn reap(obj: NonNull<KernelObjectHeader>, mut pause: impl FnMut())
-{
-    // SAFETY: the queue's object is live: unreferenced and not freed, or held by
-    // the reference that came with it.
-    let header = unsafe { obj.as_ref() };
-    if references_in(header.ref_count.load(Ordering::Relaxed)) != 0
-    {
-        // Only `end_receives` hands over an object that has references.
-        debug_assert!(
-            header.obj_type == ObjectType::Endpoint,
-            "reap: a referenced object that is no endpoint"
-        );
-        // SAFETY: the endpoint has no receiver left and is live by the
-        // reference; no lock is held.
-        while unsafe { release_source_waiters(obj, &mut 0) }
-        {
-            pause();
-        }
-        // SAFETY: the reference that came with the endpoint is the reaper's.
-        if unsafe { LastRef::release(obj) }.is_none()
-        {
-            return;
-        }
-        pause();
-    }
-    // SAFETY: refcount 0, the reaper's alone; no lock is held.
-    unsafe { teardown::in_place(obj, pause) };
 }
 
 /// Give the `Thread` object `ptr` to the reaper because the running thread is the
@@ -3343,17 +3229,33 @@ const CASCADE_LINK_BITS: u32 = 56;
 /// way. A `Thread` and an `Endpoint` have one too: the reaper's queue, which is
 /// linked through the same words ([`crate::cap::reaper`]), can hold an endpoint
 /// that still has references.
-pub(super) struct CascadeStack
+#[derive(Debug, PartialEq, Eq)]
+pub struct CascadeStack
 {
     top: Option<NonNull<KernelObjectHeader>>,
+    /// The object at the bottom, while there is one: what makes the stack a list
+    /// that another can take whole ([`Self::into_ends`]).
+    bottom: Option<NonNull<KernelObjectHeader>>,
 }
 
 impl CascadeStack
 {
     /// An empty stack.
-    const fn new() -> Self
+    pub(in crate::cap) const fn new() -> Self
     {
-        Self { top: None }
+        Self {
+            top: None,
+            bottom: None,
+        }
+    }
+
+    /// The objects of the stack as a list, from the top to the bottom, each
+    /// linked to the next ([`Self::read_next`]); `None` when it is empty.
+    pub(super) fn into_ends(
+        self,
+    ) -> Option<(NonNull<KernelObjectHeader>, NonNull<KernelObjectHeader>)>
+    {
+        self.top.zip(self.bottom)
     }
 
     /// The link word that names `next` (0 for none).
@@ -3534,7 +3436,7 @@ impl CascadeStack
     /// threads of an `AddressSpace` or a `CSpace`, whose pointer reaches only
     /// its count, through [`KernelObjectHeader::inc_ref_if_live`], which the
     /// stack leaves at 0.
-    unsafe fn push(&mut self, obj: NonNull<KernelObjectHeader>)
+    pub(super) unsafe fn push(&mut self, obj: NonNull<KernelObjectHeader>)
     {
         // SAFETY: caller contract (a live header).
         let refs = unsafe { obj.as_ref() }.ref_count.load(Ordering::Relaxed);
@@ -3545,11 +3447,16 @@ impl CascadeStack
         // `CSpace`, never write them, and those two keep their link out of
         // their count.
         unsafe { Self::write_next(obj, self.top) };
+        if self.top.is_none()
+        {
+            self.bottom = Some(obj);
+        }
         self.top = Some(obj);
     }
 
     /// Take the most recently pushed object, its link fields zeroed.
-    fn pop(&mut self) -> Option<NonNull<KernelObjectHeader>>
+    #[inline]
+    pub(super) fn pop(&mut self) -> Option<NonNull<KernelObjectHeader>>
     {
         let top = self.top?;
         // SAFETY: `top` was queued by `push`, whose contract keeps it live,
@@ -4983,10 +4890,15 @@ unsafe fn await_wake_in_flight(tcb: *mut crate::sched::thread::ThreadControlBloc
 
 /// Stop the `Thread` object `ptr`, whose last reference is gone, and take it out
 /// of every wait and binding, pushing every object that leaves unreferenced onto
-/// `stack`. Returns its death observers, which are the caller's to release
-/// before it frees the thread ([`free_thread`]); `None` when the reaper has the
-/// teardown from here on: the thread is the running one, or the running one was
-/// stopped while it waited for the thread to leave its CPU.
+/// `stack`. Returns the first of its death observers, which are the caller's to
+/// release ([`release_thread_observers`]) before it frees the thread
+/// ([`free_thread`]); `None` when the reaper has the teardown from here on: the
+/// thread is the running one, or the running one was stopped while it waited for
+/// the thread to leave its CPU.
+///
+/// The observers stay on the thread's chain, and a thread that is stopped can be
+/// stopped again, which changes nothing: a teardown left after this is begun again
+/// here.
 ///
 /// # Safety
 ///
@@ -5091,9 +5003,35 @@ unsafe fn stop_thread(
         // over or never runs, and no binder can pin it (refcount 0).
         // SAFETY: tcb valid (not yet freed) and unreachable by any
         // other path.
-        return Some(unsafe { (*tcb).death_observers.take() });
+        return Some(unsafe { (*tcb).death_observers.first() });
     }
     Some(core::ptr::null_mut())
+}
+
+/// Release a batch of the death observers of the `Thread` object `ptr`
+/// ([`release_observer_batch`]), and return whether any is left.
+///
+/// # Safety
+/// As for [`free_thread`], but that the observers need not be released.
+#[cfg(not(test))]
+unsafe fn release_thread_observers(
+    ptr: NonNull<KernelObjectHeader>,
+    stack: &mut CascadeStack,
+) -> bool
+{
+    // SAFETY: ptr points to a ThreadObject; header at offset 0.
+    let tcb = unsafe { (*ptr.as_ptr().cast::<ThreadObject>()).tcb };
+    if tcb.is_null()
+    {
+        return false;
+    }
+    // SAFETY: not freed yet; stopped, so no death walk reads the chain, and at
+    // refcount 0, so no binder does.
+    let chain = unsafe { &mut (*tcb).death_observers };
+    // SAFETY: the thread's chain, taken; no lock is held (contract).
+    let rest = unsafe { release_observer_batch(chain.take(), stack) };
+    chain.put_back(rest);
+    !rest.is_null()
 }
 
 /// Free the `Thread` object `ptr`, which [`stop_thread`] stopped and whose
@@ -5154,7 +5092,11 @@ unsafe fn free_thread(ptr: NonNull<KernelObjectHeader>, stack: &mut CascadeStack
         // SAFETY: the thread runs on no CPU (`stop_thread`) and never does again.
         let owed = unsafe { &(*tcb).owed_delete };
         // SAFETY: as above.
-        unsafe { crate::cap::hosted::LIST.forget(owed) };
+        if let Some(rest) = unsafe { crate::cap::hosted::LIST.forget(owed) }
+        {
+            // SAFETY: the teardown is this one's alone from here on; no lock is held.
+            unsafe { crate::cap::reaper::hand_over_rest(rest) };
+        }
 
         // The per-thread XSAVE / FP-save area is the pages after the
         // wrapper page of the Thread retype slot

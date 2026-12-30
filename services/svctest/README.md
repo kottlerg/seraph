@@ -1854,8 +1854,8 @@ class. It does so once more than a restart budget admits in its window, so a sta
 fails it, and the block and RTC capabilities from before must still reach drivers that serve. The
 RTC driver's lines, read from logd's history, must say each time that it set its alarm, and at the
 abort what became of it: a delay of an hour has not passed, and one of a second, which the phase
-waits out, has passed with its interrupt delivered. The serial driver is away meanwhile, so what the
-phase logs reaches the console once it is back.
+waits out, has passed with its line signalled, which only the interrupt does while no CPU stops. The
+serial driver is away meanwhile, so what the phase logs reaches the console once it is back.
 
 On a machine whose `hwrng` driver is the TPM's, the `device-sleep` role takes the same phase and
 abort, and then reads the driver ([docs/testing.md](../../docs/testing.md#tpm-tpm-case) § TPM).

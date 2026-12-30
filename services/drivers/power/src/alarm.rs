@@ -32,8 +32,11 @@ pub trait Line
     /// The line still owes an acknowledgement.
     fn settle(&mut self) -> Result<(), Failed>;
 
-    /// Take what the line delivered, and leave its acknowledgement owed.
-    fn take(&mut self) -> Interrupt;
+    /// Take what is pending on the line's notification, and leave the line's
+    /// acknowledgement owed. Returns whether it had been signalled: by an
+    /// interrupt of the line, or by a CPU that started again after a stop, as
+    /// at a wake, which signals its receivers whatever their devices did.
+    fn take(&mut self) -> bool;
 }
 
 /// The alarm of a clock whose interrupt line, if it has one, is `L`.
@@ -55,20 +58,14 @@ pub enum Found
     None,
     /// It had not passed.
     Pending,
-    /// It had passed, and the line had delivered an interrupt or not. A line
-    /// that wakes the machine need not deliver one: the wake can reset it.
+    /// It had passed, and the line's notification had been signalled or not.
+    /// The signal shows an interrupt of the line only when the sleep ended
+    /// before the kernel stopped a CPU for it: after a wake it is there in any
+    /// case (docs/device-management.md § Interrupt Delivery).
     Passed
     {
-        interrupt: Interrupt
+        signalled: bool
     },
-}
-
-/// Whether the line delivered an interrupt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Interrupt
-{
-    Delivered,
-    None,
 }
 
 impl<L: Line> Alarm<L>
@@ -109,11 +106,11 @@ impl<L: Line> Alarm<L>
     pub fn end(&mut self, clock: &mut impl AlarmClock) -> Found
     {
         let passed = clock.quiet();
-        let interrupt = self.line.as_mut().map_or(Interrupt::None, Line::take);
+        let signalled = self.line.as_mut().is_some_and(Line::take);
         match core::mem::take(&mut self.set)
         {
             false => Found::None,
-            true if passed => Found::Passed { interrupt },
+            true if passed => Found::Passed { signalled },
             true => Found::Pending,
         }
     }
@@ -151,12 +148,14 @@ impl<C: AlarmClock, L: Line> Power<C> for Alarm<L>
             Found::None =>
             {}
             Found::Pending => std::os::seraph::log!("wake alarm: not passed"),
-            Found::Passed {
-                interrupt: Interrupt::Delivered,
-            } => std::os::seraph::log!("wake alarm: passed, interrupt delivered"),
-            Found::Passed {
-                interrupt: Interrupt::None,
-            } => std::os::seraph::log!("wake alarm: passed, no interrupt delivered"),
+            Found::Passed { signalled: true } =>
+            {
+                std::os::seraph::log!("wake alarm: passed, line signalled");
+            }
+            Found::Passed { signalled: false } =>
+            {
+                std::os::seraph::log!("wake alarm: passed, line not signalled");
+            }
         }
         #[cfg(not(target_os = "seraph"))]
         let _ = found;
@@ -216,13 +215,9 @@ impl Line for WakeLine
         syscall::irq_ack(self.irq).map_err(|_| Failed)
     }
 
-    fn take(&mut self) -> Interrupt
+    fn take(&mut self) -> bool
     {
-        match syscall::notification_try_wait(self.notification)
-        {
-            Ok(bits) if bits != 0 => Interrupt::Delivered,
-            _ => Interrupt::None,
-        }
+        syscall::notification_try_wait(self.notification).is_ok_and(|bits| bits != 0)
     }
 }
 
@@ -276,10 +271,10 @@ mod tests
             self.1
         }
 
-        fn take(&mut self) -> Interrupt
+        fn take(&mut self) -> bool
         {
             self.0.borrow_mut().push(Step::Take);
-            Interrupt::Delivered
+            true
         }
     }
 
@@ -333,12 +328,7 @@ mod tests
         assert_eq!(alarm.end(&mut clock), Found::Pending);
         assert_eq!(alarm.begin(&mut clock, Some(1)), Ok(true));
         clock.passed = true;
-        assert_eq!(
-            alarm.end(&mut clock),
-            Found::Passed {
-                interrupt: Interrupt::Delivered
-            }
-        );
+        assert_eq!(alarm.end(&mut clock), Found::Passed { signalled: true });
         // A match the clock holds with no alarm set is not one.
         assert_eq!(alarm.begin(&mut clock, None), Ok(false));
         assert_eq!(alarm.end(&mut clock), Found::None);

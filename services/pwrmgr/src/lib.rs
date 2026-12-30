@@ -7,8 +7,8 @@
 //! service (docs/supervision.md § Core Set and System Death): the allocation
 //! guard the power-off runs under ([`guard`]), the reading of the core-death
 //! queue's entries ([`core_death`]), and the reading of the register the
-//! x86-64 power-off writes ([`power_off`]). And the x86-64 event thread's
-//! watch for the power button ([`events`]).
+//! x86-64 power-off writes ([`power_off`]). And the event thread's watch for
+//! the power button ([`events`]).
 //!
 //! The binary (`main.rs`) installs the guard as its global allocator and
 //! drains the queue svcmgr serves it into a [`core_death::Deaths`].

@@ -630,7 +630,9 @@ A pending upcall is delivered at the first delivery point the thread reaches aft
   the kernel preempted at a return to user mode, waiting on a run queue, passes that return's
   delivery point when it runs again
   ([core/kernel/docs/scheduler.md](../core/kernel/docs/scheduler.md#wake-preemption) § Wake
-  Preemption); a fault-blocked thread passes none at its fault's own return (§ Nesting).
+  Preemption); a fault-blocked thread passes none at its fault's own return (§ Nesting). A started
+  thread's first entry to user mode is an interrupt point too: an upcall posted before it runs is
+  delivered with the instruction pointer at the thread's entry point.
 
 A thread at neither point keeps the upcall pending. Such a thread spins without syscalls, or was
 posted to without `UPCALL_ANY_INSTRUCTION`.

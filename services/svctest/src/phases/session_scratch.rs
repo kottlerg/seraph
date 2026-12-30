@@ -8,8 +8,8 @@
 //! `/scratch`, which every session's view holds, and the owner storage of a
 //! profile with `persist = none`, which its view keeps in memory.
 //!
-//! A socket and a FIFO bound in a session's `/runtime` die with the session
-//! ([`rendezvous_end`]).
+//! A socket and a FIFO bound in a session's `/runtime` die with their nodes
+//! ([`rendezvous_removed`]) and with the session ([`rendezvous_end`]).
 //!
 //! The leader fixture, as the session's leader, acts on them through
 //! `std::fs` on its own namespace root, its session's view
@@ -22,6 +22,7 @@ use svctest_fixtures::apps::{LEADER_APP, LEADER_ENTRY};
 
 use super::fs_lent_pages::{IMAGE_BYTES, image_read_fits_its_max};
 use super::sessiond::{POLL, ROOT_DEATH_WAIT, Session, answers, hold_roots, serves_a_directory};
+use super::unmount::{assert_copies_end, derive_many};
 use crate::ipc_util::fs::{
     dead_open_refuses_stat, fs_close, fs_create, fs_open, fs_remove, fs_write_inline,
     opens_append_and_stat, second_open_cap_refused,
@@ -36,10 +37,12 @@ const IN_MEMORY_PROFILE: &[u8] = b"scratch";
 /// lists them.
 const TREES: [&[u8]; 3] = [b"temp", b"runtime", b"scratch"];
 
-/// The step: [`trees_apart`], then [`rendezvous_end`], then [`owner_in_memory`].
+/// The step: [`trees_apart`], then [`rendezvous_removed`], then
+/// [`rendezvous_end`], then [`owner_in_memory`].
 pub(super) fn scratch_trees(operator: u64, phase: &str)
 {
     trees_apart(operator, phase);
+    rendezvous_removed(operator, phase);
     rendezvous_end(operator, phase);
     owner_in_memory(operator, phase);
 }
@@ -399,8 +402,9 @@ impl Rendezvous
     }
 
     /// Wait, within [`ROOT_DEATH_WAIT`], until every held cap is refused
-    /// `InvalidCapability`: the ring caps die at the view service's death,
-    /// when memmgr revokes them, the others at the session's revoke.
+    /// `InvalidCapability`. At the session's end the ring caps die at the view
+    /// service's death, when memmgr revokes them, the others at the session's
+    /// revoke; at the removal of the nodes the view service's reaper ends all.
     fn await_gone(&self, phase: &str)
     {
         let start = Instant::now();
@@ -418,7 +422,7 @@ impl Rendezvous
             }
             assert!(
                 start.elapsed() < ROOT_DEATH_WAIT,
-                "{phase}: after the session ended, still held: {alive:?}"
+                "{phase}: after their end, still held: {alive:?}"
             );
             std::thread::sleep(POLL);
         }
@@ -542,6 +546,44 @@ fn runtime_root(operator: u64, key: u64, phase: &str) -> u64
         .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of runtime on the view replied {e:#x}"));
     assert_eq!(kind, 1, "{phase}: runtime on the view is no directory");
     runtime
+}
+
+/// Copies [`rendezvous_removed`] derives from each cap it was handed: past what
+/// one `SYS_CAP_REVOKE` covers.
+const RENDEZVOUS_COPIES: usize = 600;
+
+/// `FS_REMOVE` of a socket and of a FIFO in a session's `/runtime`, from each of
+/// whose send, receive, ring, wait and notify caps svctest derived more copies
+/// than one call of a revoke covers, ends every cap handed out and every copy,
+/// while the session and its view service run on: names removed, both are made
+/// again and served.
+fn rendezvous_removed(operator: u64, phase: &str)
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let session = Session::open(operator, phase);
+    let runtime = runtime_root(operator, session.key, phase);
+    let made = Rendezvous::make(runtime, phase);
+    let copies: Vec<u64> = made
+        .held
+        .iter()
+        .flat_map(|&(name, cap)| {
+            let rights = syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS)
+                .unwrap_or_else(|e| panic!("{phase}: the rights of {name}, {e}"));
+            derive_many(cap, rights & 0xFFFF_FFFF, RENDEZVOUS_COPIES, phase)
+        })
+        .collect();
+    for name in [b"meet-socket".as_slice(), b"meet-fifo"]
+    {
+        crate::ipc_util::fs::fs_remove(runtime, name, ipc_buf)
+            .unwrap_or_else(|e| panic!("{phase}: FS_REMOVE of a rendezvous node replied {e:#x}"));
+    }
+    made.await_gone(phase);
+    assert_copies_end(&copies, phase);
+    made.delete();
+    let again = Rendezvous::make(runtime, phase);
+    again.delete();
+    let _ = syscall::cap_delete(runtime);
+    session.close(phase);
 }
 
 /// A socket and a FIFO svctest makes in a session's `/runtime` end with the

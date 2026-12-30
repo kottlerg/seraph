@@ -34,9 +34,12 @@
 //! of each launched process, and of each job, to one event queue a thread of
 //! its own drains ([`start`]): a process's end frees its launch view, a
 //! job's end frees the job and every view in it, and each freed badge's
-//! original is revoked, so no copy outlives what it names. The serial of a
-//! view a process was given is never reused in a session, so a node cap of a
-//! freed view names nothing. Each observer's end carries its job's and its
+//! original is revoked. A process derives what it likes from its badge, so a
+//! thread makes at most `fs_session::ends::FIRST_CALLS` calls for the badges one
+//! end or one failed install frees, and viewd's reaper ends what they leave. The
+//! serial of a view a process was given is never reused in a session, so a node
+//! cap of a freed view, or a copy of its badge the reaper has not reached yet,
+//! names nothing. Each observer's end carries its job's and its
 //! view's serial, and every observer is bound to be posted its end alone, so
 //! the queue holds an entry for each observer bound whose end is not yet
 //! received (`viewd_compose::jobs`). The first process of a job is observed
@@ -71,8 +74,8 @@
 //! # Locks
 //!
 //! The jobs and views sit under one lock, held for a lookup or a change and
-//! never across a call; the badges are minted and revoked under it, which
-//! are syscalls, not calls. What is read of the state with the lock held is
+//! never across a call; the badges are minted under it, which are syscalls,
+//! not calls, the reaper's room for their ends promised before it is taken. What is read of the state with the lock held is
 //! read from the state the caller locked: the lock is not reentrant.
 
 mod calls;
@@ -81,6 +84,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use app_manifest::{Ask, Compat, Declarations, Manifest};
+use fs_session::ends::{self, EndCaps, FirstCalls};
 use ipc::badge::Badge;
 use ipc::gate::Admitted;
 use ipc::viewd_labels::{self as vl, ViewOp};
@@ -230,6 +234,8 @@ pub(crate) struct Launches
     /// The groups the session's views hold. Its own lock, held for a lookup
     /// or a change and never across a call, and never with the other.
     groups: Mutex<Groups>,
+    /// The process's reaper, for the badges' originals.
+    ends: ends::Ends,
 }
 
 /// The code a job, a launch view or a process refused `refused` is answered
@@ -246,8 +252,8 @@ fn refused_code(refused: Refused<u64>) -> u64
 
 impl Launches
 {
-    /// No job and no launch view.
-    pub(crate) const fn new() -> Self
+    /// No job and no launch view; their badges end through `ends`.
+    pub(crate) const fn new(ends: ends::Ends) -> Self
     {
         Self {
             state: Mutex::new(State {
@@ -261,6 +267,7 @@ impl Launches
             jobs: OnceLock::new(),
             walks: Mutex::new(LaunchWalks::new()),
             groups: Mutex::new(Groups::new()),
+            ends,
         }
     }
 
@@ -378,21 +385,40 @@ impl Launches
         Ok(())
     }
 
+    /// Make a badge with `make`, the reaper's room for its end promised
+    /// first, with no lock held, and taken back when it is not made.
+    ///
+    /// # Errors
+    ///
+    /// `OUT_OF_MEMORY` when the reaper has no room, and `make`'s refusal.
+    fn badged<T>(&self, make: impl FnOnce() -> Result<T, Refused<u64>>) -> Result<T, u64>
+    {
+        if !self.ends.promise()
+        {
+            return Err(viewd_errors::OUT_OF_MEMORY);
+        }
+        make().map_err(|refused| {
+            self.ends.withdraw();
+            refused_code(refused)
+        })
+    }
+
     /// Start a job of the ceiling `ceiling` whose `/scratch` is `scratch`:
     /// a copy of its leader's badge, minted on `request`.
     fn make_job(&self, request: u64, ceiling: Holdings, scratch: JobScratch) -> Result<u64, u64>
     {
         let rights = vl::JOB_RIGHT_LAUNCH.union(vl::JOB_RIGHT_LEADER);
-        let started = self.state().jobs.start(|serial| {
-            let (badge, copy) = mint(request, rights, serial, 0)?;
-            let job = Job {
-                ceiling,
-                badge,
-                scratch,
-            };
-            Ok((job, copy))
-        });
-        started.map_err(refused_code)
+        self.badged(|| {
+            self.state().jobs.start(|serial| {
+                let (badge, copy) = mint(request, rights, serial, 0)?;
+                let job = Job {
+                    ceiling,
+                    badge,
+                    scratch,
+                };
+                Ok((job, copy))
+            })
+        })
     }
 
     /// The `/scratch` of the job `job`.
@@ -490,15 +516,16 @@ impl Launches
     fn make_view(&self, job: u32, served: Served, ends: Ends) -> Result<(Place, u64), u64>
     {
         let jobs = *self.jobs.get().ok_or(viewd_errors::OUT_OF_MEMORY)?;
-        let held = self.state().jobs.launch(job, ends, |serial| {
-            let (badge, copy) = mint(jobs, vl::JOB_RIGHT_LAUNCH, job, serial)?;
-            let view = LaunchView {
-                served: Arc::new(served),
-                badge,
-            };
-            Ok((view, copy))
-        });
-        held.map_err(refused_code)
+        self.badged(|| {
+            self.state().jobs.launch(job, ends, |serial| {
+                let (badge, copy) = mint(jobs, vl::JOB_RIGHT_LAUNCH, job, serial)?;
+                let view = LaunchView {
+                    served: Arc::new(served),
+                    badge,
+                };
+                Ok((view, copy))
+            })
+        })
     }
 
     /// The own app of the launch view `serial` of the job `job`.
@@ -543,13 +570,13 @@ impl Launches
     {
         let mut state = self.state();
         let gone = state.jobs.failed(place, bind);
-        Self::free_view(state, gone);
+        self.free_view(state, gone);
     }
 
     /// Free the launch view `gone`, taken out of the table under `state`,
-    /// the lock's hold: its tickets are released under it, and its badge's
-    /// copies revoked once it is dropped.
-    fn free_view(mut state: MutexGuard<'_, State>, gone: Option<Gone<LaunchView>>)
+    /// the lock's hold: its tickets are released under it, and its badge
+    /// ended, with every copy, once it is dropped.
+    fn free_view(&self, mut state: MutexGuard<'_, State>, gone: Option<Gone<LaunchView>>)
     {
         let Some(gone) = gone
         else
@@ -558,7 +585,7 @@ impl Launches
         };
         let released = state.referrals.free_view(gone.job, gone.view);
         drop(state);
-        revoke(gone.kept.badge);
+        self.ends.end(gone.kept.badge, None, &FirstCalls::new());
         settle(released);
     }
 
@@ -595,7 +622,7 @@ impl Launches
     /// place is freed, a process's end frees its view once it was the view's
     /// last, and a job's end (`OBSERVE_CAUSE_JOB_ENDED`), posted to the view of
     /// the job's first process, frees the job and every view in it, each
-    /// badge's copies revoked and the tickets released: the job's `/scratch`
+    /// badge ended with its copies and the tickets released: the job's `/scratch`
     /// then, for the caller to end (`viewd_compose::jobs::Table::ended`).
     fn ended(&self, tag: u64, cause: u8) -> Option<JobScratch>
     {
@@ -613,17 +640,18 @@ impl Launches
             Ended::Nothing => None,
             Ended::View(gone) =>
             {
-                Self::free_view(state, Some(gone));
+                self.free_view(state, Some(gone));
                 None
             }
             Ended::Job(serial, job, views) =>
             {
                 let released = state.referrals.free_job(serial);
                 drop(state);
-                revoke(job.badge);
+                let first = FirstCalls::new();
+                self.ends.end(job.badge, None, &first);
                 for view in views
                 {
-                    revoke(view.badge);
+                    self.ends.end(view.badge, None, &first);
                 }
                 settle(released);
                 Some(job.scratch)
@@ -647,16 +675,6 @@ fn mint(endpoint: u64, rights: ipc::badge::Rights, job: u32, view: u32) -> Resul
         return Err(viewd_errors::OUT_OF_MEMORY);
     };
     Ok((original, copy))
-}
-
-/// Revoke every copy of the badge original `original`, then delete it.
-fn revoke(original: u64)
-{
-    if let Err(e) = syscall::cap_revoke_all(original)
-    {
-        std::os::seraph::log!(warn: "launch: a job badge's revoke failed ({e})");
-    }
-    let _ = syscall::cap_delete(original);
 }
 
 /// The code a launch answers the refusal `refusal` with.
@@ -1896,8 +1914,9 @@ fn drain(viewd: &'static Viewd, queue: u64) -> !
         {
             continue;
         }
-        // The job's `/scratch` ends after its badges are revoked, so no new
-        // launch view of the job forwards to it meanwhile.
+        // The job is out of the table before its `/scratch` ends, so no new
+        // launch view of it forwards there: a copy of one of its badges the
+        // reaper has not reached yet names no job.
         if let Some(scratch) = viewd.launches().ended(entry.tag, event.cause)
         {
             viewd.end_scratch(scratch);

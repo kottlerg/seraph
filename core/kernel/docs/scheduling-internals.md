@@ -594,6 +594,11 @@ Both serve the whole machine and are held for a few instructions, so neither has
 `Spinlock` passes to the CPU that has waited longest; on a machine whose virtual CPUs outnumber the
 host's, that CPU may not be running, and each one behind it waits for its turn on the host as well.
 
+**Sleep operation lock.** The lock of the one sleep under way (`system_sleep`'s `OPERATION`, a
+`crate::sync::Locked`), is a leaf taken alone: a caller of `SYS_SYSTEM_SLEEP`, the boot CPU's idle
+loop and a thread's teardown each hold it for one step of the operation's state, with no other lock
+held.
+
 **Bare spin locks (MUST).** The derivation tree lock (`cap::derivation::DERIVATION_LOCK`), the
 per-`MemoryObject` reader-writer lock, the per-`MemoryObject` retype-allocator lock, the `CSpace`
 and `AddressSpace` wrapper pool locks (`cap::object::PagePool::lock`), the `CSpace` body-arena page
@@ -1341,22 +1346,22 @@ Releasing the lock in Rust on both arches keeps step 3.5 lockless and the deadlo
 
 **First-dispatch trampoline runs interrupts-masked (issue #160).** A newly created thread's initial
 `saved_state` (`arch::*::context::new_state`) is restored by the first `switch()` into it. For a
-**user** thread the restore target is `user_thread_trampoline`, which runs in ring 0 and tail-calls
-`return_to_user`; the user thread becomes interruptible only at the `iretq`/`sret`, which loads the
-user RFLAGS/`sstatus` (IF/SPIE = 1, set by `init_user`) from the `TrapFrame`. The kernel-side
-trampoline itself MUST run with interrupts masked. The invariant: **`new_state` initialises the
-saved interrupt-enable bit to 0 for user threads** (`ThreadKind::User`, the `arch::ThreadKind`
-argument its callers pass: `rflags = 0x002` on x86_64; RISC-V leaves `sstatus` untouched so `SIE`
-stays masked across the swap). If the trampoline runs with IF = 1, a timer can preempt it deep on
-the kstack between the `switch()` `popfq` and the `iretq`; the preempted thread is re-enqueued and
-later resumed through the scheduler, and the convoluted resume corrupts a kernel return address,
-faulting at `RIP = 0` (`#PF`, `cs = 0x8`). **An idle thread takes the other arm**
-(`ThreadKind::Idle`) — it has no trampoline and never `iretq`s to user, so `new_state` keeps IF = 1
-for it (`rflags = 0x200`) so the idle loop can wake from `hlt` or `mwait`; RISC-V idle instead calls
-`interrupts::enable()` in its entry. The reaper (`ThreadKind::Kernel`) has no trampoline either and
-starts masked, as it runs (§ Reaper Thread). This mirrors the #117 invariant (interrupts must not be
-live on a kstack a thread does not exclusively own) but on the *first-run* path rather than the
-steady-state switch.
+**user** thread the restore target is `user_thread_trampoline`, which runs in ring 0, does the work
+an interrupt's return owes (§ Return Work) and calls `return_to_user`; the user thread becomes
+interruptible only at the `iretq`/`sret`, which loads the user RFLAGS/`sstatus` (IF/SPIE = 1, set by
+`init_user`) from the `TrapFrame`. The kernel-side trampoline itself MUST run with interrupts
+masked. The invariant: **`new_state` initialises the saved interrupt-enable bit to 0 for user
+threads** (`ThreadKind::User`, the `arch::ThreadKind` argument its callers pass: `rflags = 0x002` on
+x86_64; RISC-V leaves `sstatus` untouched so `SIE` stays masked across the swap). If the trampoline
+runs with IF = 1, a timer can preempt it deep on the kstack between the `switch()` `popfq` and the
+`iretq`; the preempted thread is re-enqueued and later resumed through the scheduler, and the
+convoluted resume corrupts a kernel return address, faulting at `RIP = 0` (`#PF`, `cs = 0x8`). **An
+idle thread takes the other arm** (`ThreadKind::Idle`) — it has no trampoline and never `iretq`s to
+user, so `new_state` keeps IF = 1 for it (`rflags = 0x200`) so the idle loop can wake from `hlt` or
+`mwait`; RISC-V idle instead calls `interrupts::enable()` in its entry. The reaper
+(`ThreadKind::Kernel`) has no trampoline either and starts masked, as it runs (§ Reaper Thread).
+This mirrors the #117 invariant (interrupts must not be live on a kstack a thread does not
+exclusively own) but on the *first-run* path rather than the steady-state switch.
 
 ---
 
@@ -1440,6 +1445,10 @@ The return points and the bits they handle:
 - The return from an exception taken in user mode (`sched::exception_return_work`): `PMU_GRANT`,
   `LEVEL` and `PREEMPT` (`AT_EXCEPTION`): the counter-read grant, the running thread's changed
   priority and the preemption decision, and the interrupt return's work after a reschedule.
+- A user thread's first entry to user mode (`sched::user_thread_trampoline`): the interrupt return's
+  bits and checks, with the frame its first registers were written to. A thread can be posted an
+  upcall, or change its priority, between its start and its first dispatch, whose dispatch posts the
+  bit like any other's.
 
 Seven syscalls read the word before their return: `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and
 `SYS_MEMORY_COPY`, whose length the caller chooses, and `SYS_MEM_MAP`, `SYS_MEM_UNMAP`,
@@ -1916,7 +1925,8 @@ Consumer side (`idle_thread_entry`, `core/kernel/src/sched/mod.rs`):
 3. if has_work {
        if monitored: idle_wake.end_poll()          // swap(0, AcqRel)
        if duties_done && stop_requested()
-             && !holds_against_stop() { stop_this_cpu() }  // returns only if the halt is refused
+             && !holds_against_stop() { stop_this_cpu() }  // returns only if the halt is refused;
+                                                 // on the boot CPU it makes the asked sleep
        enable interrupts;
        schedule(Requeue::Always);                  // pick up the work
        continue;

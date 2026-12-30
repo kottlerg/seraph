@@ -31,8 +31,9 @@ pub const SESSION_SUBSCRIBERS_QUOTA: usize = 2;
 /// The session readers' pool at its bound: every session's quota. A reader
 /// within its session's quota finds the pool full only while the open
 /// sessions' subscriptions and those of ended sessions, which keep their
-/// indices until the main thread drains their posts, together hold every
-/// index, however few sessions are open.
+/// indices until the main thread drains their posts and the revokes of their
+/// tokens' copies have ended, together hold every index, however few sessions
+/// are open.
 pub const READER_SUBSCRIBERS_MAX: usize = SESSION_SUBSCRIBERS_QUOTA * LOG_SESSIONS_MAX;
 /// The indices of the session readers' first chunk; each later chunk doubles
 /// the pool.
@@ -146,8 +147,8 @@ pub struct Subscription
 {
     pub signal: u64,
     pub reader: Option<Reader>,
-    /// Whether logd revoked the subscriber's copies of the token, once its
-    /// session ended ([`Subscriptions::revoke_ended`]).
+    /// Whether logd handed the subscriber's copies of the token to their
+    /// revoke, once its session ended ([`Subscriptions::revoke_ended`]).
     revoked: bool,
 }
 
@@ -162,18 +163,39 @@ impl Subscription
             revoked: false,
         }
     }
+
+    /// Whether the revoke of the subscriber's copies of the token was handed
+    /// out ([`Subscriptions::revoke_ended`]).
+    #[must_use]
+    pub const fn revoked(&self) -> bool
+    {
+        self.revoked
+    }
 }
 
 /// One index: its token, a Notification of logd's that nobody signals or
 /// waits on, 0 when it could not be made; its generation, which the
-/// correlator of its token's binding carries; and the subscription that holds
-/// it.
+/// correlator of its token's binding carries; the subscription that holds it;
+/// and whether its token's copies are being revoked.
 #[derive(Clone, Copy, Debug)]
 struct Entry
 {
     token: u64,
     generation: u32,
     held: Option<Subscription>,
+    /// Whether a revoke of the token's copies is under way
+    /// ([`Subscriptions::revoke_ended`]): it would take a next subscriber's
+    /// copy too, so the index waits for its end ([`Subscriptions::revoke_done`]).
+    revoking: bool,
+}
+
+impl Entry
+{
+    /// Whether a subscription can take the index.
+    const fn is_free(&self) -> bool
+    {
+        self.held.is_none() && !self.revoking
+    }
 }
 
 /// One chunk of indices: the event queue its tokens' bindings post to, and
@@ -200,6 +222,7 @@ impl Chunk
                     token,
                     generation: 0,
                     held: None,
+                    revoking: false,
                 })
                 .collect(),
         }
@@ -353,7 +376,7 @@ impl Subscriptions
         let free = indices.into_iter().find_map(|index| {
             let (chunk, _) = chunk_of(index)?;
             let entry = self.entry(index)?;
-            (entry.held.is_none() && entry.token != 0 && self.queue(chunk) != 0)
+            (entry.is_free() && entry.token != 0 && self.queue(chunk) != 0)
                 .then_some((index, entry.token))
         });
         if let Some(free) = free
@@ -382,12 +405,12 @@ impl Subscriptions
     }
 
     /// Hold `index` for `sub`; `false` for an index no chunk holds, or one
-    /// held.
+    /// that is not free.
     pub fn hold(&mut self, index: usize, sub: Subscription) -> bool
     {
         match self.entry_mut(index)
         {
-            Some(entry) if entry.held.is_none() =>
+            Some(entry) if entry.is_free() =>
             {
                 entry.held = Some(sub);
                 true
@@ -398,7 +421,8 @@ impl Subscriptions
 
     /// Take the subscription a binding's post with correlator `posted` ends:
     /// the one at its index, when its generation is the correlator's. A post
-    /// for an index since reused is dropped.
+    /// for an index since reused is dropped. The index is free then, unless a
+    /// revoke of its token's copies is still under way.
     pub fn end(&mut self, posted: u64) -> Option<Subscription>
     {
         let index = usize::try_from(posted >> 32).ok()?;
@@ -410,22 +434,28 @@ impl Subscriptions
         entry.held.take()
     }
 
-    /// Hand `revoke` the token of each session reader's subscription whose
-    /// session `open` no longer finds, once: revoking the subscriber's
-    /// copies leaves the token at logd's one reference, and its binding's
-    /// post ends the subscription. Returns how many were handed.
+    /// Hand `revoke` the index and the token of each session reader's
+    /// subscription whose session `open` no longer finds, once: revoking the
+    /// subscriber's copies leaves the token at logd's one reference, and its
+    /// binding's post ends the subscription. The index stays taken until
+    /// [`Subscriptions::revoke_done`] too, however early the subscriber's own
+    /// deletes bring the post. Returns how many were handed.
     pub fn revoke_ended(
         &mut self,
         open: impl Fn(Reader) -> bool,
-        mut revoke: impl FnMut(u64),
+        mut revoke: impl FnMut(usize, u64),
     ) -> usize
     {
         let mut handed: usize = 0;
-        for entry in self
+        let entries = self
             .chunks
             .iter_mut()
-            .flatten()
-            .flat_map(|chunk| chunk.entries.iter_mut())
+            .enumerate()
+            .flat_map(|(number, chunk)| {
+                let entries = chunk.iter_mut().flat_map(|chunk| chunk.entries.iter_mut());
+                (chunk_start(number)..).zip(entries)
+            });
+        for (index, entry) in entries
         {
             let Some(sub) = entry.held.as_mut()
             else
@@ -437,11 +467,22 @@ impl Subscriptions
                 && !open(reader)
             {
                 sub.revoked = true;
-                revoke(entry.token);
+                entry.revoking = true;
+                revoke(index, entry.token);
                 handed = handed.saturating_add(1);
             }
         }
         handed
+    }
+
+    /// The revoke of the copies of `index`'s token that
+    /// [`Subscriptions::revoke_ended`] handed out has ended, and none is left.
+    pub fn revoke_done(&mut self, index: usize)
+    {
+        if let Some(entry) = self.entry_mut(index)
+        {
+            entry.revoking = false;
+        }
     }
 }
 
@@ -650,9 +691,62 @@ mod tests
         take(&mut subs, Pool::Query, None).expect("room");
         let open = |r: Reader| r.slot != 1;
         let mut revoked = Vec::new();
-        assert_eq!(subs.revoke_ended(open, |token| revoked.push(token)), 1);
-        assert_eq!(revoked, [1000 + (ended - FIXED) as u64]);
-        assert_eq!(subs.revoke_ended(open, |token| revoked.push(token)), 0);
+        assert_eq!(
+            subs.revoke_ended(open, |i, token| revoked.push((i, token))),
+            1
+        );
+        assert_eq!(revoked, [(ended, 1000 + (ended - FIXED) as u64)]);
+        assert_eq!(
+            subs.revoke_ended(open, |i, token| revoked.push((i, token))),
+            0
+        );
         assert_eq!(revoked.len(), 1);
+    }
+
+    // Defect caught: an index whose token's copies are still being revoked
+    // given to the next subscriber, whose copy that revoke would take too; or
+    // one freed by the revoke's end while its subscription's post is owed.
+    #[test]
+    fn an_index_is_free_once_its_post_came_and_its_revoke_ended()
+    {
+        for post_first in [true, false]
+        {
+            let mut subs = table();
+            grow(&mut subs, 1, READER_CHUNK_FIRST, 1000);
+            grow(&mut subs, 2, chunk_len(2), 2000);
+            // An index of the second reader chunk, so its number is not its
+            // place in the chunk.
+            let indices: Vec<usize> = (0..reader_capacity(2))
+                .map(|n| {
+                    let slot = u16::try_from(n / SESSION_SUBSCRIBERS_QUOTA).unwrap();
+                    take(&mut subs, Pool::Reader, Some(reader(slot))).expect("room")
+                })
+                .collect();
+            let last = *indices.last().unwrap();
+            let of_last = u16::try_from((indices.len() - 1) / SESSION_SUBSCRIBERS_QUOTA).unwrap();
+            let mut handed = Vec::new();
+            subs.revoke_ended(|r| r.slot != of_last, |index, _| handed.push(index));
+            assert!(handed.contains(&last));
+            let post = correlator(last, subs.entry(last).unwrap().generation);
+            let full = Err(Refused::Grow {
+                chunk: 3,
+                len: chunk_len(3),
+            });
+            let next = Some(reader(500));
+            if post_first
+            {
+                assert!(subs.end(post).is_some_and(|sub| sub.revoked()));
+                assert_eq!(subs.vacancy(Pool::Reader, next), full);
+                assert!(!subs.hold(last, Subscription::new(7, next)));
+                subs.revoke_done(last);
+            }
+            else
+            {
+                subs.revoke_done(last);
+                assert_eq!(subs.vacancy(Pool::Reader, next), full);
+                assert!(subs.end(post).is_some());
+            }
+            assert_eq!(subs.vacancy(Pool::Reader, next).map(|(i, _)| i), Ok(last));
+        }
     }
 }

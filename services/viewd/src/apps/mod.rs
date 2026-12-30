@@ -52,6 +52,7 @@ pub(crate) use self::trees::{Unread, read_bounded};
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use fs_session::ends::Ends;
 use fs_session::sessions::Sessions;
 use fs_session::sweep::{SweepMark, SweepSchedule};
 use ipc::IpcMessage;
@@ -115,12 +116,13 @@ impl Apps
 {
     /// Serve the apps `places` names on `endpoint`, its sessions in a window
     /// of `session_window` pages and their index in pages charged through
-    /// `scratch`, the session-scratch node's charge-only handle, and start
+    /// `scratch`, the session-scratch node's charge-only handle, what clients
+    /// derive from ended through `ends`, and start
     /// the thread that serves them. The `viewd_errors` code otherwise.
     pub(crate) fn start(
         endpoint: u64,
         scratch: u64,
-        session_window: u64,
+        (session_window, ends): (u64, Ends),
         places: Vec<Place>,
     ) -> Result<&'static Self, u64>
     {
@@ -131,7 +133,7 @@ impl Apps
         let apps: &'static Self = Box::leak(Box::new(Self {
             endpoint,
             places,
-            sessions: Mutex::new(crate::tmpfs::no_sessions(session_window, scratch)),
+            sessions: Mutex::new(crate::tmpfs::no_sessions(session_window, scratch, ends)),
             trees: Mutex::new(Trees::new()),
         }));
         std::thread::Builder::new()

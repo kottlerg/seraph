@@ -167,33 +167,40 @@ The labels are the fs-driver protocol's
 (`src/tmpfs/pages.rs`), through the `viewd_tmpfs::Source` trait, so their pages are charged to
 the tree's node as its other pages are.
 
-- **A socket** is an endpoint the view service retypes from a page granted to it, created
-  anchored beneath a cap of the socket's own, which is derived from the view service's copy of the
-  tmpfs endpoint (§ The session's end, below). `FS_BIND` hands the binder the only receive cap on
-  it; each `FS_CONNECT` hands out a send cap badged with the socket's next connection number,
-  which its record keeps and never repeats. The view service keeps the socket's own cap, whose
-  revoke ends the binder's cap and every connection's, and a send cap to derive the connections'
-  from.
+- **A socket** is an endpoint the view service retypes from a page granted to it, created anchored
+  beneath a cap of the socket's own, which is derived from the view service's copy of the tmpfs
+  endpoint (§ The session's end, below). The page's own cap is deleted once the endpoint is made:
+  the endpoint keeps the page, and the page's region id gives it back. `FS_BIND` hands the binder
+  the only receive cap on it; each `FS_CONNECT` hands out a send cap badged with the socket's next
+  connection number, which its record keeps and never repeats. The view service keeps the socket's
+  own cap, whose revoke ends the binder's cap and every connection's, and a send cap to derive the
+  connections' from.
 - **A socket without its binder.** Once the binder has died or deleted its receive cap, no
   receiver is left, so a call that waits on a connection, and every later one, returns
   `NoReceiver` ([ipc-design.md](../../../docs/ipc-design.md) § Endpoints). The name stands until it
   is removed, and `FS_CONNECT` on it still answers.
-- **A FIFO** is one pipe: a ring page, mapped in the view service's tree window, whose SPSC
-  header the view service writes when it makes the pipe, and the `data` and `space`
-  notifications, retyped from a second page and created anchored as a socket's endpoint is. Each
-  open hands out the ring page, the notification its end waits on and the one it rings.
+- **A FIFO** is one pipe: a ring page, mapped in the view service's tree window, whose SPSC header
+  the view service writes when it makes the pipe, and the `data` and `space` notifications, retyped
+  from a second page and created anchored as a socket's endpoint is, beneath a cap of the FIFO's
+  own, whose revoke ends every cap handed out on either. Each open hands out the ring page, the
+  notification its end waits on and the one it rings.
 - **A spent pipe.** An open reads the ring header's `closed` flag, which an end sets when it
   closes, once, through an atomic load it only compares with zero, since the ends write that page
   too (docs/coding-standards.md § Peer-Writable Memory). A set flag makes the FIFO a new pipe
   before the open answers, and the spent one is ended.
-- **The end of an object.** Removing the node, or renewing its pipe, revokes every cap handed
-  out on its objects, deletes them and gives their pages back, so a removed name reaches nobody.
-  A FIFO's ring page goes back to memmgr with them, as a lent page does, though an end may still
-  map it: revoking a cap leaves its holder's mapping, so an end never faults on its ring, and
-  memmgr keeps the page out of its pool, charged to the tree's node, until no address space maps it
+- **The end of an object.** Removing the node, or renewing its pipe, revokes every cap handed out on
+  its objects, deletes them and gives their pages back, so a removed name reaches nobody. A holder
+  derives what it likes from such a cap, so the thread that ends the object makes at most
+  `fs_session::ends::FIRST_CALLS` calls a request, or an ended tree, for them
+  ([services/fs/session/README.md](../../fs/session/README.md#ends) § Ends), and the view service's
+  reaper ends the rest and gives those pages back after it. Its places are promised before the
+  objects are made, and a node it has no place for is refused `OUT_OF_MEMORY`. A FIFO's ring page
+  goes back to memmgr with them, as a lent page does, though an end may still map it: revoking a cap
+  leaves its holder's mapping, so an end never faults on its ring, and memmgr keeps the page out of
+  its pool, charged to the tree's node, until no address space maps it
   ([memory-pool.md](../../memmgr/docs/memory-pool.md#reclamation) § Reclamation). The view service
-  keeps no page, capability or record of an ended object, so what ends keep mapped adds no work to
-  a later request, and the end of a job's tree leaves nothing for another to give back.
+  keeps no page, capability or record of an ended object, so what ends keep mapped adds no work to a
+  later request, and the end of a job's tree leaves nothing for another to give back.
 - **The session's end.** The view service creates a socket's endpoint and a FIFO's notifications
   beneath its copy of the tmpfs endpoint, which sessiond derives from the original it keeps
   ([capability-model.md](../../../docs/capability-model.md) § Object Creation). At the session's
@@ -220,14 +227,15 @@ forwards its `/scratch` to, read and write ([launch.md](launch.md) § The launch
   the handle. A `JOB_BADGE` that finds no usable id is refused `LIMIT`. There are
   `JOBS_MAX` + 2 ids: one for each job held, one for a `JOB_BADGE` whose job is not yet
   recorded, and one for a job whose record is freed and whose tree the drain thread is ending.
-- **Its end.** At the job's end ([launch.md](launch.md) § Lifetimes) the view service revokes the
-  job's badges, then, with the tmpfs sessions locked, closes every open of the tree's nodes in every
-  session, the pages lent on them given back, and ends the tree: its sockets' and FIFOs'
-  objects ended, its pages given back, and the generation each slot takes next kept for the id's
-  next tree (§ Trees, Ids). It then deletes the job's charge handle and drops the cap the view held
-  for the job's `/scratch`. A request on a node of the tree is refused from then on, `INVALID_BADGE`
-  on an `FS_*` label and `NotFound` on an `NS_*` label, in every process that holds a cap on one,
-  and a walk to the `/scratch` of a view of the job finds it absent.
+- **Its end.** At the job's end ([launch.md](launch.md) § Lifetimes) the view service ends the job's
+  badges, with at most `FIRST_CALLS` calls and the rest on its reaper, then, with the tmpfs sessions
+  locked, closes every open of the tree's nodes in every session, the pages lent on them given back,
+  and ends the tree: its sockets' and FIFOs' objects ended, its pages given back, and the generation
+  each slot takes next kept for the id's next tree (§ Trees, Ids). It then deletes the job's charge
+  handle and drops the cap the view held for the job's `/scratch`. A request on a node of the tree
+  is refused from then on, `INVALID_BADGE` on an `FS_*` label and `NotFound` on an `NS_*` label, in
+  every process that holds a cap on one, and a walk to the `/scratch` of a view of the job finds it
+  absent.
 - **Its id.** A job tree id is reused by later jobs. Each id keeps the next generation of each slot
   an ended tree of it took (`viewd_tmpfs::Generations`), two bytes a slot in the view service's
   heap, charged to the session's services node: at most `viewd_tmpfs::NODES_MAX` (65535) slots,
@@ -251,17 +259,21 @@ logged, those sessions end at the endpoint's next sweep on `FS_SESSION`
 wakes, so a signal reaches both; the next signal waits for the wakes, up to one request of the apps
 endpoint ([apps.md](apps.md) § Threads and locks).
 
+A third is the reaper (`fs_session::ends`), one for the tmpfs, the apps endpoint and the badges of
+jobs and launch views, which `INIT` starts before them: it ends what a client derived from a
+capability of theirs past the calls the thread that ends the capability makes itself, one
+`SYS_CAP_REVOKE` of each such capability in turn, with none of the locks below held.
+
 One thread receives on the tmpfs endpoint, so the trees see one request at a time; the view
 service's request thread makes a job's tree on a `JOB_BADGE`, and the launch drain thread ends it at
-the job's end, each with the trees locked. The tmpfs sessions, the lent pages
-among them, and the trees each sit under a lock. A read copies the file's page into the page it
-lends with the sessions locked, and a job tree's end holds the sessions' lock from the
-close of the tree's opens to the end of the tree, so the order is sessions, then the trees, and no
-handler takes the sessions' lock while it holds another. A cap on a
-socket's or a FIFO's object is derived with the trees locked, in the step that reads the object, so
-the end of a job's tree either revokes it or has ended the object before the request reads it. A
-namespace thread's walk to an in-memory tree is a forwarded call to the tmpfs endpoint, never a lock
-it shares with the tmpfs thread.
+the job's end, each with the trees locked. The tmpfs sessions, the lent pages among them, and the
+trees each sit under a lock. A read copies the file's page into the page it lends with the sessions
+locked, and a job tree's end holds the sessions' lock from the close of the tree's opens to the end
+of the tree, so the order is sessions, then the trees, and no handler takes the sessions' lock while
+it holds another. A cap on a socket's or a FIFO's object is derived with the trees locked, in the
+step that reads the object, so the end of a job's tree either ends it with the object or has ended
+the object before the request reads it. A namespace thread's walk to an in-memory tree is a
+forwarded call to the tmpfs endpoint, never a lock it shares with the tmpfs thread.
 
 ---
 

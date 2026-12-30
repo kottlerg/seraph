@@ -14,11 +14,16 @@
 //! serves each driver withdrawn again at a later ordinal of its class, as often
 //! as it is asked, while the block and RTC drivers' capabilities from before
 //! still reach drivers that serve. The RTC driver sets its alarm for the delay
-//! each time, and says at the abort whether it passed and its line delivered
-//! the interrupt.
+//! each time, and says at the abort whether it passed and its line's
+//! notification was signalled, which only the interrupt does while no CPU
+//! stops.
 //!
 //! The `device-sleep` role takes the same phase and abort on a machine whose
 //! `hwrng` driver is the TPM's, for the `tpm` case.
+//!
+//! A thread keeps the serial driver at its registers until devmgr withdraws it,
+//! and logd's history must hold no crash report of a driver that ends in the
+//! phase: a driver withdrawn while it runs ends without a fault.
 //!
 //! The serial driver is withdrawn from the first steps to the abort's end, so
 //! no line reaches the console meanwhile: logd holds them and writes them when
@@ -26,12 +31,17 @@
 //! ends the phase of an owner that sends no step for
 //! `devmgr_labels::STEP_TIMEOUT_MS`.
 
+use std::cell::RefCell;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ipc::devmgr_labels::{ABORT_STEP, BIND_DRIVERS, SLEEP_STEP, WAKE_STEP};
-use ipc::{IpcMessage, blk_labels, devmgr_errors, rtc_errors, rtc_labels};
+use ipc::serial_labels::{SERIAL_WRITE_BYTES, SERIAL_WRITE_SENT};
+use ipc::{IpcMessage, blk_labels, devmgr_errors, rtc_errors, rtc_labels, serial_errors};
 
 use crate::bootstrap::Caps;
+use crate::phases::crash::find_listed;
 use crate::phases::devmgr::{await_class, query_class, registry_check};
 use crate::phases::drivers::hwrng_read;
 use crate::phases::procmgr::{logd_history_with, logd_newest_seq};
@@ -49,6 +59,15 @@ const MAX_STEPS: usize = 256;
 
 /// How long the RTC driver's lines may take to reach logd's history.
 const LOGGED_BOUND: Duration = Duration::from_secs(10);
+
+/// The directory of the drivers devmgr starts, which their process names begin
+/// with.
+const DRIVER_DIR: &[u8] = b"/system/services/drivers/";
+
+/// The bound on one write to the serial driver: past the driver's stall bound
+/// (`TX_STALL_MS`, 1 s), so the driver ends a write first, however slow the
+/// host.
+const WRITE_MS: u32 = 30_000;
 
 /// What the RTC's alarm does between the `SUSPEND` that sets it and the abort.
 #[derive(Clone, Copy)]
@@ -86,7 +105,7 @@ impl Alarm
     {
         match self
         {
-            Self::Passes => "wake alarm: passed, interrupt delivered",
+            Self::Passes => "wake alarm: passed, line signalled",
             Self::Pends => "wake alarm: not passed",
         }
     }
@@ -279,13 +298,93 @@ fn assert_serves(cap: u64, label: u64, success: u64, what: &str)
     assert_eq!(reply.label, success, "{PHASE}: the {what} driver's status");
 }
 
+/// The badges of the drivers that run now.
+fn drivers_running(authority: u64) -> Vec<u64>
+{
+    let badges = RefCell::new(Vec::new());
+    let _ = find_listed(authority, |badge, name| {
+        if name.starts_with(DRIVER_DIR)
+        {
+            badges.borrow_mut().push(badge);
+        }
+        false
+    });
+    badges.into_inner()
+}
+
+/// Keep the serial driver at its registers until it is withdrawn: a thread
+/// asks it again and again to see a write of no bytes leave the UART, for
+/// which its transmitter reads the line status, and no byte reaches the
+/// console. Returns once the driver has answered the first write. The thread
+/// ends at the first write not answered `SUCCESS`.
+fn keep_serial_busy(caps: &Caps) -> JoinHandle<()>
+{
+    let (_, serial) = live(caps.serial_class, "serial");
+    let (answered, first) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let ipc_buf = std::os::seraph::current_ipc_buf();
+        let write = IpcMessage::new(SERIAL_WRITE_BYTES | SERIAL_WRITE_SENT);
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        while unsafe { ipc::ipc_call_timeout(serial, &write, ipc_buf, WRITE_MS) }
+            .is_ok_and(|reply| reply.label & 0xFFFF == serial_errors::SUCCESS)
+        {
+            // The phase takes the first alone, and leaves the channel.
+            let _ = answered.send(());
+        }
+        let _ = syscall::cap_delete(serial);
+    });
+    // The sender goes with the thread, whose write is bounded.
+    first
+        .recv()
+        .unwrap_or_else(|_| panic!("{PHASE}: the serial driver answered no write"));
+    writer
+}
+
+/// The process badge a crash report's line `CRASH id=<id> badge=<badge>`
+/// names (services/crashd/docs/block-format.md § Fields).
+fn reported_badge(line: &[u8]) -> Option<u64>
+{
+    let field = line.strip_prefix(b"CRASH id=")?.get(16..)?;
+    let badge = field.strip_prefix(b" badge=")?;
+    core::str::from_utf8(badge).ok()?.parse().ok()
+}
+
+/// Assert that logd holds, after the entry `since` of its history, no crash
+/// report of a driver of `before` that has ended since, which devmgr withdrew.
+fn assert_none_crashed(caps: &Caps, since: u64, before: &[u64])
+{
+    let running = drivers_running(caps.debug_authority);
+    let withdrawn: Vec<u64> = before
+        .iter()
+        .copied()
+        .filter(|badge| !running.contains(badge))
+        .collect();
+    assert!(!withdrawn.is_empty(), "{PHASE}: no driver's process ended");
+    let crashed: Vec<u64> = logd_history_with(caps.logd_query, None, |entry| {
+        (entry.seq > since)
+            .then(|| reported_badge(entry.bytes))
+            .flatten()
+            .filter(|badge| withdrawn.contains(badge))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(
+        crashed.is_empty(),
+        "{PHASE}: crash reports of withdrawn drivers {crashed:?}"
+    );
+}
+
 /// Take the phase up to the driver that refuses it and back: every driver
-/// withdrawn is served again, and the RTC's `alarm` was set.
+/// withdrawn is served again, none left a crash report, and the RTC's `alarm`
+/// was set.
 fn refused_once(caps: &Caps, alarm: Alarm)
 {
     let send = caps.devmgr_sleep;
     let before = served_before(caps);
+    let drivers = drivers_running(caps.debug_authority);
     let since = logd_newest_seq(caps.logd_query);
+    let writer = keep_serial_busy(caps);
 
     let delay_ms = alarm.delay_ms();
     let (taken, status) = steps(send, SLEEP_STEP, delay_ms);
@@ -322,6 +421,10 @@ fn refused_once(caps: &Caps, alarm: Alarm)
         "{PHASE}: {taken} drivers withdrawn or suspended before the block one was asked"
     );
     assert_alarm(caps.logd_query, since, alarm);
+    writer
+        .join()
+        .unwrap_or_else(|_| panic!("{PHASE}: the serial driver's writer panicked"));
+    assert_none_crashed(caps, since, &drivers);
     std::os::seraph::log!("{PHASE}: withdrawn={}", taken.saturating_sub(suspended));
 }
 

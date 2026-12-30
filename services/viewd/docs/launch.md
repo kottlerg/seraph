@@ -32,11 +32,11 @@ on the request endpoint, whose one receiver serves sessiond and the leader alone
 view's on the jobs endpoint, which threads of their own serve, so no job's request holds the
 leader's thread ([view.md](view.md) § Threads).
 
-Every badge the view service hands out is a copy of an original it keeps: one per job, the
-leader's, and one per launch view. Freeing a job or a view revokes its original, so no copy
-outlives what it names (§ Lifetimes). The session's end revokes them all: the leader's are minted
-on the request endpoint, whose original sessiond keeps, and the jobs endpoint is created beneath
-the view service's copy of it ([ipc-interface.md](ipc-interface.md)).
+Every badge the view service hands out is a copy of an original it keeps: one per job, the leader's,
+and one per launch view. Freeing a job or a view takes it out of the table, so no badge names it any
+more, and ends its original with every copy (§ Lifetimes). The session's end revokes them all: the
+leader's are minted on the request endpoint, whose original sessiond keeps, and the jobs endpoint is
+created beneath the view service's copy of it ([ipc-interface.md](ipc-interface.md)).
 
 ---
 
@@ -391,8 +391,15 @@ bound is never reused.
   ([tmpfs.md](tmpfs.md) § A job's scratch).
 
 A freed job's or view's tickets are released, their signals deleted unsent. Each freed job's and
-view's badge original is revoked, then deleted. The jobs and views sit under
-one lock, held for a lookup or a change, never across a call, and never with the volumes' lock
+view's badge original is ended with every copy. A holder derives what it likes from its badge, so
+the thread that frees a job, with its views, or one view makes at most
+`fs_session::ends::FIRST_CALLS` calls for that
+([services/fs/session/README.md](../../fs/session/README.md#ends) § Ends), and the view service's
+reaper ends the rest; a copy it has not reached names no job and no view, whose serials are never
+reused, so a request on one is refused `STALE_JOB`. The reaper's room is promised before an original
+is made, and a `JOB_BADGE` or `LAUNCH_VIEW` it has none for is refused `OUT_OF_MEMORY`; an
+`INHERIT_VIEW` makes a copy of an original already promised for. The jobs and views sit under one
+lock, held for a lookup or a change, never across a call, and never with the volumes' lock
 ([view.md](view.md) § Threads).
 
 ---

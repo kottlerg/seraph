@@ -1240,6 +1240,29 @@ pub unsafe fn route_device_irq(
     Ok(target)
 }
 
+/// Program the I/O APIC entry of routed line `_irq` again, masked, on the wake from a
+/// sleep. Not reached: the entry of a sleep refuses on x86-64 (`sleep::enter`), so no
+/// CPU wakes (#1934).
+///
+/// # Safety
+/// The line is routed in `_mode` to `_target`; called under `irq`'s routing lock.
+#[cfg(not(test))]
+pub unsafe fn restore_route(_irq: u32, _target: crate::irq::Target, _mode: u32)
+{
+    crate::fatal("sleep: x86-64 has no resume path");
+}
+
+/// Bring the 8259 pair and the I/O APICs up again on the wake from a sleep. Not
+/// reached, as [`restore_route`].
+///
+/// # Safety
+/// Ring 0 with interrupts disabled and every other CPU stopped, after the boot.
+#[cfg(not(test))]
+pub unsafe fn resume_controllers()
+{
+    crate::fatal("sleep: x86-64 has no resume path");
+}
+
 /// Test stub: routes every line to vector 0 of CPU 0.
 ///
 /// # Safety

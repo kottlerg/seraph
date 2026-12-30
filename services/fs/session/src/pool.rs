@@ -1290,9 +1290,9 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
     /// is missed.
     pub fn end_sessions_where(
         &mut self,
-        matches: impl Fn(u64, &SessionFields) -> bool,
+        matches: impl Fn(&S, u64, &SessionFields) -> bool,
         mut held: impl FnMut(&mut S, HeldPage),
-        mut ended: impl FnMut(SessionFields),
+        mut ended: impl FnMut(&mut S, SessionFields),
     ) -> usize
     {
         let mut count = 0usize;
@@ -1301,10 +1301,13 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
         {
             // Read before the session ends, which frees its record.
             at = Link::from_word(self.word(session, S_NEXT));
-            if matches(self.endpoint_of(session), &self.session_fields(session))
-                && let Some(fields) = self.end_session(session, &mut held)
+            if matches(
+                &self.store,
+                self.endpoint_of(session),
+                &self.session_fields(session),
+            ) && let Some(fields) = self.end_session(session, &mut held)
             {
-                ended(fields);
+                ended(&mut self.store, fields);
                 count = count.saturating_add(1);
             }
         }
@@ -1754,9 +1757,9 @@ mod tests
         assert_eq!(p.session_count(), 12);
         let mut ended = Vec::new();
         let count = p.end_sessions_where(
-            |tag, _| tag == 7,
+            |_, tag, _| tag == 7,
             |_, _| {},
-            |fields| ended.push((fields.charge_cap, fields.opens)),
+            |_, fields| ended.push((fields.charge_cap, fields.opens)),
         );
         assert_eq!(count, 4);
         assert_eq!(ended, vec![(11, 1), (6, 1), (5, 1), (0, 1)]);
@@ -1768,7 +1771,7 @@ mod tests
         pages.sort_unstable();
         assert_eq!(pages, vec![0, 5, 6, 11]);
         // Every session, by its fields.
-        let rest = p.end_sessions_where(|_, f| f.opens == 1, |_, _| {}, |_| {});
+        let rest = p.end_sessions_where(|_, _, f| f.opens == 1, |_, _| {}, |_, _| {});
         assert_eq!((rest, p.session_count(), p.live()), (8, 0, 0));
     }
 

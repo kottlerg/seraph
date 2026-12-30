@@ -12,18 +12,22 @@
 //! record or index page keeps its grant in its first two words
 //! (`fs_session::paged::PageSource`); a data page is a whole page, and the
 //! tree keeps its grant beside its number (`viewd_tmpfs::DataPage`). A
-//! socket's or a FIFO's object (`viewd_tmpfs::Object`) holds the grants of
-//! its pages and the caps of its kernel objects ([`super::rendezvous`]):
-//! the page its objects are retyped from, never mapped, and a FIFO's ring
-//! page, mapped here and in each end that maps it, which memmgr keeps out of
-//! its pool while an end maps it past its FIFO. Every grant holds a
+//! socket's or a FIFO's object (`viewd_tmpfs::Object`) holds the caps of its
+//! kernel objects, the region id of the page they are retyped from, never
+//! mapped, whose cap is deleted once they are ([`super::rendezvous`]), and the
+//! grant of a FIFO's ring page, mapped here and in each end that maps it, which
+//! memmgr keeps out of its pool while an end maps it past its FIFO. One
+//! operation makes at most `fs_session::ends::FIRST_CALLS` calls to end such
+//! objects, and the process's reaper ends the rest. Every grant holds a
 //! capability slot of viewd's `CSpace` while it is held, so a page is taken
 //! only once the `CSpace` holds its headroom ([`CSPACE_LOW_WATER`]), topped
 //! up from viewd's own node.
 
+use core::num::NonZeroU64;
 use std::os::seraph::{CSpaceHeadroom, startup_info};
 
 use fs_session::charged::{Grant, PageWindow, release_page, request_page};
+use fs_session::ends::{EndCaps, Ends, FirstCalls};
 use fs_session::page::{Page, PageStore};
 use fs_session::paged::{PageSource, SOURCE_WORDS};
 use shmem::SpscHeader;
@@ -125,9 +129,13 @@ pub(crate) struct Pages
     /// The cap a socket's or a FIFO's kernel objects are created beneath:
     /// viewd's copy of the tmpfs endpoint, which sessiond derives from its
     /// original, so the revoke of that original at the session's end frees
-    /// them and every cap handed out on them. `None` for pages that hold no
-    /// tree, which make no such object.
-    anchor: Option<u64>,
+    /// them and every cap handed out on them; and the process's reaper, to
+    /// which their ends go. `None` for pages that hold no tree, which make no
+    /// such object.
+    objects: Option<(u64, Ends)>,
+    /// The calls the operation under way has left for the ends of objects
+    /// ([`Trees::apply`], [`end_tree`]).
+    first: FirstCalls,
     /// The `fs_errors` code of the last take refused since
     /// [`Self::take_refusal`] last read it.
     refusal: Option<u64>,
@@ -147,7 +155,8 @@ impl Pages
             window,
             handle,
             full,
-            anchor: None,
+            objects: None,
+            first: FirstCalls::new(),
             refusal: None,
             generations: Generations::new(),
         }
@@ -164,23 +173,23 @@ impl Pages
     }
 
     /// These pages, their sockets' and FIFOs' kernel objects created beneath
-    /// `anchor`.
-    pub(crate) const fn anchored(mut self, anchor: u64) -> Self
+    /// `anchor` and ended through `ends`.
+    pub(crate) fn anchored(mut self, anchor: u64, ends: Ends) -> Self
     {
-        self.anchor = Some(anchor);
+        self.objects = Some((anchor, ends));
         self
     }
 
-    /// The cap to create a socket's or a FIFO's kernel objects beneath;
-    /// `None`, the take refused `IO_ERROR`, for pages that name none, so no
-    /// such object is ever made a derivation root.
-    fn anchor(&mut self) -> Option<u64>
+    /// The cap to create a socket's or a FIFO's kernel objects beneath, and
+    /// what ends them; `None`, the take refused `IO_ERROR`, for pages that name
+    /// none, so no such object is ever made a derivation root.
+    fn objects(&mut self) -> Option<(u64, Ends)>
     {
-        if self.anchor.is_none()
+        if self.objects.is_none()
         {
             self.refusal = Some(ipc::fs_errors::IO_ERROR);
         }
-        self.anchor
+        self.objects.clone()
     }
 
     /// A page granted and mapped: its grant and its number in the window.
@@ -263,73 +272,84 @@ impl Pages
         );
     }
 
-    /// A socket's object: its page, the endpoint retyped from it, and its
-    /// caps, beneath an anchor of the socket's own under these pages'.
-    fn make_socket(&mut self) -> Option<Object>
+    /// Kernel objects `retype` makes from a page of their own, beneath an
+    /// anchor of their own under these pages': the anchor, the page's region id
+    /// and what `retype` answered. The reaper's room for their end is promised.
+    /// The page's cap is deleted once they are made, which leaves the objects
+    /// their memory and the page its charge, so the anchor's revoke and the
+    /// region id are the whole of their end ([`Self::end_rendezvous`]).
+    fn make_anchored<T>(
+        &mut self,
+        retype: impl FnOnce(u64, u64) -> Result<T, i64>,
+    ) -> Option<(u64, u64, T)>
     {
-        let anchor = self.anchor()?;
-        let page = self.grant_unmapped()?;
-        let made = syscall::cap_derive(anchor, syscall_abi::RIGHTS_EP_SEND).and_then(|own| {
-            endpoint_caps(page.cap, own)
-                .inspect_err(|_| Self::end_object(own))
-                .map(|(send, receive)| SocketObject {
-                    page,
-                    anchor: own,
-                    send,
-                    connections: 0,
-                    receive,
-                })
-        });
-        match made
+        let (anchor, ends) = self.objects()?;
+        if !ends.promise()
         {
-            Ok(socket) => Some(socket.object()),
+            self.refusal = Some(ipc::fs_errors::OUT_OF_MEMORY);
+            return None;
+        }
+        let Some(page) = self.grant_unmapped()
+        else
+        {
+            ends.withdraw();
+            return None;
+        };
+        let own = match syscall::cap_derive(anchor, syscall_abi::RIGHTS_EP_SEND)
+        {
+            Ok(own) => own,
             Err(e) =>
             {
+                ends.withdraw();
                 release_page(page);
+                self.refuse_retype(e);
+                return None;
+            }
+        };
+        let objects = retype(page.cap, own);
+        let _ = syscall::cap_delete(page.cap);
+        match objects
+        {
+            Ok(objects) => Some((own, page.region_id, objects)),
+            Err(e) =>
+            {
+                ends.end(own, NonZeroU64::new(page.region_id), &self.first);
                 self.refuse_retype(e);
                 None
             }
         }
     }
 
-    /// A FIFO's object: its page, the data and space notifications retyped
-    /// from it beneath the anchor, and its ring page, mapped, with the ring's
-    /// header written.
+    /// A socket's object: the endpoint retyped from a page of its own.
+    fn make_socket(&mut self) -> Option<Object>
+    {
+        let (anchor, region, (send, receive)) = self.make_anchored(endpoint_caps)?;
+        let socket = SocketObject {
+            region,
+            anchor,
+            send,
+            connections: 0,
+            receive,
+        };
+        Some(socket.object())
+    }
+
+    /// A FIFO's object: the data and space notifications retyped from a page of
+    /// its own, and its ring page, mapped, with the ring's header written.
     fn make_fifo(&mut self) -> Option<Object>
     {
-        let anchor = self.anchor()?;
-        let page = self.grant_unmapped()?;
-        let made = syscall::cap_create_notification_anchored(page.cap, anchor).and_then(|data| {
-            syscall::cap_create_notification_anchored(page.cap, anchor)
-                .inspect_err(|_| {
-                    let _ = syscall::cap_delete(data);
-                })
-                .map(|space| (data, space))
-        });
-        let (data, space) = match made
-        {
-            Ok(made) => made,
-            Err(e) =>
-            {
-                release_page(page);
-                self.refuse_retype(e);
-                return None;
-            }
-        };
-        let ring = self.grant().and_then(|(ring, ring_no)| {
-            let va = self.window.address(ring_no);
-            if va.is_none()
-            {
-                self.release(ring_no, ring);
-            }
-            va.map(|va| (ring, ring_no, va))
-        });
-        let Some((ring, ring_no, va)) = ring
+        let (anchor, region, (data, space)) = self.make_anchored(|page, own| {
+            let data = syscall::cap_create_notification_anchored(page, own)?;
+            let space = syscall::cap_create_notification_anchored(page, own)?;
+            Ok((data, space))
+        })?;
+        let Some((ring, ring_no, va)) = self.make_ring()
         else
         {
-            let _ = syscall::cap_delete(data);
-            let _ = syscall::cap_delete(space);
-            release_page(page);
+            if let Some((_, ends)) = &self.objects
+            {
+                ends.end(anchor, NonZeroU64::new(region), &self.first);
+            }
             return None;
         };
         // SAFETY: `va` is the page-aligned VA of a page just mapped writable
@@ -339,7 +359,8 @@ impl Pages
         unsafe { SpscHeader::init(va as *mut SpscHeader, RING_CAPACITY) };
         Some(
             FifoObject {
-                page,
+                region,
+                anchor,
                 data,
                 space,
                 ring,
@@ -347,6 +368,31 @@ impl Pages
             }
             .object(),
         )
+    }
+
+    /// A FIFO's ring page, the reaper's room for its end promised: its grant,
+    /// its page of the window, and the VA it is mapped at.
+    fn make_ring(&mut self) -> Option<(Grant, u32, u64)>
+    {
+        let (_, ends) = self.objects()?;
+        if !ends.promise()
+        {
+            self.refusal = Some(ipc::fs_errors::OUT_OF_MEMORY);
+            return None;
+        }
+        let made = self.grant().and_then(|(ring, no)| {
+            let va = self.window.address(no);
+            if va.is_none()
+            {
+                self.release(no, ring);
+            }
+            va.map(|va| (ring, no, va))
+        });
+        if made.is_none()
+        {
+            ends.withdraw();
+        }
+        made
     }
 
     /// Whether the ring of `fifo` is closed: an end of its pipe set the
@@ -366,44 +412,49 @@ impl Pages
         header.is_closed()
     }
 
-    /// Revoke every cap derived from `cap` and delete it; a revoke the
-    /// kernel refuses leaves the derived caps live, logged.
-    fn end_object(cap: u64)
-    {
-        if syscall::cap_revoke_all(cap).is_err()
-        {
-            std::os::seraph::log!(warn: "tmpfs: a rendezvous cap was not revoked");
-        }
-        let _ = syscall::cap_delete(cap);
-    }
-
-    /// Give back the objects of a socket or a FIFO: every cap handed out on
-    /// them revoked, the objects deleted, and their pages given back. A FIFO's
-    /// ring page goes back though an end may still map it: with its caps
-    /// revoked no end maps it anew, and memmgr keeps it out of its pool,
-    /// charged to the node, until no address space maps it
-    /// (services/memmgr/docs/memory-pool.md § Reclamation).
+    /// End the objects of a socket or a FIFO: every cap handed out on them
+    /// revoked, the objects deleted, and their pages given back, each with one
+    /// of the calls the operation has left or by the reaper, since a client
+    /// derives what it likes from such a cap. A FIFO's ring page goes back
+    /// though an end may still map it: with its caps revoked no end maps it
+    /// anew, and memmgr keeps it out of its pool, charged to the node, until no
+    /// address space maps it (services/memmgr/docs/memory-pool.md
+    /// § Reclamation).
     fn end_rendezvous(&mut self, kind: Kind, object: Object)
     {
+        // Only pages with an anchor make an object ([`Self::make_anchored`]).
+        let Some((_, ends)) = self.objects.clone()
+        else
+        {
+            return;
+        };
         match kind
         {
             Kind::Socket =>
             {
                 let socket = SocketObject::of(object);
-                Self::end_object(socket.anchor);
-                release_page(socket.page);
+                ends.end(socket.anchor, NonZeroU64::new(socket.region), &self.first);
             }
             Kind::Fifo =>
             {
                 let fifo = FifoObject::of(object);
-                Self::end_object(fifo.data);
-                Self::end_object(fifo.space);
-                if syscall::cap_revoke_all(fifo.ring.cap).is_err()
+                ends.end(fifo.anchor, NonZeroU64::new(fifo.region), &self.first);
+                if self.window.unmap(fifo.ring_no)
                 {
-                    std::os::seraph::log!(warn: "tmpfs: a ring page's caps were not revoked");
+                    let region = NonZeroU64::new(fifo.ring.region_id);
+                    ends.end(fifo.ring.cap, region, &self.first);
                 }
-                release_page(fifo.page);
-                self.release(fifo.ring_no, fifo.ring);
+                else
+                {
+                    // It stays mapped, and charged, until viewd ends. What a
+                    // tree keeps past the one call reaches the spent ring alone.
+                    std::os::seraph::log!(warn: "tmpfs: a ring page could not be unmapped");
+                    if self.first.take()
+                    {
+                        let _ = syscall::cap_revoke(fifo.ring.cap);
+                    }
+                    ends.withdraw();
+                }
             }
             Kind::Dir | Kind::File =>
             {}
@@ -527,6 +578,7 @@ impl Source for Pages
 /// [`TREE_NODES`] a tree may hold.
 fn end_tree(tree: &mut Tree, pages: &mut Pages) -> bool
 {
+    pages.first = FirstCalls::new();
     let mut generations = core::mem::take(&mut pages.generations);
     let mut kept = true;
     let whole = tree.end(pages, |slot, next| {
@@ -715,11 +767,15 @@ impl Trees
 
     /// Make the `/scratch` of a new job, charged through `handle`, the
     /// charge-only handle of the job's node, on a job tree id no job holds,
-    /// its sockets' and FIFOs' objects made beneath `anchor`. On a refusal,
+    /// its sockets' and FIFOs' objects made beneath `anchor` and ended through
+    /// `ends`. On a refusal,
     /// `None` when no id is free and the `fs_errors` code otherwise; the
     /// pages taken are given back, and the handle is the caller's.
-    pub(crate) fn start_job(&mut self, handle: u64, anchor: u64)
-    -> Result<JobScratch, Option<u64>>
+    pub(crate) fn start_job(
+        &mut self,
+        handle: u64,
+        (anchor, ends): (u64, &Ends),
+    ) -> Result<JobScratch, Option<u64>>
     {
         for (id, job) in (JOB_TREE_BASE..).zip(self.per_job.iter_mut())
         {
@@ -730,7 +786,7 @@ impl Trees
             let pages = job.pages.get_or_insert_with(|| {
                 let aspace = startup_info().self_aspace;
                 let window = PageWindow::reserve(u64::from(SCRATCH_PAGES), aspace);
-                Pages::new(window, handle, ipc::fs_errors::NO_SPACE).anchored(anchor)
+                Pages::new(window, handle, ipc::fs_errors::NO_SPACE).anchored(anchor, ends.clone())
             });
             pages.handle = handle;
             let mut tree = Tree::new(id, bounds(id));
@@ -791,7 +847,11 @@ impl Trees
     {
         let done = match self.tree(id)
         {
-            Some((tree, src)) => op(tree, src),
+            Some((tree, src)) =>
+            {
+                src.first = FirstCalls::new();
+                op(tree, src)
+            }
             None => Err(viewd_tmpfs::Error::Stale),
         };
         done.map_err(|e| self.code(id, e))

@@ -41,6 +41,8 @@ use ipc::gate::{Refusal, refusal_of};
 use crate::bootstrap::Caps;
 use crate::ipc_util::fs::{fs_open, fs_read_memory};
 use crate::ipc_util::ns::ns_lookup;
+use crate::phases::logd_restart::contains;
+use crate::phases::progress::Progress;
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -231,44 +233,47 @@ const UNMOUNT_MARK: &str = "vfsd_unmount_busy_then_forced: forcing the unmount";
 /// just before it exits.
 const UNMOUNTED_LINE: &[u8] = b"unmounted, ";
 
-/// How long the driver's unmount line may take to reach logd after the
-/// unmount's reply: the driver sends the lines it held under its lock after
-/// that reply, then exits.
-const UNMOUNT_LINE_BOUND: Duration = Duration::from_secs(5);
-
-/// How many caps a phase derives from one cap on an endpoint vfsd ends: past
-/// the 256 descendants the kernel frees in one batch of a revoke
-/// (`MAX_REVOKE_EDITS`), so vfsd's reaper takes several.
+/// How many caps a phase derives from one cap on an endpoint vfsd or sessiond
+/// ends: past the 256 descendants the kernel frees in one batch of a revoke
+/// (`MAX_REVOKE_EDITS`), so the server's reaper has some to end.
 const COPIES: usize = 600;
 
-/// How long the reaper may take to end them. A test wait bound.
+/// How long the reaper may go on ending none of them. A test wait bound.
 const COPIES_WAIT: Duration = Duration::from_secs(30);
 
-/// Derive [`COPIES`] caps from `cap`, a client's cap on an endpoint vfsd
-/// ends, as a client may.
+/// Derive [`COPIES`] caps from `cap`, a client's cap on an endpoint its
+/// server ends, as a client may.
 pub(super) fn derive_copies(cap: u64, phase: &str) -> Vec<u64>
 {
-    (0..COPIES)
+    derive_many(cap, syscall::RIGHTS_EP_SEND, COPIES, phase)
+}
+
+/// Derive `count` caps with `rights` from `cap`, a client's cap whose end is
+/// its server's, as a client may.
+pub(super) fn derive_many(cap: u64, rights: u64, count: usize, phase: &str) -> Vec<u64>
+{
+    (0..count)
         .map(|n| {
-            syscall::cap_derive(cap, syscall::RIGHTS_EP_SEND)
+            syscall::cap_derive(cap, rights)
                 .unwrap_or_else(|e| panic!("{phase}: copy {n} of a client's cap ({e})"))
         })
         .collect()
 }
 
-/// Wait until every cap of `copies` has ended with its endpoint, which vfsd's
-/// reaper may still be at after vfsd's reply.
+/// Wait until every cap of `copies` has ended with the cap it was derived
+/// from, which the server's reaper may still be at when the server has
+/// answered.
 pub(super) fn assert_copies_end(copies: &[u64], phase: &str)
 {
-    let start = Instant::now();
     for (n, &copy) in copies.iter().enumerate()
     {
+        let start = Instant::now();
         while syscall::cap_info(copy, syscall::CAP_INFO_TAG_RIGHTS)
             != Err(syscall_abi::SyscallError::InvalidCapability as i64)
         {
             assert!(
                 start.elapsed() < COPIES_WAIT,
-                "{phase}: copy {n} of a client's cap outlived its endpoint"
+                "{phase}: copy {n} of a client's cap outlived what it was derived from"
             );
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -277,36 +282,47 @@ pub(super) fn assert_copies_end(copies: &[u64], phase: &str)
 
 /// Assert that fatfs's unmount line reaches logd after [`UNMOUNT_MARK`]: the
 /// driver exits holding its lock, and sends the lines it held under it
-/// first (services/fs/fat/README.md § Dispatch).
+/// first (services/fs/fat/README.md § Dispatch), after its reply to the
+/// unmount, so the line can still be on its way.
 fn assert_unmount_line(caps: &Caps)
 {
     assert_ne!(
         caps.logd_query, 0,
         "vfsd_unmount_busy_then_forced: no logd.query seed"
     );
-    let has = |needle: &[u8], bytes: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
-    let start = Instant::now();
+    let mut progress = Progress::new(caps.logd_query);
     loop
     {
-        let history = super::procmgr::logd_history(caps.logd_query, None);
-        let mark = history
-            .iter()
-            .position(|(_, bytes)| has(UNMOUNT_MARK.as_bytes(), bytes))
-            .expect("vfsd_unmount_busy_then_forced: the mark line is not in logd's history");
-        // Newest first: a line after the mark has a lower index.
-        let found = history.get(..mark).is_some_and(|newer| {
-            newer
-                .iter()
-                .any(|(_, bytes)| has(UNMOUNTED_LINE, bytes) && has(b"opens released", bytes))
+        // Entries are stamped as they are emitted, so the driver's line is
+        // stamped after the mark's, whatever order logd received them in.
+        let mut mark: Option<u64> = None;
+        let mut unmounted: Option<u64> = None;
+        let read = progress.read(|entry| {
+            if entry.origin != ipc::log_query::ORIGIN_LIVE
+            {
+                // An earlier boot's entry, stamped on that boot's clock.
+            }
+            else if contains(entry.bytes, UNMOUNT_MARK.as_bytes())
+            {
+                mark = mark.max(Some(entry.us));
+            }
+            else if contains(entry.bytes, UNMOUNTED_LINE)
+                && contains(entry.bytes, b"opens released")
+            {
+                unmounted = unmounted.max(Some(entry.us));
+            }
         });
-        if found
+        if read && mark.is_some() && unmounted >= mark
         {
             return;
         }
-        assert!(
-            start.elapsed() < UNMOUNT_LINE_BOUND,
-            "vfsd_unmount_busy_then_forced: fatfs's unmount line did not reach logd within {UNMOUNT_LINE_BOUND:?} of the forced unmount"
-        );
+        if let Some(why) = progress.ended()
+        {
+            panic!(
+                "vfsd_unmount_busy_then_forced: logd's history holds no unmount line of fatfs's \
+                 stamped after the mark (stamped {mark:?}): {why}"
+            );
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 }

@@ -9,7 +9,7 @@
 //! sessiond creates it on the session's tree creator when the session holds
 //! one (`crate::trust`), on the session creator otherwise, contained and
 //! charged to the session's services node, from [`VIEWD_PATH`]; makes its four endpoints
-//! and keeps their originals, so the session's end revokes every capability
+//! and keeps their originals, so the session's end ends every capability
 //! made from them; gives it the RECV of the request endpoint, the namespace
 //! endpoint, the tmpfs endpoint and the apps endpoint in the one named
 //! bootstrap round it serves it; installs the session's vfsd root as its root and starts it; makes the
@@ -59,6 +59,7 @@ use sessiond_table::{OwnerStorage, ViewCaps};
 
 use crate::Sessiond;
 use crate::calls;
+use crate::ends::Ends;
 use crate::profiles::Record;
 use crate::scratch;
 use crate::trust::Opened;
@@ -98,6 +99,8 @@ pub struct ViewRounds
 {
     endpoint: u64,
     owed: Mutex<Vec<Owed>>,
+    /// What each round's SEND is made and ended through.
+    ends: Ends,
 }
 
 /// One view service's round, owed until it asks for it.
@@ -113,7 +116,7 @@ struct Owed
 impl ViewRounds
 {
     /// Make the endpoint; `None`, logged, when it cannot be made.
-    pub fn new() -> Option<Self>
+    pub fn new(ends: Ends) -> Option<Self>
     {
         let Some(endpoint) = std::os::seraph::create_endpoint()
         else
@@ -124,6 +127,7 @@ impl ViewRounds
         Some(Self {
             endpoint,
             owed: Mutex::new(Vec::new()),
+            ends,
         })
     }
 
@@ -143,7 +147,9 @@ impl ViewRounds
     fn owe(&self, identity: u64, view: &ViewCaps) -> Option<u64>
     {
         let badge = Badge::new(Kind::CLIENT, Rights::NONE, identity).map(Badge::raw)?;
-        let send = syscall::cap_derive_badge(self.endpoint, syscall::RIGHTS_EP_SEND, badge).ok()?;
+        let send = self.ends.make(|| {
+            syscall::cap_derive_badge(self.endpoint, syscall::RIGHTS_EP_SEND, badge).ok()
+        })?;
         // SEND|GRANT too: the view service mints its job badges on it.
         let request = syscall::cap_derive(view.request, syscall::RIGHTS_ALL).ok();
         let namespace = syscall::cap_derive(view.namespace, syscall::RIGHTS_ALL).ok();
@@ -163,9 +169,8 @@ impl ViewRounds
             return Some(send);
         }
         drop(owed);
-        for cap in [Some(send), request, namespace, tmpfs, apps]
-            .into_iter()
-            .flatten()
+        self.ends.end(send);
+        for cap in [request, namespace, tmpfs, apps].into_iter().flatten()
         {
             let _ = syscall::cap_delete(cap);
         }
@@ -174,7 +179,7 @@ impl ViewRounds
 
     /// End the round of `identity` and its view service's creator endpoint
     /// `send`, which sessiond holds: the copies of a round not taken are
-    /// deleted, and the revoke of `send` removes the copy derived from it
+    /// deleted, and the end of `send` removes the copy derived from it
     /// that procmgr installed, so the view service holds no SEND on the round
     /// endpoint after.
     fn settle(&self, identity: u64, send: u64)
@@ -192,8 +197,7 @@ impl ViewRounds
                 let _ = syscall::cap_delete(cap);
             }
         }
-        let _ = syscall::cap_revoke_all(send);
-        let _ = syscall::cap_delete(send);
+        self.ends.end(send);
     }
 
     /// The view round thread: serve the round endpoint, whose one receiver it
@@ -267,11 +271,11 @@ impl ViewRounds
 }
 
 /// End what sessiond holds of a session's view service, `view`: destroy
-/// it, delete the leader's root and the resolver, revoke and delete its
-/// four endpoints' originals, so every capability made from them dies,
+/// it, delete the leader's root and the resolver, end its four endpoints'
+/// originals through `ends`, and with them every capability made from them,
 /// wherever it went, and release the session-scratch node, whose charges go
 /// back with the view service's teardown, which can follow the release.
-pub fn end(view: &ViewCaps)
+pub fn end(ends: &Ends, view: &ViewCaps)
 {
     if view.handle != 0
     {
@@ -287,11 +291,7 @@ pub fn end(view: &ViewCaps)
     }
     for endpoint in [view.request, view.namespace, view.tmpfs, view.apps]
     {
-        if endpoint != 0
-        {
-            let _ = syscall::cap_revoke_all(endpoint);
-            let _ = syscall::cap_delete(endpoint);
-        }
+        ends.end(endpoint);
     }
     scratch::release(view.scratch);
 }
@@ -357,7 +357,7 @@ impl Sessiond
         if let Err(code) = started
         {
             std::os::seraph::log!(warn: "a view service was not started, code {code:#x}");
-            end(&view);
+            end(&self.ends, &view);
         }
         started.map(|()| view)
     }
@@ -374,14 +374,15 @@ impl Sessiond
         view: &mut ViewCaps,
     ) -> Result<(), u64>
     {
-        view.request =
-            std::os::seraph::create_endpoint().ok_or_else(|| failed("its request endpoint"))?;
-        view.namespace =
-            std::os::seraph::create_endpoint().ok_or_else(|| failed("its namespace endpoint"))?;
-        view.tmpfs =
-            std::os::seraph::create_endpoint().ok_or_else(|| failed("its tmpfs endpoint"))?;
-        view.apps =
-            std::os::seraph::create_endpoint().ok_or_else(|| failed("its apps endpoint"))?;
+        let endpoint = |what: &str| {
+            self.ends
+                .make(std::os::seraph::create_endpoint)
+                .ok_or_else(|| failed(what))
+        };
+        view.request = endpoint("its request endpoint")?;
+        view.namespace = endpoint("its namespace endpoint")?;
+        view.tmpfs = endpoint("its tmpfs endpoint")?;
+        view.apps = endpoint("its apps endpoint")?;
         view.scratch = scratch::make(jobs, record.budget.jobs)?;
         // Shared text, whatever the profile asks of its leader's tree: the
         // view service is sessiond's, not the session's program.
@@ -415,7 +416,7 @@ impl Sessiond
             return Err(failed("its round"));
         };
         // procmgr takes a copy, which the call moves: `send` stays here, so
-        // the revoke that settles the round ends the copy procmgr installed.
+        // its end, which settles the round, ends the copy procmgr installed.
         let initialised = syscall::cap_derive(send, syscall::RIGHTS_EP_SEND)
             .map_err(|_| failed("its creator endpoint"))
             .and_then(|copy| {

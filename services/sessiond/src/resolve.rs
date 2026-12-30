@@ -8,17 +8,17 @@
 //! profile renews its endpoints at each restart (`endpoint_restart =
 //! revoke`; services/sessiond/README.md § Server endpoints).
 //!
-//! A resolver's badge names its session by the session's bootstrap identity
-//! and the session's `uses` entry by its one right's bit. A resolve pins the
-//! session, so its entry outlives the call, and hands out a copy of the
-//! entry's resolved parent; when there is none, or the server's renewal has
-//! revoked it, so the copy's derive fails, it makes another
+//! A resolver's badge names its session by the session's bootstrap identity and
+//! the session's `uses` entry by its one right's bit. A resolve pins the
+//! session, so its entry outlives the call, and hands out a copy of the entry's
+//! resolved parent; when there is none, or the server's renewal has replaced
+//! the original it was made from, it makes another
 //! (`crate::endpoints::Endpoints::resolved_parent`) and keeps it in the entry,
-//! unless a resolve of the same entry kept one meanwhile, whose parent it
-//! takes instead. The parent is revoked at the session's end with the
-//! entry's other parents (`crate::endpoints::release_held`), and at the
-//! server's next renewal with its original; a copy dies with its parent. No
-//! syscall is made under the tables' lock.
+//! unless a resolve of the same entry kept one meanwhile, whose parent it takes
+//! instead. The parent ends at the session's end with the entry's other parents
+//! (`crate::endpoints::Endpoints::release_held`), and at the server's next
+//! renewal with its original; a copy dies with its parent. No syscall is made
+//! under the tables' lock.
 
 use ipc::gate::gate;
 use ipc::recv_guard::RecvGuard;
@@ -75,7 +75,7 @@ impl Sessiond
 
     /// A copy of the resolved parent of the `uses` entry of index `index`
     /// of the session whose bootstrap identity is `identity`, made first
-    /// when the entry holds none that lives.
+    /// when the entry holds none on the endpoint's original now.
     ///
     /// # Errors
     /// `NO_SESSION` when no live session has the identity or the entry is no
@@ -116,7 +116,13 @@ impl Sessiond
             .and_then(|record| record.uses.get(index))
             .filter(|_| session.held.used.get(index).is_some_and(|&r| r != 0))
             .ok_or(sl::NO_SESSION)?;
-        let mut parent = session.held.resolved.get(index).copied().unwrap_or(0);
+        // A parent on an original the server's renewal has replaced serves
+        // nobody, though it lives until that original's end reaches it.
+        let mut held = session.held.resolved.get(index).copied().unwrap_or(0);
+        let mut parent = session
+            .held
+            .resolved_from(index, self.endpoints.original(used))
+            .unwrap_or(0);
         for _ in 0..2
         {
             if parent != 0
@@ -130,40 +136,29 @@ impl Sessiond
                 return Err(sl::CREATE_FAILED);
             }
             let made = self.endpoints.resolved_parent(used)?;
-            parent = self.keep_resolved(key, index, parent, made);
+            held = self.keep_resolved(key, index, held, made);
+            parent = held;
         }
         Err(sl::CREATE_FAILED)
     }
 
     /// Keep `made`, a new resolved parent of the `uses` entry `index` of the
-    /// session `key` names, in its entry in place of `dead`, the parent the
-    /// resolve found dead or 0; the parent the entry holds after. A parent a
-    /// resolve of the same entry kept meanwhile stays, and `made` is
-    /// released; one the entry of a session retired meanwhile no longer
-    /// holds is released too, and `made` with it, as the last pin's holder
-    /// releases the entry's.
-    fn keep_resolved(&self, key: u64, index: usize, dead: u64, made: u64) -> u64
+    /// session `key` names and the original it was made from, in its entry in
+    /// place of `dead`, the parent the resolve found dead or 0; the parent the
+    /// entry holds after. A parent a resolve of the same entry kept meanwhile
+    /// stays, and `made` is ended; one the entry of a session retired meanwhile
+    /// no longer holds is ended too, and `made` with it, as the last pin's
+    /// holder ends the entry's.
+    fn keep_resolved(&self, key: u64, index: usize, dead: u64, made: (u64, u64)) -> u64
     {
-        let (kept, stale) = {
-            let mut tables = self.tables();
-            match tables
-                .sessions
-                .get_mut(key)
-                .and_then(|session| session.held.resolved.get_mut(index))
-            {
-                Some(slot) if *slot == dead =>
-                {
-                    *slot = made;
-                    (made, dead)
-                }
-                Some(slot) => (*slot, made),
-                None => (0, made),
-            }
-        };
-        if stale != 0
-        {
-            crate::endpoints::release_parent(stale);
-        }
+        let (kept, stale) = self
+            .tables()
+            .sessions
+            .get_mut(key)
+            .map_or((0, made.0), |session| {
+                session.held.keep_resolved(index, dead, made)
+            });
+        self.ends.end(stale);
         kept
     }
 }

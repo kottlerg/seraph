@@ -6,19 +6,22 @@
 //! acpid's service once start-up is done (services/acpid/docs/startup.md
 //! § Threads): the evaluation thread's work loop, the receivers that serve
 //! the requests of `ipc::acpid_labels` on acpid's service endpoint, and the
-//! event thread that takes the SCI.
+//! event thread that takes the SCI. The event devices' lines have a thread of
+//! their own ([`EventLines::watch`]).
 //!
 //! The evaluation thread owns the namespace, so every evaluation runs on it, in
 //! turn: it takes [`Work`] from a channel (a power request a receiver forwards,
 //! a GPE the event thread found, a power-button press it found, to log, the
-//! power button to enable again once its press was delivered, or the end of
-//! devmgr's hotplug job) and blocks on nothing else. After each, it acts on the
-//! `Notify` calls the evaluations made: each hotplug event of a slot below a
-//! port goes to the hotplug thread, which asks devmgr to run the slot's job and
-//! hands its end back, on which the evaluation thread runs the slot's `_EJ0`
-//! and `_OST` ([`hotplug`]). The event thread blocks on the SCI's notification
-//! alone: on each SCI it disables what fired ([`events::scan`]), hands it on,
-//! and acknowledges the interrupt; it runs no AML and makes no IPC, a log line
+//! power button to enable again once its press was delivered, an event device's
+//! line that fired, or the end of devmgr's hotplug job) and blocks on nothing
+//! else. After each, it acts on the `Notify` calls the evaluations made: a
+//! press of a control-method power button is logged and posted for
+//! `WAIT_EVENT`, and each hotplug event of a slot below a port goes to the
+//! hotplug thread, which asks devmgr to run the slot's job and hands its end
+//! back, on which the evaluation thread runs the slot's `_EJ0` and `_OST`
+//! ([`hotplug`]). The event thread blocks on the SCI's notification alone: on
+//! each SCI it disables what fired ([`events::scan`]), hands it on, and
+//! acknowledges the interrupt; it runs no AML and makes no IPC, a log line
 //! included, so a slow logd holds up no event. Each receiver blocks in
 //! `ipc_recv`, on the evaluation thread's answer to a request it forwarded, or,
 //! for `WAIT_EVENT`, on the event mailbox. At most one `WAIT_EVENT` waits at a
@@ -29,7 +32,8 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use acpid::events::{self, Fired, Handled, Handler, Layout, Start};
+use acpid::event_device;
+use acpid::events::{self, Fired, Handled, Handler, Layout, Presses, Start};
 use acpid::hotplug::{self, Event, Held, HotplugJob, HotplugSlots, Outcome};
 use acpid::power::{self, Derived, Request};
 use aml::namespace::NodeId;
@@ -41,6 +45,7 @@ use ipc::{IpcMessage, acpid_errors, acpid_labels, devmgr_errors, devmgr_labels};
 
 use crate::arch::current::{Events, Ports, Power};
 use crate::devmgr::{CallError, Devmgr};
+use crate::event_lines::EventLines;
 use crate::platform::{Platform, path_text};
 use crate::startup::path;
 
@@ -67,8 +72,11 @@ enum Work
     QuerySleep(u8, SyncSender<Result<SleepControl, u64>>),
     /// The power button was pressed, which is logged.
     Pressed,
-    /// A power-button press was delivered: clear it and enable the button.
+    /// A press of the fixed power button was delivered: clear its status and
+    /// enable the button again.
     Rearm,
+    /// Run the method of the event line of this index, which fired.
+    EventLine(usize),
     /// devmgr's job of the hotplug event of the slot device `.0` ended:
     /// the functions it recorded or removed, or why the call failed.
     Hotplug(NodeId, Result<u64, CallError>),
@@ -110,11 +118,12 @@ struct Mailbox
 struct Mail
 {
     /// Whether there is an event to wait for: the SCI is taken and the
-    /// fixed power button enabled. `WAIT_EVENT` replies `NO_DEVICE`
-    /// otherwise.
+    /// fixed power button enabled, or a control-method power button's press
+    /// can be reported ([`event_device::reported`]). `WAIT_EVENT` replies
+    /// `NO_DEVICE` otherwise.
     waitable: bool,
-    /// The events not yet delivered, a mask of `acpid_labels::EVENT_*`.
-    pending: u64,
+    /// The presses not yet delivered.
+    pending: Presses,
     /// The number of the latest `WAIT_EVENT`; an earlier one sees it change
     /// and is superseded.
     waiter: u64,
@@ -127,10 +136,10 @@ impl Mailbox
         self.mail.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Post `events` and wake the waiting `WAIT_EVENT`.
-    fn post(&self, events: u64)
+    /// Post `presses` and wake the waiting `WAIT_EVENT`.
+    fn post(&self, presses: Presses)
     {
-        self.lock().pending |= events;
+        self.lock().pending.add(presses);
         self.changed.notify_all();
     }
 }
@@ -144,6 +153,17 @@ pub struct EventSource
     /// Whether the FADT declares the fixed power button
     /// ([`events::fixed_power_button`]).
     pub power_button: bool,
+}
+
+/// What start-up found for acpid to serve.
+pub struct Sources
+{
+    /// What it acquired of the event blocks and the SCI; `None` without them.
+    pub events: Option<EventSource>,
+    /// The event devices' lines it took.
+    pub event_lines: EventLines,
+    /// What the hotplug thread takes.
+    pub hotplug: HotplugSource,
 }
 
 /// What start-up hands the hotplug thread.
@@ -166,55 +186,62 @@ struct Armed
     handled: Handled,
 }
 
-/// Arm the events, start the receivers on `service` and the hotplug
-/// thread, and run the evaluation thread's work loop for acpid's lifetime:
-/// `ns` is the namespace start-up loaded, `None` when the DSDT could not
-/// be; `platform` the evaluator's host; `power` the sleep and reset
-/// registers; `events` what start-up acquired of the events;
-/// `hotplug` the hotplug slots start-up found and that thread's calls to
-/// devmgr; `ended` where each watched thread's end is sent.
+/// Arm the events, start the receivers on `service`, the event-line thread and
+/// the hotplug thread, and run the evaluation thread's work loop for acpid's
+/// lifetime: `ns` is the namespace start-up loaded, `None` when the DSDT could
+/// not be; `platform` the evaluator's host; `power` the sleep and reset
+/// registers; `sources` what start-up found to serve; `ended` where each
+/// watched thread's end is sent.
 pub fn serve(
     service: u64,
     mut ns: Option<&mut Namespace>,
     platform: &mut Platform<'_>,
     power: &Power,
-    events: Option<EventSource>,
-    hotplug: HotplugSource,
+    sources: Sources,
     ended: &Sender<&'static str>,
 ) -> !
 {
+    let Sources {
+        events,
+        event_lines,
+        hotplug,
+    } = sources;
     let (work, jobs) = mpsc::channel();
     let mut hotplug = start_hotplug(hotplug, &work, ended);
     let mailbox = Arc::new(Mailbox {
         mail: Mutex::new(Mail {
             waitable: false,
-            pending: 0,
+            pending: Presses::default(),
             waiter: 0,
         }),
         changed: Condvar::new(),
     });
     let armed = events.and_then(|source| arm(source, ns.as_deref(), &mailbox, &work, ended));
-    for _ in 0..RECEIVERS
+    let gpes = armed.as_ref().map_or(0, |armed| armed.handled.gpes.len());
+    if event_device::reported(platform.buttons(), event_lines.count(), gpes)
     {
-        let (mailbox, work, ended) = (Arc::clone(&mailbox), work.clone(), ended.clone());
-        let spawned = std::thread::Builder::new()
-            .name("acpid-recv".into())
-            .spawn(move || {
-                let _watched = Watched::new("receiver", ended);
-                receive(service, &mailbox, &work);
-            });
-        if let Err(e) = spawned
-        {
-            // A request would wait unanswered behind a held `WAIT_EVENT`, as
-            // when a receiver ends: exit, and svcmgr restarts acpid.
-            std::os::seraph::log!(error: "receiver not spawned: {e}");
-            syscall::process_exit(1);
-        }
+        mailbox.lock().waitable = true;
     }
+    {
+        let work = work.clone();
+        event_lines.watch(
+            move |index| {
+                let _ = work.send(Work::EventLine(index));
+            },
+            ended,
+        );
+    }
+    start_receivers(service, &mailbox, &work, ended);
     loop
     {
         // The `Notify` calls of start-up's evaluations, then of each work
         // item's.
+        if platform.take_press()
+        {
+            // Logged first, so the line precedes the sleep the press brings.
+            std::os::seraph::log!("power button pressed");
+            mailbox.post(Presses::CONTROL_METHOD);
+        }
         if let Some(ns) = ns.as_deref_mut()
         {
             hotplug.route_hotplug_notes(ns, platform);
@@ -267,10 +294,38 @@ pub fn serve(
                     events::rearm_power_button(&mut *lock(&armed.regs), &armed.layout);
                 }
             }
+            Work::EventLine(index) => event_lines.run(index, ns.as_deref_mut(), platform),
             Work::Hotplug(slot, answer) =>
             {
                 hotplug.end_hotplug_job(ns.as_deref_mut(), platform, slot, answer);
             }
+        }
+    }
+}
+
+/// Start the [`RECEIVERS`] threads that serve the requests on `service`.
+fn start_receivers(
+    service: u64,
+    mailbox: &Arc<Mailbox>,
+    work: &Sender<Work>,
+    ended: &Sender<&'static str>,
+)
+{
+    for _ in 0..RECEIVERS
+    {
+        let (mailbox, work, ended) = (Arc::clone(mailbox), work.clone(), ended.clone());
+        let spawned = std::thread::Builder::new()
+            .name("acpid-recv".into())
+            .spawn(move || {
+                let _watched = Watched::new("receiver", ended);
+                receive(service, &mailbox, &work);
+            });
+        if let Err(e) = spawned
+        {
+            // A request would wait unanswered behind a held `WAIT_EVENT`, as
+            // when a receiver ends: exit, and svcmgr restarts acpid.
+            std::os::seraph::log!(error: "receiver not spawned: {e}");
+            syscall::process_exit(1);
         }
     }
 }
@@ -677,7 +732,7 @@ fn deliver(fired: &Fired, mailbox: &Mailbox, work: &Sender<Work>)
     if fired.power_button
     {
         let _ = work.send(Work::Pressed);
-        mailbox.post(acpid_labels::EVENT_POWER_BUTTON);
+        mailbox.post(Presses::FIXED);
     }
     for &gpe in &fired.gpes
     {
@@ -801,12 +856,12 @@ fn reply_sleep_control(control: Result<SleepControl, u64>, slot: &mut Reply)
 }
 
 /// `WAIT_EVENT`: wait until an event is pending, or a later `WAIT_EVENT`
-/// supersedes this one, and reply. A delivered power-button press is
-/// cleared and the button enabled again; one whose reply fails, its caller
-/// gone, is posted again for the next `WAIT_EVENT`. Either follows the
-/// reply, which reads its outcome, so the events' reply is sent first
-/// through `slot`, alone from a receiver's pooled slot, while a call waiting
-/// on `service` stays queued for the next free receiver.
+/// supersedes this one, and reply. A delivered press of the fixed power button
+/// has its status cleared and the button enabled again; a press whose reply
+/// fails, its caller gone, is posted again for the next `WAIT_EVENT`. Either
+/// follows the reply, which reads its outcome, so the events' reply is sent
+/// first through `slot`, alone from a receiver's pooled slot, while a call
+/// waiting on `service` stays queued for the next free receiver.
 fn wait_event(
     mailbox: &Mailbox,
     work: &Sender<Work>,
@@ -824,13 +879,13 @@ fn wait_event(
     mail.waiter = mail.waiter.wrapping_add(1);
     let me = mail.waiter;
     mailbox.changed.notify_all();
-    let events = loop
+    let presses = loop
     {
         if mail.waiter != me
         {
-            break 0;
+            break Presses::default();
         }
-        if mail.pending != 0
+        if mail.pending != Presses::default()
         {
             break core::mem::take(&mut mail.pending);
         }
@@ -840,6 +895,7 @@ fn wait_event(
             .unwrap_or_else(PoisonError::into_inner);
     };
     drop(mail);
+    let events = presses.events();
     if events == 0
     {
         return reply(acpid_errors::SUPERSEDED, slot);
@@ -852,9 +908,9 @@ fn wait_event(
     unsafe { slot.flush(service, ipc_buf) };
     if slot.undelivered()
     {
-        mailbox.post(events);
+        mailbox.post(presses);
     }
-    else if events & acpid_labels::EVENT_POWER_BUTTON != 0
+    else if presses.fixed
     {
         let _ = work.send(Work::Rearm);
     }

@@ -45,6 +45,36 @@ impl Page
     }
 }
 
+/// One page memmgr granted: its Memory cap and the region id that gives it
+/// back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Grant
+{
+    pub cap: u64,
+    pub region_id: u64,
+}
+
+impl Grant
+{
+    /// The two words a session record keeps of the page
+    /// ([`crate::pool::Frame`]).
+    #[must_use]
+    pub const fn words(self) -> [u64; 2]
+    {
+        [self.cap, self.region_id]
+    }
+
+    /// The grant the two words of a record's frame name.
+    #[must_use]
+    pub const fn from_words(words: [u64; 2]) -> Self
+    {
+        Self {
+            cap: words[0],
+            region_id: words[1],
+        }
+    }
+}
+
 /// The caller's mapped pages, by page number.
 pub trait PageStore
 {

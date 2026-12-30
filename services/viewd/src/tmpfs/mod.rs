@@ -52,7 +52,8 @@ mod rendezvous;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use fs_session::charged::PageWindow;
+use fs_session::charged::{Held, PageWindow};
+use fs_session::ends::Ends;
 use fs_session::sessions::Sessions;
 use fs_session::sweep::{SweepMark, SweepSchedule};
 use ipc::IpcMessage;
@@ -98,13 +99,14 @@ pub(crate) fn session_window_pages(jobs: u64) -> Result<u64, u64>
 /// The table of an endpoint's sessions, none yet: their pages and the pages
 /// lent to them in a window of `pages` pages of viewd's address space, and
 /// their index in one that a full window's fits, its pages charged through
-/// `scratch`, the session-scratch node's charge-only handle. A page past a
+/// `scratch`, the session-scratch node's charge-only handle, and what their
+/// clients derive from ended through `ends`. A page past a
 /// window is refused `TOO_MANY_OPEN` (docs/limits.md).
-pub(crate) fn no_sessions(pages: u64, scratch: u64) -> Sessions<Pages>
+pub(crate) fn no_sessions(pages: u64, scratch: u64, ends: Ends) -> Sessions<Pages>
 {
     let aspace = std::os::seraph::startup_info().self_aspace;
     Sessions::new(
-        PageWindow::reserve(pages, aspace),
+        Held::new(PageWindow::reserve(pages, aspace), ends),
         Pages::new(
             PageWindow::reserve(viewd_tmpfs::index_pages(pages), aspace),
             scratch,
@@ -144,7 +146,7 @@ enum Undo
 /// The trees of [`Tmpfs::start`], each in a window of the address space
 /// `aspace`; the `viewd_errors` code otherwise.
 fn make_trees(
-    endpoint: u64,
+    (endpoint, ends): (u64, &Ends),
     charges: [u64; 2],
     owner: OwnerStorage,
     aspace: u64,
@@ -156,7 +158,7 @@ fn make_trees(
             charge,
             ipc::fs_errors::NO_SPACE,
         )
-        .anchored(endpoint)
+        .anchored(endpoint, ends.clone())
     });
     Trees::new(scratch, jobs, owner).map_err(|code| {
         std::os::seraph::log!(error: "tmpfs: the trees were not made, code {code:#x}");
@@ -170,6 +172,8 @@ pub(crate) struct Tmpfs
     /// viewd's copy of the tmpfs endpoint: it receives on it and mints the
     /// node, open and session caps on it.
     endpoint: u64,
+    /// The process's reaper, for the objects of the jobs' trees.
+    ends: Ends,
     trees: Mutex<Trees>,
     sessions: Mutex<Sessions<Pages>>,
     /// The page of viewd's address space an `FS_WRITE_MEMORY` maps its
@@ -182,8 +186,8 @@ impl Tmpfs
     /// Make the trees on the charge-only handles `charges` (the
     /// session-scratch node's, then the jobs node's), the owner tree too when
     /// `owner` keeps the owner storage in memory, served on `endpoint` with
-    /// its sessions in a window of `window` pages, and start the thread that
-    /// serves them.
+    /// its sessions in a window of `window` pages, what clients derive from
+    /// ended through `ends`, and start the thread that serves them.
     /// The `viewd_errors` code otherwise; the handles are then the caller's
     /// still, and the pages taken stay charged until viewd ends, which the
     /// refused `INIT` brings.
@@ -191,19 +195,20 @@ impl Tmpfs
         endpoint: u64,
         charges: [u64; 2],
         owner: OwnerStorage,
-        window: u64,
+        (window, ends): (u64, Ends),
     ) -> Result<&'static Self, u64>
     {
         let aspace = std::os::seraph::startup_info().self_aspace;
         let [scratch, _] = charges;
-        let trees = make_trees(endpoint, charges, owner, aspace)?;
+        let trees = make_trees((endpoint, &ends), charges, owner, aspace)?;
         let copy_va = std::os::seraph::reserve_pages(1)
             .map(|range| range.va_start())
             .map_err(|_| ipc::viewd_errors::OUT_OF_MEMORY)?;
         let tmpfs: &'static Self = Box::leak(Box::new(Self {
             endpoint,
+            ends: ends.clone(),
             trees: Mutex::new(trees),
-            sessions: Mutex::new(no_sessions(window, scratch)),
+            sessions: Mutex::new(no_sessions(window, scratch, ends)),
             copy_va,
         }));
         std::thread::Builder::new()
@@ -228,7 +233,7 @@ impl Tmpfs
     pub(crate) fn start_job(&self, handle: u64) -> Result<JobScratch, u64>
     {
         self.trees()
-            .start_job(handle, self.endpoint)
+            .start_job(handle, (self.endpoint, &self.ends))
             .map_err(|refusal| match refusal
             {
                 None => ipc::viewd_errors::LIMIT,

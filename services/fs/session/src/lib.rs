@@ -14,13 +14,14 @@
 //! ([`pool::SessionPool`]), the paged tables its index lies in ([`paged`]),
 //! the schedule of the sweeps for sessions whose client is gone
 //! ([`sweep::SweepSchedule`]), and the table of the per-session endpoints vfsd
-//! hands the driver ([`endpoints::Endpoints`]), and the reply that lends a
-//! page ([`lent`]). The part that makes the memmgr calls and holds
-//! the caps compiles only for seraph: the charged pages ([`charged`]), the
-//! driver's table of sessions ([`sessions::Sessions`]), the steps of the
-//! session requests ([`request`]), and the thread that learns of the end of
-//! a donation ([`donation`]). What the driver supplies is [`Driver`] and the
-//! words of driver state each open keeps (README.md § The driver's part).
+//! hands the driver ([`endpoints::Endpoints`]), the reply that lends a
+//! page ([`lent`]), and how many calls a request makes to end capabilities
+//! ([`ends`]). The driver's table of sessions
+//! ([`sessions::SessionTable`]) is host-tested over a store of the test's. The
+//! part that makes the memmgr calls and holds the caps compiles only for
+//! seraph: the charged pages ([`charged`]), the steps of the session requests
+//! ([`request`]), and the thread that learns of the end of a donation
+//! ([`donation`]). What the driver supplies is [`Driver`] and the words of driver state each open keeps (README.md § The driver's part).
 
 #![cfg_attr(not(any(test, feature = "test-source", target_os = "seraph")), no_std)]
 
@@ -31,6 +32,7 @@ pub mod charged;
 #[cfg(target_os = "seraph")]
 pub mod donation;
 pub mod endpoints;
+pub mod ends;
 pub mod lent;
 pub mod page;
 pub mod paged;
@@ -39,7 +41,7 @@ pub mod pool;
 mod pool_model;
 #[cfg(target_os = "seraph")]
 pub mod request;
-#[cfg(target_os = "seraph")]
+#[cfg(any(test, target_os = "seraph"))]
 pub mod sessions;
 pub mod sweep;
 

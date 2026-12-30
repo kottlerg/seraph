@@ -19,59 +19,79 @@
 //! window of the session pages, whose grant's revoke takes the client's cap on
 //! it back. An open also keeps [`OPEN_STATE_WORDS`] words that are the driver's
 //! own: where its memory-cap reads stand, in the driver's form.
+//!
+//! A client derives what it likes from its cap on a page and its copy of a
+//! liveness cap, so no method revokes one to its end: each makes at most
+//! [`crate::ends::FIRST_CALLS`] calls that end capabilities, and hands the rest
+//! to the reaper, room for which is promised before the client has the cap.
+
+use core::num::NonZeroU64;
 
 use namespace_protocol::{NodeId, OpenRef};
+use syscall_abi::SyscallError;
 
-use crate::charged::{self, Grant, PageWindow};
+#[cfg(target_os = "seraph")]
+use crate::charged::Held;
+use crate::ends::{Backing, EndCaps, FirstCalls};
 use crate::lent::{Lent, LentBytes, PAGES_PER_OPEN};
-use crate::page::{Page, PageStore};
+use crate::page::{Grant, Page};
 use crate::paged::PageSource;
 use crate::pool::{
     Frame, HeldPage, LendStep, Link, OPEN_STATE_WORDS, OpenFields, PoolError, SessionFields,
     SessionPool,
 };
 
-/// Whether every copy outside the driver of the liveness cap whose parent
-/// is `liveness` (a session's) is gone: the driver's own cap is the only
-/// reference left to the Notification (`CAP_INFO_SOLE_REFERENCE`). Once it answers so it keeps
-/// answering so, since only the driver could take a new reference through its
-/// cap. A failed inquiry answers `false`, keeping what the cap guards.
-fn sole_reference(liveness: u64) -> bool
+/// End `page`, which an open held, as the pool takes it out: its mapping goes
+/// first, so what ends the client's caps on it needs neither the window nor the
+/// sessions' lock, then its capability and its charge, with one of the calls
+/// `first` has left or by the reaper. memmgr holds a page a client still maps
+/// until that mapping goes (services/memmgr/docs/memory-pool.md § Reclamation).
+fn take_back<B: Backing>(store: &mut B, first: &FirstCalls, page: HeldPage)
 {
-    syscall::cap_info(liveness, syscall::CAP_INFO_SOLE_REFERENCE) == Ok(1)
-}
-
-/// Take back a page an open held as the pool takes it out: revoke the
-/// client's cap on it and give it back. memmgr holds a page a client still
-/// maps until that mapping goes (services/memmgr/docs/memory-pool.md
-/// § Reclamation).
-fn take_back(window: &mut PageWindow, page: HeldPage)
-{
-    let _ = syscall::cap_revoke_all(page.frame.words[0]);
-    release_frame(window, page.frame);
-}
-
-/// Unmap `frame` from `window` and return it to memmgr. A page that will not
-/// unmap is kept mapped, and stays charged, until the driver exits.
-fn release_frame(window: &mut PageWindow, frame: Frame)
-{
-    if window.unmap(frame.page)
+    let grant = Grant::from_words(page.frame.words);
+    if store.unmap(page.frame.page)
     {
-        charged::release_page(Grant::from_words(frame.words));
+        store
+            .ends()
+            .end(grant.cap, NonZeroU64::new(grant.region_id), first);
     }
     else
     {
-        std::os::seraph::log!(warn: "session: a page would not unmap");
+        keep_mapped(store, first, grant.cap);
     }
 }
 
-/// Revoke the copies of the liveness cap of a session the pool took out, and
-/// delete it and the session's handle.
-fn release_session_fields(fields: SessionFields)
+/// Leave a lent page that will not unmap, of the capability `cap`, where it is:
+/// charged until the driver exits, and never lent again. Its client's caps are
+/// revoked with one of the calls `first` has left. What a tree keeps past that
+/// call reads the bytes its client was lent and nothing else.
+fn keep_mapped<B: Backing>(store: &B, first: &FirstCalls, cap: u64)
 {
-    let _ = syscall::cap_revoke_all(fields.liveness_cap);
-    let _ = syscall::cap_delete(fields.liveness_cap);
-    let _ = syscall::cap_delete(fields.charge_cap);
+    if first.take()
+    {
+        let _ = store.revoke(cap);
+    }
+    store.ends().withdraw();
+}
+
+/// Unmap `frame`, on which no client holds a cap, and return it to memmgr. A
+/// page that will not unmap is kept mapped, and stays charged, until the driver
+/// exits.
+fn release_frame<B: Backing>(store: &mut B, frame: Frame)
+{
+    if store.unmap(frame.page)
+    {
+        store.release(Grant::from_words(frame.words));
+    }
+}
+
+/// End the liveness cap of a session the pool took out, and every copy of it,
+/// with one of the calls `first` has left or by the reaper, and delete the
+/// session's handle, which no client derives from.
+fn release_session_fields<B: Backing>(store: &B, first: &FirstCalls, fields: SessionFields)
+{
+    store.ends().end(fields.liveness_cap, None, first);
+    store.delete(fields.charge_cap);
 }
 
 /// Why a session could not take a record.
@@ -108,26 +128,31 @@ fn pool_refusal(error: PoolError, charge_cap: impl FnOnce() -> u64) -> SessionRe
     }
 }
 
+/// The sessions of a driver, their pages in its window.
+#[cfg(target_os = "seraph")]
+pub type Sessions<I> = SessionTable<I, Held>;
+
 /// Every session of the driver and every open made in one, in the
-/// session's own pages, the id index in pages of `I`. Shared by the driver's
-/// threads under one `Mutex`; each method that releases something releases
-/// it before it returns, a session page with a memmgr call.
-pub struct Sessions<I>
+/// session's own pages, kept in `B`, the id index in pages of `I`. Shared by
+/// the driver's threads under one `Mutex`; each method that releases a page of
+/// the records releases it before it returns, with a memmgr call, and gives
+/// each cap a client derives from its first call or the reaper (module docs).
+pub struct SessionTable<I, B>
 {
     /// The sessions, their opens, and the pages their opens hold.
-    sessions: SessionPool<PageWindow, I>,
+    sessions: SessionPool<B, I>,
     /// Whether each session keeps one page a read has given back
     /// ([`Self::keeping`]).
     keeps: bool,
 }
 
-impl<I: PageSource> Sessions<I>
+impl<I: PageSource, B: Backing> SessionTable<I, B>
 {
-    /// No open and no session; session pages map into `pages`, the id
+    /// No open and no session; session pages are kept in `pages`, the id
     /// index lies in pages of `index` (the fat driver's are charged outside
     /// the system reserve), and the id counter is as wide as an open or
     /// session badge carries (`namespace_protocol::KIND_ID_BITS`).
-    pub const fn new(pages: PageWindow, index: I) -> Self
+    pub const fn new(pages: B, index: I) -> Self
     {
         Self {
             sessions: SessionPool::with_id_bits(pages, index, namespace_protocol::KIND_ID_BITS),
@@ -184,8 +209,9 @@ impl<I: PageSource> Sessions<I>
     /// `FS_RELEASE_MEMORY` does: the client's cap on it is revoked, and the
     /// page is kept for the session's next read when the sessions keep pages
     /// ([`Self::keeping`]), its session keeps none yet, and nobody but the
-    /// driver can reach it, or else given back to memmgr. `false` when the
-    /// open is not live.
+    /// driver can reach it, or else given back to memmgr. A page whose revoke
+    /// one call does not end goes to the reaper. `false` when the open is not
+    /// live.
     pub fn release_held(&mut self, open: OpenRef, cookie: u64) -> bool
     {
         let Some(l) = self.sessions.open(open.0)
@@ -195,26 +221,48 @@ impl<I: PageSource> Sessions<I>
         };
         if let Some((page, emptied)) = self.sessions.unhold(l, |h| h.cookie == cookie)
         {
-            let revoked = syscall::cap_revoke_all(page.frame.words[0]).is_ok();
-            // A client keeps what it mapped past the revoke, so a page is used
-            // again only when its one mapping is the driver's own. With every
-            // other cap on it gone, none can be added after the count.
-            let alone =
-                revoked && syscall::cap_info_memory_mappings(page.frame.words[0], 0, 1) == Ok(1);
-            if alone
-            {
-                self.keep_or_release(l, page.frame);
-            }
-            else
-            {
-                release_frame(self.sessions.store_mut(), page.frame);
-            }
+            self.end_released(l, page.frame);
             if let Some(emptied) = emptied
             {
                 release_frame(self.sessions.store_mut(), emptied);
             }
         }
         true
+    }
+
+    /// End the client's caps on `frame`, a page released from the open `open`,
+    /// as [`Self::release_held`] says.
+    fn end_released(&mut self, open: Link, frame: Frame)
+    {
+        let grant = Grant::from_words(frame.words);
+        let store = self.sessions.store_mut();
+        let revoked = store.revoke(grant.cap);
+        if revoked == Err(SyscallError::Interrupted as i64)
+        {
+            if store.unmap(frame.page)
+            {
+                store
+                    .ends()
+                    .hand(grant.cap, NonZeroU64::new(grant.region_id));
+            }
+            else
+            {
+                store.ends().withdraw();
+            }
+            return;
+        }
+        store.ends().withdraw();
+        // A client keeps what it mapped past the revoke, so a page is used
+        // again only when its one mapping is the driver's own. With every
+        // other cap on it gone, none can be added after the count.
+        if revoked.is_ok() && store.mapped_once(grant.cap)
+        {
+            self.keep_or_release(open, frame);
+        }
+        else
+        {
+            release_frame(store, frame);
+        }
     }
 
     /// Keep `frame`, a lent page's that nobody but the driver can reach, for
@@ -254,14 +302,16 @@ impl<I: PageSource> Sessions<I>
             return false;
         };
         let session = self.sessions.session_of(l);
-        self.sessions.remove_open(l, take_back);
+        let first = FirstCalls::new();
+        self.sessions
+            .remove_open(l, |store, page| take_back(store, &first, page));
         self.release_freed();
         if let Some(session) = session
         {
             let fields = self.sessions.session_fields(session);
-            if fields.opens == 0 && sole_reference(fields.liveness_cap)
+            if fields.opens == 0 && self.sole_reference(fields.liveness_cap)
             {
-                self.end_session(session);
+                self.end_session(session, &first);
             }
         }
         true
@@ -271,9 +321,7 @@ impl<I: PageSource> Sessions<I>
     /// none is missed.
     pub fn close_node(&mut self, node: NodeId)
     {
-        self.sessions
-            .remove_opens_where(|fields| fields.node == node.raw(), take_back);
-        self.release_freed();
+        self.close_nodes_where(|ended| ended == node);
     }
 
     /// Close every open, in every session, of a node `ended` answers `true`
@@ -282,9 +330,10 @@ impl<I: PageSource> Sessions<I>
     /// missed.
     pub fn close_nodes_where(&mut self, ended: impl Fn(NodeId) -> bool)
     {
+        let first = FirstCalls::new();
         self.sessions.remove_opens_where(
             |fields| ended(NodeId::from_raw_truncated(fields.node)),
-            take_back,
+            |store, page| take_back(store, &first, page),
         );
         self.release_freed();
     }
@@ -294,8 +343,19 @@ impl<I: PageSource> Sessions<I>
     /// sessions left. One `CAP_INFO_SOLE_REFERENCE` per live session.
     pub fn sweep_sessions(&mut self) -> usize
     {
-        self.end_sessions_where(|_, fields| sole_reference(fields.liveness_cap));
+        self.end_sessions_where(|store, _, fields| store.sole_reference(fields.liveness_cap));
         self.sessions.session_count()
+    }
+
+    /// Whether every copy outside the driver of the liveness cap whose parent
+    /// is `liveness` (a session's) is gone: the driver's own cap is the only
+    /// reference left to the Notification (`CAP_INFO_SOLE_REFERENCE`). Once it
+    /// answers so it keeps answering so, since only the driver could take a new
+    /// reference through its cap. A failed inquiry answers `false`, keeping
+    /// what the cap guards.
+    fn sole_reference(&self, liveness: u64) -> bool
+    {
+        self.sessions.store().sole_reference(liveness)
     }
 
     /// Live opens, in every session.
@@ -309,7 +369,7 @@ impl<I: PageSource> Sessions<I>
     /// Release every open and end every session.
     pub fn release_all(&mut self)
     {
-        self.end_sessions_where(|_, _| true);
+        self.end_sessions_where(|_, _, _| true);
     }
 
     // ── sessions ─────────────────────────────────────────────────────────
@@ -322,9 +382,10 @@ impl<I: PageSource> Sessions<I>
     ///
     /// # Errors
     ///
-    /// `Refused` when the page cannot be mapped, `Spent` when the ids or the
-    /// index are; nothing of the session is then kept and the grant, the
-    /// handle and the liveness cap are the caller's still.
+    /// `Refused` when the page cannot be mapped or the reaper has no room for
+    /// the end of the liveness cap, `Spent` when the ids or the index are;
+    /// nothing of the session is then kept and the grant, the handle and the
+    /// liveness cap are the caller's still.
     pub fn start_session(
         &mut self,
         grant: Grant,
@@ -333,11 +394,15 @@ impl<I: PageSource> Sessions<I>
         endpoint: u64,
     ) -> Result<u64, SessionRefusal>
     {
-        let page = self
-            .sessions
-            .store_mut()
-            .map(grant.cap)
-            .map_err(SessionRefusal::Refused)?;
+        let store = self.sessions.store_mut();
+        if !store.ends().promise()
+        {
+            return Err(SessionRefusal::Refused(ipc::fs_errors::OUT_OF_MEMORY));
+        }
+        let page = store.map(grant.cap).map_err(|code| {
+            store.ends().withdraw();
+            SessionRefusal::Refused(code)
+        })?;
         let started = self
             .sessions
             .new_session(page, grant.words(), handle, liveness);
@@ -350,6 +415,7 @@ impl<I: PageSource> Sessions<I>
             }
             Err(e) =>
             {
+                self.sessions.store().ends().withdraw();
                 self.sessions.store_mut().unmap(page);
                 // The store holds the page just mapped, so only the index
                 // and the ids can refuse a new session.
@@ -479,7 +545,7 @@ impl<I: PageSource> Sessions<I>
         {
             return false;
         };
-        self.end_session(l);
+        self.end_session(l, &FirstCalls::new());
         true
     }
 
@@ -490,28 +556,35 @@ impl<I: PageSource> Sessions<I>
     /// Takes no memory, so none is missed.
     pub fn end_sessions_on(&mut self, endpoint: u64) -> usize
     {
-        self.end_sessions_where(|tag, _| tag == endpoint)
+        self.end_sessions_where(|_, tag, _| tag == endpoint)
     }
 
     /// End every session whose endpoint tag and fields `matches` accepts, as
     /// [`Self::end_session`] does each. Returns how many ended.
-    fn end_sessions_where(&mut self, matches: impl Fn(u64, &SessionFields) -> bool) -> usize
+    fn end_sessions_where(&mut self, matches: impl Fn(&B, u64, &SessionFields) -> bool) -> usize
     {
-        let ended = self
-            .sessions
-            .end_sessions_where(matches, take_back, release_session_fields);
+        let first = FirstCalls::new();
+        let ended = self.sessions.end_sessions_where(
+            matches,
+            |store, page| take_back(store, &first, page),
+            |store, fields| release_session_fields(store, &first, fields),
+        );
         self.release_freed();
         ended
     }
 
-    /// End the session `session` names: release each of its opens, revoke
-    /// the copies of its liveness cap, delete its handle, and give back
-    /// every page.
-    fn end_session(&mut self, session: Link)
+    /// End the session `session` names: release each of its opens, end its
+    /// liveness cap with every copy, delete its handle, and give back every
+    /// page, the capabilities ended with the calls `first` has left or by the
+    /// reaper.
+    fn end_session(&mut self, session: Link, first: &FirstCalls)
     {
-        if let Some(fields) = self.sessions.end_session(session, take_back)
+        let ended = self
+            .sessions
+            .end_session(session, |store, page| take_back(store, first, page));
+        if let Some(fields) = ended
         {
-            release_session_fields(fields);
+            release_session_fields(self.sessions.store(), first, fields);
         }
         self.release_freed();
     }
@@ -573,7 +646,7 @@ impl<I: PageSource> Sessions<I>
             }),
             Err(code) =>
             {
-                charged::release_page(grant);
+                self.sessions.store().release(grant);
                 Err(SessionRefusal::Refused(code))
             }
         }
@@ -585,8 +658,8 @@ impl<I: PageSource> Sessions<I>
     ///
     /// # Errors
     ///
-    /// `fill`'s code, `TOO_MANY_OPEN` when the client's cap cannot be derived,
-    /// and the refusal of the record ([`Self::lend_from`]). The page is kept
+    /// `fill`'s code, `OUT_OF_MEMORY` when the reaper has no room for the end of
+    /// the client's cap, `TOO_MANY_OPEN` when that cap cannot be derived, and the refusal of the record ([`Self::lend_from`]). The page is kept
     /// for the session's next read or given back then, as it is for `None`,
     /// so a read at the end of a file costs its session no kept page.
     pub(crate) fn lend(
@@ -636,8 +709,16 @@ impl<I: PageSource> Sessions<I>
         {
             return Ok(None);
         };
-        let cap = syscall::cap_derive(frame.words[0], syscall_abi::RIGHTS_MEM_MAP)
-            .map_err(|_| SessionRefusal::Refused(ipc::fs_errors::TOO_MANY_OPEN))?;
+        if !self.sessions.store().ends().promise()
+        {
+            return Err(SessionRefusal::Refused(ipc::fs_errors::OUT_OF_MEMORY));
+        }
+        let Some(cap) = self.sessions.store().derive_lent(frame.words[0])
+        else
+        {
+            self.sessions.store().ends().withdraw();
+            return Err(SessionRefusal::Refused(ipc::fs_errors::TOO_MANY_OPEN));
+        };
         let held = self
             .sessions
             .open(open.0)
@@ -651,7 +732,8 @@ impl<I: PageSource> Sessions<I>
             Ok(()) => Ok(Some(Lent { bytes, cap })),
             Err(e) =>
             {
-                let _ = syscall::cap_delete(cap);
+                self.sessions.store().delete(cap);
+                self.sessions.store().ends().withdraw();
                 Err(pool_refusal(e, || 0))
             }
         }
@@ -667,4 +749,414 @@ pub(crate) enum LendFrom
     /// memmgr, charged through this handle, the session's
     /// ([`charged::request_page`]).
     Memmgr(u64),
+}
+
+#[cfg(test)]
+mod tests
+{
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::ends::FIRST_CALLS;
+    use crate::page::PageStore;
+    use crate::paged::test_source::BoxSource;
+
+    /// The most calls a request makes, as a list's length.
+    const CALLS: usize = 17;
+
+    /// A kernel, a memmgr and a reaper that record what the sessions ask.
+    #[derive(Default)]
+    struct Fake
+    {
+        /// The mapped pages, and the capability each was mapped by.
+        pages: BTreeMap<u32, (u64, Box<Page>)>,
+        next_page: u32,
+        /// The page that will not unmap.
+        stuck: Option<u32>,
+        ends: FakeEnds,
+        released: RefCell<Vec<Grant>>,
+        deleted: RefCell<Vec<u64>>,
+    }
+
+    #[derive(Default)]
+    struct FakeEnds
+    {
+        /// The capabilities whose tree outlasts one call.
+        large: Vec<u64>,
+        /// The capabilities given a call, in order.
+        called: RefCell<Vec<u64>>,
+        /// The ends the reaper has.
+        handed: RefCell<Vec<(u64, Option<NonZeroU64>)>>,
+        promised: Cell<usize>,
+        /// The most the reaper promises; none for no bound.
+        room: Option<usize>,
+        /// The capabilities of the pages mapped now.
+        mapped: RefCell<Vec<u64>>,
+    }
+
+    impl FakeEnds
+    {
+        fn use_promise(&self)
+        {
+            self.promised
+                .set(self.promised.get().checked_sub(1).unwrap());
+        }
+
+        /// One call on `cap`: whether it ended.
+        fn call(&self, cap: u64) -> bool
+        {
+            self.called.borrow_mut().push(cap);
+            !self.large.contains(&cap)
+        }
+    }
+
+    impl EndCaps for FakeEnds
+    {
+        fn promise(&self) -> bool
+        {
+            let has_room = self.room.is_none_or(|room| self.promised.get() < room);
+            if has_room
+            {
+                self.promised.set(self.promised.get() + 1);
+            }
+            has_room
+        }
+
+        fn withdraw(&self)
+        {
+            self.use_promise();
+        }
+
+        fn begin(&self, cap: u64, region: Option<NonZeroU64>)
+        {
+            assert!(!self.mapped.borrow().contains(&cap), "still mapped");
+            if self.call(cap)
+            {
+                self.use_promise();
+            }
+            else
+            {
+                self.handed.borrow_mut().push((cap, region));
+            }
+        }
+
+        fn hand(&self, cap: u64, region: Option<NonZeroU64>)
+        {
+            assert!(!self.mapped.borrow().contains(&cap), "still mapped");
+            self.handed.borrow_mut().push((cap, region));
+        }
+    }
+
+    impl PageStore for Fake
+    {
+        fn page(&self, no: u32) -> Option<&Page>
+        {
+            self.pages.get(&no).map(|(_, page)| page.as_ref())
+        }
+
+        fn page_mut(&mut self, no: u32) -> Option<&mut Page>
+        {
+            self.pages.get_mut(&no).map(|(_, page)| page.as_mut())
+        }
+    }
+
+    impl Backing for Fake
+    {
+        type Ends = FakeEnds;
+
+        fn ends(&self) -> &FakeEnds
+        {
+            &self.ends
+        }
+
+        fn map(&mut self, cap: u64) -> Result<u32, u64>
+        {
+            let no = self.next_page;
+            self.next_page += 1;
+            self.pages.insert(no, (cap, Box::new(Page::zeroed())));
+            self.ends.mapped.borrow_mut().push(cap);
+            Ok(no)
+        }
+
+        fn unmap(&mut self, no: u32) -> bool
+        {
+            if self.stuck == Some(no)
+            {
+                return false;
+            }
+            let (cap, _) = self.pages.remove(&no).unwrap();
+            self.ends.mapped.borrow_mut().retain(|c| *c != cap);
+            true
+        }
+
+        fn release(&self, grant: Grant)
+        {
+            self.released.borrow_mut().push(grant);
+        }
+
+        fn revoke(&self, cap: u64) -> Result<(), i64>
+        {
+            if self.ends.call(cap)
+            {
+                Ok(())
+            }
+            else
+            {
+                Err(SyscallError::Interrupted as i64)
+            }
+        }
+
+        fn delete(&self, cap: u64)
+        {
+            self.deleted.borrow_mut().push(cap);
+        }
+
+        fn derive_lent(&self, cap: u64) -> Option<u64>
+        {
+            Some(cap + 5000)
+        }
+
+        fn sole_reference(&self, _cap: u64) -> bool
+        {
+            true
+        }
+
+        fn mapped_once(&self, _cap: u64) -> bool
+        {
+            true
+        }
+    }
+
+    type Table = SessionTable<BoxSource, Fake>;
+
+    const NODE: u64 = 40;
+    const ENDPOINT: u64 = 7;
+
+    /// The `n`th page memmgr grants.
+    const fn grant(n: u64) -> Grant
+    {
+        Grant {
+            cap: 100 + n,
+            region_id: 1000 + n,
+        }
+    }
+
+    /// The end of the `n`th page.
+    const fn end_of(n: u64) -> (u64, Option<NonZeroU64>)
+    {
+        (100 + n, NonZeroU64::new(1000 + n))
+    }
+
+    fn table() -> Table
+    {
+        Table::new(Fake::default(), BoxSource::new())
+    }
+
+    fn fake(table: &Table) -> &Fake
+    {
+        table.sessions.store()
+    }
+
+    /// Start a session in the page `page`: its id. Its liveness cap is 1 and
+    /// its handle 2.
+    fn start(table: &mut Table, page: u64) -> u64
+    {
+        table.start_session(grant(page), 2, 1, ENDPOINT).unwrap()
+    }
+
+    fn open(table: &mut Table, session: u64) -> OpenRef
+    {
+        let node = NodeId::from_raw_truncated(NODE);
+        OpenRef(table.open_in_session(session, node).unwrap())
+    }
+
+    /// Lend the page `page` on `open` under the cookie of its number.
+    fn lend(table: &mut Table, open: OpenRef, page: u64) -> Result<Option<Lent>, SessionRefusal>
+    {
+        let frame = table.map_lent(grant(page)).unwrap();
+        let Ok(LendFrom::Page(frame)) = table.lend_from(open, Some(frame))
+        else
+        {
+            panic!("no room for the record");
+        };
+        table.lend(open, page, frame, |_| Ok(Some(LentBytes { at: 0, len: 1 })))
+    }
+
+    /// Two sessions of two opens, each open lent every page it can hold.
+    fn full() -> (Table, [u64; 2])
+    {
+        let mut t = table();
+        let sessions = [start(&mut t, 900), start(&mut t, 901)];
+        let mut page = 0;
+        for session in sessions
+        {
+            for _ in 0..2
+            {
+                let open = open(&mut t, session);
+                for _ in 0..PAGES_PER_OPEN
+                {
+                    lend(&mut t, open, page).unwrap().unwrap();
+                    page += 1;
+                }
+            }
+        }
+        assert!(fake(&t).ends.called.borrow().is_empty());
+        (t, sessions)
+    }
+
+    // Defect caught: a path that ends what clients hold with a call for each,
+    // so one request or sweep waits on as many trees as clients made; one that
+    // hands an end over while its page is mapped (the fake refuses it); or one
+    // that loses an end past the calls, and its page's charge with it.
+    #[test]
+    fn every_path_makes_a_requests_calls_at_most_and_hands_over_the_rest()
+    {
+        type Path = fn(&mut Table, [u64; 2]);
+        // Each path, and the ends it has: 64 pages lent, two liveness caps.
+        let paths: [(&str, Path, usize); 6] = [
+            (
+                "close_node",
+                |t, _| t.close_node(NodeId::from_raw_truncated(NODE)),
+                64,
+            ),
+            (
+                "close_nodes_where",
+                |t, _| t.close_nodes_where(|_| true),
+                64,
+            ),
+            (
+                "sweep_sessions",
+                |t, _| assert_eq!(t.sweep_sessions(), 0),
+                66,
+            ),
+            ("release_all", |t, _| t.release_all(), 66),
+            (
+                "end_sessions_on",
+                |t, _| assert_eq!(t.end_sessions_on(ENDPOINT), 2),
+                66,
+            ),
+            (
+                "end_session_by_id",
+                |t, sessions| assert!(t.end_session_by_id(sessions[0])),
+                33,
+            ),
+        ];
+        for (name, path, ends) in paths
+        {
+            let (mut t, sessions) = full();
+            assert_eq!(fake(&t).ends.promised.get(), 66);
+            path(&mut t, sessions);
+            let fake = fake(&t);
+            assert_eq!(fake.ends.called.borrow().len(), CALLS, "{name}");
+            assert_eq!(fake.ends.handed.borrow().len(), ends - CALLS, "{name}");
+            // An end the reaper has keeps its promise.
+            assert_eq!(fake.ends.promised.get(), 66 - CALLS, "{name}");
+        }
+    }
+
+    // Defect caught: a budget too small for one open, so an honest client's
+    // close is answered before its pages are back.
+    #[test]
+    fn a_close_of_a_full_open_ends_it_and_its_session_with_nothing_handed_over()
+    {
+        let mut t = table();
+        let session = start(&mut t, 900);
+        let open = open(&mut t, session);
+        for page in 0..PAGES_PER_OPEN
+        {
+            lend(&mut t, open, page).unwrap().unwrap();
+        }
+        assert!(t.close(open));
+        assert_eq!(t.session_of(open), None);
+        assert!(!t.end_session_by_id(session), "the session ended too");
+        let fake = fake(&t);
+        assert_eq!(fake.ends.called.borrow().len() as u64, FIRST_CALLS);
+        assert!(fake.ends.handed.borrow().is_empty());
+        assert_eq!(fake.ends.promised.get(), 0);
+        assert_eq!(*fake.deleted.borrow(), [2], "the handle");
+        assert_eq!(*fake.released.borrow(), [grant(900)], "the record page");
+        assert!(fake.pages.is_empty());
+    }
+
+    // Defect caught: a page a client still holds caps on kept for the next
+    // read, which would write another file's bytes where that client reads
+    // them, or its end lost.
+    #[test]
+    fn a_release_one_call_does_not_end_gives_the_page_up()
+    {
+        let mut t = table().keeping();
+        t.sessions.store_mut().ends.large = vec![100];
+        let session = start(&mut t, 900);
+        let open = open(&mut t, session);
+        lend(&mut t, open, 0).unwrap().unwrap();
+        lend(&mut t, open, 1).unwrap().unwrap();
+        assert!(t.release_held(open, 0));
+        assert_eq!(*fake(&t).ends.handed.borrow(), [end_of(0)]);
+        assert!(matches!(t.lend_from(open, None), Ok(LendFrom::Memmgr(2))));
+        // The one whose caps ended is kept, its promise taken back.
+        assert!(t.release_held(open, 1));
+        assert_eq!(*fake(&t).ends.called.borrow(), [100, 101]);
+        assert_eq!(fake(&t).ends.promised.get(), 2, "the liveness cap, page 0");
+        assert!(fake(&t).released.borrow().is_empty());
+        assert!(t.add_kept(session));
+        assert!(!t.add_kept(session));
+    }
+
+    // Defect caught: a page lent, or a session made, whose end has no room, and
+    // a refusal that takes something of another request with it.
+    #[test]
+    fn a_refused_promise_answers_its_request_and_leaves_the_rest()
+    {
+        const REFUSED: SessionRefusal = SessionRefusal::Refused(ipc::fs_errors::OUT_OF_MEMORY);
+        let mut t = table();
+        t.sessions.store_mut().ends.room = Some(2);
+        let session = start(&mut t, 900);
+        let open = open(&mut t, session);
+        lend(&mut t, open, 0).unwrap().unwrap();
+        assert_eq!(lend(&mut t, open, 1), Err(REFUSED));
+        assert_eq!(*fake(&t).released.borrow(), [grant(1)]);
+        assert_eq!(t.start_session(grant(901), 4, 3, ENDPOINT), Err(REFUSED));
+        assert_eq!(fake(&t).ends.promised.get(), 2);
+        assert!(fake(&t).ends.called.borrow().is_empty());
+        // The page lent before is still held, and its release makes room.
+        assert!(t.release_held(open, 0));
+        assert_eq!(*fake(&t).ends.called.borrow(), [100]);
+        lend(&mut t, open, 2).unwrap().unwrap();
+    }
+
+    // Defect caught: the end of a page still in the driver's window handed
+    // over, which would give memmgr a page the driver maps.
+    #[test]
+    fn a_page_that_will_not_unmap_is_not_handed_over()
+    {
+        for large in [vec![], vec![100]]
+        {
+            for close in [false, true]
+            {
+                let mut t = table();
+                t.sessions.store_mut().ends.large = large.clone();
+                let session = start(&mut t, 900);
+                let open = open(&mut t, session);
+                lend(&mut t, open, 0).unwrap().unwrap();
+                let held = t.sessions.store().next_page - 1;
+                t.sessions.store_mut().stuck = Some(held);
+                assert!(if close
+                {
+                    t.close(open)
+                }
+                else
+                {
+                    t.release_held(open, 0)
+                });
+                let fake = fake(&t);
+                assert!(fake.ends.handed.borrow().is_empty());
+                assert_eq!(fake.ends.called.borrow().first(), Some(&100));
+                assert!(!fake.released.borrow().contains(&grant(0)));
+                assert!(fake.pages.contains_key(&held));
+                // The liveness cap's promise, until the close ends it.
+                assert_eq!(fake.ends.promised.get(), usize::from(!close));
+            }
+        }
+    }
 }

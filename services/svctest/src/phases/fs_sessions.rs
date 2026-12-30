@@ -199,7 +199,7 @@ pub(super) fn charge_handle(handle: u64, what: &str) -> u64
 
 /// Whether the subtree of the node of `handle` reads `pages` within
 /// [`SETTLE_WAIT`], each read after a recheck of memmgr's deferred list.
-fn settles_to(handle: u64, pages: u64, what: &str) -> bool
+pub(super) fn settles_to(handle: u64, pages: u64, what: &str) -> bool
 {
     let start = Instant::now();
     while start.elapsed() < SETTLE_WAIT

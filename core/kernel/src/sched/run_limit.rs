@@ -361,9 +361,10 @@ pub unsafe fn deliver_at_syscall()
 }
 
 /// The delivery of a pending run-limit fault at the return from an interrupt
-/// taken in user mode, ahead of the interrupt delivery point of an upcall, or
-/// of a thread the wake preemption rescheduled at the end of an exception it
-/// took in user mode (`sched::exception_return_work`).
+/// taken in user mode, ahead of the interrupt delivery point of an upcall, of a
+/// thread the wake preemption rescheduled at the end of an exception it took in
+/// user mode (`sched::exception_return_work`), or of a thread about to enter user
+/// mode for the first time (`sched::user_thread_trampoline`).
 ///
 /// # Safety
 /// As for `ipc::upcall::deliver_at_interrupt`.

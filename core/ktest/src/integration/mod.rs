@@ -96,6 +96,7 @@ pub mod run_limit;
 pub mod shared_memory_two_aspaces;
 pub mod smt_siblings;
 pub mod sync_ipc_placement;
+pub mod system_sleep;
 pub mod thread_ext_regs;
 pub mod thread_lifecycle;
 pub mod thread_list_pages;
@@ -475,6 +476,15 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "integration::cpu_stop_refusals",
         cpu_stop_restart::refusals(ctx)
+    );
+    // Before the cells below, which then run on a machine that slept.
+    if !crate::arch::sleep::ENTRY_REFUSES
+    {
+        run_integration_test!("integration::system_sleep_wakes", system_sleep::wakes(ctx));
+    }
+    run_integration_test!(
+        "integration::system_sleep_rival_callers",
+        system_sleep::rival_callers(ctx)
     );
     // The rest need the query a release kernel refuses.
     if cfg!(debug_assertions)

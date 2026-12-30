@@ -2235,7 +2235,7 @@ fn launch(
     {
         // Its units translate, so its death is the serving instance's: a
         // restart is posted, or, for an exit of its own, the client failed.
-        registry.withdraw_dead(post, &mut caps.slot_bars, ipc_buf);
+        registry.withdraw_dead(post, &mut caps.withdrawals, ipc_buf);
     }
     let faults = Arc::new(Mutex::new(firmware::dma::FaultCounts::new()));
     start_fault_log(&client, &faults);
@@ -2587,7 +2587,7 @@ fn spawn_and_settle(
     let (service_ep, death_eq) = instance;
     // Deletes the source copy on the exits before the spawn takes it.
     let mut source_guard = spawn::ModuleCapGuard::new(source.cap);
-    let batch = settle::SettleBatch::new();
+    let batch = settle::SettleBatch::new(&caps.withdrawals);
     let badge = catalog.add_without_info();
     let mut roster = firmware::roster::Roster::new();
     let (Some(batch), Some(device_badge), Ok(())) = (batch, badge, roster.try_reserve_one())
@@ -2666,21 +2666,22 @@ fn spawn_and_settle(
             // (`Iommu::restart`), not from a restart source.
             restart: None,
             declined: false,
+            room: None,
         },
     };
-    crate::record_spawned(&mut roster, spawned, &mut caps.slot_bars, ipc_buf);
+    crate::record_spawned(&mut roster, spawned, &mut caps.withdrawals, ipc_buf);
     crate::settle_roster(
         batch,
         &mut roster,
         watch,
         catalog,
         registry,
-        &mut caps.slot_bars,
+        &mut caps.withdrawals,
         settle::SETTLE_TIMEOUT,
         ipc_buf,
     );
     let died = roster.take_early_death(device_badge);
-    registry.serve(roster, &mut caps.slot_bars, ipc_buf);
+    registry.serve(roster, &mut caps.withdrawals, ipc_buf);
     if registry.iommu_serves(device_badge)
     {
         Settled::Ready {

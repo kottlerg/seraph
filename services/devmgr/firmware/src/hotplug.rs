@@ -27,6 +27,7 @@ use crate::pci::{
 use crate::pci_records::{AppendError, PciRecords, RecordState};
 use crate::resource::{CarveError, Span, SpanTable};
 use crate::scan::{ConfigSpace, MAX_BARS, PCI_REVISION_CLASS, PCI_SUBSYSTEM, PciDevice};
+use crate::withdrawal::Clear;
 
 /// Offset of the PCI Express Capabilities register in the capability: bits
 /// 7:4 the device/port type, bit 8 Slot Implemented.
@@ -1289,42 +1290,60 @@ pub struct Removal
     pub returned: Result<usize, (usize, CarveError)>,
 }
 
-/// The removal job of `slot`, in its order: withdraw the driver of each
-/// live record behind the slot (`withdraw`, given the function's address and
-/// the held BAR pages, into which the withdrawal returns the pages of the BAR
-/// caps of its driver's device); then turn off each one's memory decode (`quiesce`), so
-/// it no longer answers at its BARs; then move every span of the held BAR
-/// pages inside a BAR span of one of them ([`bar_spans`]) to the apertures
-/// `free`, joined there with the spans of its aperture beside it
-/// ([`return_bars`]); then mark each record removed. The slot's port is on
-/// the bus above it and is not one of them. The caller powers the slot off
-/// once this returns.
+/// The function of the record at `index` when it is not removed and lies
+/// behind `slot`.
+fn live_behind(slot: &Slot, records: &PciRecords, index: usize) -> Option<PciDevice>
+{
+    records
+        .devices()
+        .get(index)
+        .filter(|d| records.state(index) != Some(RecordState::Removed) && slot.holds(address(d)))
+        .copied()
+}
+
+/// The first part of the removal job of `slot`: mark every live record behind
+/// it leaving, so no driver is started for one from then on, then withdraw the
+/// driver of each (`withdraw`, given the function's address). A second one
+/// before [`remove`] finds the drivers withdrawn. The slot's port is on the bus
+/// above it and is not one of them.
+pub fn empty(slot: &Slot, records: &mut PciRecords, mut withdraw: impl FnMut(Address))
+{
+    let count = records.devices().len();
+    for index in 0..count
+    {
+        if live_behind(slot, records, index).is_some()
+        {
+            records.mark_leaving(index);
+        }
+    }
+    for index in 0..count
+    {
+        if let Some(device) = live_behind(slot, records, index)
+        {
+            withdraw(address(&device));
+        }
+    }
+}
+
+/// The rest of the removal job of `slot`, once no withdrawal [`empty`] began is
+/// under way (`_clear`), so each has given the pages of its device's BAR caps
+/// back to the held BAR pages `held`: turn off each live function's memory
+/// decode (`quiesce`), so it no longer answers at its BARs; then move every
+/// span of `held` inside a BAR span of one of them ([`bar_spans`]) to the
+/// apertures `free`, joined there with the spans of its aperture beside it
+/// ([`return_bars`]); then mark each record removed. The caller powers the slot
+/// off once this returns.
 pub fn remove<S: Copy + PartialEq>(
     slot: &Slot,
     records: &mut PciRecords,
     held: &mut SpanTable<S>,
     free: &mut SpanTable<S>,
-    mut withdraw: impl FnMut(Address, &mut SpanTable<S>),
+    _clear: &Clear,
     mut quiesce: impl FnMut(Address),
 ) -> Removal
 {
-    let behind = |records: &PciRecords, index: usize| {
-        records
-            .devices()
-            .get(index)
-            .filter(|d| {
-                records.state(index) != Some(RecordState::Removed) && slot.holds(address(d))
-            })
-            .copied()
-    };
+    let behind = |records: &PciRecords, index: usize| live_behind(slot, records, index);
     let count = records.devices().len();
-    for index in 0..count
-    {
-        if let Some(device) = behind(records, index)
-        {
-            withdraw(address(&device), held);
-        }
-    }
     for index in 0..count
     {
         if let Some(device) = behind(records, index)
@@ -1360,6 +1379,7 @@ mod tests
     use crate::acpid::{Bridges, HostBus};
     use crate::resource::{CarveError, DeriveError, Span, SpanTable};
     use crate::scan::scan;
+    use crate::withdrawal::clear;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
@@ -3127,21 +3147,17 @@ mod tests
         let carved = held.carve(bar.0, 0x8_0000, PAGE, derive_model).unwrap();
         each_page_once(window, &[&held, &free], &[carved.cap]);
         let events = RefCell::new(Vec::new());
-        let removal = remove(
-            &slot,
-            &mut records,
-            &mut held,
-            &mut free,
-            |at, held| {
-                events.borrow_mut().push(("withdraw", at));
-                // The withdrawal gives the driver's pages back to the held ones.
-                held.give_back(carved.span, bar).unwrap();
-            },
-            |at| {
-                events.borrow_mut().push(("quiesce", at));
-                assert!(quiesce(&space, (at.1, at.2, at.3)));
-            },
-        );
+        empty(&slot, &mut records, |at| {
+            events.borrow_mut().push(("withdraw", at));
+            // The withdrawal gives the driver's pages back to the held ones.
+            held.give_back(carved.span, bar).unwrap();
+        });
+        // Defect caught: a function bound behind the slot meanwhile.
+        assert_eq!(records.state(1), Some(RecordState::Leaving));
+        let removal = remove(&slot, &mut records, &mut held, &mut free, &clear(), |at| {
+            events.borrow_mut().push(("quiesce", at));
+            assert!(quiesce(&space, (at.1, at.2, at.3)));
+        });
         // The port is not behind its own slot; the edu is, withdrawn before it
         // is quiesced.
         assert_eq!(
@@ -3167,14 +3183,12 @@ mod tests
         // A second removal of the slot finds nothing: no withdrawal, and no
         // page returned twice.
         let before = covered(&free);
-        let again = remove(
-            &slot,
-            &mut records,
-            &mut held,
-            &mut free,
-            |_, _| panic!("a removed function is withdrawn again"),
-            |_| panic!("a removed function is quiesced again"),
-        );
+        empty(&slot, &mut records, |_| {
+            panic!("a removed function is withdrawn again")
+        });
+        let again = remove(&slot, &mut records, &mut held, &mut free, &clear(), |_| {
+            panic!("a removed function is quiesced again")
+        });
         assert_eq!(
             again,
             Removal {
@@ -3207,21 +3221,15 @@ mod tests
                 (bar.0 + 0xC_1000, bar.1)
             ]
         );
-        let removal = remove(
-            &slot,
-            &mut records,
-            &mut held,
-            &mut free,
-            |_, held| {
-                for carved in [cap, table]
-                {
-                    held.give_back(carved.span, bar).unwrap();
-                }
-            },
-            |at| {
-                quiesce(&space, (at.1, at.2, at.3));
-            },
-        );
+        empty(&slot, &mut records, |_| {
+            for carved in [cap, table]
+            {
+                held.give_back(carved.span, bar).unwrap();
+            }
+        });
+        let removal = remove(&slot, &mut records, &mut held, &mut free, &clear(), |at| {
+            quiesce(&space, (at.1, at.2, at.3));
+        });
         assert_eq!(removal.functions, 1);
         removal.returned.unwrap();
         assert_eq!(covered(&held), []);
@@ -3302,16 +3310,10 @@ mod tests
             .carve(window.base, 0x8_0000, PAGE, derive_model)
             .unwrap();
         let mut asked = 0;
-        let removal = remove(
-            &slot,
-            &mut records,
-            &mut held,
-            &mut free,
-            |_, _| asked += 1,
-            |at| {
-                quiesce(&space, (at.1, at.2, at.3));
-            },
-        );
+        empty(&slot, &mut records, |_| asked += 1);
+        let removal = remove(&slot, &mut records, &mut held, &mut free, &clear(), |at| {
+            quiesce(&space, (at.1, at.2, at.3));
+        });
         assert_eq!(asked, 1);
         assert_eq!(removal.functions, 1);
         assert_eq!(removal.returned, Ok(1));
@@ -3346,19 +3348,13 @@ mod tests
         let mut faults = crate::dma::FaultCounts::new();
         let rid = 0x0100;
         faults.track(rid).unwrap();
-        let removal = remove(
-            &slot,
-            &mut records,
-            &mut held,
-            &mut free,
-            |_, _| {
-                assert!(table.withdraw(badge).is_some());
-                faults.untrack(rid);
-            },
-            |at| {
-                quiesce(&space, (at.1, at.2, at.3));
-            },
-        );
+        empty(&slot, &mut records, |_| {
+            assert!(table.withdraw(badge).is_some());
+            faults.untrack(rid);
+        });
+        let removal = remove(&slot, &mut records, &mut held, &mut free, &clear(), |at| {
+            quiesce(&space, (at.1, at.2, at.3));
+        });
         assert_eq!(removal.functions, 1);
         // The mapping's commit is refused, and the device, gone, has none.
         assert!(!table.commit(badge, pending.device_addr, crate::dma::PhysBase::new(PAGE)));

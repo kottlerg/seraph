@@ -92,15 +92,15 @@ MSI-X's Function Mask set, through the same cap; and runs the reset the driver's
 platform record is destroyed first the same way, before its caps' copies are revoked. Every driver
 of a DMA declaration is created `CREATE_DMA_HOLD`, so procmgr holds its memory after its death,
 however it died, until devmgr releases it, which devmgr does only when the IOMMU blocked the device,
-or when the Bus Master Enable read-back is clear, every BAR copy is revoked and the reset is
+or when the Bus Master Enable read-back is clear, every BAR copy has ended and the reset is
 confirmed; otherwise the memory stays quarantined for the rest of the boot. A driver that ends,
 destroyed or on its own, while its device asserts a shared level-triggered line leaves the line's
 other receivers no assertion to loop on once the reset lands; between the driver's end, which
 releases its binding, and the reset, they may see re-deliveries their own devices did not raise
 ([docs/device-management.md](../../../docs/device-management.md#interrupt-delivery) § Interrupt
 Delivery). The withdrawal, the reset among its steps, is specified in
-[services/devmgr/docs/responsibilities.md](../../devmgr/docs/responsibilities.md#responsibilities) §
-Responsibilities.
+[services/devmgr/docs/responsibilities.md](../../devmgr/docs/responsibilities.md#withdrawal) §
+Withdrawal.
 
 ---
 

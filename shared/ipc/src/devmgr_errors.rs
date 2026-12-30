@@ -96,7 +96,10 @@ pub const DRIVER_REFUSED: u64 = 13;
 /// A kept driver did not answer `SUSPEND` within its bound (`SLEEP_STEP`).
 pub const DRIVER_MISSED: u64 = 14;
 /// A PCI function's bus mastering reads back on after it was turned off
-/// (`SLEEP_STEP`).
+/// (`SLEEP_STEP`), or a driver withdrawn before the step still has copies of
+/// its device's capabilities below the ones devmgr keeps, by which a holder could
+/// turn it on again, past the time devmgr waits for their end
+/// (services/devmgr/docs/responsibilities.md § Withdrawal).
 pub const STILL_MASTER: u64 = 15;
 /// The IOMMU did not come back, and the machine's interrupts need it
 /// (`WAKE_STEP`). The devices stay without bus mastering, and no step
@@ -106,3 +109,8 @@ pub const NO_INTERRUPT_ROUTE: u64 = 16;
 /// ends the system (`WAKE_STEP`, `ABORT_STEP`). No step follows: devmgr
 /// resumes the other kept drivers itself.
 pub const ROOT_DISK_LOST: u64 = 17;
+/// A driver behind the slot an `ACPI_HOTPLUG` event names is still being
+/// withdrawn. A device check recorded nothing. An eject request has run past the
+/// time devmgr waits: it goes on, and one posted later is answered once it is
+/// done.
+pub const WITHDRAWING: u64 = 18;

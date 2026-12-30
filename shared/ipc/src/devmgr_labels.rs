@@ -628,8 +628,12 @@ pub const QUERY_HOST_BRIDGE: u64 = 30;
 /// could not hold it); [`super::devmgr_errors::OUT_OF_RESOURCES`], logged, for
 /// an add while devmgr's `CSpace` headroom is short, or once the slot's budget
 /// of adds is spent for its window (services/devmgr/docs/hotplug.md), either
-/// of which records nothing; [`super::devmgr_errors::BUSY`] past the requests
-/// devmgr admits to wait for its control thread ([`ACPI_CALLERS`]);
+/// of which records nothing; [`super::devmgr_errors::WITHDRAWING`], logged, for
+/// an add while a driver behind the slot is being withdrawn, which records
+/// nothing, and for a removal whose drivers' withdrawals run past devmgr's wait
+/// (services/devmgr/docs/hotplug.md § ACPI Hotplug), which goes on;
+/// [`super::devmgr_errors::BUSY`] past the requests devmgr admits to wait for
+/// its control thread ([`ACPI_CALLERS`]);
 /// [`super::devmgr_errors::INVALID_REQUEST`] for an unknown event or a
 /// malformed address.
 pub const ACPI_HOTPLUG: u64 = 31;

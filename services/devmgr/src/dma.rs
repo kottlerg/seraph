@@ -585,11 +585,10 @@ impl DmaGrant
         Err(unreached)
     }
 
-    /// Withdraw the device's DMA: revoke every copy of its DMA capability
-    /// derived from devmgr's (the driver's), remove the device and its
-    /// mappings from the table, so a request already queued is refused, and
-    /// block a confined device in the IOMMU (`BLOCK`), after which its faults
-    /// are no longer counted for it (`Iommu::untrack_faults`). Returns the
+    /// Withdraw the device's DMA: remove the device and its mappings from the
+    /// table, so every request on a copy of its DMA capability is refused from
+    /// then on, one already queued included, and block a confined device in
+    /// the IOMMU (`BLOCK`), after which its faults are no longer counted for it (`Iommu::untrack_faults`). Returns the
     /// [`Withdrawal`]: whether the IOMMU now blocks the device's DMA, which
     /// lets its driver's frames be released without the device confirmed
     /// quiet (`docs/device-management.md` § DMA-Safe Teardown),
@@ -600,13 +599,6 @@ impl DmaGrant
     /// until the caller settles it. A second withdrawal finds nothing.
     pub fn withdraw(&self) -> Withdrawal
     {
-        if syscall::cap_revoke_all(self.cap).is_err()
-        {
-            std::os::seraph::log!(
-                warn: "device {}: DMA capability not fully revoked",
-                self.device_badge
-            );
-        }
         let withdrawn = lock(&self.shared.table).withdraw(self.device_badge);
         self.shared.forget(self.device_badge);
         let Some(withdrawn) = withdrawn
@@ -644,9 +636,10 @@ impl DmaGrant
     }
 
     /// Withdraw the device's DMA ([`Self::withdraw`]), delete the mappings'
-    /// Memory caps, and delete devmgr's copy of its capability. For a device
-    /// whose driver never ran, or one a withdrawal has settled already, so
-    /// the withdrawal finds no mapping a device may still reach.
+    /// Memory caps, and delete devmgr's copy of its capability, of which no
+    /// other is left. For a device whose driver never ran, or one a withdrawal
+    /// has settled already, so the withdrawal finds no mapping a device may
+    /// still reach.
     pub fn release(&self)
     {
         self.withdraw().release();

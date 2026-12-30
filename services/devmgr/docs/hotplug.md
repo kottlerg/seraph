@@ -80,8 +80,9 @@ Before the hand-over, and before it leaves a slot to the firmware, devmgr holds 
 functions behind the slot (`hotplug::hold_behind`): what the apertures still hold of the page span
 of each MMIO BAR of each live record on the slot's buses (all of it for an unbound record, what its
 bind left for a bound one) moves out of the apertures into devmgr's held BAR pages
-(`DevmgrCaps::slot_bars`), from which a bind carves the function's BAR caps. A withdrawal gives
-every BAR cap of its driver's device back to the held BAR pages (§ Removal), so the pages a bind
+(`Withdrawals::held`), from which a bind carves the function's BAR caps. A withdrawal gives
+every BAR cap of its driver's device back to the held BAR pages, once no copy of it is left
+(§ Removal), so the pages a bind
 carved come back there too. Placement takes only what the apertures hold (§ Add Job), so no
 hot-added BAR lands on them. A slot whose pages cannot be held is neither managed nor left to the
 firmware, logged `not managed`: devmgr acts on none of its events, and the pages moved before the
@@ -181,24 +182,28 @@ of its loop ([responsibilities.md](responsibilities.md#registry-workers) § Regi
 
 - a port that is no slot of the boot scan is answered `NO_DEVICE`, and a job for a slot the
   firmware does not drive (managed, waiting for its grant, or not managed) `REFUSED`, each logged;
-- an add job runs the add path (§ Add Job), logged `card added, firmware device check`. One
-  for a slot behind which live records lie already, a repeat of the firmware's for a card already
+- an add job runs the add path (§ Add Job), logged `card added, firmware device check`. One for a
+  slot behind which live records lie already, a repeat of the firmware's for a card already
   recorded, records nothing, logged; one the `CSpace` headroom refuses is answered
   `OUT_OF_RESOURCES` (§ Add Job). So is one, logged, that comes once `RESTART_BURST` adds of the
-  slot within `RESTART_WINDOW_NS` recorded a function (`RestartBudget`, one per slot): each such
-  add starts a driver instance, whose device catalog entry devmgr keeps for the boot, so removal and
-  add events sent in turn for a card that stays add entries no faster than a driver's restarts do.
-  acpid reports the refusal through the slot's `_OST`, and the card stays unrecorded until a later
-  event of the slot;
+  slot within `RESTART_WINDOW_NS` recorded a function (`RestartBudget`, one per slot): each such add
+  starts a driver instance, whose device catalog entry devmgr keeps for the boot, so removal and add
+  events sent in turn for a card that stays add entries no faster than a driver's restarts do. acpid
+  reports the refusal through the slot's `_OST`, and the card stays unrecorded until a later event
+  of the slot. An add on a slot whose removal waits (§ Removal), or behind which a driver is still
+  being withdrawn, is answered `WITHDRAWING`, logged, and records nothing;
 - a removal job runs the removal path (§ Removal), logged `removing functions: firmware eject
   request`.
 
-The job's reply carries the number of functions it recorded or removed. Once a removal's reply has
-arrived, acpid runs the slot's `_EJ0`, on which the firmware lets the card go (QEMU unplugs it and
-emits `DEVICE_DELETED`), so the driver is withdrawn and the records removed before the card leaves.
-acpid then runs the slot's `_OST`, where it has one, with the event and its outcome; QEMU's slots
-have none. The poller never watches such a slot, and devmgr writes none of its port's registers:
-the firmware powers it.
+The job's reply carries the number of functions it recorded or removed. A removal is answered once
+its functions are removed, or `WITHDRAWING`, logged, when a driver behind the slot is still being
+withdrawn `WITHDRAWAL_WAIT` (10 s, [limits.md](../../../docs/limits.md)) after the job began: acpid
+then reports a failure through `_OST` and runs no `_EJ0`, the removal goes on, and a later eject
+request joins it or finds nothing left to remove. Once a removal's reply has arrived, acpid runs the
+slot's `_EJ0`, on which the firmware lets the card go (QEMU unplugs it and emits `DEVICE_DELETED`),
+so the driver is withdrawn and the records removed before the card leaves. acpid then runs the
+slot's `_OST`, where it has one, with the event and its outcome; QEMU's slots have none. The poller
+never watches such a slot, and devmgr writes none of its port's registers: the firmware powers it.
 
 ---
 
@@ -224,7 +229,7 @@ downstream port forwards configuration requests to device 0 only. For each funct
 3. the BARs are written with the function's Memory Space decode off, and the function is read
    again; a BAR that does not read back at its placed base fails the function;
 4. the page span of each placed BAR moves out of the apertures into devmgr's held BAR pages
-   (`DevmgrCaps::slot_bars`, `SpanTable::move_all`), all or none;
+   (`Withdrawals::held`, `SpanTable::move_all`), all or none;
 5. its record is added to the PCI records (`PciRecords::append`): in the place of the removed record
    that held its address, when there is one, under a generation one higher, else after every earlier
    record. The records are so at most one per address, however often cards come and go. What
@@ -295,21 +300,27 @@ in the poll of a second press within the abort window, which asks to keep the ca
 the same way; one posted in the poll of a first press does not, since that press asks for the
 removal.
 
-The control thread runs the removal job (`firmware::hotplug::remove`), in this order:
+The control thread runs the removal job in two parts: step 1 below (`firmware::hotplug::empty`),
+then the rest (`firmware::hotplug::remove`), which asks for the proof that no withdrawal of a driver
+behind the slot is under way. The second follows at once, unless such a driver derived more
+capabilities than one call each ends: then the slot is kept (`Candidate::leaving`) and a later turn
+of the control loop runs it, however long that takes. Meanwhile no pass binds a function behind the
+slot, a bound one's record being bound and an unbound one's marked leaving.
 
-1. it withdraws the driver of each live record on the slot's buses (`Registry::withdraw_at`): the
-   driver is taken out of its class, its tombstone left and the class's watchers signalled, and
-   withdrawn through the order of [responsibilities.md](responsibilities.md#responsibilities) §
-   Responsibilities. That destroys the driver, withdraws its DMA and has the IOMMU block the device,
-   clears Bus Master Enable, revokes the driver's copies of the device's BAR caps, disables its
-   message-signaled vectors and clears their remapping entries, resets the device, and releases the
-   driver's held memory only once the device is blocked or confirmed quiet. Each of its device's BAR
-   caps (its `Mmio` resources' and its MSI-X table's) is deleted once every copy derived from it is
-   revoked, and the range it covered given back to the held BAR pages (`PciDeviceCaps::release`),
-   joined there with each adjacent held span inside its BAR's pages (`bind::return_bar`); the pages
-   of a cap whose copies cannot be revoked, or that the table cannot record, are not given back,
-   logged, and are lost for the boot. A withdrawal asks the driver nothing, so a driver that does
-   not answer cannot delay it;
+1. it marks each live record on the slot's buses leaving (`PciRecords`) and withdraws its driver
+   (`Registry::withdraw_at`): the driver is taken out of its class, its tombstone left and the
+   class's watchers signalled, and withdrawn through the order of
+   [responsibilities.md](responsibilities.md#withdrawal) § Withdrawal. That destroys the driver,
+   withdraws its DMA and has the IOMMU block the device, clears Bus Master Enable, disables its
+   message-signaled vectors, ends every copy of the driver's device caps, resets the device, clears
+   the vectors' remapping entries, and releases the driver's held memory only once the device is
+   blocked or confirmed quiet. Each of its device's BAR caps (its `Mmio` resources' and its MSI-X
+   table's) is deleted once every copy derived from it has ended, and the range it covered given
+   back to the held BAR pages (`PciDeviceCaps::release`), joined there with each adjacent held span
+   inside its BAR's pages (`bind::return_bar`); the pages of a cap whose copies cannot be ended, or
+   that the table cannot record, are not given back, logged, and are lost for the boot. A withdrawal
+   asks the driver nothing, so a driver that does not answer cannot delay it; one that derived much
+   delays its own removal;
 2. it quiesces each of those functions (`firmware::hotplug::quiesce`): memory decode and Bus
    Master Enable off, Interrupt Disable set, so a function with no driver answers at none of its
    BARs either;

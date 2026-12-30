@@ -13,6 +13,7 @@
 //! them.
 
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
 
 use firmware::acpid::{Address, Bridges, Osc, address};
 use firmware::acpid_request::HotplugEvent;
@@ -21,15 +22,16 @@ use firmware::hotplug::{
     SLOTCTL_EVENT_ENABLES, SLOTSTA_COMMAND_COMPLETED, SLOTSTA_LATCHES, Slot, SlotState,
 };
 use firmware::pci_records::RecordState;
-use firmware::resource::SpanTable;
 use firmware::scan::{ConfigSpace, MAX_BARS, PciDevice};
 use firmware::turn::{HOTPLUG_JOBS, Turn};
+use firmware::withdrawal::{Clear, WITHDRAWAL_WAIT};
 use restart_budget::RestartBudget;
 use std::os::seraph::thread::BuilderExt;
 use syscall_abi::PAGE_SIZE;
 
 use crate::acpi::Reply;
 use crate::bind::{self, ConfigRegs};
+use crate::withdrawal::Withdrawals;
 use crate::{Registry, caps, settle};
 use ipc::devmgr_errors as errors;
 use ipc::devmgr_labels;
@@ -73,6 +75,33 @@ struct Candidate
     /// driver has of its restarts, so removal and add events in turn for a
     /// card that stays add entries no faster.
     adds: RestartBudget,
+    /// Its removal job, from its start until the withdrawals it waits for are
+    /// over ([`Hotplug::empty`]).
+    leaving: Option<Leaving>,
+}
+
+/// A removal job that waits for the withdrawals of the drivers behind its slot.
+struct Leaving
+{
+    owner: Owner,
+    since: Instant,
+    /// The drivers it withdrew.
+    withdrawn: usize,
+}
+
+impl Leaving
+{
+    /// How long its owner is still kept waiting; `None` for one that is not:
+    /// the poller, which waits for the slot's power off alone, and acpid once it
+    /// was answered.
+    fn left(&self) -> Option<Duration>
+    {
+        match self.owner
+        {
+            Owner::Acpi(_) => Some(WITHDRAWAL_WAIT.saturating_sub(self.since.elapsed())),
+            Owner::Native | Owner::Answered => None,
+        }
+    }
 }
 
 /// A job the poller or acpid posts to the control thread, which runs the
@@ -84,7 +113,7 @@ enum Job
     /// behind it ([`add`]).
     Added(usize, Owner),
     /// The card in slot `.0` is leaving: withdraw and remove the functions
-    /// behind it ([`remove`]), then complete the job as its owner says.
+    /// behind it ([`Hotplug::empty`]), then complete the job as its owner says.
     Removed(usize, Owner),
 }
 
@@ -98,6 +127,9 @@ enum Owner
     /// acpid, for a slot the firmware drives: the job completes with the
     /// reply sent here, after which acpid runs a removal's `_EJ0`.
     Acpi(mpsc::SyncSender<Reply>),
+    /// acpid, whose removal job was answered before its end: it asks again
+    /// before it runs `_EJ0`.
+    Answered,
 }
 
 impl Owner
@@ -264,6 +296,7 @@ impl Hotplug
                 grant: Grant::Waiting,
                 held_back: false,
                 adds: RestartBudget::new(),
+                leaving: None,
             });
         }
         let (posted, jobs) = mpsc::channel();
@@ -569,15 +602,17 @@ impl Hotplug
     /// once the drivers directory is installed, binds them in a
     /// drivers-directory pass of their own settle batch, the hotplug batch.
     /// Before `SET_DRIVERS_DIR` the functions are only recorded, and its pass
-    /// binds them. A removal job withdraws and removes them ([`remove`]),
-    /// then posts the slot to the poller, which powers it off.
+    /// binds them. A removal job withdraws their drivers, removes them once the
+    /// withdrawals are over, in a later turn when a driver derived much
+    /// ([`Self::empty`]), then posts the slot to the poller, which powers it off.
+    /// Until then a card is not added: acpid's job is answered `WITHDRAWING`.
     ///
     /// acpid's job runs only on a slot the firmware drives, and is refused,
     /// logged, on any other. Its add job records nothing while live records
     /// lie behind the slot, as a device check of a card already recorded
     /// does, nor past the slot's budget of adds, when it is refused, logged,
-    /// `OUT_OF_RESOURCES`. Each acpid job ends with its reply: the functions recorded or
-    /// removed.
+    /// `OUT_OF_RESOURCES`. Each acpid job ends with its reply: the functions
+    /// recorded or removed.
     ///
     /// An add job keeps capabilities, so while devmgr's `CSpace` headroom
     /// is short and its top-up refused it is refused, logged, and records
@@ -593,6 +628,7 @@ impl Hotplug
         ipc_buf: *mut u64,
     ) -> bool
     {
+        self.go_on_removing(records, carve.caps);
         let mut turn = Turn::new(HOTPLUG_JOBS);
         while let Some(job) = turn.next(|| self.jobs.try_recv().ok())
         {
@@ -643,33 +679,153 @@ impl Hotplug
                         f
                     );
                 }
-                let removed = remove(&slot, registry, records, carve.caps, ipc_buf);
-                match owner
-                {
-                    Owner::Native =>
-                    {
-                        // The slot is powered off whatever the job found, so
-                        // the poller never holds it removing.
-                        let sent = self.poller.as_ref().map(|p| p.removed.send(index));
-                        if !matches!(sent, Some(Ok(())))
-                        {
-                            std::os::seraph::log!(
-                                warn: "hotplug: no poller to power off a removed slot"
-                            );
-                        }
-                    }
-                    Owner::Acpi(_) =>
-                    {
-                        owner.reply(Reply::success(
-                            &[u64::try_from(removed).unwrap_or(u64::MAX)],
-                        ));
-                    }
-                }
+                self.empty(index, owner, registry, records, carve.caps, ipc_buf);
+                continue;
+            }
+            // What the slot held is not all given back yet.
+            let clear = carve.caps.withdrawals.clear_of(|at| slot.holds(at));
+            if candidate.leaving.is_some() || clear.is_none()
+            {
+                std::os::seraph::log!(
+                    warn: "hotplug: slot {}:{}:{}.{}: card not added, a driver behind it is being \
+                           withdrawn",
+                    s,
+                    b,
+                    d,
+                    f
+                );
+                owner.reply(Reply::status(errors::WITHDRAWING));
                 continue;
             }
             run_add(candidate, &owner, registry, records, carve, watch, ipc_buf);
         }
         turn.spent()
+    }
+
+    /// Start the removal job of slot `index`, posted by `owner`: withdraw the
+    /// drivers behind it ([`empty`]), and go on at once when their withdrawals
+    /// are over ([`Self::go_on_removing`]). An eject asked for again joins the
+    /// job whose owner was answered before its end; any other of a slot whose
+    /// removal waits is answered `WITHDRAWING`.
+    fn empty(
+        &mut self,
+        index: usize,
+        owner: Owner,
+        registry: &Registry,
+        records: &mut bind::Records,
+        caps: &mut caps::DevmgrCaps,
+        ipc_buf: *mut u64,
+    )
+    {
+        let Some(candidate) = self.candidates.get_mut(index)
+        else
+        {
+            return;
+        };
+        let since = Instant::now();
+        match &mut candidate.leaving
+        {
+            Some(leaving) if matches!(leaving.owner, Owner::Answered) =>
+            {
+                leaving.owner = owner;
+                leaving.since = since;
+            }
+            Some(_) =>
+            {
+                owner.reply(Reply::status(errors::WITHDRAWING));
+                return;
+            }
+            None =>
+            {
+                let withdrawn = empty(
+                    &candidate.slot,
+                    registry,
+                    records,
+                    &mut caps.withdrawals,
+                    ipc_buf,
+                );
+                candidate.leaving = Some(Leaving {
+                    owner,
+                    since,
+                    withdrawn,
+                });
+            }
+        }
+        self.go_on_removing(records, caps);
+    }
+
+    /// Go on with each removal job that waits: once no withdrawal of a driver
+    /// behind its slot is under way, remove the functions ([`remove`]) and
+    /// complete it as its owner says; one whose acpid has waited
+    /// [`WITHDRAWAL_WAIT`] is answered `WITHDRAWING`, logged, and goes on.
+    fn go_on_removing(&mut self, records: &mut bind::Records, caps: &mut caps::DevmgrCaps)
+    {
+        for (index, candidate) in self.candidates.iter_mut().enumerate()
+        {
+            let slot = candidate.slot;
+            let Some(leaving) = &mut candidate.leaving
+            else
+            {
+                continue;
+            };
+            let Some(clear) = caps.withdrawals.clear_of(|at| slot.holds(at))
+            else
+            {
+                if leaving.left() == Some(Duration::ZERO)
+                {
+                    let (s, b, d, f) = slot.port;
+                    std::os::seraph::log!(
+                        warn: "hotplug: slot {}:{}:{}.{}: eject request not done in time, a driver \
+                               still being withdrawn",
+                        s,
+                        b,
+                        d,
+                        f
+                    );
+                    leaving.owner.reply(Reply::status(errors::WITHDRAWING));
+                    leaving.owner = Owner::Answered;
+                }
+                continue;
+            };
+            let removed = remove(&slot, leaving.withdrawn, records, caps, &clear);
+            match &leaving.owner
+            {
+                Owner::Native =>
+                {
+                    // The slot is powered off whatever the job found, so the
+                    // poller never holds it removing.
+                    let sent = self.poller.as_ref().map(|p| p.removed.send(index));
+                    if !matches!(sent, Some(Ok(())))
+                    {
+                        std::os::seraph::log!(
+                            warn: "hotplug: no poller to power off a removed slot"
+                        );
+                    }
+                }
+                Owner::Acpi(_) => leaving.owner.reply(Reply::success(&[
+                    u64::try_from(removed).unwrap_or(u64::MAX)
+                ])),
+                Owner::Answered =>
+                {}
+            }
+            candidate.leaving = None;
+        }
+    }
+
+    /// How long the control thread may wait before an acpid whose eject waits
+    /// is due its answer, in milliseconds; `None` with none.
+    pub fn wait_ms(&self) -> Option<u64>
+    {
+        let left = self
+            .candidates
+            .iter()
+            .filter_map(|candidate| candidate.leaving.as_ref()?.left())
+            .min()?;
+        Some(
+            u64::try_from(left.as_millis())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1),
+        )
     }
 }
 
@@ -1390,7 +1546,7 @@ fn add(slot: &Slot, records: &mut bind::Records, caps: &mut caps::DevmgrCaps) ->
 
 /// Admit the function `device` at `at`, its BARs placed and programmed: hold
 /// its BAR pages, moving each page span ([`hp::bar_spans`]) out of the
-/// apertures into the held BAR pages ([`caps::DevmgrCaps::slot_bars`]),
+/// apertures into the held BAR pages ([`Withdrawals::held`]),
 /// where a bind carves them and no region grant or later placement reaches
 /// them, then append its record ([`hp::admit`]). A type-1 function holds
 /// nothing and is not recorded. Pages that cannot be held, or whose record
@@ -1418,7 +1574,7 @@ fn admit(
     let spans = spans.get(..count).unwrap_or(&[]);
     if let Err(e) = caps
         .apertures
-        .move_all(&mut caps.slot_bars, spans, PAGE_SIZE)
+        .move_all(&mut caps.withdrawals.held, spans, PAGE_SIZE)
     {
         std::os::seraph::log!(
             warn: "hotplug: {}:{}:0.{} {:04x}:{:04x} not recorded, BAR pages not held, err={:?}",
@@ -1479,7 +1635,7 @@ fn admit(
 /// still hold: move the part of the page span ([`hp::bar_spans`]) of each
 /// MMIO BAR of each live record behind it that each aperture span covers out
 /// of the apertures into the held BAR pages
-/// ([`caps::DevmgrCaps::slot_bars`]), so no placement in the slot's windows,
+/// ([`Withdrawals::held`]), so no placement in the slot's windows,
 /// which takes only what the apertures hold, lands on them, and a bind
 /// carves them from there. A bound function's BARs were carved at its bind,
 /// whole or up to what its driver maps, so only what its bind left is moved.
@@ -1512,13 +1668,13 @@ fn hold_behind(
         }
     }
     caps.apertures
-        .move_all(&mut caps.slot_bars, &held, PAGE_SIZE)
+        .move_all(&mut caps.withdrawals.held, &held, PAGE_SIZE)
         .ok()?;
     Some(held)
 }
 
 /// Return the held BAR pages `spans`, each a span [`hold_behind`] or
-/// [`add`] moved whole, from [`caps::DevmgrCaps::slot_bars`] to the
+/// [`add`] moved whole, from [`Withdrawals::held`] to the
 /// apertures, each joined there with the spans of its aperture beside it. One
 /// the apertures cannot grow to hold stays held, logged, where only a bind
 /// reaches it.
@@ -1528,7 +1684,8 @@ fn release(caps: &mut caps::DevmgrCaps, spans: &[(u64, u64)])
     for &(base, size) in spans
     {
         let returned = caps
-            .slot_bars
+            .withdrawals
+            .held
             .move_back(&mut caps.apertures, base, size, PAGE_SIZE);
         if returned.is_err()
         {
@@ -1541,42 +1698,52 @@ fn release(caps: &mut caps::DevmgrCaps, spans: &[(u64, u64)])
     }
 }
 
-/// The removal job of `slot` ([`hp::remove`]): withdraw the driver of each live record behind it
-/// ([`Registry::withdraw_at`]), the pages of its device's BAR caps given back to the held BAR
-/// pages; quiesce each function ([`hp::quiesce`]); return the held BAR pages inside their BARs to
-/// the apertures, whole, each joined there with the spans of its aperture beside it; mark the
-/// records removed; and return each removed record's instance to its driver's instance limit
-/// ([`bind::Records::release_removed`]). A driver that does not answer cannot delay it: a
-/// withdrawal asks the driver nothing. Returns the number of records removed.
-fn remove(
+/// The first part of the removal job of `slot` ([`hp::empty`]): mark each live
+/// record behind it leaving and begin the withdrawal of its driver
+/// ([`Registry::withdraw_at`]), which asks the driver nothing. Returns how many
+/// drivers it withdrew.
+fn empty(
     slot: &Slot,
     registry: &Registry,
     records: &mut bind::Records,
-    caps: &mut caps::DevmgrCaps,
+    withdrawals: &mut Withdrawals,
     ipc_buf: *mut u64,
 ) -> usize
 {
-    let (s, b, d, f) = slot.port;
-    let mut held = core::mem::take(&mut caps.slot_bars);
-    let mut free = core::mem::take(&mut caps.apertures);
     let mut withdrawn = 0usize;
-    let removal = hp::remove(
-        slot,
-        &mut records.pci,
-        &mut held,
-        &mut free,
-        |at, held: &mut SpanTable<u64>| {
-            if registry.withdraw_at(at, held, ipc_buf)
-            {
-                withdrawn = withdrawn.saturating_add(1);
-            }
-        },
-        |at| {
-            let (_, bus, dev, func) = at;
-            let _ = with_function(caps, at, |cfg| hp::quiesce(cfg, (bus, dev, func)));
-        },
-    );
-    caps.slot_bars = held;
+    hp::empty(slot, &mut records.pci, |at| {
+        if registry.withdraw_at(at, withdrawals, ipc_buf)
+        {
+            withdrawn = withdrawn.saturating_add(1);
+        }
+    });
+    withdrawn
+}
+
+/// The rest of the removal job of `slot` ([`hp::remove`]), once no withdrawal of
+/// a driver behind it is under way (`clear`), each having given the pages of its
+/// device's BAR caps back to the held BAR pages: quiesce each function
+/// ([`hp::quiesce`]); return the held BAR pages inside their BARs to the
+/// apertures, whole, each joined there with the spans of its aperture beside it;
+/// mark the records removed; and return each removed record's instance to its
+/// driver's instance limit ([`bind::Records::release_removed`]). `withdrawn` is
+/// how many drivers the job withdrew. Returns the number of records removed.
+fn remove(
+    slot: &Slot,
+    withdrawn: usize,
+    records: &mut bind::Records,
+    caps: &mut caps::DevmgrCaps,
+    clear: &Clear,
+) -> usize
+{
+    let (s, b, d, f) = slot.port;
+    let mut held = core::mem::take(&mut caps.withdrawals.held);
+    let mut free = core::mem::take(&mut caps.apertures);
+    let removal = hp::remove(slot, &mut records.pci, &mut held, &mut free, clear, |at| {
+        let (_, bus, dev, func) = at;
+        let _ = with_function(caps, at, |cfg| hp::quiesce(cfg, (bus, dev, func)));
+    });
+    caps.withdrawals.held = held;
     caps.apertures = free;
     records.release_removed();
     let returned = match removal.returned

@@ -37,6 +37,9 @@ pub enum RecordState
     /// starts, or as the port of a hotplug slot its poller manages; no pass
     /// binds it again.
     Bound,
+    /// The function's slot is being emptied, whether a driver was started for it
+    /// or not: no pass binds it, and no driver is started for it again.
+    Leaving,
     /// The function is gone: no pass matches the record again until a
     /// function arrives at its address and takes it over.
     Removed,
@@ -205,6 +208,17 @@ impl PciRecords
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Record that the slot of the function of the record at `index` is being
+    /// emptied. A removed record is left as it is.
+    pub fn mark_leaving(&mut self, index: usize)
+    {
+        if let Some(standing) = self.states.get_mut(index)
+            && standing.state != RecordState::Removed
+        {
+            standing.state = RecordState::Leaving;
         }
     }
 

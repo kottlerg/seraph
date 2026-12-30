@@ -283,6 +283,13 @@ devmgr works in this order:
 The IOMMU driver is sent nothing. Its units go on translating until the sleep takes them. The answer
 to the last step says whether an `rtc` driver set an alarm whose line can wake the machine.
 
+No kept driver is suspended, and no configuration saved, while a driver is still being withdrawn
+([devmgr's responsibilities.md](../services/devmgr/docs/responsibilities.md#withdrawal)
+§ Withdrawal), whether for the sleep or since a death before it: a holder of a copy of its device's
+capabilities could set the device going again. A withdrawal ends within its step unless the driver
+derived much. The next step then waits for it at most 10 s (`WITHDRAWAL_WAIT`), and is refused past
+them (`STILL_MASTER`), which aborts the sleep.
+
 devmgr waits at most 15 s for a kept driver's reply to `SUSPEND`. A refusal or a missed bound aborts
 the sleep. No kept driver is ever withdrawn for it, so the root and the swap disk need no exception.
 
@@ -393,9 +400,10 @@ and acpid's recipe takes `reserve = yes` to join them. pwrmgr is also the last r
 devmgr for the device phase one step at a time (§ Before the sleep), and devmgr answers each with
 whether another follows. No driver but the IOMMU's is started in a step, and that one from the copy
 devmgr keeps in memory. A step waits for one driver at most, for no longer than the 60 s of a
-`RESUME`, and reads no file, so the number of drivers does not enter pwrmgr's bound: it waits at
-most 180 s for one step, three times that, and takes devmgr for hung past it. Then pwrmgr aborts
-before the sleep, and after the wake it powers the machine off itself, with an abrupt end.
+`RESUME`, after the at most 10 s a withdrawal may hold it (§ Before the sleep), and reads no file,
+so the number of drivers does not enter pwrmgr's bound: it waits at most 180 s for one step, three
+times that, and takes devmgr for hung past it. Then pwrmgr aborts before the sleep, and after the
+wake it powers the machine off itself, with an abrupt end.
 
 ### Abort
 

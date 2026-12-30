@@ -545,7 +545,8 @@ timed, ends only at the 300 s when the service stays down. In the critical windo
 svctest reads no progress: the wait ends on what svcmgr and procmgr do
 ([Capabilities](#capabilities), `caps[6]`), and after the 300 s when they do nothing. A wait on one
 step of a child has a bound of its own, and so have a time a phase judges and each wait this
-document gives a time for.
+document gives a time for. A process whose recipe seeds no `logd.query`, or that has not armed it
+(`progress::arm`), would see no step, so such a wait fails there at once and says so.
 
 ---
 
@@ -1884,7 +1885,9 @@ written to the disk before it. The serial driver is away meanwhile, so the phase
 before its end, and what it logs reaches the console once that driver is back.
 
 On a machine whose `hwrng` driver is the TPM's, the `device-sleep` role takes the same phase and
-abort, and then reads the driver ([docs/testing.md](../../docs/testing.md#tpm-tpm-case) § TPM).
+abort, and then reads the driver ([docs/testing.md](../../docs/testing.md#tpm-tpm-case) § TPM). It
+waits for that driver to start as a phase does ([Waits on the system](#waits-on-the-system)),
+through a `logd.query` seed of its own recipe.
 
 ---
 

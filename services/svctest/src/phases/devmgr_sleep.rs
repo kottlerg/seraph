@@ -592,8 +592,9 @@ fn whole_once(caps: &Caps, disk: u64, load: &FileLoad, alarm: Alarm, end: End)
 }
 
 /// The `device-sleep` role: drain the bootstrap round (`devmgr.sleep`,
-/// `devmgr.class.hwrng`), wait for the `hwrng` driver, take every step
-/// before the sleep and abort the phase, and read the driver, which serves on when it is
+/// `devmgr.class.hwrng`, `logd.query`), wait for the `hwrng` driver while the
+/// system makes progress ([`super::progress`]), take every step before the
+/// sleep and abort the phase, and read the driver, which serves on when it is
 /// the TPM's. Exits 1 on a missing seed. Returns on any other role.
 pub fn reentry_main(role: &str)
 {
@@ -610,14 +611,15 @@ pub fn reentry_main(role: &str)
     else
     {
         // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-        unsafe { ipc::bootstrap::request_slots::<2>(info.creator_endpoint, ipc_buf) }.ok()
+        unsafe { ipc::bootstrap::request_slots::<3>(info.creator_endpoint, ipc_buf) }.ok()
     };
-    let Some([send, hwrng_class]) = seeds.filter(|seeds| !seeds.contains(&0))
+    let Some([send, hwrng_class, logd_query]) = seeds.filter(|seeds| !seeds.contains(&0))
     else
     {
         std::os::seraph::log!("device-sleep fixture: a seed is missing");
         std::process::exit(1);
     };
+    super::progress::arm(logd_query);
     let driver = await_class(hwrng_class, "hwrng")
         .unwrap_or_else(|l| panic!("device-sleep fixture: no hwrng driver (status {l:#x})"));
     let (taken, quiet) = steps(send, SLEEP_STEP, 0);

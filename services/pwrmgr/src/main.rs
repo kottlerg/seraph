@@ -17,9 +17,9 @@
 //! (`pwrmgr.shutdown`), and in a svctest or test image its test twins
 //! (`pwrmgr.deny`, no right, and `pwrmgr.shutdown.test`, with `GRANT`), on
 //! pwrmgr's service endpoint; the recipes that seed `pwrmgr.shutdown` hold the
-//! authority, and svcmgr calls it as the shutdown actuator. On x86-64 a second
-//! thread waits on acpid for the power button and powers the platform off when
-//! it is pressed.
+//! authority, and svcmgr calls it as the shutdown actuator. A second thread
+//! waits on acpid for the power button and powers the platform off when it is
+//! pressed ([`power_button`]).
 //!
 //! As the shutdown actuator pwrmgr also owns the death of the core set
 //! (docs/supervision.md § Core Set and System Death): svcmgr serves it a
@@ -56,6 +56,7 @@
 
 mod arch;
 mod caps;
+mod power_button;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use ipc::gate::gate;
@@ -153,7 +154,7 @@ fn main() -> !
     let actuator = arch::current::resolve(&bootstrap, ipc_buf);
     if let Some(act) = &actuator
     {
-        arch::current::watch_events(*act);
+        power_button::watch(bootstrap.acpid_power, *act);
         std::os::seraph::log!("ready");
     }
     else

@@ -13,6 +13,10 @@
 //!
 //! The AP starts in S-mode with paging disabled, a0 = `hart_id`, a1 = opaque.
 //!
+//! The boot hart enters the page the same way on the wake from a sleep: SBI SUSP
+//! resumes it at the address and with the opaque value it was given
+//! (`super::sleep::enter`).
+//!
 //! ## Trampoline page layout (4 KiB page at `trampoline_pa`)
 //!
 //! ```text
@@ -193,35 +197,23 @@ pub unsafe fn setup_trampoline(trampoline_pa: u64)
     }
 }
 
-/// Start one AP via SBI HSM `hart_start`.
-///
-/// Writes this AP's params into the shared block, constructs the SATP value
-/// from the kernel root page table under the active paging mode, and calls
-/// `sbi_hart_start`. Returns
-/// `false` if SBI rejected the request (e.g. invalid hart ID or
-/// implementation error).
+/// Write CPU `cpu_idx`'s start parameters into the shared block, with the SATP value
+/// of the kernel root page table under the active paging mode.
 ///
 /// # Parameters
 /// - `trampoline_pa`: physical address of the trampoline page.
-/// - `cpu_idx`: logical CPU index (1-based) for this AP.
-/// - `hart_id`: RISC-V hart ID of the AP to start.
+/// - `cpu_idx`: logical CPU index of the hart: an AP's, or 0 for the boot hart's
+///   wake from a sleep.
 /// - `entry_fn`: virtual address of `kernel_entry_ap`.
-/// - `stack_top`: kernel idle-thread stack top for this AP.
+/// - `stack_top`: kernel idle-thread stack top for this CPU.
 ///
 /// # Safety
 /// - [`setup_trampoline`] must have been called.
 /// - Phase 3–8 must be active (direct map, per-CPU storage, scheduler state).
-/// - `hart_id` must be a valid secondary hart listed in `BootInfo::cpu_ids`.
 /// - The previously started AP must have come online (`cpu_online::is_online`),
 ///   since it read its parameters from the same block.
 #[cfg(not(test))]
-pub unsafe fn start_ap(
-    trampoline_pa: u64,
-    cpu_idx: u32,
-    hart_id: u32,
-    entry_fn: u64,
-    stack_top: u64,
-) -> bool
+pub unsafe fn prepare_start(trampoline_pa: u64, cpu_idx: u32, entry_fn: u64, stack_top: u64)
 {
     let root_pa = crate::mm::paging::kernel_root_table_pa();
     let satp = super::paging::make_kernel_satp(root_pa);
@@ -230,11 +222,35 @@ pub unsafe fn start_ap(
     unsafe {
         setup_ap_params(trampoline_pa, cpu_idx, satp, entry_fn, stack_top);
     }
+}
 
-    let params_pa = trampoline_pa.wrapping_add(PARAMS_OFFSET as u64);
+/// The physical address of the parameter block, which a starting hart takes in `a1`.
+#[cfg(not(test))]
+pub(super) fn parameters_of(trampoline_pa: u64) -> u64
+{
+    trampoline_pa.wrapping_add(PARAMS_OFFSET as u64)
+}
 
-    // SAFETY: trampoline_pa is identity-mapped RWX; params_pa is in the same page.
-    unsafe { sbi_hart_start(u64::from(hart_id), trampoline_pa, params_pa) }
+/// Start the AP with hart ID `hart_id` via SBI HSM `hart_start`, with the parameters
+/// [`prepare_start`] wrote. Returns `false` if SBI rejected the request (e.g. invalid
+/// hart ID or implementation error).
+///
+/// # Safety
+/// - [`prepare_start`] must have written this AP's parameters into the page at
+///   `trampoline_pa`, which is mapped at its physical address.
+/// - `hart_id` must be a valid secondary hart listed in `BootInfo::cpu_ids`.
+#[cfg(not(test))]
+pub unsafe fn start_ap(trampoline_pa: u64, hart_id: u32) -> bool
+{
+    // SAFETY: trampoline_pa is identity-mapped RWX, and the parameters lie in the
+    // same page.
+    unsafe {
+        sbi_hart_start(
+            u64::from(hart_id),
+            trampoline_pa,
+            parameters_of(trampoline_pa),
+        )
+    }
 }
 
 /// Return this hart to the firmware until its next start (SBI HSM
@@ -298,28 +314,26 @@ pub fn firmware_start_status(_hart_id: u32) -> Option<Result<u64, i64>>
 
 /// No-op test stub.
 #[cfg(test)]
-pub unsafe fn start_ap(
-    _trampoline_pa: u64,
-    _cpu_idx: u32,
-    _hart_id: u32,
-    _entry_fn: u64,
-    _stack_top: u64,
-) -> bool
+pub unsafe fn prepare_start(_trampoline_pa: u64, _cpu_idx: u32, _entry_fn: u64, _stack_top: u64) {}
+
+/// No-op test stub.
+#[cfg(test)]
+pub unsafe fn start_ap(_trampoline_pa: u64, _hart_id: u32) -> bool
 {
     false
 }
 
-/// Write one AP's startup parameters into the trampoline page.
+/// Write one CPU's startup parameters into the trampoline page.
 ///
 /// Parameters are stored at `trampoline_pa + PARAMS_OFFSET`, one block for
-/// every AP in turn: the AP receives its physical address in `a1` and loads
+/// every CPU in turn: the hart receives its physical address in `a1` and loads
 /// all four values before enabling paging and jumping to its kernel entry,
 /// where it announces itself, so the block is free once it is online.
 ///
 /// # Safety
 /// - Direct map must be active (Phase 3 complete).
 /// - `trampoline_pa` must match the value passed to [`setup_trampoline`].
-/// - `cpu_idx` must be in `1..cpu_count`, and the previously started AP
+/// - `cpu_idx` must be below the CPU count, and the previously started AP
 ///   must have come online.
 #[cfg(not(test))]
 pub unsafe fn setup_ap_params(

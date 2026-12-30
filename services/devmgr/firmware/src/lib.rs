@@ -35,7 +35,8 @@
 //! and walks the RISC-V IO Mapping Table for the RISC-V IOMMUs that are PCI
 //! functions and the functions each translates (`rimt`), walks a DSDT or SSDT's
 //! AML namespace for the devices with a static identity and decodes their
-//! resource templates (`aml`), parses the platform description table of devices
+//! resource templates (`aml`), lists the interrupts of the Generic Event Devices
+//! among them (`event_lines`), parses the platform description table of devices
 //! no firmware table lists (`platform`), and keeps the PCI device records, each
 //! one's state and the `INTx` pin and device number its interrupt reaches the
 //! root bus with (`pci_records`), and holds devmgr's side of acpid: the
@@ -51,7 +52,7 @@
 //! system sleep and restores it after, bus mastering off until the IOMMU is
 //! back (`sleep`), and bounds the registry requests that hold a worker while
 //! they wait (`waits`) and the jobs the control thread takes in one turn
-//! (`turn`). The contract of the interpretations, the MADT, the
+//! (`turn`), and orders the steps that withdraw a driver (`withdrawal`). The contract of the interpretations, the MADT, the
 //! DMAR's device scopes, the AML walk with its resource templates and the
 //! device tree's ECAM windows, is one property, that of the configuration-space
 //! walk another, that of the acpid requests a third and that of the requests a
@@ -76,6 +77,7 @@ pub mod dma;
 pub mod dma_flow;
 pub mod dmar;
 pub mod dtb;
+pub mod event_lines;
 pub mod flr;
 pub mod headroom;
 pub mod hotplug;
@@ -101,6 +103,7 @@ pub mod sleep;
 pub mod turn;
 pub mod waits;
 pub mod watchers;
+pub mod withdrawal;
 pub mod worker_request;
 
 #[cfg(test)]

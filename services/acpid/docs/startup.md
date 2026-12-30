@@ -12,21 +12,22 @@ spawns the evaluation thread, and waits for any of acpid's threads to end. The e
 runs the whole sequence below and then, for acpid's lifetime, every evaluation the service needs, so
 one thread owns the namespace. It blocks only on its work channel, from which it takes a power
 request a receiver forwards, a GPE the event thread found, a power-button press it found, to log,
-the power button to enable again, or the end of devmgr's job of a hotplug event
-([README.md](../README.md) § Power requests, § Events and § Hotplug). Two receiver threads serve
-acpid's endpoint, so one can hold a `WAIT_EVENT` while the other serves `SLEEP` and `RESET`; on
-x86-64 an event thread takes the SCI, and a hotplug thread makes the `ACPI_HOTPLUG` calls, so the
-evaluation thread does not wait while devmgr runs a hotplug job. The evaluation thread's stack is
-the larger of the evaluator's and the parser's stack bounds plus 256 KiB for acpid's own frames
+the power button to enable again, an event device's line that fired, or the end of devmgr's job of a
+hotplug event ([README.md](../README.md) § Power requests, § Events and § Hotplug). Two receiver
+threads serve acpid's endpoint, so one can hold a `WAIT_EVENT` while the other serves `SLEEP` and
+`RESET`; on x86-64 an event thread takes the SCI, on a machine whose event devices gave acpid a line
+an event-line thread waits for the lines, and a hotplug thread makes the `ACPI_HOTPLUG` calls, so
+the evaluation thread does not wait while devmgr runs a hotplug job. The evaluation thread's stack
+is the larger of the evaluator's and the parser's stack bounds plus 256 KiB for acpid's own frames
 ([docs/limits.md](../../../docs/limits.md)): a spawned thread's stack is at least the size it asks
 for, while the main thread's grows past its first pages only in a demand-paged process. acpid stays
 alive after the sequence, serving, so that svcmgr does not restart it into the same start-up and so
-that it keeps the grants it holds. When the evaluation thread, a receiver, the event thread or the
-hotplug thread ends, in a panic too, or the evaluation thread cannot be spawned, the main thread
-exits acpid, since a request or an event would wait unanswered, and svcmgr restarts it. A failed
-bootstrap round keeps acpid alive instead, since a restart would fail the same way: a round that
-delivered the service endpoint without the `devmgr.acpi` seed has the main thread answer each power
-request `NO_DEVICE`, and one that delivered no endpoint parks it.
+that it keeps the grants it holds. When the evaluation thread, a receiver, the event thread, the
+event-line thread or the hotplug thread ends, in a panic too, or the evaluation thread cannot be
+spawned, the main thread exits acpid, since a request or an event would wait unanswered, and svcmgr
+restarts it. A failed bootstrap round keeps acpid alive instead, since a restart would fail the same
+way: a round that delivered the service endpoint without the `devmgr.acpi` seed has the main thread
+answer each power request `NO_DEVICE`, and one that delivered no endpoint parks it.
 
 ---
 
@@ -50,12 +51,12 @@ request `NO_DEVICE`, and one that delivered no endpoint parks it.
    replies `NO_DEVICE`, at most 64 (`MAX_SSDTS`, [docs/limits.md](../../../docs/limits.md)).
    Each table is mapped read-only, loaded into the namespace, and unmapped. A DSDT that cannot
    be loaded ends the sequence after step 3: no AML runs, and acpid goes on to arm and serve
-   (step 10). An SSDT that cannot be loaded is logged and skipped. The method bodies are then
+   (step 11). An SSDT that cannot be loaded is logged and skipped. The method bodies are then
    parsed.
 3. **ACPI mode** (x86-64). acpid reads `SCI_EN` in the PM1a control block of step 1. When it
    is clear, acpid writes the FADT's `ACPI_ENABLE` value to `SMI_CMD` and waits up to 3 s for
    `SCI_EN`. `SMI_CMD` comes from devmgr too (`QUERY_ACPI_RESOURCES`). This step needs no AML,
-   and runs without a loaded DSDT too, since the fixed power button step 10 arms raises the SCI
+   and runs without a loaded DSDT too, since the fixed power button step 11 arms raises the SCI
    only in ACPI mode. RISC-V has no legacy mode.
 4. **Module-level code**, then the **initialization walk**: `\_SB._INI`, then depth-first
    from the root in the order the tables define the objects, each `Device`, `Processor` and
@@ -76,14 +77,19 @@ request `NO_DEVICE`, and one that delivered no endpoint parks it.
 8. **Per bridge**: each PCI-to-PCI bridge's `_PRT`, in the same order, pushed as `PRT_TABLE`
    mode `PRT_ROUTES`; then for each host bridge `_OSC`, pushed as `OSC_RESULT`, and the
    `_PRT`, pushed as `PRT_TABLE` mode `PRT_ROUTES` ([devmgr.md](devmgr.md) § Pushes).
-9. acpid logs a `ready:` line with the tables loaded, the devices present, the `_INI` methods
-   run, the host bridges found and the PCI-to-PCI bridges with a `_PRT`.
-10. **Arm and serve** (§ Threads): on x86-64 the evaluation thread starts the event thread,
-    which binds the event blocks and registers the SCI, arms the events and dispatches those a
-    restart finds pending ([README.md](../README.md) § Events); without a loaded DSDT no GPE is
-    handled. It then starts the receivers, which serve acpid's endpoint
-    ([README.md](../README.md) § Power requests); a request sent during the steps above waits in
-    the endpoint's queue until then.
+9. **Event lines**: each interrupt the `_CRS` of a present Generic Event Device names, with the
+   method it runs, and each control-method power button, found by `_HID` or `_CID`. acpid asks
+   devmgr for the line of each interrupt and binds it, masked until step 11
+   ([README.md](../README.md) § Event devices).
+10. acpid logs a `ready:` line with the tables loaded, the devices present, the `_INI` methods
+    run, the host bridges found, the PCI-to-PCI bridges with a `_PRT`, the event lines taken and the
+    control-method power buttons found.
+11. **Arm and serve** (§ Threads): on x86-64 the evaluation thread starts the event thread, which
+    binds the event blocks and registers the SCI, arms the events and dispatches those a restart
+    finds pending ([README.md](../README.md) § Events); without a loaded DSDT no GPE is handled. It
+    starts the event-line thread, which unmasks each line, when there is one. It then starts the
+    receivers, which serve acpid's endpoint ([README.md](../README.md) § Power requests); a request
+    sent during the steps above waits in the endpoint's queue until then.
 
 `_OSC` asks, with the PCI Host Bridge UUID and revision 1, for every support feature (0x1F)
 and for native control of every PCI Express feature (0x1F); the control dword the firmware
@@ -119,7 +125,9 @@ Every hardware access of the evaluator goes through devmgr ([devmgr.md](devmgr.m
 - A configuration-space access is one `ACPI_PCI_CONFIG` call.
 - A `Notify` of a hotplug event is kept, once per object and event, and acted on once the
   evaluation ends: a hotplug event of a slot below a PCI-to-PCI bridge is posted
-  to devmgr ([README.md](../README.md) § Hotplug), any other `Notify` logged and dropped. On QEMU
+  to devmgr ([README.md](../README.md) § Hotplug). A press of a control-method power button is kept
+  as one press, which is logged and posted once the evaluation ends ([README.md](../README.md)
+  § Event devices). Any other `Notify` is logged and dropped. On QEMU
   q35 the ACPI PCI hotplug GPE's method (`\_GPE._E01`) notifies the slots that changed.
 - The Global Lock is refused: devmgr refuses acpid the FACS, so a field whose access rule takes
   the lock fails.
@@ -151,18 +159,19 @@ left unrouted.
 
 ## Restart
 
-acpid is `restart = on_failure`: svcmgr re-creates it, and it re-acquires its capabilities
-from devmgr and runs the sequence again, `_INI` methods included. devmgr keeps the first result
-of each push for the boot and logs a later one that differs, so a restart cannot change what
-devmgr acts on. A restarted acpid's PIC-model `_PRT` is read after the first instance selected
-the APIC model, and so differs from the first. devmgr keeps the memory pages it granted, so a
-restarted acpid is granted them again ([devmgr.md](devmgr.md) § Region grants). svcmgr serves
-the restarted acpid a fresh RECV on the same service endpoint, so pwrmgr's `acpid.power` SEND
-stays valid; a request sent while acpid is down waits in the endpoint's queue. A `WAIT_EVENT`
-pending when acpid died fails in the caller, which calls again. devmgr serves the restarted
-acpid the SCI again and tells it that it is a restart, so acpid keeps the event status the
-hardware latched and dispatches each handled event still set ([README.md](../README.md)
-§ Events).
+acpid is `restart = on_failure`: svcmgr re-creates it, and it re-acquires its capabilities from
+devmgr and runs the sequence again, `_INI` methods included. devmgr keeps the first result of each
+push for the boot and logs a later one that differs, so a restart cannot change what devmgr acts on.
+A restarted acpid's PIC-model `_PRT` is read after the first instance selected the APIC model, and
+so differs from the first. devmgr keeps the memory pages it granted, so a restarted acpid is granted
+them again ([devmgr.md](devmgr.md) § Region grants). svcmgr serves the restarted acpid a fresh RECV
+on the same service endpoint, so pwrmgr's `acpid.power` SEND stays valid; a request sent while acpid
+is down waits in the endpoint's queue. A `WAIT_EVENT` pending when acpid died fails in the caller,
+which calls again. devmgr serves the restarted acpid the SCI again and tells it that it is a
+restart, so acpid keeps the event status the hardware latched and dispatches each handled event
+still set ([README.md](../README.md) § Events). It serves the event devices' lines again too, each
+masked from the dead acpid's end until the restarted one unmasks it: a level still asserted then
+fires, and an edge that came meanwhile can be lost.
 
 ---
 

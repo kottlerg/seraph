@@ -1317,15 +1317,14 @@ impl Registry
                     post.badge,
                     reason
                 );
-                // A platform record's caps cannot be carved again once
-                // released, so a restart keeps them, taken from the dead
-                // instance, for the next one.
-                let kept = entry.ok().and_then(|()| driver.platform_caps.take());
-                if let Some(kept) = &kept
+                let (teardown, kept) = if entry.is_ok()
                 {
-                    kept.take_from_driver();
+                    driver.withdraw_keeping_platform(held, ipc_buf)
                 }
-                let teardown = driver.withdraw(held, ipc_buf);
+                else
+                {
+                    (driver.withdraw(held, ipc_buf), None)
+                };
                 let restarted = entry.and_then(|()| {
                     self.admit_restart(driver, teardown, kept, |budget| budget.try_charge(now_ns()))
                 });
@@ -1625,8 +1624,8 @@ impl Registry
             RegistryOp::AcpiResources => match worker_request::fixed_block(req.words())
             {
                 Some(block) => acpi::query_block(&self.firmware, block, reply),
-                // The SCI, `RESET_REG` and the sleep registers go to the
-                // control thread, which owns the interrupt lines and the kept
+                // The SCI, an event device's line, `RESET_REG` and the sleep
+                // registers go to the control thread, which owns the interrupt lines and the kept
                 // memory grants, and any other word is refused there.
                 None => self.acpi_request(req, reply),
             },
@@ -2446,7 +2445,8 @@ const LINE_OUT_OF_RANGE: i64 = syscall_abi::SyscallError::InvalidArgument as i64
 /// devmgr's interrupt lines: single-line `Interrupt` caps carved out of its
 /// Interrupt range cap, in any order (every line not yet carved stays in the
 /// range table, so a device whose GSI lies below one already carved still
-/// gets its line). A PCI device's line is held for the boot once carved
+/// gets its line). A PCI device's line, the SCI and an ACPI event device's line
+/// are held for the boot once carved
 /// ([`firmware::lines::HeldLines`], [`line_cap`](Self::line_cap)), and every
 /// device on it, the first included, gets a derivation of the held cap, so
 /// devices that share an `INTx` line each bind their own receiver on it
@@ -2583,9 +2583,11 @@ impl IrqRangeAllocator
 
     /// A device's own single-line cap on line `id`: a derivation of the
     /// line's held cap, the line carved off the range the first time any
-    /// device asks for it. The held cap routes the line in its mode
-    /// ([`line_mode`](Self::line_mode)) and holds the route
+    /// device asks for it. The held cap routes the line in `mode`, a PCI
+    /// line's or the SCI's by [`line_mode`](Self::line_mode) and an ACPI event
+    /// device's by its descriptor, and holds the route
     /// ([`route`](Self::route)), so the line keeps its target for the boot.
+    /// The kernel refuses the route of a held line in a second mode.
     /// The caller owns the derivation and releases it with its device; the
     /// held cap stays with devmgr.
     ///
@@ -2596,9 +2598,8 @@ impl IrqRangeAllocator
     /// or [`HoldError::NoMemory`]; [`LineError::Derive`] with the
     /// [`route`](Self::route) or `SYS_CAP_DERIVE` error, the line staying
     /// held.
-    fn line_cap(&mut self, id: u32) -> Result<u64, LineError<i64>>
+    fn line_cap(&mut self, id: u32, mode: u64) -> Result<u64, LineError<i64>>
     {
-        let mode = self.line_mode(id);
         let remap = self.remap.as_deref();
         let ranges = &mut self.ranges;
         self.held.derive(
@@ -2888,43 +2889,52 @@ struct ServedDriver
 
 impl ServedDriver
 {
-    /// Withdraw the driver, live or dead: take its PCI device from it and
-    /// destroy it ([`bind::withdraw_device`]), or destroy a driver with no
-    /// such device through its process handle when devmgr still keeps one (a
-    /// no-op for one procmgr has reaped); then [`Self::release`], the caps on
-    /// its device's BARs given back to the held BAR pages `held`. Returns
-    /// what the withdrawal left ([`bind::withdraw_device`]); a driver with no
+    /// Withdraw the driver, live or dead: destroy it through its process
+    /// handle, when devmgr still keeps one, then take its device from it
+    /// ([`bind::withdraw_device`], [`bind::withdraw_platform`]); then
+    /// [`Self::release`], the caps on its device's BARs given back to the held
+    /// BAR pages `held`. Returns what the withdrawal left; a driver with no
     /// PCI device leaves its device quiet and no DMA hold.
     fn withdraw(&self, held: &mut SpanTable<u64>, ipc_buf: *mut u64) -> Teardown
     {
-        let teardown = if let Some(dev_caps) = &self.dev_caps
-        {
-            bind::withdraw_device(
-                dev_caps,
-                spawn::HeldChild {
-                    process_handle: self.process_handle,
-                    release_token: dev_caps.release_token,
-                },
-                ipc_buf,
-            )
-        }
-        else
-        {
-            if let Some(platform) = &self.platform_caps
-            {
-                platform.take_from_driver();
-            }
-            if self.process_handle != 0
-            {
-                spawn::destroy_child(self.process_handle, ipc_buf);
-            }
-            Teardown {
-                quiet: true,
-                released: true,
-            }
-        };
+        let teardown = self.stop_and_take(ipc_buf);
         self.release(held);
         teardown
+    }
+
+    /// [`Self::withdraw`], but give the caller the caps of the driver's
+    /// platform record, taken from the driver, for the record's next one: they
+    /// cannot be carved again once released.
+    fn withdraw_keeping_platform(
+        &mut self,
+        held: &mut SpanTable<u64>,
+        ipc_buf: *mut u64,
+    ) -> (Teardown, Option<bind::PlatformDeviceCaps>)
+    {
+        let teardown = self.stop_and_take(ipc_buf);
+        let kept = self.platform_caps.take();
+        self.release(held);
+        (teardown, kept)
+    }
+
+    /// Destroy the driver and take its device from it, the first part of
+    /// [`Self::withdraw`].
+    fn stop_and_take(&self, ipc_buf: *mut u64) -> Teardown
+    {
+        let Some(dev_caps) = &self.dev_caps
+        else
+        {
+            return bind::withdraw_platform(
+                self.platform_caps.as_ref(),
+                self.process_handle,
+                ipc_buf,
+            );
+        };
+        let child = spawn::HeldChild {
+            process_handle: self.process_handle,
+            release_token: dev_caps.release_token,
+        };
+        bind::withdraw_device(dev_caps, child, ipc_buf)
     }
 
     /// Release what the registry holds for the driver: its endpoints

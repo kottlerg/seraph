@@ -110,7 +110,9 @@
 //! # Locking
 //! Every APLIC access is a single register write, with no read-modify-write, so
 //! none takes a lock. [`DOMAINS`] is written only at Phase 5, before any other
-//! CPU runs. The per-id routes ([`ROUTE_WORDS`]) are written only
+//! CPU runs; a wake from a sleep programs them again from it
+//! ([`resume_domains`], [`restore_route`]) while the boot hart alone runs. The per-id
+//! routes ([`ROUTE_WORDS`]) are written only
 //! by [`route`] and [`unroute`]; an EID-row entry is taken and freed only by
 //! [`route`], [`unroute`], [`alloc_message`] and [`free_message`], and between
 //! the two `irq` binds and unbinds the entry it reaches through [`slot_entry`]
@@ -459,6 +461,34 @@ unsafe fn bring_up(admitted: Domain) -> bool
         return false;
     }
     true
+}
+
+/// Bring every usable domain up again on the wake from a sleep, over which the domains
+/// may have lost their state: MSI delivery mode, every source disabled and inactive
+/// ([`bring_up`]). The routed sources follow ([`restore_route`]). Halts naming the
+/// domain when one does not take the mode it took at boot. The firmware restores what
+/// only it can write, the delegation and the MSI address configuration, before it
+/// resumes the hart.
+///
+/// # Safety
+/// S-mode with interrupts disabled and every other hart stopped, after the boot.
+#[cfg(not(test))]
+pub unsafe fn resume_domains()
+{
+    for index in 0..domain_count()
+    {
+        let resumed = domain(index);
+        // SAFETY: an admitted domain's window holds its sources' registers and lies
+        // in the direct map; interrupts are disabled (contract). A domain the probe
+        // refused has no source, and keeps forwarding none.
+        if !unsafe { bring_up(resumed) }
+        {
+            crate::fatal_args(format_args!(
+                "aia: an APLIC domain lost MSI delivery mode over the sleep gsi-base={}",
+                resumed.gsi_base
+            ));
+        }
+    }
 }
 
 /// Log the refusal of `refused` for failing `check`: its id range and the
@@ -858,6 +888,18 @@ pub fn route(id: u32, mode: u32) -> Result<crate::irq::Target, crate::irq::Route
         level: aplic_mode_is_level(source_mode),
     };
     word.store(route.pack(), Ordering::Relaxed);
+    // SAFETY: `route_word` gave the base of an admitted domain and a source of it.
+    unsafe { program_source(base, source, source_mode, target) };
+    Ok(taken)
+}
+
+/// Program `source` of the domain at `base`: disabled, in `source_mode`, to the MSI
+/// target `target`.
+///
+/// # Safety
+/// `base` is an admitted domain's, which implements `source`.
+unsafe fn program_source(base: u64, source: u32, source_mode: u32, target: u32)
+{
     // SAFETY: `clrienum` lies in the window of the domain init_bsp admitted.
     unsafe { aplic_write(base, APLIC_CLRIENUM, source) };
     // SAFETY: a source the domain implements has its registers in the window
@@ -865,7 +907,35 @@ pub fn route(id: u32, mode: u32) -> Result<crate::irq::Target, crate::irq::Route
     unsafe { aplic_write(base, sourcecfg_offset(source), source_mode) };
     // SAFETY: as for `sourcecfg`: the source is implemented.
     unsafe { aplic_write(base, target_offset(source), target) };
-    Ok(taken)
+}
+
+/// Program routed id `id`'s source again as [`route`] did, disabled, from the route it
+/// kept and the `SYS_IRQ_ROUTE` word `mode` the line was routed in. An unrouted id's
+/// source is left inactive.
+///
+/// Called under `irq`'s routing lock, on the wake from a sleep, after
+/// [`resume_domains`].
+#[cfg(not(test))]
+pub fn restore_route(id: u32, mode: u32)
+{
+    let Some((word, base, source)) = route_word(id)
+    else
+    {
+        return;
+    };
+    let Some(route) = SourceRoute::unpack(word.load(Ordering::Relaxed))
+    else
+    {
+        return;
+    };
+    // SAFETY: `route` recorded a CPU below CPU_COUNT; the hart id slab is read-only
+    // after boot.
+    let hart = unsafe { crate::percpu::apic_id_for(route.cpu as usize) };
+    if let Some(target) = aplic_msi_target(hart, route.eid)
+    {
+        // SAFETY: `route_word` gave the base of an admitted domain and a source of it.
+        unsafe { program_source(base, source, aplic_source_mode(mode), target) };
+    }
 }
 
 /// Release id `id`'s route: disable its source, make it inactive, and free its

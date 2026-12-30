@@ -16,6 +16,7 @@ test = true
 doctest = false
 
 [dependencies]
+cap-reaper = { path = "../../../shared/cap-reaper" }
 ipc = { path = "../../../shared/ipc" }
 namespace-protocol = { path = "../../../shared/namespace-protocol" }
 syscall = { path = "../../../shared/syscall" }

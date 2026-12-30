@@ -19,18 +19,20 @@ the server's. The server's threads share the `Reaper`:
 | Call | When |
 |---|---|
 | `promise` | Before the server makes the capability. Reserves room for its end, and is refused when the heap cannot grow, so what is made can always be ended. |
-| `withdraw` | The capability was not made after all, or the server deleted it itself. |
+| `withdraw` | The capability was not made after all, or needs no end: the server deleted it itself, or keeps it and its descendants are gone. |
 | `hand` | The capability is to end. Neither fails nor allocates. |
 | `begin` | The capability is to end, and a client rarely derived much from it. Gives the end its first turn on the calling thread, and hands over what that turn left. |
 | `take_done` | The server asks what has ended since. |
 
 A `Reap` is the end of up to `N` capabilities in their order, each deleted (`End::Delete`: what the
-client derived from its own copy stays the client's) or revoked and then deleted (`End::Revoke`).
-The thread carries it on until its capabilities are gone or a call returns `Interrupted`, and an
+client derived from its own copy stays the client's), revoked and then deleted (`End::Revoke`), or
+revoked and kept (`End::Descendants`). A server derives nothing for another client from a
+capability it keeps until that end is finished, since the revoke would take it too. The thread
+carries an end on until its capabilities have ended or a call returns `Interrupted`, and an
 unfinished end goes behind the others. A client that derived a large tree so puts one turn ahead of
 another client's end, not the tree. Any number of ends are under way at once.
 
-`finish` runs on the reaper's thread when the last capability of an end is gone. It does what must
+`finish` runs on the reaper's thread when the last capability of an end has ended. It does what must
 follow the end, such as giving an object's memory back, and returns a report for `take_done`, or
 `None`. An end counts against the promised room until `finish` returned `None` for it or its report
 is taken, so a server that bounds what it promises one client bounds what the reaper owes that
@@ -63,7 +65,10 @@ shared/cap-reaper/
 | Consumer | Ends |
 |---|---|
 | [`services/drivers/virtio/blk`](../../services/drivers/virtio/blk/README.md) | The capabilities of ended regions and the endpoints of retired partition grants |
+| [`services/fs/session`](../../services/fs/session/README.md) | For each filesystem driver and the view service: the capabilities on lent pages and the liveness capabilities of ended sessions, each begun by the thread that ends it while its request or sweep has calls left |
+| [`services/logd`](../../services/logd/README.md) | The copies of the subscription tokens of an ended session's readers |
 | [`services/sessiond`](../../services/sessiond/README.md) | The parents of a session's capabilities, its view service's endpoints, and the endpoints of server profiles, each begun by the thread that ends it |
+| [`services/viewd`](../../services/viewd/README.md) | Through `services/fs/session`'s reaper: the objects of sockets and FIFOs, and the badges of jobs and launch views |
 | [`services/vfsd`](../../services/vfsd/README.md) | The two halves of each endpoint made for a filesystem driver: its service endpoint and each session's |
 
 ---

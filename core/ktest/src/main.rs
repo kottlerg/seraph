@@ -592,6 +592,11 @@ fn map_ipc_buffer(aspace_cap: u64) -> *mut u64
 /// § Kernel → init), leaving them as spares, so accumulate across several
 /// augments. Best-effort: a partial top-up still helps; failures surface in the
 /// tests.
+///
+/// An unmap without `MEM_UNMAP_RECLAIM_PTS`, and the withdrawal of an `Mmio`
+/// object's mappings, leave their page tables in place, and each case maps at
+/// addresses of its own, so the budget falls as the cases run. It is topped up
+/// again before each tier ([`run_tiers`]), whatever the tiers before it used.
 fn fund_boot_aspace_pt(info: &init_protocol::InitInfo)
 {
     const TARGET_BYTES: u64 = 64 * 4096;
@@ -773,7 +778,7 @@ extern "C" fn run(info_ptr: u64) -> !
         });
     }
 
-    run_tiers(&ctx, &config);
+    run_tiers(&ctx, info, &config);
 
     let all_passed = report(&config);
 
@@ -817,40 +822,50 @@ extern "C" fn run(info_ptr: u64) -> !
 
 /// Run the tiers `config` turns on, in their order: 1, 2, S, 3, then I, which
 /// follows Tier 3 so that no benchmark's count depends on it.
-fn run_tiers(ctx: &TestContext, config: &cmdline::KtestConfig)
+fn run_tiers(ctx: &TestContext, info: &init_protocol::InitInfo, config: &cmdline::KtestConfig)
 {
+    // A tier starts with the whole budget of page tables, and the log says what
+    // the tiers before it left.
+    let begin = |title: &str| {
+        let left = syscall::cap_info(ctx.aspace_cap, syscall_abi::CAP_INFO_ASPACE_PT_BUDGET)
+            .map_or(0, |bytes| bytes / 4096);
+        log(title);
+        log_u64("page-table pages left=", left);
+        fund_boot_aspace_pt(info);
+    };
+
     // ── Tier 1: per-syscall isolation ─────────────────────────────────────────
     if config.run_unit
     {
-        log("--- Tier 1: syscall isolation ---");
+        begin("--- Tier 1: syscall isolation ---");
         unit::run_all(ctx);
     }
 
     // ── Tier 2: cross-subsystem integration ───────────────────────────────────
     if config.run_integration
     {
-        log("--- Tier 2: integration ---");
+        begin("--- Tier 2: integration ---");
         integration::run_all(ctx);
     }
 
     // ── Tier S: stress tests ─────────────────────────────────────────────────
     if config.run_stress
     {
-        log("--- Tier S: stress ---");
+        begin("--- Tier S: stress ---");
         stress::run_all(ctx);
     }
 
     // ── Tier 3: benchmarks ────────────────────────────────────────────────────
     if config.run_bench
     {
-        log("--- Tier 3: benchmarks ---");
+        begin("--- Tier 3: benchmarks ---");
         bench::run_all(ctx, config.bench_iters);
     }
 
     // ── Tier I: instruction counts under icount ───────────────────────────────
     if config.run_icount
     {
-        log("--- Tier I: instruction counts under icount ---");
+        begin("--- Tier I: instruction counts under icount ---");
         icount::run_all(ctx);
     }
 }

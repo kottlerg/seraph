@@ -31,7 +31,7 @@ const STALL_BOUND: Duration = Duration::from_secs(30);
 /// How long a wait goes on whatever the history shows. The longest wait, for
 /// sessiond's restart and its boot sessions, takes 10 s on a quiet host. A
 /// test wait bound.
-const WAIT_BOUND: Duration = Duration::from_secs(300);
+pub(super) const WAIT_BOUND: Duration = Duration::from_secs(300);
 
 /// A wait on the system, bounded by its progress (see the module
 /// documentation).

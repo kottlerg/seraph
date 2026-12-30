@@ -14,9 +14,10 @@
 //! access is one `ACPI_PCI_CONFIG` call.
 //! Each `Notify` of a hotplug event is kept, once per object and event
 //! ([`hotplug::keep`]), for the evaluation thread to act on once the
-//! evaluation ends ([`Platform::take_hotplug_notes`]). acpid holds no
-//! Global Lock, since devmgr refuses the FACS, so the evaluator's
-//! acquisition fails.
+//! evaluation ends ([`Platform::take_hotplug_notes`]), and a press of a
+//! control-method power button is kept as one press ([`Platform::take_press`]).
+//! acpid holds no Global Lock, since devmgr refuses the FACS, so the
+//! evaluator's acquisition fails.
 
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,7 @@ use aml::host::{Host, HostError, PciAddress, Span, Width};
 use ipc::devmgr_labels;
 use std::os::seraph::reserve_pages;
 
+use acpid::event_device::is_press;
 use acpid::hotplug::{self, HotplugNote, Kept};
 
 use crate::arch;
@@ -56,6 +58,10 @@ pub struct Platform<'a>
     refused: Vec<(u64, Span)>,
     start: Instant,
     hotplug_notes: Vec<HotplugNote>,
+    /// The paths of the control-method power buttons.
+    buttons: Vec<Vec<Seg>>,
+    /// Whether one of them was pressed since the last take.
+    pressed: bool,
 }
 
 impl<'a> Platform<'a>
@@ -72,7 +78,28 @@ impl<'a> Platform<'a>
             refused: Vec::new(),
             start: Instant::now(),
             hotplug_notes: Vec::new(),
+            buttons: Vec::new(),
+            pressed: false,
         }
+    }
+
+    /// Take a `Notify` of a press of one of `buttons`, the paths of the
+    /// machine's control-method power buttons, as a press from here on.
+    pub fn watch_buttons(&mut self, buttons: Vec<Vec<Seg>>)
+    {
+        self.buttons = buttons;
+    }
+
+    /// The paths of the control-method power buttons watched.
+    pub fn buttons(&self) -> &[Vec<Seg>]
+    {
+        &self.buttons
+    }
+
+    /// Whether a watched button was pressed since the last take.
+    pub fn take_press(&mut self) -> bool
+    {
+        core::mem::take(&mut self.pressed)
     }
 
     /// The hotplug `Notify` calls kept since the last take, in their order.
@@ -375,6 +402,11 @@ impl Host for Platform<'_>
 
     fn notify(&mut self, path: &[Seg], value: u64) -> Result<(), HostError>
     {
+        if is_press(&self.buttons, path, value)
+        {
+            self.pressed = true;
+            return Ok(());
+        }
         match hotplug::keep(&mut self.hotplug_notes, path, value)
         {
             Kept::Kept | Kept::Repeat =>

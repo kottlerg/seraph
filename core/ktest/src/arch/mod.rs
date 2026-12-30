@@ -18,8 +18,9 @@
 //! - `io_port_cap`: an `IoPort` capability to bind, where the architecture has
 //!   ports.
 //! - `core_key`: the core the running CPU reports, for `integration::smt_siblings`.
-//! - `sleep`: the authority over the system sleep and whether the machine has
-//!   one, for `unit::system_sleep`.
+//! - `sleep`: the authority over the system sleep, whether the machine has one,
+//!   and the alarm that wakes it, for `unit::system_sleep` and
+//!   `integration::system_sleep`.
 //! - `varstore`: where the firmware variable store's flash lies and how it is
 //!   programmed, for `integration::varstore_isolation`.
 //! - `run_unit`, `run_integration`, `run_icount`: architecture-only Tier 1, Tier 2

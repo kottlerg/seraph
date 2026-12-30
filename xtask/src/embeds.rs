@@ -127,16 +127,16 @@ fn arguments<'a>(text: &'a str, macros: &[&[u8]], attributes: &[&[u8]]) -> Vec<&
 
 /// A position in a Rust source, read byte by byte: every token boundary the
 /// reading stops at is an ASCII byte, so each is a character boundary.
-struct Cursor<'a>
+pub(crate) struct Cursor<'a>
 {
-    text: &'a str,
-    at: usize,
+    pub(crate) text: &'a str,
+    pub(crate) at: usize,
 }
 
 impl<'a> Cursor<'a>
 {
     /// The byte `ahead` bytes past the position.
-    fn peek(&self, ahead: usize) -> Option<u8>
+    pub(crate) fn peek(&self, ahead: usize) -> Option<u8>
     {
         self.text
             .as_bytes()
@@ -144,13 +144,13 @@ impl<'a> Cursor<'a>
             .copied()
     }
 
-    fn bump(&mut self, by: usize)
+    pub(crate) fn bump(&mut self, by: usize)
     {
         self.at = self.at.saturating_add(by).min(self.text.len());
     }
 
     /// Skip to the end of the line.
-    fn line_comment(&mut self)
+    pub(crate) fn line_comment(&mut self)
     {
         while self.peek(0).is_some_and(|b| b != b'\n')
         {
@@ -159,7 +159,7 @@ impl<'a> Cursor<'a>
     }
 
     /// Skip a block comment, nested ones included.
-    fn block_comment(&mut self)
+    pub(crate) fn block_comment(&mut self)
     {
         self.bump(2);
         let mut depth = 1usize;
@@ -185,7 +185,7 @@ impl<'a> Cursor<'a>
 
     /// Read a string literal at its opening quote; its text, or `None`
     /// when it holds an escape (a path names none) or is not closed.
-    fn string(&mut self) -> Option<&'a str>
+    pub(crate) fn string(&mut self) -> Option<&'a str>
     {
         self.bump(1);
         let start = self.at;
@@ -218,7 +218,7 @@ impl<'a> Cursor<'a>
     }
 
     /// Whether a raw string's hashes and opening quote follow the position.
-    fn raw_string_ahead(&self) -> bool
+    pub(crate) fn raw_string_ahead(&self) -> bool
     {
         let mut ahead = 0usize;
         while self.peek(ahead) == Some(b'#')
@@ -230,7 +230,7 @@ impl<'a> Cursor<'a>
 
     /// Read a raw string literal at its hashes or opening quote; its text, or
     /// `None` when it is not closed.
-    fn raw_string(&mut self) -> Option<&'a str>
+    pub(crate) fn raw_string(&mut self) -> Option<&'a str>
     {
         let mut hashes = 0usize;
         while self.peek(0) == Some(b'#')
@@ -253,7 +253,7 @@ impl<'a> Cursor<'a>
     }
 
     /// Skip a character literal, or the quote of a lifetime or a label.
-    fn char_or_lifetime(&mut self)
+    pub(crate) fn char_or_lifetime(&mut self)
     {
         if self.peek(1) == Some(b'\\')
         {
@@ -284,7 +284,7 @@ impl<'a> Cursor<'a>
     }
 
     /// Read an identifier or keyword at the position.
-    fn word(&mut self) -> &'a [u8]
+    pub(crate) fn word(&mut self) -> &'a [u8]
     {
         let start = self.at;
         while self

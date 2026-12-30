@@ -608,6 +608,31 @@ pub unsafe fn arm_hardlockup(state: &ArchPmu) -> Result<u64, crate::sched::hardl
     Ok(period)
 }
 
+/// Stop the hardlockup detector's counter on this CPU, armed or not. The CPU's
+/// [`HardlockupWatch`] stays armed, so an overflow already on its way still finds
+/// its source.
+///
+/// # Safety
+/// Ring 0 on this CPU with interrupts disabled, after [`arm_hardlockup`];
+/// `state` is this CPU's.
+#[cfg(not(test))]
+pub unsafe fn disarm_hardlockup(state: &ArchPmu)
+{
+    let armed = watch_of(super::cpu::current_cpu() as usize)
+        .is_some_and(|watch| watch.armed.load(Ordering::Relaxed));
+    let Some(counter) = kernel_counter(state).filter(|_| armed)
+    else
+    {
+        return;
+    };
+    let control = counter.start.msr();
+    // SAFETY: a control MSR CPUID reports for this CPU (kernel_counter);
+    // reading it has no side effect.
+    let current = unsafe { read_msr(control) };
+    // SAFETY: as above; the stop keeps every other counter's field.
+    unsafe { write_msr(control, counter.start.stopped(current)) };
+}
+
 /// What one NMI does ([`nmi_plan`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NmiPlan

@@ -24,6 +24,7 @@ pub mod platform;
 pub mod pmu;
 pub mod sbi;
 pub mod shadow_stack;
+pub mod sleep;
 pub mod speculation;
 #[cfg(not(test))]
 pub mod sse;

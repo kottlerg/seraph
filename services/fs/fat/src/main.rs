@@ -75,8 +75,8 @@
 //! refuses a page ([`cache::PageCache::release_idle_pages`]), and the page
 //! each session keeps for its next read (`Sessions::release_kept`), and goes on
 //! serving; the cache grows again on demand, within what memmgr grants. The
-//! service loop receives on the service endpoint, so a revocation of that
-//! endpoint ends the driver at its next receive.
+//! service loop receives on the service endpoint, so a revocation of its
+//! receive cap ends the driver at its next receive.
 //!
 //! Helper start: the pressure thread and the donation-end thread are each
 //! spawned through `std::os::seraph::thread::BuilderExt::spawn_backed`,
@@ -170,7 +170,11 @@ const PAGE_BYTES: usize = PAGE_SIZE as usize;
 struct FatCaps
 {
     block_dev: u64,
-    service: u64,
+    /// The receive cap of the service endpoint.
+    receive: u64,
+    /// An unbadged `SEND|GRANT|IDENTIFY` on the service endpoint, which every
+    /// cap the driver mints there derives from.
+    mint: u64,
 }
 
 // ── Entry point ────────────────────────────────────────────────────────────
@@ -251,8 +255,8 @@ fn main() -> !
     let opens =
         Mutex::new(Opens::new(window(), ChargedPages::new(window(), charge_node)).keeping());
 
-    spawn_pressure_thread(caps.service);
-    spawn_donation_end_thread::<HELPER_STACK_TOUCH_BYTES>("fatfs-donation-end", caps.service);
+    spawn_pressure_thread(caps.mint);
+    spawn_donation_end_thread::<HELPER_STACK_TOUCH_BYTES>("fatfs-donation-end", caps.mint);
 
     // The per-session endpoints' table, and the wake a receive thread sends
     // the service loop when its request found the block device gone (module
@@ -263,7 +267,7 @@ fn main() -> !
         std::os::seraph::log!(error: "the endpoint table was refused");
         setup_failed();
     };
-    let Ok(wake) = syscall::cap_derive(caps.service, syscall::RIGHTS_EP_SEND)
+    let Ok(wake) = syscall::cap_derive(caps.mint, syscall::RIGHTS_EP_SEND)
     else
     {
         std::os::seraph::log!(error: "the wake cap was refused");
@@ -308,10 +312,10 @@ const HELPER_STACK_TOUCH_BYTES: usize = 32 * 1024;
 static RELEASE_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Start the pressure thread (module docs, Memory pressure) on an unbadged
-/// SEND derived from `service`. Logged and skipped when the process is not
+/// SEND derived from `mint`. Logged and skipped when the process is not
 /// registered for pressure or the cap or the thread cannot be had: the cache
 /// is then kept whatever the level, since the level is advisory.
-fn spawn_pressure_thread(service: u64)
+fn spawn_pressure_thread(mint: u64)
 {
     if std::os::seraph::memory_pressure_notification().is_none()
     {
@@ -320,7 +324,7 @@ fn spawn_pressure_thread(service: u64)
         );
         return;
     }
-    let Ok(wake) = syscall::cap_derive(service, syscall::RIGHTS_EP_SEND)
+    let Ok(wake) = syscall::cap_derive(mint, syscall::RIGHTS_EP_SEND)
     else
     {
         std::os::seraph::log!(warn: "memory pressure: no wake cap");
@@ -342,7 +346,7 @@ fn spawn_pressure_thread(service: u64)
 /// pending and wake the service loop ([`wake_loop`]). A wake at the level
 /// the last one read is acted on too, since the changes it carries can have
 /// passed through `Normal`, the cache growing again meanwhile. Ends when the
-/// wait fails, or when the wake fails, as it does once vfsd has revoked the
+/// wait fails, or when the wake fails, as it does once vfsd has ended the
 /// service endpoint: the service loop's receive then fails too and ends the
 /// driver.
 fn pressure_thread(wake: u64)
@@ -404,13 +408,14 @@ fn bootstrap_caps(info: &StartupInfo, ipc_buf: *mut u64) -> Option<FatCaps>
     }
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let round = unsafe { ipc::bootstrap::request_round(info.creator_endpoint, ipc_buf) }.ok()?;
-    if round.cap_count < 2 || !round.done
+    if round.cap_count < 3 || !round.done
     {
         return None;
     }
     Some(FatCaps {
         block_dev: round.caps[0],
-        service: round.caps[1],
+        receive: round.caps[1],
+        mint: round.caps[2],
     })
 }
 
@@ -496,9 +501,8 @@ struct Ep
     /// A cap with `RECEIVE` on the endpoint: what its thread receives on,
     /// and the proof `SYS_ENDPOINT_BADGE` takes of a cap a request carries.
     receive: u64,
-    /// An unbadged cap with `SEND`, `GRANT` and `IDENTIFY` on the endpoint
-    /// (the service endpoint's own cap, or the SEND vfsd added), which every
-    /// cap the driver mints for a request on it derives from.
+    /// An unbadged cap with `SEND`, `GRANT` and `IDENTIFY` on the endpoint,
+    /// which every cap the driver mints for a request on it derives from.
     mint: u64,
     /// The tag of the filesystem sessions started on it: zero for the
     /// service endpoint (`fs_session::endpoints::tag_of`).
@@ -507,12 +511,12 @@ struct Ep
 
 impl Ep
 {
-    /// The driver's service endpoint, whose one cap carries every right.
+    /// The driver's service endpoint.
     const fn service(caps: &FatCaps) -> Self
     {
         Self {
-            receive: caps.service,
-            mint: caps.service,
+            receive: caps.receive,
+            mint: caps.mint,
             tag: 0,
         }
     }
@@ -1223,9 +1227,10 @@ fn endpoint_set(
 
 /// End the per-session endpoint of `key`: take its receive side out of its
 /// wait set, delete both caps, and end every filesystem session started on
-/// it, with its opens. vfsd has revoked every cap it minted on the endpoint
-/// first, so no request reaches those sessions again. Returns the status to
-/// answer.
+/// it, with its opens. Under the driver lock no thread is in a request on the
+/// endpoint, and with its receive side gone none takes another, so no request
+/// reaches those sessions again, whatever caps on it are left. Returns the
+/// status to answer.
 fn end_session_endpoint(
     key: u64,
     endpoints: &mut Endpoints<SessionEndpoint>,

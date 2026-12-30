@@ -193,8 +193,8 @@ from `stop_labels::rows`. The requests served this way are:
   (`serial_labels::TABLE`, and `RECEIVE_TABLE` on the receive side each makes), the framebuffer
   driver's (`fb_labels::TABLE`), the virtio-input driver's (`input_labels::TABLE`), the RTC drivers'
   (`rtc_labels::TABLE`), the virtio-rng and TPM drivers' (`hwrng_protocol::TABLE`), virtio-blk's
-  (`blk_labels::TABLE`, on its grant endpoints too, and `virtio_blk::SWEEP_TABLE` for the call its
-  own sweep thread makes), and the `test-fault` and `test-dma` fixtures'
+  (`blk_labels::TABLE`, on its grant endpoints too, and `virtio_blk::OWN_TABLE` for the calls its
+  own sweeper and devmgr threads make), and the `test-fault` and `test-dma` fixtures'
   (`test_fault_labels::TABLE`, `test_dma_labels::TABLE`);
 - the four kept drivers', virtio-blk's, the TPM's and the RTCs', on the control endpoint devmgr
   takes them through a sleep with (`driver_power_labels::TABLE`).

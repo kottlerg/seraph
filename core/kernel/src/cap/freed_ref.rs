@@ -48,15 +48,15 @@ pub struct Receives
 /// The reference a freed slot held on its object, with the facts of the slot
 /// that its release needs and that the free erased: what the endpoint it names
 /// is owed before the reference goes
-/// ([`end_receives`](crate::ipc::endpoint::end_receives)), and where the
+/// ([`cut_freed`](crate::ipc::endpoint::cut_freed),
+/// [`end_receives`](crate::ipc::endpoint::end_receives)), and where the
 /// capability came from, which decides who tears down an object whose last
 /// reference this is.
 ///
-/// [`CSpace::free_slot`](super::cspace::CSpace::free_slot) returns it, and
-/// whoever freed the slot owns the reference and releases it with
-/// [`release_freed`](super::object::release_freed) once it holds no lock. A
-/// value dropped instead leaks the reference. One word, so a revoke's batch of
-/// them stays an array of words.
+/// [`CSpace::free_slot`](super::cspace::CSpace::free_slot) puts it into the hold's
+/// [`Batch`](super::owed::Batch), whose settling releases it once no lock is held,
+/// after the end of the receives it owes one. A value dropped instead leaks the
+/// reference. One word, so a revoke's batch of them stays an array of words.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
 pub struct FreedRef(NonNull<KernelObjectHeader>);
@@ -89,12 +89,6 @@ impl FreedRef
         }
     }
 
-    /// Whether the endpoint is owed anything ([`Self::receives`]).
-    pub fn ends_receives(self) -> bool
-    {
-        self.marked(USED | LAST)
-    }
-
     /// Where the slot's capability came from.
     pub fn origin(self) -> Origin
     {
@@ -108,10 +102,14 @@ impl FreedRef
         }
     }
 
-    /// The same reference as one of a sent capability. A move's freed source
-    /// slot is released as one, whatever its origin: the capability lives on in
-    /// the destination, so the reference is an object's last only when another
-    /// thread deleted it there meanwhile, and the mover is not to pay for that.
+    /// The same reference once no receive is owed an end by its free: what the
+    /// endpoint is still owed is the release of every waiter, if any.
+    pub fn owing_no_end(self) -> Self
+    {
+        self.without(USED)
+    }
+
+    /// The same reference, released as a sent capability's.
     pub fn as_sent(self) -> Self
     {
         Self(self.0.map_addr(|addr| addr | SENT))
@@ -207,10 +205,7 @@ mod tests
             let freed = FreedRef::new(object, receives, origin);
             assert_eq!(freed.object(), object);
             assert_eq!(freed.receives(), receives);
-            assert_eq!(freed.ends_receives(), receives != NONE);
             assert_eq!(freed.origin(), origin);
-            let sent = freed.as_sent();
-            assert_eq!(sent, FreedRef::new(object, receives, Origin::Sent));
         }
     }
 

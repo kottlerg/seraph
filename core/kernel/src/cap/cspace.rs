@@ -55,8 +55,12 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use super::free_slots::FreeSlots;
 use super::freed_ref::{FreedRef, Receives};
 use super::object::{CSpaceKernelObject, KernelObjectHeader};
+use super::owed::Batch;
+#[cfg(test)]
+use super::owed::By;
 use super::slot::{CSpaceId, CapTag, CapabilitySlot, Rights};
 use super::slot_header::{Entry, HeaderWord, Origin, SlotHeader};
+use super::unfinished::Unfinished;
 use crate::arch::nospec;
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -377,6 +381,15 @@ impl Unallocated for DirLevel3
     }
 }
 
+/// Warn that a caller frees the free slot `index`.
+#[cfg(not(test))]
+#[cold]
+#[inline(never)]
+fn warn_freed_twice(index: NonZeroU32)
+{
+    crate::kprintln!(warn: "cspace: slot freed twice, index={}", index);
+}
+
 /// Load entry `i` of the root region or directory page `entries` with
 /// `order`; an index past the entries, which no caller passes (each reduces
 /// its index below the entries' count), reads as unallocated: the level's
@@ -509,6 +522,9 @@ pub struct CSpace
     /// while the drain runs (core/kernel/docs/capability-internals.md
     /// § Teardown Drain).
     draining: AtomicBool,
+    /// The revokes of its capabilities that have not ended
+    /// (`cap::unfinished`); read and written only under `DERIVATION_LOCK`.
+    unfinished: Unfinished,
     /// Host-test stand-in for a finite slot-page pool: the heap pages the
     /// test stub may still allocate, `usize::MAX` for unbounded.
     #[cfg(test)]
@@ -522,7 +538,7 @@ impl CSpace
     /// host-test heap path); call [`Self::set_kobj`] to switch to a retype
     /// pool.
     ///
-    /// The fields are written in place, one by one, so the `CSpace` (2104 B,
+    /// The fields are written in place, one by one, so the `CSpace` (2312 B,
     /// 2 KiB of it the 256 level-one directory pointers) is never built on
     /// the caller's stack, and the callers' frames stay within the riscv64
     /// kernel frame bound (docs/coding-standards.md § Kernel Stack Frames).
@@ -557,6 +573,7 @@ impl CSpace
                 lock: _,
                 kobj: _,
                 draining: _,
+                unfinished: _,
                 #[cfg(test)]
                     test_page_budget: _,
             } = cs;
@@ -575,6 +592,7 @@ impl CSpace
             (&raw mut (*dst).lock).write(crate::sync::Spinlock::new());
             (&raw mut (*dst).kobj).write(AtomicPtr::new(core::ptr::null_mut()));
             (&raw mut (*dst).draining).write(AtomicBool::new(false));
+            (&raw mut (*dst).unfinished).write(Unfinished::new());
             #[cfg(test)]
             (&raw mut (*dst).test_page_budget)
                 .write(core::sync::atomic::AtomicUsize::new(usize::MAX));
@@ -585,7 +603,7 @@ impl CSpace
     #[cfg(test)]
     #[expect(
         clippy::large_stack_frames,
-        reason = "the returned `CSpace` (2104 B) and the `MaybeUninit` it is built in, on the \
+        reason = "the returned `CSpace` (2312 B) and the `MaybeUninit` it is built in, on the \
                   host test thread's stack; the kernel builds a `CSpace` only in place"
     )]
     pub fn new(id: CSpaceId) -> Self
@@ -643,6 +661,12 @@ impl CSpace
     pub fn id(&self) -> CSpaceId
     {
         self.id
+    }
+
+    /// The revokes of its capabilities that have not ended.
+    pub(super) fn unfinished(&self) -> &Unfinished
+    {
+        &self.unfinished
     }
 
     /// Mark this `CSpace` as draining: its teardown has begun the
@@ -1154,7 +1178,8 @@ impl CSpace
     }
 
     /// The slot `handle` names, with its index, while the slot holds the
-    /// handle's capability: occupied, and of the handle's generation. For the
+    /// handle's capability: occupied, of the handle's generation, and not buried
+    /// (`cap::unfinished`). For the
     /// paths that work on the slot itself under `DERIVATION_LOCK`, under which
     /// no slot is freed, so the answer holds for the caller's hold.
     ///
@@ -1164,9 +1189,28 @@ impl CSpace
     /// and an empty slot, so no object is reached through either.
     pub fn live_slot(&self, handle: u64) -> Option<(NonZeroU32, &CapabilitySlot)>
     {
+        self.slot_if(handle, HeaderWord::resolves)
+    }
+
+    /// [`Self::live_slot`], a buried slot included: the slot `handle` names while
+    /// it is occupied and of the handle's generation. For the delete, which
+    /// frees a buried slot too.
+    pub fn occupied_slot(&self, handle: u64) -> Option<(NonZeroU32, &CapabilitySlot)>
+    {
+        self.slot_if(handle, HeaderWord::live)
+    }
+
+    /// The slot at `handle`'s index, with the index, when `admits` says of its
+    /// word that a handle of this generation names it.
+    fn slot_if(
+        &self,
+        handle: u64,
+        admits: impl FnOnce(HeaderWord, u32) -> bool,
+    ) -> Option<(NonZeroU32, &CapabilitySlot)>
+    {
         let index = syscall::cap_handle_index(handle);
         let slot = self.slot(index)?;
-        let live = nospec::mask_if(slot.word().live(syscall::cap_handle_gen(handle)));
+        let live = nospec::mask_if(admits(slot.word(), syscall::cap_handle_gen(handle)));
         let named = nospec::select_ptr(live, core::ptr::from_ref(slot).cast_mut(), empty_slot());
         // SAFETY: `named` is `slot`, or the first slot of the static
         // `SENTINEL_LEAF`; both live as long as this borrow, and a slot is
@@ -1190,8 +1234,13 @@ impl CSpace
         self.next_leaf()
     }
 
-    /// Free the occupied slot `index`: clear it, at the next generation, and
-    /// give it back to the free slots.
+    /// Free `slot`, the occupied slot at `index` of this `CSpace`
+    /// ([`Self::live_slot`]), which is out of the derivation tree: clear it, at the
+    /// next generation, and give it back to the free slots. The reference it held on
+    /// its object goes to `batch`, which says after the hold what is owed for it
+    /// (`cap::owed`): whether a receive may wait that came through the capability
+    /// ([`HeaderWord::owes_end`]), and whether the slot was the last with the
+    /// Receive right on its endpoint. No slot is freed another way.
     ///
     /// The caller MUST hold `DERIVATION_LOCK`: it keeps every other free out,
     /// and the derivation code's occupancy gate (`resolve_slot`) relies on no
@@ -1203,46 +1252,15 @@ impl CSpace
     /// most one read section of each (core/kernel/docs/capability-internals.md
     /// § Lockless Lookup).
     ///
-    /// Returns the reference the slot held on its object, which the caller now
-    /// owns ([`FreedRef`]). It says whether a receive may wait that came
-    /// through the capability
-    /// ([`HeaderWord::owes_end`](super::slot_header::HeaderWord::owes_end)),
-    /// and whether the slot was the last with the Receive right on its endpoint
-    /// ([`Receives`]).
-    ///
-    /// Silently ignores an out-of-range, unmapped, or zero index. A Null slot
-    /// is on the recycled stack, never used, or a sibling's about to be
-    /// filled, and is refused with a warning.
-    pub fn free_slot(&self, index: u32) -> Option<FreedRef>
-    {
-        let nz_index = NonZeroU32::new(index)?;
-        self.free_found(nz_index, self.slot(index)?)
-    }
-
-    /// [`Self::free_slot`] of `slot`, which the caller found at `index` of
-    /// this `CSpace` ([`Self::live_slot`]).
-    pub fn free_found(&self, index: NonZeroU32, slot: &CapabilitySlot) -> Option<FreedRef>
-    {
-        self.free_as(index, slot, HeaderWord::owes_end)
-    }
-
-    /// [`Self::free_found`] of a slot whose capability the caller barred while
-    /// it was unused ([`SlotHeader::bar`]), if it is a Receive one: every
-    /// receive that marked it since reads the bar, or the free, and does not
-    /// wait, so the free owes the endpoint no end for them.
-    pub fn free_barred(&self, index: NonZeroU32, slot: &CapabilitySlot) -> Option<FreedRef>
-    {
-        self.free_as(index, slot, |_| false)
-    }
-
-    /// The free of [`Self::free_found`]; `owes` says of the word the close
-    /// found whether a receive may wait that came through the capability.
-    fn free_as(
-        &self,
-        index: NonZeroU32,
-        slot: &CapabilitySlot,
-        owes: impl FnOnce(HeaderWord) -> bool,
-    ) -> Option<FreedRef>
+    /// A Null slot is on the recycled stack, never used, or a sibling's about to
+    /// be filled, and is refused with a warning.
+    #[expect(
+        clippy::inline_always,
+        reason = "out of line, every delete pays a frame, the callee-saved spills of this body \
+                  and a batch in memory, whose path and room its constants fold away"
+    )]
+    #[inline(always)]
+    pub fn free_slot(&self, index: NonZeroU32, slot: &CapabilitySlot, batch: &mut Batch<'_>)
     {
         debug_assert!(
             self.slot(index.get())
@@ -1250,34 +1268,64 @@ impl CSpace
             "cspace: freed slot is not the index's"
         );
         let word = slot.word();
-        if word.tag() == CapTag::Null
+        let Some(object) = slot.object().filter(|_| word.tag() != CapTag::Null)
+        else
         {
             #[cfg(not(test))]
-            crate::kprintln!(warn: "cspace: slot freed twice, index={}", index);
-            return None;
-        }
+            warn_freed_twice(index);
+            return;
+        };
         // Uncounted before the slot closes: a receive reads the two in the
         // other order (core/kernel/src/ipc/recv_park/mod.rs § Ordering).
-        let released = slot.object().map(|object| {
-            // SAFETY: an occupied slot holds a reference on its object, so the
-            // object it names is live, of the type its tag names, and its fill
-            // counted it.
-            let last =
-                unsafe { super::object::note_slot_released(word.tag(), word.rights(), object) };
-            (object, last)
-        });
+        let last = if word.listed_or_closing()
+        {
+            self.uncount_marked(index, slot, object)
+        }
+        else
+        {
+            // SAFETY: read above, under `DERIVATION_LOCK`; the slot is freed
+            // below, in the same hold.
+            unsafe { slot.uncount(word, object) }
+        };
         // The free bumps the per-slot generation: every outstanding handle to
         // the prior occupant now carries a stale generation and fails
         // lookup_cap (#349).
         let closed = slot.free();
         self.free.push(index, |next| slot.set_next_free(next));
-        released.map(|(object, last)| {
-            let receives = Receives {
-                used: owes(closed),
-                last,
-            };
-            FreedRef::new(object, receives, closed.origin())
-        })
+        let receives = Receives {
+            used: closed.owes_end(),
+            last,
+        };
+        let freed = FreedRef::new(object, receives, closed.origin());
+        batch.put(freed, word.tag());
+    }
+
+    /// [`Self::free_slot`] of the slot `index` by a delete, for a test that settles
+    /// nothing: the reference it held. An index with no slot frees none.
+    #[cfg(test)]
+    pub fn free_one(&self, index: u32) -> Option<FreedRef>
+    {
+        let index = NonZeroU32::new(index)?;
+        let mut freed = [None];
+        let mut batch = Batch::new(By::Delete, &mut freed);
+        self.free_slot(index, self.slot(index.get())?, &mut batch);
+        batch.take().pop()
+    }
+
+    /// [`CapabilitySlot::uncount`] for [`Self::free_slot`], of a slot whose
+    /// capability an unfinished revoke marked: its own revoke goes with it.
+    #[cold]
+    #[inline(never)]
+    fn uncount_marked(
+        &self,
+        index: NonZeroU32,
+        slot: &CapabilitySlot,
+        object: NonNull<KernelObjectHeader>,
+    ) -> bool
+    {
+        super::unfinished::unlist(self, index, slot);
+        // SAFETY: `free_slot` holds `DERIVATION_LOCK`, and frees the slot next.
+        unsafe { slot.uncount(slot.word(), object) }
     }
 
     /// Enter the read section of `slot`, a slot of this `CSpace`, for a lookup
@@ -1823,7 +1871,7 @@ pub(super) mod tests
             None,
             "no page"
         );
-        cs.free_slot(index.get());
+        cs.free_one(index.get());
         assert_eq!(find(own), None, "a freed slot");
         assert_eq!(
             find(handle(index.get(), generation + 1)),
@@ -1856,7 +1904,7 @@ pub(super) mod tests
     {
         let cs = CSpace::new(0);
         let idx1 = take(&cs).unwrap();
-        cs.free_slot(idx1.get());
+        cs.free_one(idx1.get());
         // After freeing, the next allocate should return the same index.
         let idx2 = take(&cs).unwrap();
         assert_eq!(idx1, idx2, "freed slot should be reused");
@@ -1918,7 +1966,7 @@ pub(super) mod tests
         let s2 = take(&cs).unwrap();
         let s3 = take(&cs).unwrap();
 
-        cs.free_slot(s1.get());
+        cs.free_one(s1.get());
 
         // Must return s1 (recycled), not a fresh slot past s3.
         let s4 = take(&cs).unwrap();
@@ -1982,12 +2030,12 @@ pub(super) mod tests
             Err(CapError::PoolExhausted)
         );
         assert_eq!(count(obj), 3);
-        cs.free_slot(a.get());
-        cs.free_slot(b.get());
+        cs.free_one(a.get());
+        cs.free_one(b.get());
         assert_eq!(count(obj), 1);
-        cs.free_slot(b.get());
+        cs.free_one(b.get());
         assert_eq!(count(obj), 1, "a double free must not uncount");
-        cs.free_slot(c.get());
+        cs.free_one(c.get());
         assert_eq!(count(obj), 0);
     }
 
@@ -2029,22 +2077,22 @@ pub(super) mod tests
         // SAFETY: the state is leaked, so live for the test.
         assert!(unsafe { (*state).has_receiver() });
         assert_eq!(
-            cs.free_slot(s.get()),
+            cs.free_one(s.get()),
             Some(FreedRef::new(obj, Receives::default(), Origin::Own))
         );
         assert_eq!(count(), 3, "freeing the Send-only slot uncounts nothing");
         for slot in [a, b]
         {
             assert_eq!(
-                cs.free_slot(slot.get()),
+                cs.free_one(slot.get()),
                 Some(FreedRef::new(obj, Receives::default(), Origin::Own))
             );
         }
         assert_eq!(count(), 1);
-        assert_eq!(cs.free_slot(b.get()), None);
+        assert_eq!(cs.free_one(b.get()), None);
         assert_eq!(count(), 1, "a double free must not uncount");
         assert_eq!(
-            cs.free_slot(c.get()),
+            cs.free_one(c.get()),
             Some(FreedRef::new(
                 obj,
                 Receives {
@@ -2060,7 +2108,7 @@ pub(super) mod tests
             .insert_cap(CapTag::Notification, recv, 0, NonNull::dangling())
             .unwrap();
         assert_eq!(
-            cs.free_slot(other.get()),
+            cs.free_one(other.get()),
             Some(FreedRef::new(
                 NonNull::dangling(),
                 Receives::default(),
@@ -2094,7 +2142,7 @@ pub(super) mod tests
             (index, cs.cap_handle(index))
         };
         let (_kept, _) = insert();
-        let ends = |index: NonZeroU32| cs.free_slot(index.get()).unwrap().ends_receives();
+        let ends = |index: NonZeroU32| cs.free_one(index.get()).unwrap().receives().used;
 
         assert!(!ends(insert().0), "no receive came through it");
         let (used, handle) = insert();
@@ -2120,7 +2168,10 @@ pub(super) mod tests
         });
         cs.with_header(handle, SlotHeader::mark_used);
         let slot = cs.slot(moved.get()).unwrap();
-        assert!(!cs.free_barred(moved, slot).unwrap().ends_receives());
+        let mut freed = [None];
+        let mut batch = Batch::new(By::Call, &mut freed);
+        cs.free_slot(moved, slot, &mut batch);
+        assert!(!batch.take()[0].receives().used);
         let mut ran = false;
         cs.with_header(handle, |_| ran = true);
         assert!(!ran, "a stale handle reaches no header");
@@ -2214,14 +2265,14 @@ pub(super) mod tests
         let c = take(&cs).unwrap();
 
         // Build a multi-entry stack: a over b over c.
-        cs.free_slot(c.get());
-        cs.free_slot(b.get());
-        cs.free_slot(a.get());
+        cs.free_one(c.get());
+        cs.free_one(b.get());
+        cs.free_one(a.get());
 
         let free_before = cs.free_count();
         // Free a slot below the top of the stack again: pushed twice, it would
         // cycle the stack.
-        cs.free_slot(b.get());
+        cs.free_one(b.get());
         assert_eq!(cs.free_count(), free_before, "a double free was accepted");
 
         // Take every free slot: each index once, the recycled ones first, top
@@ -2253,7 +2304,7 @@ pub(super) mod tests
             let slot = cs.slot(index.get()).unwrap();
             assert!(cs.enter_slot(slot, slot.generation()).is_some());
             slot.header().exit();
-            cs.free_slot(index.get());
+            cs.free_one(index.get());
         }
         assert_eq!(cs.pre_allocate(IPC_RECV_RESERVE), Ok(()));
         let mut permits = cs.try_transfer_permits(2).unwrap();
@@ -2265,7 +2316,7 @@ pub(super) mod tests
             Origin::Own,
         );
         drop(permits);
-        cs.free_slot(kept.get());
+        cs.free_one(kept.get());
         // SAFETY: paired with the lock_raw above.
         unsafe { cs.lock.unlock_raw(saved) };
         assert_eq!(cs.populated_count(), 1);
@@ -2340,7 +2391,7 @@ pub(super) mod tests
                             let slot = cs.slot(f.index.get()).unwrap();
                             assert_eq!(slot.object(), Some(object));
                             assert_eq!(slot.generation(), f.generation);
-                            cs.free_slot(f.index.get());
+                            cs.free_one(f.index.get());
                         }
                     }
                 });
@@ -2404,7 +2455,7 @@ pub(super) mod tests
             last = Some(idx);
         }
         let freed = last.expect("at least one general allocation");
-        cs.free_slot(freed.get());
+        cs.free_one(freed.get());
         assert_eq!(take(&cs), Ok(freed));
     }
 

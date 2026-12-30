@@ -11,8 +11,8 @@ kernel would read as an argument left out: `cap_create_endpoint_anchored` and
 `cap_create_notification_anchored` return `InvalidCapability` for an anchor of 0 ("no anchor") and
 `cap_copy` for a destination `CSpace` of 0 ("the caller's own"), and `cap_derive_badge` returns
 `InvalidArgument` for a badge of 0 ("inherit") and `cap_derive_range` for a length of 0 ("the
-whole"). Others compose calls: `cap_revoke_all` retries `cap_revoke` while it reports `Interrupted`,
-yielding the CPU before each retry, and `random_u64` draws through `getrandom` and returns
+whole"). Others compose calls: `cap_revoke_all` repeats `cap_revoke` while it reports `Interrupted`,
+yielding the CPU before each further call, and `random_u64` draws through `getrandom` and returns
 `InvalidState` on a short count. `thread_configure` and `thread_configure_with_tls` build the
 register file a thread starts with and write it through `SYS_THREAD_WRITE_REGS`. Untyped entries
 (`raw_syscall3` to `raw_syscall6`) pass their argument registers as given, for harness tests of the

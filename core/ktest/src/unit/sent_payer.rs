@@ -19,8 +19,7 @@
 use syscall::{
     cap_bind_death, cap_copy, cap_create_aspace, cap_create_cspace, cap_create_endpoint,
     cap_create_notification, cap_create_thread, cap_delete, cap_derive, cap_info, cap_move,
-    event_queue_create_observed, mmio_map, pool_donate, thread_exit, thread_set_affinity,
-    thread_sleep,
+    event_queue_create_observed, mmio_map, thread_exit, thread_set_affinity, thread_sleep,
 };
 use syscall_abi::{
     CAP_INFO_MEMORY_AVAILABLE, CSPACE_IPC_RECV_RESERVE, PAGE_SIZE, RIGHTS_ALL, RIGHTS_EP_RECEIVE,
@@ -28,7 +27,7 @@ use syscall_abi::{
 };
 
 use super::locked_windows::{BOUND, CALL_LABEL, Waiters};
-use super::teardown_windows::{Owned, mmio_arena_pages, probe_page_cap};
+use super::teardown_windows::{Owned, probe_page_cap};
 use crate::icount::{cycles, grew};
 use crate::spawn::{
     ArgBlock, child_args, configure_and_start_thread, wait_until_exited, wait_until_in_syscall,
@@ -44,8 +43,9 @@ const HELD_MANY: u32 = 16_384;
 /// Observer nodes of the event queue in the round that has many: more than
 /// [`HELD_MANY`], since a node costs its teardown the least.
 const NODES_MANY: u32 = 65_536;
-/// Mappings of the `Mmio` object in the round that has many.
-const MAPPINGS_MANY: u32 = 1024;
+/// Mappings of the `Mmio` object in the round that has many: as many as the
+/// kernel's `MMIO_MAPPINGS` lets one object have.
+const MAPPINGS_MANY: u32 = 4;
 /// The CPU the case's thread is pinned to, whose cycle counter it reads.
 const CASE_CPU: u32 = 0;
 /// Base of the mappings in the fresh address space of the `Mmio` path, inside
@@ -191,13 +191,6 @@ pub fn rounds(ctx: &TestContext, count: u32) -> Result<TestResult, &'static str>
 /// Measure every path before judging any, so a failure's log has them all.
 fn compare(ctx: &TestContext, count: u32) -> Result<TestResult, &'static str>
 {
-    // The spill chunks of the mappings come from ktest's own arena.
-    pool_donate(
-        ctx.memory_base,
-        ctx.cspace_cap,
-        mmio_arena_pages(u64::from(MAPPINGS_MANY)),
-    )
-    .map_err(|_| "sent_payer: fund ktest's arena failed")?;
     let mut verdict = Ok(());
     for path in &PATHS
     {

@@ -45,7 +45,7 @@ the free path.
 Beyond the bootstrap pool, memmgr also receives RAM at init's reap
 (`DONATE_MEMORY_CAPS`: RAM caps beyond the bootstrap round, init's
 `MemoryAlloc` leftovers, init's ELF segments, InitInfo, stack, boot-module ELF
-sources, reclaim scratch, AP trampoline; see
+sources, reclaim scratch; see
 [`services/init/docs/bootstrap.md`](../../init/docs/bootstrap.md#handover)
 §"Handover"). Both entry points feed the same free
 pool, so every pool frame is uniform anonymous RAM: a consumer may map any of
@@ -1054,15 +1054,15 @@ merged with its neighbours there; a teardown runs in batches of `TEARDOWN_STEPS`
 unmap and cut in spans of `REGION_SPAN_CHUNKS`; a grant is found by its region id in its record's
 grant tree, in O(log g) of the caller's g grants; a size class's walk and a record's lists are
 bounded or indexed; the revokes of a dead process's charge-only grants, whose length the lendees
-choose, run under no lock with a yield after each and after each kernel call within one, so at most
-one call's `MAX_REVOKE_BATCHES`, about 0.2 s at an assumed 200 ns an edit, counts at a time
-(§ Reclamation); a walk of a budget chain (a charge, its admission and a fault's reservation, a
-resident count, a reclaim rate or floor, a limit event, the free of a chain) visits at most
-`MAX_NODE_DEPTH` (256) nodes (§ Distribution policy), reading at most 8 slots a node, so an eviction
-slice's 512 rate walks read at most about 655 000 slots, about 7 ms at an assumed 10 ns a slot; a
-short selection's release of superpage windows makes one pass over at most `RESERVING_WINDOWS_MAX`
-(256) windows, about 18 ms at an estimated 2 µs a split (§ Superpage windows, Bound); a seal maps
-nothing, and an object's retire unmaps nothing ([Memory objects](#memory-objects)).
+choose, run under no lock with a yield after each and after each kernel call within one, so one
+call's batch counts at a time (§ Reclamation); a walk of a budget chain (a charge, its admission and
+a fault's reservation, a resident count, a reclaim rate or floor, a limit event, the free of a
+chain) visits at most `MAX_NODE_DEPTH` (256) nodes (§ Distribution policy), reading at most 8 slots
+a node, so an eviction slice's 512 rate walks read at most about 655 000 slots, about 7 ms at an
+assumed 10 ns a slot; a short selection's release of superpage windows makes one pass over at most
+`RESERVING_WINDOWS_MAX` (256) windows, about 18 ms at an estimated 2 µs a split (§ Superpage
+windows, Bound); a seal maps nothing, and an object's retire unmaps nothing ([Memory
+objects](#memory-objects)).
 
 ---
 

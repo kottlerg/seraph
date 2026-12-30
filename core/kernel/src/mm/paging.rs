@@ -22,8 +22,8 @@
 //! stack immediately after `activate`. The framebuffer and arch kernel MMIO
 //! regions above the RAM ceiling (`max_phys_rounded`, the 2 MiB-rounded top of
 //! RAM-backed memory) get 4 KiB direct-map pages, and the AP trampoline page
-//! is identity-mapped until [`unmap_identity_page`] retires it after SMP
-//! bringup.
+//! is identity-mapped until [`unmap_identity_page`] retires the mapping after
+//! SMP bringup; [`map_identity_page`] maps it again while a stopped CPU starts.
 //!
 //! ## Table frames: a BSS seed, then carved RAM
 //!
@@ -157,7 +157,7 @@ pub enum PagingError
     /// carve in stage 2 (its size is an upper bound, so this is a defect).
     OutOfFrames,
     /// The target virtual address is not mapped (returned by the protect walk,
-    /// `AddressSpace::protect_page` and `LeafPiece::protect_page`).
+    /// `Edit::protect`).
     NotMapped,
     /// A permission change asked for write or execute that the leaf's
     /// [`LeafGrant`] lacks (returned by the protect walk).
@@ -284,11 +284,13 @@ impl LeafGrant
         }
     }
 
-    /// Whether a leaf with this grant may take the rights `flags`: write only
-    /// when it grants write, execute only when it grants execute.
-    pub fn admits(self, flags: PageFlags) -> bool
+    /// Whether a leaf with this grant may take the write and execute rights
+    /// `asked`: write only when it grants write, execute only when it grants
+    /// execute.
+    #[inline]
+    pub fn admits(self, asked: Self) -> bool
     {
-        (self.writable || !flags.writable) && (self.executable || !flags.executable)
+        (self.writable || !asked.writable) && (self.executable || !asked.executable)
     }
 }
 
@@ -1170,7 +1172,7 @@ fn check_direct_map_below_image(info: &BootInfo, dm_base: u64)
 /// The kernel's other mappings are at high virtual addresses (direct map,
 /// kernel image), so the low-VA identity mapping does not conflict. Once SMP
 /// bringup completes, [`unmap_identity_page`] (called in Phase 8) retires the
-/// mapping so the page can be reclaimed as a Memory cap.
+/// mapping, so no writable and executable page stays mapped.
 #[cfg(not(test))]
 fn map_ap_trampoline(root_va: u64, trampoline: u64, pool: &mut PoolState)
 -> Result<(), PagingError>
@@ -1179,15 +1181,18 @@ fn map_ap_trampoline(root_va: u64, trampoline: u64, pool: &mut PoolState)
     {
         return Ok(());
     }
-    // R/W/X: the trampoline page contains startup code AND writable patch areas.
-    let rwx = PageFlags {
-        readable: true,
-        writable: true,
-        executable: true,
-        cache: CacheMode::WriteBack,
-    };
-    crate::mm::page_table::map_page(root_va, trampoline, trampoline, rwx, pool)
+    crate::mm::page_table::map_page(root_va, trampoline, trampoline, TRAMPOLINE_FLAGS, pool)
 }
+
+/// Flags of the AP trampoline page's identity mapping: the page holds startup
+/// code and the areas the starting CPU writes.
+#[cfg(not(test))]
+const TRAMPOLINE_FLAGS: PageFlags = PageFlags {
+    readable: true,
+    writable: true,
+    executable: true,
+    cache: CacheMode::WriteBack,
+};
 
 /// Find the handoff stack's guard page (`handoff_guard_for`), reading the
 /// stack's base mark through the bootloader's tables, and record it for
@@ -1298,36 +1303,116 @@ fn framebuffer_above(info: &BootInfo, max_phys_rounded: u64) -> Option<(u64, u64
     })
 }
 
-/// Tear down a 4 KiB identity mapping (VA == PA) in the kernel root page
-/// table, flush the local TLB, and broadcast a shootdown to all other
-/// online CPUs so the underlying physical page becomes reclaim-safe.
-///
-/// Used to retire the AP-trampoline identity mapping after SMP bringup
-/// completes. The walk only clears the leaf PTE; intermediate tables are
-/// left in place because they host other live low-VA mappings — notably
-/// the boot-stack identity mapping installed by `init_kernel_page_tables`
-/// — and freeing them would corrupt unrelated live state.
+/// The kernel root's level 0 entry of the identity page at `pa` (VA = PA).
+/// `None` before Phase 3, and when an entry on the path names no table.
 ///
 /// # Safety
-/// `pa` must be 4 KiB-aligned. No thread (BSP or AP) may execute code on
-/// or reference data inside the page after this returns. Caller need not
-/// hold any lock, but must not migrate between CPUs during the call (each
-/// implementation flushes the local TLB and reads the current CPU to exclude
-/// it from the shootdown before disabling preemption).
+/// The caller serialises every writer of the entry.
+#[cfg(not(test))]
+unsafe fn identity_slot(pa: u64) -> Option<&'static core::sync::atomic::AtomicU64>
+{
+    use crate::mm::page_table::{Root, find_table};
+
+    let root_pa = kernel_root_table_pa();
+    if root_pa == 0
+    {
+        return None;
+    }
+    // SAFETY: the kernel root installed in Phase 3 is never freed, and the
+    // direct map reaches it.
+    let root = unsafe { Root::at(phys_to_virt(root_pa)) };
+    // SAFETY: as above, for the tables under it. Relaxed: no CPU edits a
+    // directory entry of this part of the tree after Phase 3.
+    let table = unsafe {
+        find_table(
+            root,
+            pa,
+            0,
+            core::sync::atomic::Ordering::Relaxed,
+            phys_to_virt,
+        )
+    };
+    table.map(|table| table.slot(0, pa))
+}
+
+/// Tear down a 4 KiB identity mapping (VA == PA) in the kernel root page
+/// table, flush the local TLB, and broadcast a shootdown to all other
+/// online CPUs. Does nothing where the root holds no level 0 entry for `pa`.
+///
+/// Used to retire the AP trampoline page's identity mapping once every CPU it
+/// started is online: after SMP bringup, and after each later start. Only the
+/// leaf entry is cleared; the tables above it are left in place because they
+/// host other live low-VA mappings (the boot-stack identity mapping installed
+/// by `init_kernel_page_tables`) and the leaf of the next start.
+///
+/// # Safety
+/// `pa` must be 4 KiB-aligned. No CPU may execute code on the page, or
+/// reference its data through the identity mapping, after this returns. The
+/// caller serialises every [`map_identity_page`] and `unmap_identity_page` of
+/// `pa`, and must not migrate between CPUs during the call (the local flush
+/// comes before preemption is disabled for the shootdown).
 #[cfg(not(test))]
 pub unsafe fn unmap_identity_page(pa: u64)
 {
-    // SAFETY: arch implementation handles the walk, local invalidate, and
-    // cross-CPU shootdown; caller's pa-aligned + no-live-reference contract
-    // is forwarded.
-    unsafe {
-        arch_paging::unmap_identity_page(pa);
-    }
+    use core::sync::atomic::Ordering;
+
+    // SAFETY: the caller serialises the entry's writers.
+    let Some(slot) = (unsafe { identity_slot(pa) })
+    else
+    {
+        return;
+    };
+    slot.store(0, Ordering::Relaxed);
+
+    // SAFETY: supervisor mode; a flush of any address is sound.
+    unsafe { arch_paging::flush_page(pa) };
+
+    let cpu_count = crate::sched::CPU_COUNT.load(Ordering::Relaxed) as usize;
+    let remote = crate::cpu_mask::MaskSource::Below(cpu_count);
+    crate::percpu::preempt_disable();
+    // SAFETY: the kernel root is a live root; remote names every CPU (the
+    // shootdown leaves this one and those not online out, and returns at once
+    // when no other is left); preemption disabled around the shootdown. Tag 0:
+    // this is a kernel identity mapping, not a tagged user space.
+    unsafe { crate::mm::tlb_shootdown::shootdown(kernel_root_table_pa(), &remote, pa, 0) };
+    crate::percpu::preempt_enable();
 }
 
 /// Test stub.
 #[cfg(test)]
 pub unsafe fn unmap_identity_page(_pa: u64) {}
+
+/// Map the AP trampoline page at its physical address again (VA = PA), as
+/// [`map_ap_trampoline`] did, in the leaf table [`unmap_identity_page`] left in
+/// place. Returns whether there was one, which there is once Phase 3 mapped
+/// `pa`.
+///
+/// No CPU is told. A CPU may cache the absent entry this replaces where
+/// `arch_paging::CACHES_NOT_PRESENT_ENTRIES` says so, but the one CPU that
+/// fetches through the mapping, the one being started, flushes its whole TLB
+/// before it does (`ap_trampoline`).
+///
+/// # Safety
+/// `pa` must be the AP trampoline page, and the caller serialises every
+/// `map_identity_page` and [`unmap_identity_page`] of it.
+#[cfg(not(test))]
+#[must_use]
+pub unsafe fn map_identity_page(pa: u64) -> bool
+{
+    use crate::mm::page_table::EntryFormat;
+
+    // SAFETY: the caller serialises the entry's writers.
+    let Some(slot) = (unsafe { identity_slot(pa) })
+    else
+    {
+        return false;
+    };
+    slot.store(
+        arch_paging::Entries::page(pa, TRAMPOLINE_FLAGS),
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    true
+}
 
 /// Map kernel image sections with W^X permissions using 4 KiB pages.
 ///
@@ -1507,6 +1592,7 @@ mod tests
             executable,
             cache: CacheMode::WriteBack,
         };
+        let asked = |writable, executable| LeafGrant::of(rights(writable, executable));
         let none = LeafGrant::default();
         let write = LeafGrant {
             writable: true,
@@ -1522,15 +1608,15 @@ mod tests
         };
         for grant in [none, write, exec, both]
         {
-            assert!(grant.admits(rights(false, false)), "{grant:?}");
+            assert!(grant.admits(asked(false, false)), "{grant:?}");
         }
-        assert!(!none.admits(rights(true, false)));
-        assert!(!none.admits(rights(false, true)));
-        assert!(write.admits(rights(true, false)));
-        assert!(!write.admits(rights(false, true)));
-        assert!(exec.admits(rights(false, true)));
-        assert!(!exec.admits(rights(true, false)));
-        assert!(both.admits(rights(true, false)) && both.admits(rights(false, true)));
+        assert!(!none.admits(asked(true, false)));
+        assert!(!none.admits(asked(false, true)));
+        assert!(write.admits(asked(true, false)));
+        assert!(!write.admits(asked(false, true)));
+        assert!(exec.admits(asked(false, true)));
+        assert!(!exec.admits(asked(true, false)));
+        assert!(both.admits(asked(true, false)) && both.admits(asked(false, true)));
         assert_eq!(LeafGrant::of(rights(true, false)), write);
         assert_eq!(LeafGrant::of(rights(false, true)), exec);
         assert_eq!(LeafGrant::of(rights(false, false)), none);

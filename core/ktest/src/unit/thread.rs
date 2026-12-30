@@ -548,7 +548,7 @@ pub fn derive_band_after_slot_reuse(ctx: &TestContext) -> TestResult
 
     let part = cap_derive_range(reused, RIGHTS_ALL, BAND_CUT, 1)
         .map_err(|_| "thread::derive_band_after_slot_reuse: cap_derive_range failed")?;
-    syscall::cap_revoke(reused)
+    syscall::cap_revoke_all(reused)
         .map_err(|_| "thread::derive_band_after_slot_reuse: cap_revoke failed")?;
     if syscall::cap_info(part, syscall_abi::CAP_INFO_TAG_RIGHTS).is_ok()
     {

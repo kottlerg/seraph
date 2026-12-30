@@ -22,9 +22,9 @@ arch-specific extractors are
 ## Scope
 
 The bootloader parses a minimal subset of ACPI: the RSDP, XSDT, MADT,
-MCFG, DMAR and TPM2 (for aperture seeds alone), (RISC-V only) SPCR and RHCT, and every SSDT,
-which it scans for the QEMU VMGENID `VGIA` named DWORD without evaluating AML. Every other
-table (FADT, DSDT, BERT, EINJ, …) is left untouched; it remains
+MCFG, DMAR and TPM2 (for aperture seeds alone), (RISC-V only) SPCR and RHCT, the FADT's sleep
+registers and the FACS it names, and every SSDT, which it scans for the QEMU VMGENID `VGIA` named
+DWORD without evaluating AML. Every other table (DSDT, BERT, EINJ, …) is left untouched; it remains
 reachable from the RSDP via the passthrough `BootInfo.acpi_rsdp`
 pointer, and any userspace component that needs it re-parses the tree
 itself (see [firmware-parsing.md](firmware-parsing.md)).
@@ -69,6 +69,8 @@ The XSDT pointer at RSDP offset 24 is the authoritative table root; the
 | RHCT | `"RHCT"` | RISC-V only, Step 9 (`populate_kernel_mmio`): `BootInfo.kernel_mmio.timebase_freq` from the time-base-frequency field, and the `HART_CAP_*` bits (Sstc, Svpbmt, Svinval, Svnapot, Ssaia, Zawrs, Zicfiss) named by every ISA-string node (a per-bit AND; zero when no ISA-string node exists); and whether every one names Zimop and Zcmop, which the bootloader checks itself and does not pass on. |
 | SRAT | `"SRAT"` | `BootInfo.numa`: each enabled Processor Local APIC (type 0), Processor Local x2APIC (type 2) and RINTC (type 7) affinity gives its CPU's proximity domain (a RINTC names its hart through the ACPI processor UID the MADT's RINTC entry carries), and each enabled Memory Affinity (type 1) gives a RAM range with its domain. Domains become dense node ids in ascending order ([boot-flow.md](boot-flow.md) § Step 5). |
 | SLIT | `"SLIT"` | `BootInfo.numa` distances: the byte at `from * localities + to` for each pair of nodes' domains. Taken only when every pair is well-formed (10 on the diagonal, above 10 elsewhere); otherwise the kernel takes its default distances. Read only beside an SRAT. |
+| FADT | `"FACP"` | Every architecture where an RSDP is present, Step 9: `BootInfo.sleep`. On ACPI fixed hardware, the ports `PM1a_CNT_BLK` and, when present, `PM1b_CNT_BLK`; with `HW_REDUCED_ACPI` set, `SLEEP_CONTROL_REG` and `SLEEP_STATUS_REG`, each a port or a byte of memory; and the FACS's address, `X_FIRMWARE_CTRL` when it is non-zero, else `FIRMWARE_CTRL`. The record is whole or all zero. The decoder is the one devmgr serves acpid's registers from ([shared/firmware-tables](../../../shared/firmware-tables/README.md)), so the kernel checks a caller's capability against the register devmgr carved it over. |
+| FACS | `"FACS"` | Its signature and a length of 64 bytes or more, as the check that the address the FADT gives holds one; its 64 bytes must lie in memory the map gives to firmware data ([firmware-parsing.md](firmware-parsing.md) § Table Bounds). Nothing is read out of it. |
 | SSDT | `"SSDT"` | Every architecture where an RSDP is present, Step 9: `BootInfo.vmgenid_paddr`, the non-zero, 4 KiB-aligned `VGIA` named-DWORD value plus the 40-byte GUID offset; an SSDT whose OEM table ID starts with `VMGENID` is preferred, otherwise the first SSDT carrying the pattern. No AML is evaluated. |
 
 After the table walk, the seeder (`core/boot/src/tables.rs::aperture_seeds`) appends the arch's

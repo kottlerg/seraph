@@ -5,9 +5,9 @@
 
 //! The formats of the firmware's tables, decoded once for every consumer:
 //! the ACPI RSDP, system description table header, XSDT, MCFG and MADT
-//! structures (`acpi`), the DMAR's remapping structures (`dmar`), the
-//! SPCR (`spcr`), and the flattened device tree (`fdt`), with the
-//! fixed-width field reads under them (`bytes`).
+//! structures (`acpi`), the FADT (`fadt`), the DMAR's remapping structures
+//! (`dmar`), the SPCR (`spcr`), and the flattened device tree (`fdt`), with
+//! the fixed-width field reads under them (`bytes`).
 //!
 //! The crate reads the tables' layouts and nothing of what they mean: which
 //! interrupt line a table routes, which unit translates a function, and
@@ -26,6 +26,7 @@
 pub mod acpi;
 pub mod bytes;
 pub mod dmar;
+pub mod fadt;
 pub mod fdt;
 #[cfg(any(test, kani, fuzzing))]
 pub mod property;
@@ -56,7 +57,7 @@ mod tests
     use std::vec::Vec;
 
     use crate::fdt::{self, FdtEvent};
-    use crate::{acpi, dmar, property, spcr};
+    use crate::{acpi, dmar, fadt, property, spcr};
 
     /// The checked-in fuzz inputs of the kinds given (`seeds`,
     /// `regressions`).
@@ -135,5 +136,47 @@ mod tests
             ),
             "a device tree of an ECAM node"
         );
+    }
+
+    // Defect caught: seeds that no longer reach a FADT decoder's acceptance,
+    // so the fuzz target starts from refusals alone for it.
+    #[test]
+    fn the_seeds_reach_the_acceptance_of_every_fadt_decoder()
+    {
+        let seeds = fuzz_inputs(&["seeds"]);
+        let any = |accepts: &dyn Fn(&[u8]) -> bool| seeds.iter().any(|s| accepts(s));
+        assert!(
+            any(&|s| fadt::fadt_rtc_registers(s).is_some()),
+            "the RTC's registers"
+        );
+        assert!(any(&|s| fadt::fadt_dsdt_phys(s).is_some()), "the DSDT");
+        assert!(any(&|s| fadt::fadt_facs_phys(s).is_some()), "the FACS");
+        assert!(any(&|s| fadt::fadt_sci_int(s).is_some()), "SCI_INT");
+        for block in [
+            fadt::FadtBlock::Pm1aEvt,
+            fadt::FadtBlock::Pm1aCnt,
+            fadt::FadtBlock::Gpe0,
+            fadt::FadtBlock::SmiCmd,
+        ]
+        {
+            assert!(
+                any(&|s| fadt::fadt_io_block(s, block).is_some()),
+                "{block:?}"
+            );
+        }
+        for register in [fadt::SleepRegister::Control, fadt::SleepRegister::Status]
+        {
+            assert!(
+                any(&|s| fadt::fadt_sleep_register(s, register).is_some()),
+                "{register:?}"
+            );
+        }
+        for space in [fadt::Space::Io, fadt::Space::Memory]
+        {
+            assert!(
+                any(&|s| fadt::fadt_reset_register(s).is_some_and(|r| r.register.space == space)),
+                "RESET_REG in {space:?}"
+            );
+        }
     }
 }

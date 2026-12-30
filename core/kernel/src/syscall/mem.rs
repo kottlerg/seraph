@@ -24,6 +24,8 @@ use super::long_call::Pieces;
 #[cfg(not(test))]
 use super::{Progress, UserFrame};
 #[cfg(not(test))]
+use crate::mm::page_table::Edit;
+#[cfg(not(test))]
 use crate::mm::user_span::Target;
 // The host-test stubs keep the arch frame type in their signatures.
 #[cfg(test)]
@@ -540,14 +542,14 @@ unsafe fn map_piece(
 /// Svnapot 64 KiB group) whose address and frame are both group-aligned is
 /// mapped in one step, already coalesced; every other page, and a group that
 /// step declines, page by page (core/kernel/docs/memory-internals.md § NAPOT
-/// Contiguity (RISC-V)), in one [`LeafPiece`], so that the leaves the piece
+/// Contiguity (RISC-V)), in one [`Edit`], so that the leaves the piece
 /// replaces cost one remote invalidation. Either way a call leaves what
 /// mapping page by page leaves: the pages before the first that fails stay
 /// mapped, and that one fails with `OutOfMemory`. The caller promotes the
 /// windows the piece completed (core/kernel/docs/memory-internals.md § Large
 /// Leaves).
 ///
-/// [`LeafPiece`]: crate::mm::address_space::LeafPiece
+/// [`Edit`]: crate::mm::page_table::Edit
 ///
 /// # Safety
 /// `aso` is a live `AddressSpaceObject` and `aspace` its `AddressSpace`, both
@@ -580,22 +582,14 @@ unsafe fn map_range(
     // spares nothing for one leaf.
     if pages == 1
     {
+        let flags = flags.for_frame(phys.start);
         // SAFETY: the caller's contract, for the one page.
-        return unsafe {
-            aspace.map_page_pooled(
-                virts.start,
-                phys.start,
-                flags.for_frame(phys.start),
-                grant,
-                aso,
-            )
-        }
-        .map_err(|()| SyscallError::OutOfMemory);
+        return unsafe { Edit::map_page(aspace, aso, virts.start, phys.start, flags, grant) }
+            .map_err(|()| SyscallError::OutOfMemory);
     }
     // SAFETY: aso wraps aspace, both pinned for the call; the piece is
     // page-aligned in the user half; no lock is held (the caller's contract).
-    let mut piece =
-        unsafe { crate::mm::address_space::LeafPiece::begin(aspace, aso, virts.start, pages) };
+    let mut piece = unsafe { Edit::piece(aspace, aso, virts.start, pages) };
     let mut virt = virts.start;
     let mut frame = phys.start;
     while virt < virts.end && frame < phys.end
@@ -610,14 +604,14 @@ unsafe fn map_range(
         let step = if let Some(group_flags) = group_flags
             // SAFETY: the caller's contract, for each page of the group, which
             // lies in both ranges.
-            && unsafe { aspace.map_group_pooled(virt, frame, group_flags, grant, aso) }
+            && unsafe { piece.map_group(virt, frame, group_flags, grant) }
         {
             GROUP_BYTES
         }
         else
         {
             // SAFETY: the caller's contract, for this page.
-            unsafe { piece.map_page(virt, frame, flags.for_frame(frame), grant) }
+            unsafe { piece.map(virt, frame, flags.for_frame(frame), grant) }
                 .map_err(|()| SyscallError::OutOfMemory)?;
             PAGE_SIZE as u64
         };
@@ -933,18 +927,18 @@ pub fn sys_mem_unmap(tf: UserFrame) -> Result<Progress, SyscallError>
     {
         // SAFETY: aso wraps aspace, both resolved from the same capability;
         // the page is user-range (validated above); no lock is held.
-        unsafe { aspace.unmap_page(virt_base, aso) };
+        unsafe { Edit::unmap_page(aspace, aso, virt_base) };
         return Ok(Progress::Done);
     }
     // A span of one piece is cleared with no piece walk.
     if crate::mm::address_space::in_one_piece(virt_base, virt_end)
     {
         // SAFETY: as for each piece of the walk below.
-        unsafe { aspace.unmap_piece(virt_base, page_count, aso, tables) };
+        unsafe { Edit::piece(aspace, aso, virt_base, page_count) }.unmap_span(tables);
         return Ok(Progress::Done);
     }
     // The span in 2 MiB pieces, each cleared, invalidated and released under
-    // one `pt_lock` hold (`AddressSpace::unmap_piece`), an absent table
+    // one `pt_lock` hold (`Edit::unmap_span`), an absent table
     // passed over whole, and with `MEM_UNMAP_RECLAIM_PTS` each table the
     // clear left empty reclaimed to the AS's pool.
     let end = super::long_call::in_pieces(
@@ -954,7 +948,7 @@ pub fn sys_mem_unmap(tf: UserFrame) -> Result<Progress, SyscallError>
             // SAFETY: aso wraps aspace, both resolved from the same
             // capability; the piece is page-aligned and user-range (validated
             // above); no lock is held.
-            unsafe { aspace.unmap_piece(va, pages, aso, tables) };
+            unsafe { Edit::piece(aspace, aso, va, pages) }.unmap_span(tables);
             Ok::<(), SyscallError>(())
         },
         super::long_call::stops_after_batch,
@@ -1108,8 +1102,8 @@ pub fn sys_mem_protect(tf: UserFrame) -> Result<Progress, SyscallError>
     if walk_pages == 1
     {
         // SAFETY: as for each piece of the walk below.
-        if unsafe { aspace.protect_page(virt_base, page_flags, aso) }
-            .map_err(|e| protect_refused(&e))?
+        let protected = unsafe { Edit::protect_page(aspace, aso, virt_base, page_flags) };
+        if protected.map_err(|e| protect_refused(&e))?
         {
             // SAFETY: the page is in the user half; aso wraps aspace; no
             // pt_lock is held.
@@ -1150,8 +1144,8 @@ pub fn sys_mem_protect(tf: UserFrame) -> Result<Progress, SyscallError>
 }
 
 /// Protect the `pages` pages from `va`, one 2 MiB piece of a
-/// `SYS_MEM_PROTECT` span, to `flags`, in one `LeafPiece`, so that the leaves
-/// the piece narrows cost one remote invalidation; then make each window the
+/// `SYS_MEM_PROTECT` span, to `flags`, in one `Edit`, so that the leaves the
+/// piece narrows cost one remote invalidation; then make each window the
 /// protect left one translation one large leaf again
 /// (core/kernel/docs/memory-internals.md § Large Leaves). Each page is also
 /// bounded by its own leaf's grant, the Write and Execute of the capability
@@ -1180,24 +1174,23 @@ unsafe fn protect_piece(
     let mut candidates: Option<(u64, u64)> = None;
     {
         // SAFETY: the caller's contract.
-        let mut piece =
-            unsafe { crate::mm::address_space::LeafPiece::begin(aspace, aso, va, pages) };
+        let mut piece = unsafe { Edit::piece(aspace, aso, va, pages) };
         // The piece lies in the user half, so its pages do not wrap.
         let piece_end = va.wrapping_add((pages as u64).wrapping_mul(PAGE_BYTES));
         for virt in (va..piece_end).step_by(crate::mm::PAGE_SIZE)
         {
             // SAFETY: virt is in the user range (the caller's contract).
-            // Whether it is mapped is checked by protect_page itself under
-            // pt_lock, which refuses an unmapped page with NotMapped.
+            // Whether it is mapped is checked by protect itself under pt_lock,
+            // which refuses an unmapped page with NotMapped.
             let may_promote =
-                unsafe { piece.protect_page(virt, flags) }.map_err(|e| protect_refused(&e))?;
+                unsafe { piece.protect(virt, flags) }.map_err(|e| protect_refused(&e))?;
             if may_promote
             {
                 candidates = Some((candidates.map_or(virt, |(first, _)| first), virt));
             }
         }
     }
-    // A window none of whose pages protect_page flagged cannot be promoted,
+    // A window none of whose pages protect flagged cannot be promoted,
     // and is not walked.
     if let Some((first, last)) = candidates
     {
@@ -1209,7 +1202,7 @@ unsafe fn protect_piece(
     Ok(())
 }
 
-/// The `SYS_MEM_PROTECT` error of a page's refusal (`protect_page`):
+/// The `SYS_MEM_PROTECT` error of a page's refusal (`Edit::protect`):
 /// `InvalidAddress` for a page not mapped, `InsufficientRights` for one
 /// whose grant refuses the flags, `InvalidArgument` when a large leaf cannot
 /// be split.
@@ -1251,6 +1244,7 @@ pub fn sys_aspace_harvest(tf: UserFrame) -> Result<u64, crate::uaccess::Restarta
 {
     use crate::cap::object::AddressSpaceObject;
     use crate::cap::slot::AsRights;
+    use crate::mm::page_table::WarmLargeLeaf;
     use crate::syscall::current_tcb;
     use syscall::{HARVEST_SPLIT, MAX_HARVEST_PAGES};
 
@@ -1332,11 +1326,19 @@ pub fn sys_aspace_harvest(tf: UserFrame) -> Result<u64, crate::uaccess::Restarta
     // A split demotes each warm large leaf the clear reaches, so the next
     // harvest reads its pages one by one (core/kernel/docs/memory-internals.md
     // § Large Leaves).
+    let warm = if flags & HARVEST_SPLIT == 0
+    {
+        WarmLargeLeaf::Keep
+    }
+    else
+    {
+        WarmLargeLeaf::Split
+    };
     // SAFETY: aso is the AddressSpaceObject `aspace_slot` pins for the call.
-    let split = (flags & HARVEST_SPLIT != 0).then(|| unsafe { &*aso });
-    // SAFETY: as for read_accessed; `bitmap` is what it wrote; split wraps
-    // aspace.
-    unsafe { aspace.clear_accessed(virt_base, page_count, bitmap, split) };
+    let aso = unsafe { &*aso };
+    // SAFETY: as for read_accessed; `bitmap` is what it wrote; aso wraps
+    // aspace, and no lock is held.
+    unsafe { aspace.clear_accessed(virt_base, page_count, bitmap, aso, warm) };
     Ok(accessed)
 }
 
@@ -1700,6 +1702,7 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
 {
     use crate::cap::derivation::DERIVATION_LOCK;
     use crate::cap::object::MemoryObject;
+    use crate::cap::owed::{Batch, By};
     use crate::cap::slot::MemRights;
     use crate::syscall::current_tcb;
 
@@ -1811,10 +1814,15 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
         .store(false, core::sync::atomic::Ordering::Release);
 
     // SAFETY: caller_cspace is the running thread's own CSpace, live while the
-    // thread runs; DERIVATION_LOCK is held.
-    unsafe { (*caller_cspace).free_slot(tail_index.get()) };
-
-    DERIVATION_LOCK.write_unlock();
+    // thread runs.
+    let cs = unsafe { &*caller_cspace };
+    let mut freed = [None];
+    let mut batch = Batch::new(By::Delete, &mut freed);
+    if let Some(slot) = cs.slot(tail_index.get())
+    {
+        cs.free_slot(tail_index, slot, &mut batch);
+    }
+    let owed = batch.end_hold();
     // Drop both write locks before releasing the tail's reference (the
     // release can free the tail, which takes other locks).
     release_objects();
@@ -1823,10 +1831,8 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
     // the tail, so the free happens when that pin drops; owns_memory was
     // cleared above, so the free does not return the merged range to the
     // buddy allocator (the parent now covers it).
-    // SAFETY: tail_obj_nn is the object the freed slot referenced, live
-    // until this release; that reference is released exactly once, here;
-    // syscall context with no lock held.
-    unsafe { crate::cap::object::release_ref(tail_obj_nn) };
+    // SAFETY: syscall context with no lock held; the reference is the batch's.
+    unsafe { owed.release() };
 
     Ok(0)
 }

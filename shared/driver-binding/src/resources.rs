@@ -106,8 +106,9 @@ pub const FLAG_INCLUDE_PCI_ALL: u64 = 1 << 0;
 pub const FLAG_ADOPT: u64 = 1 << 1;
 /// `IOMMU_UNIT` flag: the driver is a restarted instance whose units lost
 /// their state in a system sleep; the driver sets the unit up empty, as at
-/// boot, and takes devmgr's replay until its commit. A round with
-/// [`FLAG_ADOPT`] too is refused.
+/// boot, or adopts it when it finds that every unit kept its state, and takes
+/// devmgr's replay until its commit. A round with [`FLAG_ADOPT`] too is
+/// refused.
 pub const FLAG_REBUILD: u64 = 1 << 2;
 /// Data words of an `IOMMU_UNIT` round before its scope words: the kind, the
 /// segment, and the flags.
@@ -226,7 +227,8 @@ pub enum UnitStart
     Adopt,
     /// Program the unit as [`Self::Reset`] does, then take the replay an
     /// adopting instance takes until its commit: the unit lost its state in a
-    /// system sleep, and no other function reaches memory meanwhile
+    /// system sleep, and no other function reaches memory meanwhile. A
+    /// driver that finds every unit kept its state adopts them instead
     /// ([`FLAG_REBUILD`]).
     Rebuild,
 }

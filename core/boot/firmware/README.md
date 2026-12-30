@@ -20,7 +20,9 @@ It provides:
   base (`madt_lapic_base`) and AIA controllers (`madt_aia`); the RHCT's timebase and the hart
   capabilities every ISA node names (`rhct_hart_caps`); the VMGENID SSDT's GUID address
   (`vmgenid_guid`); the TPM2 table's register window (`tpm2_register_window`); the DMAR's remapping
-  units' register windows (`dmar_register_windows`); and the SPCR's MMIO UART (`spcr_mmio_base`).
+  units' register windows (`dmar_register_windows`); the SPCR's MMIO UART (`spcr_mmio_base`); and
+  the FADT's sleep registers with the FACS's address (`sleep_registers`) and whether the bytes there
+  are a FACS (`is_facs`).
 - **The device tree** (`dtb`): `Tree`, over a blob `firmware_tables::fdt::Fdt` accepts, with its
   walks (`CompatibleWalk`, `CpuWalk`, `CpuIntcWalk`) and what they met past their bounds
   (`Limits`): the CPUs, their hart IDs, ISA capabilities and paging modes, the timebase, the AIA
@@ -50,8 +52,8 @@ the layout its specification gives, on any input. Its drivers are the fuzz targe
 `boot-firmware` (`xtask/fuzz/targets`), which starts from the seeds under
 `fuzz/boot-firmware/seeds/` (QEMU's q35 and `virt` tables and device tree, the same machines'
 SRAT, SLIT and device tree with two NUMA nodes, the `virt` device tree with its supervisor-level
-APLIC at base 0, and hand-built memory maps, TPM2 tables, a VMGENID
-SSDT and CPU lists); the replay of those seeds and any
+APLIC at base 0, and hand-built memory maps, TPM2 tables, a VMGENID SSDT, a FACS, two
+hardware-reduced FADTs and CPU lists); the replay of those seeds and any
 `fuzz/boot-firmware/regressions/` in the crate's tests; and the Kani proofs in each module's
 `proofs`, whose comments state their bounds and the walks the fuzz target checks instead.
 
@@ -71,7 +73,7 @@ core/boot/firmware/
 └── src/
     ├── lib.rs                  # Crate root; the replay of the fuzz inputs
     ├── region.rs               # The memory map's descriptors and the table bounds
-    ├── acpi.rs                 # MADT, RHCT, VMGENID SSDT, TPM2, DMAR and SPCR readings
+    ├── acpi.rs                 # MADT, RHCT, VMGENID SSDT, TPM2, DMAR, SPCR and FADT readings
     ├── dtb.rs                  # The device tree's walks and Tree
     ├── seeds.rs                # The MMIO aperture seeds
     ├── cpus.rs                 # The CPU-ID placement

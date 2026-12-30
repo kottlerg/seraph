@@ -84,7 +84,7 @@ init (see [process-lifecycle.md](../../../docs/process-lifecycle.md) §"Init rea
 - The bootloader-scratch subset recorded in `BootInfo.reclaim_ranges` (the raw UEFI
   memory-map buffers among it, the map taken at entry and step 7's, each zeroed after its last
   read in step 9), minted
-  in Phase 7 (the AP trampoline page is late-minted in Phase 8) and zeroed
+  in Phase 7 and zeroed
   whole by the kernel in Phase 9, before init runs. See
   [initialization.md](../../kernel/docs/initialization.md) §"Phase 7: Capability System",
   and §"Phase 3: Kernel Page Tables" step 7 for the bootloader page-table

@@ -66,7 +66,7 @@
 //! came through the capability (`cap::slot_header` § Which receives a Receive
 //! capability owes an end). Every one of these accesses, the hint byte's write
 //! included, is `SeqCst`, but for the header's close and bar, which a `SeqCst`
-//! fence follows (`endpoint::interrupt_receives`): so the single total order of
+//! fence follows (`endpoint::cut_receives`): so the single total order of
 //! `SeqCst` operations puts one side's write before the other side's read. A
 //! receiver that misses the caller, the free or the bar is found by the other
 //! side's scan, and one that the scan misses reads the caller, the free or the
@@ -82,7 +82,9 @@
 //! the receive loads the header, then the count ([`Refusal::of`]). A load that
 //! reads the header closed, or any later word of it, is an acquire of that
 //! close, so the load of the count reads the decrement: a receive whose
-//! capability was the last answers `NoReceiver`, never `Interrupted`.
+//! capability was the last answers `NoReceiver`, never `Interrupted`. A burial
+//! (`cap::slot::CapabilitySlot::bury`) makes the same two writes in the same
+//! order, and leaves the drain to whoever frees the slot.
 //!
 //! Only the owning CPU writes a slot's queue and receiver words and a record's
 //! stamp, with interrupts off, so none of its own accesses interleave. Any CPU
@@ -269,8 +271,9 @@ impl RecvParkSlot
     /// Whether the slot holds `receiver` for a call to find: in a live record,
     /// or one in transit that no lock holder took. A call that won the record
     /// has the receiver once it pinned it. For the host tests, between the
-    /// CPUs' steps.
+    /// CPUs' steps; a proof's build has none (`crate::host`).
     #[cfg(test)]
+    #[cfg(not(kani))]
     pub fn holds(&self, receiver: &ThreadControlBlock) -> bool
     {
         let stamp = self.stamp.peek();
@@ -726,6 +729,10 @@ impl RecvParkTable
 /// the hint at a slot before it publishes there, and moves the hint only when
 /// the slot it names does not name this queue.
 ///
+/// The front of the queue can hold receivers whose receives a cut has ended
+/// ([`Self::next_cut`]) and no thread has woken yet: those of a round before the
+/// endpoint's. No call takes one.
+///
 /// Every method runs under the owning endpoint's `ep.lock` but
 /// [`Self::wait_transits`]. The queue must not move while a thread is on it
 /// or a slot names it.
@@ -782,12 +789,43 @@ impl RecvQueue
         unsafe { (*tcb).recv_park_slot = core::ptr::null() };
     }
 
-    /// Remove and return the longest-waiting queued receiver, or null when
-    /// none is queued.
+    /// Remove and return the queued receiver a call takes, or null when there is
+    /// none: the longest-waiting one, but none whose receive a cut has ended,
+    /// which `round`, the endpoint's, tells. While ended receivers wait at the
+    /// front for the thread that wakes them, it is the newest, so that no call
+    /// walks past them however many they are. The round is read only when a
+    /// receiver is queued: it is outside the cache line a call reads anyway.
     ///
     /// # Safety
     /// The endpoint's lock is held.
-    pub unsafe fn pop(&mut self) -> *mut ThreadControlBlock
+    pub unsafe fn pop(&mut self, round: &u32) -> *mut ThreadControlBlock
+    {
+        // SAFETY: the lock is held (contract).
+        let head = unsafe { self.waiting.head() };
+        // SAFETY: a queued receiver is a live TCB, and the lock is held.
+        if head.is_null() || !round_before(unsafe { (*head).recv_round }, *round)
+        {
+            // SAFETY: forwarded caller contract.
+            return unsafe { self.waiting.pop() };
+        }
+        let newest = self.waiting.newest();
+        // Rounds never fall along the queue: when the newest is ended, all are.
+        // SAFETY: as for head; the queue is not empty.
+        if round_before(unsafe { (*newest).recv_round }, *round)
+        {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: newest is on this queue; the lock is held.
+        unsafe { self.waiting.remove(newest) };
+        newest
+    }
+
+    /// Remove and return the longest-waiting queued receiver, whether its
+    /// receive has ended or not, or null when none is queued.
+    ///
+    /// # Safety
+    /// The endpoint's lock is held.
+    pub unsafe fn pop_any(&mut self) -> *mut ThreadControlBlock
     {
         // SAFETY: forwarded caller contract.
         unsafe { self.waiting.pop() }
@@ -935,33 +973,32 @@ impl RecvQueue
         core::ptr::null_mut()
     }
 
-    /// The next receive `drain` ends, claimed or dequeued, or null when it has
-    /// ended every one it must; the winner owns the receiver's episode.
+    /// The next receiver of the cut of the endpoint's receives, claimed from a
+    /// CPU's slot, or null once the cut is made; the winner owns the receiver's
+    /// episode.
     ///
-    /// The drain must end each receive that waited on the endpoint before the
-    /// free it follows, and may end others once. It first takes the receivers
-    /// in the slots of the first `cpus` CPUs, each CPU visited once: a receive
-    /// that publishes in a slot after the visit reads the free, by the
-    /// rendezvous of the module's § Ordering, and does not wait there unless
-    /// its own capability is still held. It then raises `round`, the
-    /// endpoint's, and takes the queued receivers of older rounds. Only then:
-    /// an eviction may queue a receiver from a slot before the drain visits
-    /// it, and that receiver, queued with the round of the time, must come out
-    /// older. Rounds never fall along the queue, so the first receiver of the
-    /// drain's own round or a later one ends it, and a receiver that receives
-    /// again meanwhile, queued with the new round, is not ended again.
+    /// The cut ends each receive that waited on the endpoint before the free it
+    /// follows, and may end others once. It first takes the receivers in the
+    /// slots of the first `cpus` CPUs, each CPU visited once: a receive that
+    /// publishes in a slot after the visit reads the free, by the rendezvous of
+    /// the module's § Ordering, and does not wait there unless its own
+    /// capability is still held. It then raises `round`, the endpoint's, which
+    /// ends every queued receive at once, however many there are: each is of an
+    /// older round. Only then: an eviction may queue a receiver from a slot
+    /// before the cut visits it, with the round of the time, and that receive
+    /// must be ended too. A call takes none that is ended ([`Self::pop`]), and
+    /// [`Self::next_ended`] gives their receivers to whoever wakes them.
     ///
     /// Each call visits the CPUs from where the last one stopped, so the whole
-    /// drain makes one pass over them, whatever joins between two holds of the
-    /// lock. Two drains of one endpoint interleave freely: each stops at its
-    /// own round, and what one takes the other needs not.
+    /// cut makes one pass over them, whatever joins between two holds of the
+    /// lock.
     ///
     /// # Safety
     /// The endpoint's lock is held; `hints` are its slot hints and `round` its
     /// round.
-    pub unsafe fn next_interrupted<'t>(
+    pub unsafe fn next_cut<'t>(
         &mut self,
-        drain: &mut InterruptDrain,
+        cut: &mut Cut,
         round: &mut u32,
         hints: &[AtomicU8],
         cpus: usize,
@@ -969,40 +1006,44 @@ impl RecvQueue
     ) -> *mut ThreadControlBlock
     {
         let queue = core::ptr::from_ref(self);
-        let own = if let Some(own) = drain.round
+        while cut.next_cpu < cpus
         {
-            own
-        }
-        else
-        {
-            while drain.next_cpu < cpus
+            let cpu = cut.next_cpu;
+            cut.next_cpu = cpu.wrapping_add(1);
+            let Some(index) = hint_of(hints, cpu)
+            else
             {
-                let cpu = drain.next_cpu;
-                drain.next_cpu = cpu.wrapping_add(1);
-                let Some(index) = hint_of(hints, cpu)
-                else
-                {
-                    break;
-                };
-                let got = claim_in(table_of(cpu).slot(index), queue);
-                if !got.is_null()
-                {
-                    return got;
-                }
+                break;
+            };
+            let got = claim_in(table_of(cpu).slot(index), queue);
+            if !got.is_null()
+            {
+                return got;
             }
-            *round = round.wrapping_add(1);
-            drain.round = Some(*round);
-            *round
-        };
+        }
+        *round = round.wrapping_add(1);
+        core::ptr::null_mut()
+    }
+
+    /// Remove and return the longest-waiting receiver that a cut before the
+    /// round `before` ended, or null when none is left; the winner owns the
+    /// receiver's episode. Two threads that wake the ended receivers of one
+    /// endpoint interleave freely, and a cut meanwhile gives neither more to do:
+    /// each stops at the round it read when it began.
+    ///
+    /// # Safety
+    /// As for [`Self::pop`].
+    pub unsafe fn next_ended(&mut self, before: u32) -> *mut ThreadControlBlock
+    {
         // SAFETY: the lock is held (contract).
         let head = unsafe { self.waiting.head() };
         // SAFETY: a queued receiver is a live TCB, and the lock is held.
-        if head.is_null() || !round_before(unsafe { (*head).recv_round }, own)
+        if head.is_null() || !round_before(unsafe { (*head).recv_round }, before)
         {
             return core::ptr::null_mut();
         }
-        // SAFETY: the lock is held (contract).
-        unsafe { self.waiting.pop() }
+        // SAFETY: forwarded caller contract.
+        unsafe { self.pop_any() }
     }
 
     /// Whether a slot of the first `cpus` CPUs' tables holds a receiver
@@ -1154,33 +1195,28 @@ fn claim_in(slot: &RecvParkSlot, queue: *const RecvQueue) -> *mut ThreadControlB
 }
 
 /// Whether round `a` came before round `b`, the two less than half the count
-/// apart: a receiver stays queued through no more raises than there are drains
-/// at work, since each drain dequeues every receiver of a round before its own.
+/// apart: a receiver stays queued through no more raises than there are threads
+/// that wake ended receivers at work, since each takes every receiver of a round
+/// before the one it read.
 const fn round_before(a: u32, b: u32) -> bool
 {
     let ahead = b.wrapping_sub(a);
     ahead != 0 && ahead < 1 << 31
 }
 
-/// How far a drain that ends an endpoint's receives has come
-/// ([`RecvQueue::next_interrupted`]).
-pub struct InterruptDrain
+/// How far a cut of an endpoint's receives has come ([`RecvQueue::next_cut`]).
+pub struct Cut
 {
     /// The next CPU whose slot it visits.
     next_cpu: usize,
-    /// The round it raised the endpoint to, once it has visited every CPU.
-    round: Option<u32>,
 }
 
-impl InterruptDrain
+impl Cut
 {
-    /// A drain that has ended no receive yet.
+    /// A cut that has ended no receive yet.
     pub const fn new() -> Self
     {
-        Self {
-            next_cpu: 0,
-            round: None,
-        }
+        Self { next_cpu: 0 }
     }
 }
 
@@ -1318,8 +1354,7 @@ mod tests
     use crate::sync::atomic::AtomicU8;
 
     use super::{
-        InterruptDrain, ParkChoice, RecvParkTable, RecvQueue, Refusal, Settle, WaitQueue,
-        recv_park_hint_bytes,
+        Cut, ParkChoice, RecvParkTable, RecvQueue, Refusal, Settle, WaitQueue, recv_park_hint_bytes,
     };
     use crate::sched::MAX_CPUS;
     use crate::sched::thread::ThreadControlBlock;
@@ -1452,12 +1487,12 @@ mod tests
             choice
         }
 
-        /// The next receiver `drain` ends on `q`, `visits` counting each CPU's
-        /// table reads.
-        fn interrupt(
+        /// The next receiver `cut` claims on `q`, `visits` counting each CPU's
+        /// table reads; `None` once the cut is made.
+        fn cut(
             &mut self,
             q: usize,
-            drain: &mut InterruptDrain,
+            cut: &mut Cut,
             visits: &core::cell::RefCell<Vec<u32>>,
         ) -> Option<usize>
         {
@@ -1471,8 +1506,8 @@ mod tests
             };
             // SAFETY: the test's thread stands for the lock holder.
             let got = unsafe {
-                self.queues[q].next_interrupted(
-                    drain,
+                self.queues[q].next_cut(
+                    cut,
                     &mut self.rounds[q],
                     &self.hints[q],
                     base + tables.len(),
@@ -1482,7 +1517,21 @@ mod tests
             self.index_of(got)
         }
 
-        /// A fresh count of table reads for [`Self::interrupt`].
+        /// The next ended receiver of a round before `before` on `q`.
+        fn ended(&mut self, q: usize, before: u32) -> Option<usize>
+        {
+            // SAFETY: the test's thread stands for the lock holder.
+            let got = unsafe { self.queues[q].next_ended(before) };
+            self.index_of(got)
+        }
+
+        /// The receivers of `q` that calls take, in turn.
+        fn pop_all(&mut self, q: usize) -> Vec<usize>
+        {
+            core::iter::from_fn(|| self.pop(q)).collect()
+        }
+
+        /// A fresh count of table reads for [`Self::cut`].
         fn visits(&self) -> core::cell::RefCell<Vec<u32>>
         {
             core::cell::RefCell::new(vec![0; self.base + self.tables.len()])
@@ -1557,7 +1606,7 @@ mod tests
         fn pop(&mut self, q: usize) -> Option<usize>
         {
             // SAFETY: as for claim.
-            let got = unsafe { self.queues[q].pop() };
+            let got = unsafe { self.queues[q].pop(&self.rounds[q]) };
             self.index_of(got)
         }
 
@@ -1857,10 +1906,11 @@ mod tests
         }
     }
 
-    // Guards: a receive left waiting by the drain of a freed capability, one
-    // ended twice, and a drain that visits a CPU's slot again.
+    // Guards: a receive left waiting by the free of a capability, one ended
+    // twice, a cut that visits a CPU's slot again, and a call that takes a
+    // receive the cut ended.
     #[test]
-    fn a_drain_ends_every_receive_once_and_leaves_those_that_receive_again()
+    fn a_cut_ends_every_receive_once_and_leaves_those_that_receive_again()
     {
         for base in bases(3)
         {
@@ -1869,29 +1919,31 @@ mod tests
             f.park(0, 1, 0);
             f.park(0, 2, 2);
             let visits = f.visits();
-            let mut drain = InterruptDrain::new();
-            assert_eq!(f.interrupt(0, &mut drain, &visits), Some(0), "base {base}");
-            // Receiver 0 receives again, behind the CPUs the drain visited;
-            // receiver 3 queues before the drain reaches the queue.
+            let mut cut = Cut::new();
+            assert_eq!(f.cut(0, &mut cut, &visits), Some(0), "base {base}");
+            // Receiver 0 receives again, behind the CPUs the cut visited;
+            // receiver 3 queues before the cut reaches the queue.
             f.park(0, 0, 0);
             f.park(0, 3, 0);
-            assert_eq!(f.interrupt(0, &mut drain, &visits), Some(2), "base {base}");
-            assert_eq!(f.interrupt(0, &mut drain, &visits), Some(1), "base {base}");
-            // Receiver 1 receives again, now of the drain's own round.
+            assert_eq!(f.cut(0, &mut cut, &visits), Some(2), "base {base}");
+            assert_eq!(f.cut(0, &mut cut, &visits), None, "base {base}");
+            assert_eq!(f.pop(0), None, "base {base}: a call took an ended receive");
+            let before = f.rounds[0];
+            assert_eq!(f.ended(0, before), Some(1), "base {base}");
+            // Receiver 1 receives again, now of the round the cut raised.
             assert_eq!(f.park(0, 1, 0), ParkChoice::Queue);
-            assert_eq!(f.interrupt(0, &mut drain, &visits), Some(3), "base {base}");
-            assert_eq!(f.interrupt(0, &mut drain, &visits), None, "base {base}");
-            assert_eq!(f.interrupt(0, &mut drain, &visits), None, "base {base}");
+            assert_eq!(f.ended(0, before), Some(3), "base {base}");
+            assert_eq!(f.ended(0, before), None, "base {base}");
             assert!(visits.borrow().iter().all(|&n| n == 1), "base {base}");
             assert_eq!(f.local(0, 0), Some(0), "base {base}");
             assert_eq!(f.pop(0), Some(1), "base {base}");
         }
     }
 
-    // Guards: the receiver an eviction moves from a slot the drain has yet to
+    // Guards: the receiver an eviction moves from a slot the cut has yet to
     // visit to the queue, past a round raised too early.
     #[test]
-    fn a_drain_ends_a_receive_evicted_before_it_visits_its_slot()
+    fn a_cut_ends_a_receive_evicted_before_it_visits_its_slot()
     {
         let mut f = Fixture::new(6, 6, 2, 0);
         f.park(0, 5, 0);
@@ -1900,39 +1952,90 @@ mod tests
             f.park(q, q, 1);
         }
         let visits = f.visits();
-        let mut drain = InterruptDrain::new();
-        assert_eq!(f.interrupt(0, &mut drain, &visits), Some(5));
+        let mut cut = Cut::new();
+        assert_eq!(f.cut(0, &mut cut, &visits), Some(5));
         assert!(matches!(f.park(4, 4, 1), ParkChoice::Evict { .. }));
-        assert_eq!(f.interrupt(0, &mut drain, &visits), Some(0));
-        assert_eq!(f.interrupt(0, &mut drain, &visits), None);
+        assert_eq!(f.cut(0, &mut cut, &visits), None);
+        assert_eq!(f.pop(0), None);
+        assert_eq!(f.ended(0, f.rounds[0]), Some(0));
+        assert_eq!(f.ended(0, f.rounds[0]), None);
     }
 
-    // Guards: two drains of one endpoint that miss a receive between them, and
-    // the round's wrap at 2^32.
+    // Guards: two frees of one endpoint that miss a receive between them, a
+    // thread that wakes receivers for as long as others are ended, and the
+    // round's wrap at 2^32.
     #[test]
-    fn two_drains_share_the_queue_and_stop_at_their_own_rounds_across_the_wrap()
+    fn two_threads_wake_the_ended_receivers_and_stop_at_their_own_rounds_across_the_wrap()
     {
         for start in [0, u32::MAX - 1, u32::MAX]
         {
             let mut f = Fixture::new(4, 1, 1, 0);
             f.rounds[0] = start;
-            f.park(0, 0, 0);
-            f.park(0, 1, 0);
-            f.park(0, 2, 0);
+            for t in 0..3
+            {
+                f.park(0, t, 0);
+            }
             let visits = f.visits();
-            let (mut first, mut second) = (InterruptDrain::new(), InterruptDrain::new());
-            assert_eq!(f.interrupt(0, &mut first, &visits), Some(0), "{start}");
-            assert_eq!(f.interrupt(0, &mut first, &visits), Some(1), "{start}");
-            // Receiver 1 queues with the first drain's round, the second drain
-            // then takes both rounds before its own.
+            assert_eq!(f.cut(0, &mut Cut::new(), &visits), Some(0), "{start}");
+            let mut rest = Cut { next_cpu: 1 };
+            assert_eq!(f.cut(0, &mut rest, &visits), None, "{start}");
+            let first = f.rounds[0];
+            assert_eq!(f.ended(0, first), Some(1), "{start}");
+            // Receiver 1 queues with the first cut's round; the second cut
+            // ends it too.
             f.park(0, 0, 0);
             f.park(0, 1, 0);
-            assert_eq!(f.interrupt(0, &mut second, &visits), Some(0), "{start}");
-            assert_eq!(f.interrupt(0, &mut second, &visits), Some(2), "{start}");
-            assert_eq!(f.interrupt(0, &mut first, &visits), None, "{start}");
-            assert_eq!(f.interrupt(0, &mut second, &visits), Some(1), "{start}");
-            assert_eq!(f.interrupt(0, &mut second, &visits), None, "{start}");
+            assert_eq!(f.cut(0, &mut Cut::new(), &visits), Some(0), "{start}");
+            assert_eq!(f.cut(0, &mut Cut { next_cpu: 1 }, &visits), None, "{start}");
+            let second = f.rounds[0];
+            assert_eq!(f.pop(0), None, "{start}");
+            assert_eq!(f.ended(0, first), Some(2), "{start}");
+            assert_eq!(f.ended(0, first), None, "{start}: not the second's");
+            assert_eq!(f.ended(0, second), Some(1), "{start}");
+            assert_eq!(f.ended(0, second), None, "{start}");
             assert!(f.queues[0].is_empty(), "{start}");
+            f.park(0, 3, 0);
+            f.park(0, 0, 0);
+            assert_eq!(f.pop_all(0), [0], "{start}");
+        }
+    }
+
+    // Guards: a call that takes an ended receiver, or misses one that waits
+    // behind it, whichever of the ended ones a cancel or an expiry removed.
+    #[test]
+    fn a_call_takes_the_receivers_behind_the_ended_ones_whichever_are_removed()
+    {
+        // Receivers 1 to 3 are ended on the queue, 4 and 5 join after.
+        for (gone, left) in [
+            (vec![3], vec![1, 2]),
+            (vec![1], vec![2, 3]),
+            (vec![3, 2, 1], vec![]),
+            (vec![1, 2, 3], vec![]),
+        ]
+        {
+            let mut f = Fixture::new(6, 1, 1, 0);
+            for t in 0..4
+            {
+                f.park(0, t, 0);
+            }
+            let visits = f.visits();
+            assert_eq!(f.cut(0, &mut Cut::new(), &visits), Some(0));
+            assert_eq!(f.cut(0, &mut Cut { next_cpu: 1 }, &visits), None);
+            for t in [0, 4, 5]
+            {
+                f.park(0, t, 0);
+            }
+            for &t in &gone
+            {
+                assert!(f.remove(0, t), "{gone:?}");
+            }
+            // The newest first while an ended receiver waits ahead of them.
+            let order = if left.is_empty() { [4, 5] } else { [5, 4] };
+            assert_eq!(f.pop_all(0), order, "{gone:?}");
+            let before = f.rounds[0];
+            let woken: Vec<_> = core::iter::from_fn(|| f.ended(0, before)).collect();
+            assert_eq!(woken, left, "{gone:?}");
+            assert!(f.queues[0].is_empty(), "{gone:?}");
         }
     }
 

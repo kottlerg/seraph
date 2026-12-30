@@ -274,8 +274,8 @@ pub fn kernel_ports() -> Vec<firmware::acpid::Range>
 /// serves none.
 pub fn acpi_io_block(
     _firmware: &Firmware,
-    _block: firmware::acpi::FadtBlock,
-) -> Option<(u64, firmware::acpi::IoBlock)>
+    _block: firmware_tables::fadt::FadtBlock,
+) -> Option<(u64, firmware_tables::fadt::IoBlock)>
 {
     None
 }

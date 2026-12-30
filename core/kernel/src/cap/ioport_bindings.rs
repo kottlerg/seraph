@@ -6,13 +6,16 @@
 //! Per-thread I/O-port binding table: the x86-64 I/O permission bitmap a
 //! thread runs with, and the record of every `SYS_IOPORT_BIND` behind it.
 //!
-//! `SYS_IOPORT_BIND` records each binding against the `IoPort` object it was
-//! made through. When that object is freed — its capability deleted, or
-//! revoked through an ancestor — [`withdraw_everywhere`] drops the object's
-//! records from every thread and rebuilds each bitmap from the
-//! bindings that remain, so a port another live binding still grants stays
-//! permitted. The rebuilt bitmap reaches a CPU that is running the thread
-//! through the lazy IOPB reload of `arch::current::gdt`
+//! `SYS_IOPORT_BIND` records each binding twice: in the thread's table, against
+//! the `IoPort` object it was made through, and in that object, which names at
+//! most [`MAX_BOUND_THREADS`] threads ([`BoundThreads`]). When the object is
+//! freed — its capability deleted, or revoked through an ancestor —
+//! [`withdraw`] drops its records from those threads and rebuilds each bitmap
+//! from the bindings that remain, so a port another live binding still grants
+//! stays permitted. A table that is freed first takes its thread out of every
+//! object it names. [`LINKS`] is held over each change of the two records, so
+//! that each names only what is live. The rebuilt bitmap reaches a CPU that is
+//! running the thread through the lazy IOPB reload of `arch::current::gdt`
 //! (`invalidate_all_iopbs`). See
 //! core/kernel/docs/capability-internals.md § `IoPort` Bindings.
 //!
@@ -20,17 +23,101 @@
 //! (`ThreadIopb`, `IOPB_PARTS` page-sized parts), all taken from the pool of
 //! the bound thread's own `CSpace` ([`TABLE_PAGES`]). The table never outlives
 //! that pool: the thread's dealloc returns it, and if the `CSpace` dies first
-//! its teardown does ([`free_tables_batch`]), each under the thread's
-//! `sched_lock`. The bitmap sits at offset 0,
-//! so the TCB's `iopb` pointer is the bitmap the context switch loads. Every
-//! change of the bitmap's bytes gives it a new generation ([`next_generation`]),
-//! which the context switch compares with the one its CPU's TSS holds to skip
-//! the copy of an unchanged bitmap. On RISC-V the bitmap has no part and no
-//! thread ever binds.
+//! its teardown does ([`free_tables_batch`]), each through [`free_table`]. The
+//! bitmap sits at offset 0, so the TCB's `iopb` pointer is the bitmap the
+//! context switch loads. Every change of the bitmap's bytes gives it a new
+//! generation ([`next_generation`]), which the context switch compares with the
+//! one its CPU's TSS holds to skip the copy of an unchanged bitmap. On RISC-V
+//! the bitmap has no part and no thread ever binds.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use crate::arch::current::{IOPB_PART_BYTES, IOPB_PARTS, ThreadIopb};
+#[cfg(not(test))]
+use crate::cap::object::IoPortObject;
+use crate::sched::thread::ThreadControlBlock;
+#[cfg(not(test))]
+use crate::sync::Spinlock;
+
+/// Held over every change of a binding: a bind, the withdrawal of an `IoPort`
+/// object's bindings, and the free of a thread's table. While it is held, every
+/// thread an object names is live and holds a table that names the object, and
+/// every object a table names is live. Taken before the thread's `sched_lock`,
+/// and under a registry list lock by the walk of [`free_tables_batch`]
+/// (core/kernel/docs/scheduling-internals.md § Lock Hierarchy).
+///
+/// One lock for the system: only binds, the free of an `IoPort` object with a
+/// bound thread, and the end of a thread with a table take it, each for one
+/// table's change.
+#[cfg(not(test))]
+static LINKS: Spinlock = Spinlock::new();
+
+/// Most threads bound through one `IoPort` object at a time. A bind of another
+/// returns `QuotaExceeded`. The free of the object withdraws every binding, in
+/// the thread that deletes or revokes the capability, so this bounds what one
+/// such capability costs that thread.
+pub const MAX_BOUND_THREADS: usize = 4;
+
+/// The threads bound through one `IoPort` object. Every use but the first look
+/// of a withdrawal is under [`LINKS`].
+pub struct BoundThreads([AtomicPtr<ThreadControlBlock>; MAX_BOUND_THREADS]);
+
+impl BoundThreads
+{
+    /// No thread.
+    pub const fn new() -> Self
+    {
+        Self([const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_BOUND_THREADS])
+    }
+
+    /// Name `tcb` in a free entry; `false` when there is none. The caller has
+    /// seen that the object does not name `tcb` yet.
+    fn add(&self, tcb: *mut ThreadControlBlock) -> bool
+    {
+        self.replace(core::ptr::null_mut(), tcb)
+    }
+
+    /// Whether one more thread can be named.
+    fn has_room(&self) -> bool
+    {
+        self.0
+            .iter()
+            .any(|entry| entry.load(Ordering::Relaxed).is_null())
+    }
+
+    /// Name `tcb` no more.
+    fn remove(&self, tcb: *mut ThreadControlBlock)
+    {
+        let named = self.replace(tcb, core::ptr::null_mut());
+        debug_assert!(
+            named,
+            "a table names an IoPort object that does not name its thread"
+        );
+    }
+
+    /// Put `new` in the first entry that holds `old`, if one does.
+    fn replace(&self, old: *mut ThreadControlBlock, new: *mut ThreadControlBlock) -> bool
+    {
+        let entry = self
+            .0
+            .iter()
+            .find(|entry| core::ptr::eq(entry.load(Ordering::Relaxed), old));
+        if let Some(entry) = entry
+        {
+            entry.store(new, Ordering::Relaxed);
+        }
+        entry.is_some()
+    }
+
+    /// One thread it names, or `None`.
+    fn first(&self) -> Option<*mut ThreadControlBlock>
+    {
+        self.0
+            .iter()
+            .map(|entry| entry.load(Ordering::Relaxed))
+            .find(|tcb| !tcb.is_null())
+    }
+}
 
 /// The last bitmap generation handed out ([`next_generation`]).
 static GENERATIONS: AtomicU64 = AtomicU64::new(0);
@@ -46,8 +133,8 @@ fn next_generation() -> u64
     GENERATIONS.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
 }
 
-/// One recorded binding: the `IoPort` object it was made through (its address,
-/// compared but never dereferenced) and the ports it grants.
+/// One recorded binding: the address of the `IoPort` object it was made through,
+/// live while the record is there, and the ports it grants.
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct IoPortBinding
@@ -178,6 +265,18 @@ impl IoPortBindings
         self.records.get(..self.count).unwrap_or_default()
     }
 
+    /// Whether a binding made through `object` is recorded.
+    fn names(&self, object: usize) -> bool
+    {
+        self.records().iter().any(|r| r.object == object)
+    }
+
+    /// The objects the recorded bindings were made through, each once.
+    fn objects(&self) -> impl Iterator<Item = usize> + '_
+    {
+        self.records().iter().map(|r| r.object)
+    }
+
     /// Record a binding of `count` ports from `base` through `object` and
     /// permit them, at a new generation. A binding already recorded for
     /// `object` is not recorded twice, and changes nothing. The record goes
@@ -188,7 +287,7 @@ impl IoPortBindings
     /// [`TableFull`] when [`MAX_IOPORT_BINDINGS`] bindings are already recorded.
     pub fn bind(&mut self, object: usize, base: u32, count: u32) -> Result<(), TableFull>
     {
-        if self.records().iter().any(|r| r.object == object)
+        if self.names(object)
         {
             return Ok(());
         }
@@ -288,76 +387,242 @@ impl IoPortBindings
     }
 }
 
-/// Withdraw every binding made through the `IoPort` object at address
-/// `object` from every live thread, then make every CPU reload its I/O
-/// permission bitmap before its next port access.
-///
-/// Called by the teardown of an `IoPort` object before the object's bytes are
-/// freed. A bind through the object holds a syscall pin on it, so no bind
-/// can record it once this runs.
-///
-/// The registry walk holds its lock for one batch at a time and opens an
-/// interrupt window between batches (`sched::thread_registry::for_each`). A
-/// thread registered after the walk began, which it may miss, holds no
-/// binding through the object.
+/// Run `f` under [`LINKS`].
+#[cfg(not(test))]
+fn linked<R>(f: impl FnOnce() -> R) -> R
+{
+    // SAFETY: `saved` is passed to the `unlock_raw` below.
+    let saved = unsafe { LINKS.lock_raw() };
+    let r = f();
+    // SAFETY: the flags the `lock_raw` above returned.
+    unsafe { LINKS.unlock_raw(saved) };
+    r
+}
+
+/// Run `f` under the `sched_lock` of `tcb`, which owns its `iopb` and the bytes
+/// of the table that names.
 ///
 /// # Safety
-/// No lock is held (the walk takes the thread registry lock and each thread's
-/// `sched_lock`), and interrupts may be taken.
+/// `tcb` is live, and its `sched_lock` may be taken here (§ Lock Hierarchy).
 #[cfg(not(test))]
-pub unsafe fn withdraw_everywhere(object: usize)
+unsafe fn under_sched_lock<R>(tcb: *mut ThreadControlBlock, f: impl FnOnce() -> R) -> R
+{
+    // SAFETY: a live thread (contract); only the lock is borrowed.
+    let lock = unsafe { &(*tcb).sched_lock };
+    // SAFETY: `saved` is passed to the `unlock_raw` below.
+    let saved = unsafe { lock.lock_raw() };
+    let r = f();
+    // SAFETY: the flags the `lock_raw` above returned.
+    unsafe { lock.unlock_raw(saved) };
+    r
+}
+
+/// Bind the thread `tcb` to the ports of `ports`: record the binding in the
+/// thread's table, which its first bind allocates from the pool of the thread's
+/// own `CSpace`, and in the object. A thread bound through the object already
+/// stays so, and nothing changes.
+///
+/// The bound thread runs on another CPU with the grown bitmap once the caller
+/// has invalidated the bitmaps loaded (`gdt::invalidate_all_iopbs`); one that
+/// runs here gets it loaded.
+///
+/// # Errors
+/// `InvalidCapability` for a thread that has exited; `QuotaExceeded` when
+/// [`MAX_BOUND_THREADS`] threads are bound through the object, or the thread
+/// records [`MAX_IOPORT_BINDINGS`] bindings; `OutOfMemory` when the pool cannot
+/// supply a table. Nothing is bound then.
+///
+/// # Safety
+/// The caller pins the thread's object and the `IoPort` object, and holds no
+/// lock.
+#[cfg(not(test))]
+pub unsafe fn bind(
+    tcb: *mut ThreadControlBlock,
+    ports: &IoPortObject,
+) -> Result<(), syscall::SyscallError>
+{
+    use syscall::SyscallError;
+
+    let object = core::ptr::from_ref(ports) as usize;
+    let edit = || {
+        // SAFETY: a live thread, whose held sched_lock owns `state`.
+        let exited = unsafe { (*tcb).state } == crate::sched::thread::ThreadState::Exited;
+        // SAFETY: a live thread; `cspace` is set at creation and read-only after
+        // it.
+        let cspace = unsafe { (*tcb).cspace };
+        if exited || cspace.is_null()
+        {
+            return Err(SyscallError::InvalidCapability);
+        }
+        // SAFETY: a live thread, whose held sched_lock owns `iopb`: null, or the
+        // bitmap at the head of a live table that a bind installed.
+        let mut table = unsafe { (*tcb).iopb }.cast::<IoPortBindings>();
+        // SAFETY: as above; the lock owns the table's bytes too.
+        if !table.is_null() && unsafe { (*table).names(object) }
+        {
+            return Ok(());
+        }
+        if !ports.bound.has_room()
+        {
+            return Err(SyscallError::QuotaExceeded);
+        }
+        if table.is_null()
+        {
+            // The `CSpace`'s teardown marks its threads `Exited` and then
+            // frees their tables, each under the same lock, so a table
+            // installed here is one that teardown frees, and its pool is live
+            // while it is taken.
+            // SAFETY: the bound CSpace of a thread that is not Exited (checked
+            // above) and whose sched_lock is held, so it stays live while the
+            // reference is used.
+            let funder = unsafe { crate::cap::object::arena_of(cspace) }?;
+            table = crate::cap::object::alloc_port_binding_table(funder)?;
+            // SAFETY: a live thread, whose held sched_lock owns `iopb`.
+            unsafe { (*tcb).iopb = table.cast::<ThreadIopb>() };
+        }
+        // SAFETY: the live table installed in `iopb`, whose bytes the held
+        // sched_lock owns.
+        unsafe { (*table).bind(object, u32::from(ports.base), ports.port_count()) }
+            .map_err(|_| SyscallError::QuotaExceeded)?;
+        // An entry was free above, under the same hold of LINKS.
+        let named = ports.bound.add(tcb);
+        debug_assert!(named, "an IoPort object with room names no further thread");
+        // SAFETY: syscall context after sched::init.
+        if core::ptr::eq(tcb, unsafe { crate::syscall::current_tcb() })
+        {
+            // SAFETY: a live table, its bytes owned by the held sched_lock.
+            let bitmap = unsafe { &(*table).bitmap };
+            // SAFETY: interrupts are disabled by the held sched_lock; syscall
+            // context, so GS-base names this CPU's PerCpuData with its TSS; the
+            // bitmap's parts are live, and no other CPU writes them while the
+            // thread's sched_lock is held.
+            unsafe { crate::arch::current::gdt::load_iopb(Some(bitmap)) };
+        }
+        Ok(())
+    };
+    // SAFETY: the caller pins the thread; no lock but LINKS is held.
+    linked(|| unsafe { under_sched_lock(tcb, edit) })
+}
+
+/// Withdraw every binding made through `ports`, then make every CPU reload its
+/// I/O permission bitmap before its next port access.
+///
+/// Called by the teardown of the object before its bytes are freed. It takes
+/// the bound threads one at a time, at most [`MAX_BOUND_THREADS`], each under
+/// one hold of the locks, with an interrupt window between two.
+///
+/// # Safety
+/// No slot and no pin names the object, so no bind records into it. No lock is
+/// held, and interrupts may be taken.
+#[cfg(not(test))]
+pub unsafe fn withdraw(ports: &IoPortObject)
+{
+    // No bind runs, so an object that names no thread names none for good. The
+    // last reference's release orders this read after every bind.
+    if !crate::arch::current::HAS_IO_PORTS || ports.bound.first().is_none()
+    {
+        return;
+    }
+    let object = core::ptr::from_ref(ports) as usize;
+    let mut windows = crate::cap::object::BatchWindows::new(1);
+    loop
+    {
+        if windows.step()
+        {
+            // No lock is held between two threads.
+            crate::cap::object::interrupt_window();
+        }
+        let more = linked(|| {
+            let Some(tcb) = ports.bound.first()
+            else
+            {
+                return false;
+            };
+            let drop_records = || {
+                // SAFETY: LINKS is held, so the thread is live and holds a table
+                // that names the object; its held sched_lock owns both.
+                let table = unsafe { (*tcb).iopb.cast::<IoPortBindings>() };
+                // SAFETY: as above.
+                let named = !table.is_null() && unsafe { (*table).withdraw(object) };
+                debug_assert!(
+                    named,
+                    "an IoPort object names a thread not bound through it"
+                );
+            };
+            // SAFETY: live as above; no lock but LINKS is held.
+            unsafe { under_sched_lock(tcb, drop_records) };
+            ports.bound.remove(tcb);
+            true
+        });
+        if !more
+        {
+            break;
+        }
+    }
+    crate::arch::current::gdt::invalidate_all_iopbs();
+}
+
+/// Free the port-binding table of `tcb`, if it has one, into the pool of the
+/// `CSpace` that funded it, and take the thread out of every `IoPort` object the
+/// table names. A thread without a table costs one hold of its `sched_lock`.
+///
+/// # Safety
+/// `tcb` is registered, runs on no CPU, and never runs or is bound again: the
+/// teardown of the thread or that of its `CSpace` calls this. Of the locks
+/// ordered before a `sched_lock` the caller holds at most a registry list lock.
+#[cfg(not(test))]
+pub unsafe fn free_table(tcb: *mut ThreadControlBlock)
 {
     if !crate::arch::current::HAS_IO_PORTS
     {
         return;
     }
-    let mut changed = false;
-    let withdraw_from = |tcb: *mut crate::sched::thread::ThreadControlBlock| {
-        // SAFETY: `for_each` passes a registered TCB, which cannot be freed
-        // while the visit runs.
-        let sched_lock = unsafe { &(*tcb).sched_lock };
-        // SAFETY: `saved` is passed verbatim to the `unlock_raw` below.
-        let saved = unsafe { sched_lock.lock_raw() };
-        // `iopb` and the table's bytes are owned by this lock; the Thread
-        // arm of dealloc_object nulls the pointer under it before freeing.
-        // SAFETY: `tcb` is registered, so live; its sched_lock, held, owns
-        // `iopb`.
+    // SAFETY: a live thread, whose sched_lock, held here, owns `iopb`.
+    let has_table = || !unsafe { (*tcb).iopb }.is_null();
+    // SAFETY: live (contract).
+    if !unsafe { under_sched_lock(tcb, has_table) }
+    {
+        return;
+    }
+    let detach = || {
+        // Read again: the other of the two teardowns may have freed the table
+        // since.
+        // SAFETY: a live thread, whose held sched_lock owns `iopb`.
         let table = unsafe { (*tcb).iopb.cast::<IoPortBindings>() };
-        // SAFETY: a non-null `iopb` is the thread's live table, and the held
-        // sched_lock excludes every other access to it.
-        if !table.is_null() && unsafe { (*table).withdraw(object) }
-        {
-            changed = true;
-        }
-        // SAFETY: `saved` is the value the `lock_raw` above returned.
-        unsafe { sched_lock.unlock_raw(saved) };
-        // A table's withdrawal rebuilds its bitmap; a thread with none cost
-        // one lock round trip.
         if table.is_null()
         {
-            crate::sched::thread_registry::Visit::Passed
+            return;
         }
-        else
+        // SAFETY: as above.
+        unsafe { (*tcb).iopb = core::ptr::null_mut() };
+        // SAFETY: the table was the thread's until the line above, under the
+        // lock that owns it.
+        for object in unsafe { (*table).objects() }
         {
-            crate::sched::thread_registry::Visit::Acted
+            // SAFETY: an object a table names is live while LINKS is held: its
+            // free withdraws the record first.
+            let ports = unsafe { &*(object as *const IoPortObject) };
+            ports.bound.remove(tcb);
         }
+        // Freed under the thread's sched_lock: the thread's `CSpace`, whose
+        // pool funded the table, frees its threads' tables through this
+        // function before it reclaims the pool, so the pool is live here.
+        // SAFETY: the table came from `alloc_port_binding_table` and is
+        // detached, so nothing references it; the thread is off every CPU, so
+        // no TSS load reads it.
+        unsafe { crate::cap::object::free_port_binding_table(table) };
     };
-    // SAFETY: the closure registers nothing and waits on no other CPU; it
-    // takes only each thread's sched_lock, ordered after the registry lock.
-    unsafe { crate::sched::thread_registry::for_each(withdraw_from) };
-    if changed
-    {
-        crate::arch::current::gdt::invalidate_all_iopbs();
-    }
+    // SAFETY: live (contract); no lock ordered after LINKS is held.
+    linked(|| unsafe { under_sched_lock(tcb, detach) });
 }
 
 /// Free the port-binding table of every thread bound to the `CSpace` of
 /// `funder`, whose pool funded them, before that pool is reclaimed. A `CSpace`
 /// whose threads hold no table costs one read of its count
 /// (`CSpaceKernelObject::holds_port_tables`), and no walk. Each table
-/// is detached and freed under its thread's `sched_lock`, the lock a bind
-/// installs it and the teardown of a `Thread` frees it under, so no
-/// table of these threads is freed into the pool after this returns.
+/// is freed as the teardown of a `Thread` frees it ([`free_table`]), under the
+/// lock a bind installs it under, so no table of these threads is freed into
+/// the pool after this returns.
 ///
 /// A call takes the registry walk on by one batch
 /// (`sched::thread_registry::walk_batch`) and returns whether it has ended. A
@@ -391,29 +656,14 @@ pub unsafe fn free_tables_batch(
         {
             return crate::sched::thread_registry::Visit::Passed;
         }
-        // SAFETY: as above.
-        let sched_lock = unsafe { &(*tcb).sched_lock };
-        // SAFETY: `saved` is passed verbatim to the `unlock_raw` below.
-        let saved = unsafe { sched_lock.lock_raw() };
-        // SAFETY: `tcb` is live; its sched_lock, held, owns `iopb`.
-        let table = unsafe { (*tcb).iopb.cast::<IoPortBindings>() };
-        // SAFETY: as above; the table is detached under the lock a bind
-        // installs it and the teardown of a Thread frees it under.
-        unsafe { (*tcb).iopb = core::ptr::null_mut() };
-        if !table.is_null()
-        {
-            // SAFETY: the table came from `alloc_port_binding_table` and is
-            // detached, so nothing references it. The thread is stopped and
-            // off every CPU, so no TSS load reads the table; its funder, the
-            // dying CSpace, is live.
-            unsafe { crate::cap::object::free_port_binding_table(table) };
-        }
-        // SAFETY: `saved` is the value the `lock_raw` above returned.
-        unsafe { sched_lock.unlock_raw(saved) };
+        // SAFETY: a registered thread, stopped for good (contract); of the locks
+        // the walk holds the list lock alone.
+        unsafe { free_table(tcb) };
         crate::sched::thread_registry::Visit::Acted
     };
-    // SAFETY: the closure takes only each thread's sched_lock, ordered after
-    // the registry lock, and the pool lock inside it; it waits on no other CPU.
+    // SAFETY: the closure takes LINKS and each thread's sched_lock, ordered after
+    // the registry lock, and the pool lock inside them; it waits for no other
+    // CPU's progress but the end of such a hold.
     let ended = unsafe { crate::sched::thread_registry::walk_batch(walk, free_bound_table) };
     debug_assert!(
         !ended || !funder.holds_port_tables(),
@@ -474,6 +724,35 @@ mod tests
         let rel = port % bits;
         // SAFETY: the part is live for the table's life.
         unsafe { (*page)[(rel / 8) as usize] & (1 << (rel % 8)) == 0 }
+    }
+
+    // The defects caught: a fifth thread named, whose binding the free of the
+    // object would then miss, or an entry that a removed thread keeps, so that
+    // four binds in all are possible.
+    #[test]
+    fn an_object_names_four_threads_and_forgets_those_removed()
+    {
+        let tcb = |i: usize| core::ptr::without_provenance_mut::<ThreadControlBlock>(i * 64);
+        let bound = BoundThreads::new();
+        assert_eq!(bound.first(), None);
+        for i in 1..=MAX_BOUND_THREADS
+        {
+            assert!(bound.has_room());
+            assert!(bound.add(tcb(i)));
+        }
+        assert!(!bound.has_room());
+        assert!(!bound.add(tcb(9)));
+        bound.remove(tcb(2));
+        assert!(bound.has_room());
+        assert!(bound.add(tcb(9)));
+        let mut seen = Vec::new();
+        while let Some(t) = bound.first()
+        {
+            seen.push(t);
+            bound.remove(t);
+        }
+        seen.sort();
+        assert_eq!(seen, [1, 3, 4, 9].map(tcb));
     }
 
     #[test]

@@ -969,7 +969,9 @@ impl Session
 /// - A session sessiond opened has a vfsd endpoint of its own: a copy of
 ///   its vfsd root (`HOLD_ROOTS`) serves vfsd's tree, and it, a node
 ///   reached through it, and the copies of its owner root, its view's root
-///   and its resolver are dead once the session has ended ([`vfsd_roots`]).
+///   and its resolver are dead once the session has ended, and so are more
+///   caps derived from its view's root than one call of a revoke covers
+///   ([`vfsd_roots`]).
 /// - A session's view, as `HOLD_ROOTS` copies its root and its view
 ///   service's resolver, lists what its profile gives it, answers an entry
 ///   it does not hold not found, and refuses a request on the endpoint of
@@ -2050,7 +2052,9 @@ pub(super) fn answers(cap: u64) -> bool
 /// [`session_view`] checks. Once the leader's exit ends the session, every
 /// one is dead (sessiond revoked the parent of every capability vfsd minted
 /// for the session and the originals of both of the view service's
-/// endpoints), and `HOLD_ROOTS` of the ended key replies `NO_SESSION`.
+/// endpoints), and `HOLD_ROOTS` of the ended key replies `NO_SESSION`. So are
+/// the copies svctest derived from the view's root, more than one call of a
+/// revoke covers, which sessiond's reaper ends.
 fn vfsd_roots(operator: u64, phase: &str)
 {
     let nonce = nonce(operator, phase);
@@ -2093,6 +2097,10 @@ fn vfsd_roots(operator: u64, phase: &str)
         "{phase}: the session's owner root resolves system: it is not the owner's directory"
     );
     session_view(view, resolver, phase);
+    // Defect caught: an original deleted before its revoke has ended, which
+    // leaves the caps the revoke did not reach alive for good. No server but
+    // sessiond ends the view's.
+    let copies = super::unmount::derive_copies(view, phase);
     session.close(phase);
     let caps = [root, owner_root, view, resolver, system];
     let start = std::time::Instant::now();
@@ -2105,6 +2113,7 @@ fn vfsd_roots(operator: u64, phase: &str)
         );
         std::thread::sleep(POLL);
     }
+    super::unmount::assert_copies_end(&copies, phase);
     let (label, _) = call(operator, sl::HOLD_ROOTS, &[nonce, key], &[], phase);
     assert_eq!(
         label,

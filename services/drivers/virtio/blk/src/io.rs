@@ -182,9 +182,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(50);
 
 // A request on the service endpoint waits behind one request of a partition
 // grant's holder at most, whatever the holders send, and a transfer lasts at
-// most this and the reset that follows a lost one. A request that makes a call
-// to devmgr is not covered: a `DMA_MAP` or `DMA_UNMAP` waits for an IOMMU
-// driver that hangs or restarts, which can outlast the client's bound
+// most this and the reset that follows a lost one. No request waits for devmgr
 // (README § Service order).
 const _: () = assert!(
     REQUEST_TIMEOUT.as_millis() + virtio_core::pci::RESET_TIMEOUT.as_millis()

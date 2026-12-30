@@ -63,7 +63,7 @@ pub fn bootstrap_loop(bootstrap_ep: u64, state: &Mutex<BootstrapState>) -> !
             {
                 // The order is spent undelivered; its caps are this
                 // worker's to release (see `BootstrapOrder`).
-                delete_bootstrap_caps(p.blk, p.service);
+                delete_bootstrap_caps(p.caps);
                 complete(&p.channel, false);
             }
             continue;
@@ -77,14 +77,13 @@ pub fn bootstrap_loop(bootstrap_ep: u64, state: &Mutex<BootstrapState>) -> !
             continue;
         };
 
-        let caps = [pending.blk, pending.service];
         // SAFETY: ipc_buf is the thread-registered IPC buffer page.
-        let ok = unsafe { bootstrap::reply_round(true, &caps, &[], ipc_buf) }.is_ok();
+        let ok = unsafe { bootstrap::reply_round(true, &pending.caps, &[], ipc_buf) }.is_ok();
         if !ok
         {
             // A failed reply transfers no cap (the move is all-or-nothing),
-            // so both are still in vfsd's `CSpace`.
-            delete_bootstrap_caps(pending.blk, pending.service);
+            // so all are still in vfsd's `CSpace`.
+            delete_bootstrap_caps(pending.caps);
         }
         complete(&pending.channel, ok);
     }
@@ -160,7 +159,7 @@ fn handle_create_from_file(
     {
         let _ = syscall::cap_delete(file_cap);
         let _ = syscall::cap_delete(badged_creator);
-        delete_bootstrap_caps(bootstrap.blk, bootstrap.service);
+        delete_bootstrap_caps(bootstrap.caps);
         return None;
     };
     let Some(bootstrap_handle) = submit_bootstrap(bootstrap_state, bootstrap)

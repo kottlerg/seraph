@@ -33,8 +33,9 @@ use std::os::seraph::process::ArgvEnvCap;
 
 use ipc::{IpcMessage, fs_labels, procmgr_labels};
 
-use crate::VfsdCaps;
+use crate::endpoint::{self, Halves};
 use crate::worker_pool::{BootstrapOrder, CreateFromFileOrder, WorkerPool, delete_bootstrap_caps};
+use crate::{VfsdCaps, VfsdRuntime};
 
 /// Where fatfs is installed: the path vfsd walks to start it from the root
 /// filesystem, and the name its signed object is verified under, whether
@@ -50,15 +51,15 @@ const _: () = assert!(FATFS_PATH.len() <= procmgr_labels::CREATE_NAME_MAX);
 /// (`root_backend::Mount`, `docs/namespace-composition.md` § Mount record).
 pub struct FatfsDriver
 {
-    /// The driver's service endpoint as vfsd created it. Every cap on that
-    /// endpoint derives from this slot (the child's receive copy, [`Self::send`],
-    /// and the badged caps a mount mints from `send`), so [`teardown_driver`]
-    /// on it is the kill-the-server shape of `docs/namespace-model.md`
-    /// § Revocation. A failed mount tears the driver down through it; a
-    /// mount that lands keeps it in its record.
-    pub endpoint: u64,
-    /// `SEND_GRANT` derivation of `endpoint`; the mount transaction probes
-    /// the driver and mints its badged caps through it.
+    /// The driver's service endpoint. The child's receive cap derives from its
+    /// receive half, and every other cap on it ([`Self::send`], the badged caps
+    /// a mount mints from `send`, and those the driver mints) from its clients'
+    /// half, so [`teardown_driver`] on it is the kill-the-server shape of
+    /// `docs/namespace-model.md` § Revocation. A failed mount tears the driver
+    /// down through it; a mount that lands keeps it in its record.
+    pub endpoint: Halves,
+    /// `SEND_GRANT` derivation of `endpoint`'s clients' half; the mount
+    /// transaction probes the driver and mints its badged caps through it.
     pub send: u64,
     /// procmgr's process handle for the driver.
     pub process: u64,
@@ -86,40 +87,41 @@ const DEATH_QUEUE_CAPACITY: u32 = 1;
 /// Takes ownership of `partition_ep`, the driver's partition cap: on
 /// success it is the child's, and on `None` it has been released along
 /// with every cap vfsd derived or received for the spawn, and any child
-/// that already started has had its service endpoint revoked. `module_cap`
-/// stays the caller's.
+/// that already started has had its service endpoint ended
+/// ([`teardown_driver`]). `module_cap` stays the caller's.
 ///
 /// `membership` says whether procmgr creates the driver with
 /// `CREATE_RESERVE`, a reserve node
 /// (services/vfsd/docs/namespace-composition.md): the caller asks it for the
 /// root mount, the driver every binary is read through.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is a cap or a fact of the spawn the caller holds"
-)]
 pub fn spawn_fatfs_driver(
-    caps: &VfsdCaps,
-    pool: &WorkerPool,
+    rt: &VfsdRuntime,
     mount_path: &[u8],
     membership: Membership,
     partition_ep: u64,
     module_cap: u64,
-    system_root_cap: u64,
     ipc_buf: *mut u64,
 ) -> Option<FatfsDriver>
 {
-    if caps.bootstrap_ep == 0
+    if rt.caps.bootstrap_ep == 0
     {
         std::os::seraph::log!(warn: "fatfs spawn: worker thread not initialised");
         let _ = syscall::cap_delete(partition_ep);
         return None;
     }
 
-    // Create fatfs's service endpoint. fatfs receives service calls on a
-    // RIGHTS_ALL derivation of it; vfsd keeps the original for teardown.
-    let Some(endpoint) = std::os::seraph::create_endpoint()
+    // Room for the end of the service endpoint comes before the endpoint, so
+    // every driver started can be torn down.
+    if !endpoint::promise(&rt.reaper)
+    {
+        std::os::seraph::log!(warn: "fatfs spawn: no room for the driver's end");
+        let _ = syscall::cap_delete(partition_ep);
+        return None;
+    }
+    let Some(endpoint) = std::os::seraph::create_endpoint().and_then(Halves::split)
     else
     {
+        endpoint::withdraw(&rt.reaper);
         let _ = syscall::cap_delete(partition_ep);
         return None;
     };
@@ -128,13 +130,12 @@ pub fn spawn_fatfs_driver(
     {
         std::os::seraph::log!(warn: "fatfs spawn: death queue creation failed");
         let _ = syscall::cap_delete(partition_ep);
-        teardown_driver(endpoint);
+        teardown_driver(rt, endpoint);
         return None;
     };
 
     let started = start_driver(
-        caps,
-        pool,
+        rt,
         &DriverCaps {
             endpoint,
             death_queue,
@@ -143,7 +144,6 @@ pub fn spawn_fatfs_driver(
             membership,
         },
         module_cap,
-        system_root_cap,
         ipc_buf,
     );
     if let Some((send, process)) = started
@@ -157,7 +157,7 @@ pub fn spawn_fatfs_driver(
     }
     else
     {
-        teardown_driver(endpoint);
+        teardown_driver(rt, endpoint);
         let _ = syscall::cap_delete(death_queue);
         None
     }
@@ -167,8 +167,8 @@ pub fn spawn_fatfs_driver(
 /// path it is mounted at.
 struct DriverCaps<'a>
 {
-    /// The driver's service endpoint, as created.
-    endpoint: u64,
+    /// The driver's service endpoint.
+    endpoint: Halves,
     /// `RECV` on the driver's death queue.
     death_queue: u64,
     /// The driver's partition cap, owned by the spawn.
@@ -216,22 +216,16 @@ impl Membership
     }
 }
 
-/// Revoke and delete a driver's service endpoint: every cap derived from it
-/// (the child's receive copy, vfsd's `SEND_GRANT`, and any badged cap minted
-/// from that) is invalidated, so nothing reaches a running driver through it,
-/// and an unstarted spawn leaves nothing behind. A driver that finds its
-/// endpoint gone exits, but nothing holds it to that: the caller ends its
+/// End a driver's service endpoint: once this returns a running driver takes no
+/// call on it ([`Halves::end_service`]), and the reaper ends every other cap on
+/// it (vfsd's `SEND_GRANT`, the badged caps minted from that, and those the
+/// driver minted), however many its clients derived. A driver that finds its
+/// receive cap gone exits, but nothing holds it to that: the caller ends its
 /// process too ([`end_child`]).
-pub fn teardown_driver(endpoint: u64)
+pub fn teardown_driver(rt: &VfsdRuntime, endpoint: Halves)
 {
-    if let Err(code) = syscall::cap_revoke_all(endpoint)
-    {
-        std::os::seraph::log!(warn: "driver teardown: cap_revoke_all failed, code={code}");
-    }
-    if let Err(code) = syscall::cap_delete(endpoint)
-    {
-        std::os::seraph::log!(warn: "driver teardown: cap_delete failed, code={code}");
-    }
+    endpoint.end_service(&rt.reaper, None);
+    endpoint.end_clients(&rt.reaper, None);
 }
 
 /// Spawn the driver behind `driver.endpoint`, deliver its bootstrap caps,
@@ -240,17 +234,16 @@ pub fn teardown_driver(endpoint: u64)
 /// `SEND_GRANT` derivation of the endpoint and the driver's process handle on
 /// success. On `None`,
 /// `driver.partition_ep`, the process handle, and every cap not derived
-/// from the endpoint or the death queue are released; the caller revokes
+/// from the endpoint or the death queue are released; the caller ends
 /// the endpoint to release the rest, and deletes the death queue.
 fn start_driver(
-    caps: &VfsdCaps,
-    pool: &WorkerPool,
+    rt: &VfsdRuntime,
     driver: &DriverCaps,
     module_cap: u64,
-    system_root_cap: u64,
     ipc_buf: *mut u64,
 ) -> Option<(u64, u64)>
 {
+    let (caps, pool) = (&rt.caps, &rt.pool);
     let Some((bootstrap, badged_creator)) =
         new_bootstrap_order(caps, driver.endpoint, driver.partition_ep)
     else
@@ -280,7 +273,7 @@ fn start_driver(
             bootstrap,
             badged_creator,
             driver,
-            system_root_cap,
+            rt.system_root_cap,
         )
     }?;
 
@@ -296,21 +289,21 @@ fn start_driver(
 
 /// Bound on a started driver's answer to its `FS_MOUNT` probe, whose
 /// handling reads the volume's boot sector. A driver that died before it
-/// received the probe leaves the call unanswered, since vfsd's endpoint
-/// original keeps the endpoint alive; the bound turns that, and a driver that
-/// does not answer, into a failed spawn.
+/// received the probe leaves the call unanswered, since vfsd holds the
+/// endpoint's receive half; the bound turns that, and a driver that does not
+/// answer, into a failed spawn.
 const PROBE_TIMEOUT_MS: u32 = 10_000;
 
 /// Derive vfsd's `SEND_GRANT` on `endpoint` and probe the driver behind it
 /// with `FS_MOUNT`. Returns the derived cap when the driver accepts the
-/// probe; on `None` a derived cap is left for the caller's revoke of
+/// probe; on `None` a derived cap is left for the caller's end of
 /// `endpoint`.
-fn probe_driver(endpoint: u64, ipc_buf: *mut u64) -> Option<u64>
+fn probe_driver(endpoint: Halves, ipc_buf: *mut u64) -> Option<u64>
 {
     // vfsd's SEND_GRANT copy carries the FS_MOUNT BPB-validation probe and
     // the `cap_derive_badge`-ing of the synthetic-root and caller-root caps
     // in `do_mount`.
-    let send = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND_GRANT).ok()?;
+    let send = syscall::cap_derive(endpoint.clients, syscall::RIGHTS_EP_SEND_GRANT).ok()?;
 
     // Probe the driver with FS_MOUNT: fatfs validates the BPB in its handler
     // and replies with fs_errors::SUCCESS or an error label.
@@ -341,15 +334,15 @@ fn probe_driver(endpoint: u64, ipc_buf: *mut u64) -> Option<u64>
 
 /// Build the bootstrap order for one fatfs child and the badged creator
 /// endpoint it will REQUEST on. Returns `None` on any derivation or entropy
-/// failure; the caller still owns `partition_ep`, and any child endpoint
-/// derived here is released by revoking `endpoint`.
+/// failure; the caller still owns `partition_ep`, and any cap derived here is
+/// released by ending `endpoint`.
 fn new_bootstrap_order(
     caps: &VfsdCaps,
-    endpoint: u64,
+    endpoint: Halves,
     partition_ep: u64,
 ) -> Option<(BootstrapOrder, u64)>
 {
-    let child_endpoint = syscall::cap_derive(endpoint, syscall::RIGHTS_ALL).ok()?;
+    let service = endpoint.lend()?;
 
     // A SEND on the worker-owned bootstrap endpoint with a fresh badge. The child
     // receives it as its `creator_endpoint` and fetches its caps through it by the
@@ -359,8 +352,7 @@ fn new_bootstrap_order(
         syscall::cap_derive_badge(caps.bootstrap_ep, syscall::RIGHTS_EP_SEND, badge).ok()?;
     let bootstrap = BootstrapOrder {
         badge,
-        blk: partition_ep,
-        service: child_endpoint,
+        caps: [partition_ep, service.receive, service.mint],
     };
     Some((bootstrap, badged_creator))
 }
@@ -456,7 +448,7 @@ fn spawn_via_module(
             let _ = syscall::cap_delete(cap);
         }
         let _ = syscall::cap_delete(badged_creator);
-        delete_bootstrap_caps(bootstrap.blk, bootstrap.service);
+        delete_bootstrap_caps(bootstrap.caps);
         return None;
     };
 
@@ -639,7 +631,7 @@ fn spawn_via_vfs(
         {
             std::os::seraph::log!(warn: "fatfs spawn: {FATFS_PATH} not opened, err={e:?}");
             let _ = syscall::cap_delete(badged_creator);
-            delete_bootstrap_caps(bootstrap.blk, bootstrap.service);
+            delete_bootstrap_caps(bootstrap.caps);
             return None;
         }
     };

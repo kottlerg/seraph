@@ -43,18 +43,23 @@ enum Behaviour
     Serve,
     /// Never completes a command.
     Stall,
-    /// Answers every `TPM2_GetRandom` with `TPM_RC_FAILURE`.
+    /// Answers every `TPM2_GetRandom` and `TPM2_Shutdown` with
+    /// `TPM_RC_FAILURE`.
     Fail,
     /// Answers `TPM_RC_INITIALIZE` to every command.
     NeverStarts,
 }
 
-/// A TPM 2.0 command processor: `TPM2_Startup` and `TPM2_GetRandom`.
+/// A TPM 2.0 command processor: `TPM2_Startup`, `TPM2_Shutdown` and
+/// `TPM2_GetRandom`.
 pub struct Tpm
 {
     behaviour: Behaviour,
     started: bool,
-    /// `TPM2_GetRandom` calls answered `TPM_RC_RETRY` before one is served.
+    /// Whether `TPM2_Shutdown(TPM_SU_STATE)` was the last command.
+    saved: bool,
+    /// Commands but `TPM2_Startup` answered `TPM_RC_RETRY` before one is
+    /// served.
     busy: u32,
     /// `TPM2_GetRandom` calls served before every later one is answered
     /// `TPM_RC_RETRY`.
@@ -66,12 +71,17 @@ pub struct Tpm
 
 impl Tpm
 {
+    /// The answer to `TPM2_Startup(TPM_SU_STATE)` with no state saved:
+    /// `TPM_RC_VALUE` of parameter 1.
+    pub const NO_STATE: u32 = 0x1C4;
+
     /// A started TPM that answers as `behaviour` says.
     fn with(behaviour: Behaviour) -> Self
     {
         Self {
             behaviour,
             started: true,
+            saved: false,
             busy: 0,
             busy_after: None,
             handed: 0,
@@ -153,22 +163,32 @@ impl Tpm
             out.extend(params);
             out
         };
+        // A command a started TPM takes drops what was saved; one it refuses
+        // before its start-up does not.
+        let saved = self.saved;
+        self.saved &= !self.started;
         match (self.behaviour, code)
         {
             (Behaviour::Stall, _) => None,
             (Behaviour::NeverStarts, _) => Some(answer(rc::INITIALIZE, &[])),
             (_, 0x144) if self.started => Some(answer(rc::INITIALIZE, &[])),
+            (_, 0x144) if param == 1 && !saved => Some(answer(Self::NO_STATE, &[])),
             (_, 0x144) =>
             {
                 self.started = true;
                 Some(answer(rc::SUCCESS, &[]))
             }
-            (_, 0x17B) if !self.started => Some(answer(rc::INITIALIZE, &[])),
-            (Behaviour::Fail, 0x17B) => Some(answer(rc::FAILURE, &[])),
-            (_, 0x17B) if self.busy > 0 =>
+            (_, 0x17B | 0x145) if !self.started => Some(answer(rc::INITIALIZE, &[])),
+            (Behaviour::Fail, 0x17B | 0x145) => Some(answer(rc::FAILURE, &[])),
+            (_, 0x17B | 0x145) if self.busy > 0 =>
             {
                 self.busy -= 1;
                 Some(answer(rc::RETRY, &[]))
+            }
+            (_, 0x145) =>
+            {
+                self.saved = param == 1;
+                Some(answer(rc::SUCCESS, &[]))
             }
             (_, 0x17B) if self.busy_after == Some(0) => Some(answer(rc::RETRY, &[])),
             (_, 0x17B) =>
@@ -290,6 +310,16 @@ impl FifoSim
     pub fn received(&self) -> Vec<Vec<u8>>
     {
         self.0.borrow().tpm.received.clone()
+    }
+
+    /// Take the TPM's power and give it back: it waits for a
+    /// `TPM2_Startup`, with the state it saved.
+    pub fn lose_power(&self)
+    {
+        let mut s = self.0.borrow_mut();
+        s.tpm.started = false;
+        s.active = false;
+        s.phase = Phase::Idle;
     }
 
     pub fn locality_active(&self) -> bool

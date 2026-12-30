@@ -1,7 +1,7 @@
 # Firmware Parsing
 
 The bootloader performs narrow, targeted firmware parsing to populate
-six parts of `BootInfo`:
+seven parts of `BootInfo`:
 
 1. `cpu_count` / `bsp_id` / `cpu_ids` — the CPU topology handed to the
    kernel for SMP bring-up.
@@ -35,6 +35,10 @@ six parts of `BootInfo`:
    exists, else from the device tree's `numa-node-id` properties and `/distance-map` (see
    [acpi.md](acpi.md), [dtb.md](dtb.md) and [boot-flow.md](boot-flow.md) step 5). A firmware
    that names no topology gives all zero.
+7. `sleep` — the sleep registers and the FACS's address, from the ACPI FADT wherever an RSDP
+   is present, for the kernel's system sleep entry (see [acpi.md](acpi.md) and
+   [power-management.md](../../../docs/power-management.md) § The Sleep Entry); all zero when the
+   firmware does not name every register a sleep needs.
 
 The bootloader does **not** emit per-device capabilities, interrupt
 descriptors, PCI ECAM descriptors, or firmware-table read-only caps.

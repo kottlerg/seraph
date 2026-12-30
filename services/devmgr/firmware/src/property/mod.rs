@@ -11,12 +11,12 @@
 //! `root_routes.rs` and `dtb.rs` prove its checks of each step of the decode on every
 //! input up to their bounds (docs/testing.md § Fuzzing, § Bounded verification). The
 //! formats under the interpretations, the ACPI RSDP, SDT header, XSDT, MCFG
-//! and MADT structures, the DMAR's remapping structures, the SPCR and the
+//! and MADT structures, the FADT, the DMAR's remapping structures, the SPCR and the
 //! flattened device tree's blob, are checked by `firmware_tables::property`,
 //! which `firmware-tables` drives and proves; a check here calls the
 //! decoder of a format it builds on.
 //!
-//! The input is read as every table the crate interprets: a FADT, a MADT, a
+//! The input is read as every table the crate interprets: a MADT, a
 //! DMAR, a RIMT, a DSDT or SSDT's AML with the resource template of each
 //! device it reports and the `_PRT` routes of its host bridges, a resource
 //! template, and a flattened device tree with its PCI root buses' routes. Each

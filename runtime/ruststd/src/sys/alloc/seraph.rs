@@ -1897,7 +1897,7 @@ pub fn cspace_general_headroom(self_cspace: u64) -> u64 {
 /// `pool_donate`. After a success, `slots` general allocations succeed, and the
 /// body arena can still take one more page: up to 31 further bodies (memory
 /// split children, `Mmio`, `IoPort`, or `Interrupt` derivations, `SchedControl`
-/// derivations of part of a range, spilled mapping records). A burst of `n`
+/// derivations of part of a range). A burst of `n`
 /// such operations therefore needs `slots` of at least `n`
 /// plus 56 for each 31 bodies past the first page. Call before a known burst
 /// of cap acquisitions, or periodically to keep headroom above a low-water

@@ -9,8 +9,8 @@
 //! source procmgr mints their log capabilities from, and the endpoint's end
 //! (services/sessiond/README.md § Session log endpoints).
 //!
-//! A session's end on any thread revokes the parent of every SEND on its log
-//! endpoint, which ends each process's capability on it, and posts the
+//! A session's end on any thread ends the parent of every SEND on its log
+//! endpoint, and with it each process's capability on it, and posts the
 //! endpoint to the end queue ([`Logd::close`]); the log end thread alone
 //! sends `END_SESSION`, which logd answers after every line queued before
 //! it ([`Logd::serve_ends`]). The restart thread waits on logd's end queue
@@ -33,6 +33,7 @@ use syscall::EventEntry;
 use syscall_abi::SyscallError;
 
 use crate::calls::call;
+use crate::ends::Ends;
 
 /// Entries of the end queue: one for each session logd holds open at most
 /// (`log_labels::LOG_SESSIONS_MAX`). An entry is a session sessiond ended
@@ -103,6 +104,8 @@ pub struct Logd
     /// before the end thread takes the lock again, which ends
     /// [`answer_end`]'s wait.
     end_returned: AtomicBool,
+    /// What each session's parent is made and ended through.
+    done: Ends,
 }
 
 impl Logd
@@ -113,7 +116,7 @@ impl Logd
     /// before logd's handover (`SESSION_NOT_SERVED`), and make the end
     /// queue. `None`, logged, when a step fails: sessiond does not start
     /// without them.
-    pub fn start(minter: u64) -> Option<Self>
+    pub fn start(minter: u64, done: Ends) -> Option<Self>
     {
         let mut waited = false;
         let restart_queue = loop
@@ -151,6 +154,7 @@ impl Logd
             sessions: Mutex::new(Vec::new()),
             ending: AtomicU64::new(0),
             end_returned: AtomicBool::new(false),
+            done,
         })
     }
 
@@ -180,7 +184,9 @@ impl Logd
     {
         let profile = ProfileName::new(profile.as_bytes()).ok_or(0u64)?;
         let endpoint = std::os::seraph::create_endpoint().ok_or(0u64)?;
-        let Ok(parent) = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND_GRANT)
+        let Some(parent) = self
+            .done
+            .make(|| syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND_GRANT).ok())
         else
         {
             delete(endpoint);
@@ -205,26 +211,21 @@ impl Logd
             Err(code) =>
             {
                 drop(sessions);
-                delete(parent);
+                self.done.end(parent);
                 delete(endpoint);
                 Err(code)
             }
         }
     }
 
-    /// Close the session `opened` names: revoke the parent, which ends every
-    /// source procmgr holds and every capability minted from one, delete the
-    /// parent, and post the endpoint's original to the end queue, on which
-    /// the log end thread sends `END_SESSION`. No call and no lock: any
-    /// thread, the stop thread's included, closes a session without waiting
-    /// on logd.
+    /// Close the session `opened` names: end the parent, and with it every
+    /// source procmgr holds and every capability minted from one, and post
+    /// the endpoint's original to the end queue, on which the log end thread
+    /// sends `END_SESSION`. No call, and no lock but the reaper's: any thread,
+    /// the stop thread's included, closes a session without waiting on logd.
     pub fn close(&self, opened: &Opened)
     {
-        if opened.parent != 0
-        {
-            let _ = syscall::cap_revoke_all(opened.parent);
-            delete(opened.parent);
-        }
+        self.done.end(opened.parent);
         if opened.endpoint == 0
         {
             return;
@@ -236,8 +237,8 @@ impl Logd
         if let Err(e) = syscall::event_post_entry(self.ends, entry)
         {
             // Never full (`END_ENTRIES`): logd keeps the session until
-            // sessiond's next instance resets its sessions; the revoke above
-            // has ended every process's capability on it.
+            // sessiond's next instance resets its sessions; every process's
+            // capability on it ends above.
             std::os::seraph::log!(warn: "a log session's end was not queued, err={e}");
         }
     }
@@ -453,16 +454,15 @@ fn derive_source(parent: u64) -> Result<u64, u64>
 }
 
 /// Answer the `END_SESSION` the log end thread sends on the endpoint whose
-/// original is `endpoint`, in flight when logd ended: receive on the
-/// endpoint, through the request gate as logd does
-/// (`log_labels::SESSION_TABLE`), answering and dropping each line the
-/// session's processes queued before its end revoked their capabilities that
-/// the logd that ended had not received, until that `END_SESSION` arrives and
-/// is answered too, or until
-/// `end_returned` shows the call returned, as it does when the logd that
-/// ended answered it, or ended holding it. The caller holds the sessions'
-/// lock, so no other end starts meanwhile, and the end thread, past its
-/// call, waits on that lock with `end_returned` set.
+/// original is `endpoint`, in flight when logd ended: receive on the endpoint,
+/// through the request gate as logd does (`log_labels::SESSION_TABLE`),
+/// answering and dropping each line the session's processes queued before their
+/// capabilities ended that the logd that ended had not received, until that
+/// `END_SESSION` arrives and is answered too, or until `end_returned` shows the
+/// call returned, as it does when the logd that ended answered it, or ended
+/// holding it. The caller holds the sessions' lock, so no other end starts
+/// meanwhile, and the end thread, past its call, waits on that lock with
+/// `end_returned` set.
 fn answer_end(endpoint: u64, end_returned: &AtomicBool)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();

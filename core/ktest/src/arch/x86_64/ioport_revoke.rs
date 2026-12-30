@@ -22,7 +22,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use syscall::{cap_derive, cap_revoke, ioport_bind, system_info};
+use syscall::{cap_derive, cap_revoke_all, ioport_bind, system_info};
 use syscall_abi::{EXIT_FAULT_BASE, SystemInfoType};
 
 use crate::unit::reaper::LetGo;
@@ -124,7 +124,7 @@ fn check(ctx: &TestContext, held: u64, let_go: LetGo) -> TestResult
 
     let at_rest = available(ctx)?;
     let mut left = let_go.of(ctx, granted)?;
-    cap_revoke(held).map_err(|_| "integration::ioport_revoke: cap_revoke failed")?;
+    cap_revoke_all(held).map_err(|_| "integration::ioport_revoke: cap_revoke failed")?;
     // The revoke freed it.
     left.take();
     crate::log_args(format_args!(

@@ -108,7 +108,7 @@ vfsd reaches fatfs for each of its sessions on an endpoint it makes for that ses
 ([fs-driver-protocol.md](../docs/fs-driver-protocol.md) § Per-session endpoints). fatfs keeps each
 in a slot of a fixed table (`fs_session::endpoints`), and mints every cap a request returns on
 the endpoint the request came in on, so a session's node, open and filesystem-session caps die
-with vfsd's revoke at the session's end.
+with the endpoint, which vfsd ends at the session's end.
 
 | Bound | Value | Refusal |
 |---|---|---|

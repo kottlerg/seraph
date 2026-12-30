@@ -117,15 +117,14 @@ programs VT-d on x86-64 through the `iommu-vtd` driver and the RISC-V IOMMU on r
 no unit translates runs DMA-unsafe.
 
 In either mode a block device reaches its driver's own rings and buffers, mapped at setup, and
-each buffer a client registered with the block driver, from the registration's reply to the
-unregistration's reply; no buffer is mapped for the duration of one request (§ DMA
-Authorisation). The unmapping is synchronous, so no deferred-unmap window exists: once an
-unregistration replies success, the device reaches no frame of the region. When devmgr did not
-withdraw the mapping, the device may still reach the frames: the unregistration replies
-`DEVICE_FAULT`, the retirement of a partition grant with such a region succeeds all the same, and
-devmgr keeps the frames out of memmgr's pool
-([services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md) § Label 9 and
-§ Label 10).
+each buffer a client registered with the block driver, from its registration until the driver
+signals the client that the device's access was withdrawn, after the unregistration; no buffer is
+mapped for the duration of one request (§ DMA Authorisation). The driver answers a registration
+and an unregistration before devmgr has made or withdrawn the mapping, and serves nothing on a
+region in between. Until the mapping is withdrawn devmgr keeps the frames out of memmgr's pool, and
+when devmgr did not withdraw it, the driver signals that, since the device may still reach the
+frames ([services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md) § Label 6
+and § Label 9).
 
 The kernel is agnostic to DMA mode: it does not read or write IOMMU
 registers, does not track per-device DMA state, and does not return a
@@ -259,15 +258,15 @@ A driver programs its device only with the device address of a DMA mapping of th
 (§ DMA Authorisation), and devmgr holds the frame for each standing mapping:
 
 - **While the driver lives.** The driver's own frames stay mapped from its setup. A registered
-  region's frame stays mapped, and the driver keeps its capability, until the region is
-  unregistered: by its client;
+  region's frame, once mapped, stays so, and the driver keeps its capability, until the region is
+  unregistered and its mapping withdrawn after that: by its client;
   by the driver once the client holds no liveness capability for it, its process gone; by the
   retire of the partition grant the client registered it through, which whoever registered the
   partition (vfsd) sends to cut the client off
   ([virtio-blk README](../services/drivers/virtio/blk/README.md#grants-and-regions)
   § Grants and regions); or by the driver at the next transfer after the client revoked
   the capability it registered, which takes the driver's and devmgr's copies with it, since
-  both derive from the client's. From that revoke until the unregistration the frames stay
+  both derive from the client's. From that revoke until the mapping is withdrawn the frames stay
   mapped for the device and held in the hold space, out of memmgr's pool. A transfer the device
   loses is answered only once the device acknowledged its reset, the region staying registered.
 - **When the driver is gone.** A driver that dies mid-transfer, or exits after an unacknowledged
@@ -315,16 +314,17 @@ Teardown), and replies the device address of its first byte, which is what the d
 descriptors and rings. `DMA_UNMAP` withdraws a mapping by that address, and devmgr unmaps the
 hold and deletes the cap it kept.
 A driver maps its own rings and buffers once at setup. A block driver maps each staging buffer a
-client registers with it once, at the registration, and every block transfer names a registered
+client registers with it once, after the registration, and every block transfer names a registered
 region by a region cap and an offset and makes no call to devmgr: no buffer is mapped for one
-request, and no client's capability moves to the driver per transfer. Unmapping stays
-synchronous, the unregistration replying only after its `DMA_UNMAP` has
-([services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md#dma-discipline)
-§ DMA Discipline). The block driver's region table and the event queues that end a dead client's
+request, and no client's capability moves to the driver per transfer. The driver makes both calls on
+a thread of its own, so no request of a client waits for devmgr, and signals each region's client
+what came of them
+([services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md#dma-discipline) §
+DMA Discipline). The block driver's region table and the event queues that end a dead client's
 regions grow as regions are registered, each partition grant holding at most
-`MAX_REGIONS_PER_PARTITION` regions, so one disk's mappings are bounded by the live grants on it
-and by `MAX_MAPPINGS_PER_DEVICE`; vfsd, the mount authority, keeps one live grant per partition,
-within that bound ([limits.md](limits.md)).
+`MAX_REGIONS_PER_PARTITION` regions, so one disk's mappings are bounded by the live grants on it and
+by `MAX_MAPPINGS_PER_DEVICE`; vfsd, the mount authority, keeps one live grant per partition, within
+that bound ([limits.md](limits.md)).
 
 devmgr returns every device address; no driver chooses one. With an IOMMU confining the device,
 the address is an IOVA in the device's domain, which devmgr allocates first fit from 1 MiB below
@@ -380,17 +380,18 @@ in both modes, and has three limits:
   measurement.
 
 devmgr serves the DMA endpoint on a thread of its own, apart from its control thread, because that
-thread makes nested calls (a driver spawn from the root filesystem reads the binary through the
-block driver, which may be mapping a region another client registers) and settles batches whose
-drivers map their rings before they report ready, and a mapping must never wait on it. The thread
-runs at the boot drivers' level (`ipc::sched_policy::BOOT_DRIVER_PRIORITY`, above devmgr's own)
-because the block driver blocks on it. The two threads share the table of devices and mappings under
-one lock, held only around table operations and never across IPC: a mapping whose IOMMU `MAP` or
-`UNMAP` is in flight is pending in the table, so a withdrawal meanwhile neither races its commit nor
-deletes the cap the call carries. A device holds at most `MAX_MAPPINGS_PER_DEVICE` mappings, each of
-at most `MAX_MAPPING_BYTES` ([limits.md](limits.md)). When devmgr withdraws a driver it revokes
-every copy of the device's DMA capability, drops the device's mappings, and blocks a confined device
-in the IOMMU, so a request still queued is refused and the device reaches nothing.
+thread makes nested calls (a driver spawn from the root filesystem reads the binary through a
+filesystem driver and the block driver, whose start waits for its buffers' mappings) and settles
+batches whose drivers map their rings before they report ready, and a mapping must never wait on it.
+The thread runs at the boot drivers' level (`ipc::sched_policy::BOOT_DRIVER_PRIORITY`, above
+devmgr's own) because a block driver's clients wait for its answer before their first transfer. The
+two threads share the table of devices and mappings under one lock, held only around table
+operations and never across IPC: a mapping whose IOMMU `MAP` or `UNMAP` is in flight is pending in
+the table, so a withdrawal meanwhile neither races its commit nor deletes the cap the call carries.
+A device holds at most `MAX_MAPPINGS_PER_DEVICE` mappings, each of at most `MAX_MAPPING_BYTES`
+([limits.md](limits.md)). When devmgr withdraws a driver it revokes every copy of the device's DMA
+capability, drops the device's mappings, and blocks a confined device in the IOMMU, so a request
+still queued is refused and the device reaches nothing.
 
 ---
 
@@ -535,15 +536,15 @@ state the dead instance wrote is trusted.
 
 devmgr keeps for the boot what a restart needs: each unit's register cap and anchor; a copy of the
 driver's boot-module image in pages it allocates, since a retained derivation of the module's cap
-pins init's donated pool run, and a read of the binary from the drivers directory can wait behind a
-region's `DMA_MAP` or `DMA_UNMAP` that the block driver's service loop is serving, which needs the
-IOMMU driver; the release token of each instance's DMA hold; each domain's handle,
-which devmgr names in its `ATTACH` from a count it keeps for the boot, so that no instance gives a
-handle a dead one gave, under which a call left pending across the death would reach another
-function's domain, and its domain ID, which `ATTACH` replies; on x86-64 the interrupt remapping
-table, which devmgr allocates and hands to the driver in `REMAP_SETUP`, with every entry it set; and
-the `DmaTable` (§ DMA Authorisation), which holds every confined device's domain, reserved ranges,
-interrupt files and mappings.
+pins init's donated pool run, and the binary in the drivers directory cannot be read before the root
+filesystem is mounted, whose mount waits for its regions' `DMA_MAP`s, which need the IOMMU driver;
+the release token of each instance's DMA hold; each domain's handle, which devmgr names in its
+`ATTACH` from a count it keeps for the boot, so that no instance gives a handle a dead one gave,
+under which a call left pending across the death would reach another function's domain, and its
+domain ID, which `ATTACH` replies; on x86-64 the interrupt remapping table, which devmgr allocates
+and hands to the driver in `REMAP_SETUP`, with every entry it set; and the `DmaTable` (§ DMA
+Authorisation), which holds every confined device's domain, reserved ranges, interrupt files and
+mappings.
 
 **Death.** Each instance has a death watch thread of devmgr's own, which sees the death at once,
 independent of the control thread, which may be blocked in a call to the dead instance. It marks the
@@ -589,7 +590,7 @@ recorded handle and domain ID, `MAP_RESERVED` for each reserved range, `MAP_MSI`
 file it reaches (riscv64), and `MAP_HELD` for each mapping it may reach, standing or with its unmap
 in flight, which names the mapping by the physical base and length devmgr recorded when it held the
 frames, with no cap, since the driver that lent the frames may have revoked its cap, which withdraws
-no mapping; the instance takes it only between its adoption of the units and its commit. On VT-d,
+no mapping; an instance takes it only in such a replay, until its commit. On VT-d,
 `REMAP_SETUP` on the kept table, then `REMAP_SET` for each entry set. `COMMIT` then copies each
 staged root entry into the anchor, one aligned 64-bit store per entry wherever the old entry matches
 devmgr's records, so a function sees either its old or its new context, both of which translate as
@@ -623,11 +624,26 @@ unit flagged to be rebuilt (`FLAG_REBUILD`): the instance clears the kept anchor
 translation the firmware left on, sets the unit up as at boot, and takes devmgr's records as a
 restarted instance does, `MAP_HELD` until its `COMMIT` included. A list in which one unit is to be
 rebuilt and another not is refused. The first attempt is charged to no budget, each later one to the
-driver's. An attempt whose instance fails its own setup leaves translation off. One that fails once
-its instance was ready, in the replay or at the `COMMIT`, leaves the units translating through that
-instance's tables, so its hold is kept, as a restart's is, until a later instance commits. When no
-attempt succeeds devmgr fails the driver closed, and gives no function that was confined its bus
-mastering back.
+driver's. An attempt whose instance fails to set the units up anew leaves translation off. One that
+fails once its instance was ready, in the replay or at the `COMMIT`, leaves the units translating
+through that instance's tables, so its hold is kept, as a restart's is, until a later instance
+commits.
+
+The steps after the wake also run on a machine that did not sleep: devmgr takes them itself when the
+phase's owner goes away once every function is quiet. Setting a unit up anew there would take the
+route of every interrupt away until its remapping entry is set again, and an edge-triggered one
+raised meanwhile would be lost. So the VT-d driver reads its units first, and when every one still
+translates from its anchor and remaps interrupts, it adopts them as a restarted instance does, and
+no entry in use changes. The RISC-V driver has no such check: that IOMMU does not remap interrupts,
+so setting it up anew takes the route of no wired line.
+
+devmgr resumes no kept driver and starts no other before this instance has committed, so no driver
+masters the bus or acknowledges a wired interrupt line until then. The driver of a device whose
+domain was not rebuilt is withdrawn before the first is resumed. When no attempt succeeds, devmgr
+gives no function that was confined its bus mastering back. It fails the driver closed, as above,
+or, where interrupt remapping is on, withdraws nothing and answers the phase's step with
+`NO_INTERRUPT_ROUTE`, since no interrupt has a route any more. What decides is
+`firmware::iommu_restart::after_sleep`.
 
 devmgr deletes a dead instance's endpoint and event queue once a later instance has committed,
 which ends the thread that answered the endpoint; a thread still holding the endpoint fails its
@@ -665,8 +681,8 @@ until its driver has committed. [power-management.md](power-management.md#device
 the order of the whole device phase; this section states what devmgr saves and restores of each
 function, and in which order. The logic is `firmware::sleep` (`Configuration`), which refuses a step
 taken out of this order. devmgr's device phase (`services/devmgr/src/sleep.rs`) runs it. The steps
-after the wake have not run on a machine: every kept driver refuses its `SUSPEND` today, so each
-phase ends in an abort.
+after the wake have not run on a machine: the `tpm` and `rtc` drivers suspend, and the `block`
+driver refuses its `SUSPEND` today, so each phase ends in an abort, which resumes them.
 
 **What is saved.** For each PCI record not removed: the header's BARs, expansion ROM, cache line and
 interrupt line, and for a bridge its bus numbers, windows and Bridge Control; the Device, Link, Slot
@@ -748,7 +764,11 @@ derivation it revokes when it withdraws the driver (devmgr's
   completes at the controller, and then signals every bound notification; an assertion the
   controller forwarded before the mask took effect is delivered too, so a receiver can be
   signalled again before it acknowledges. A receiver whose device did not assert reads its
-  device's interrupt status and finds nothing. Every receiver on a line
+  device's interrupt status and finds nothing. A CPU that starts again after a stop signals the
+  receivers of every source it serves once, message targets included, since an interrupt raised for
+  it meanwhile was lost ([core/kernel/docs/cpu-stop.md](../core/kernel/docs/cpu-stop.md)
+  § Interrupts). So every receiver MUST take a signal as a reason to look at its device, never as
+  proof that the device raised one. Every receiver on a line
   devmgr may share MUST acknowledge each delivery promptly, whether or not it has a request in
   flight: the line stays masked until every binding has acknowledged, so a receiver that
   acknowledges only while it serves a request of its own holds the line masked for the others on
@@ -780,20 +800,20 @@ derivation it revokes when it withdraws the driver (devmgr's
   ([services/drivers/docs/driver-model.md](../services/drivers/docs/driver-model.md#withdrawal)
   § Withdrawal).
 
-The contract is specified in [core/kernel/docs/syscalls.md](../core/kernel/docs/syscalls.md)
-§ `SYS_IRQ_ROUTE`, § `SYS_IRQ_REGISTER` and § `SYS_IRQ_ACK`. On riscv64 the line's APLIC source
-mode is programmed with the mode's trigger and polarity, and the unmask of a level-sensitive
-source pends it again while it is asserted, so an assertion still held at the unmask is delivered
+The contract is specified in [core/kernel/docs/syscalls.md](../core/kernel/docs/syscalls.md) §
+`SYS_IRQ_ROUTE`, § `SYS_IRQ_REGISTER` and § `SYS_IRQ_ACK`. On riscv64 the line's APLIC source mode
+is programmed with the mode's trigger and polarity, and the unmask of a level-sensitive source pends
+it again while it is asserted, so an assertion still held at the unmask is delivered
 (core/kernel/src/arch/riscv64/aia.rs). On x86-64 the line's I/O APIC entry is programmed with the
 mode's trigger and polarity (core/kernel/src/arch/x86_64/ioapic.rs), and a level-triggered entry
 likewise delivers at the unmask an assertion still held. A level-triggered entry left with its
 Remote IRR set and no EOI to come, which would forward nothing more, is found by a check each CPU
 runs on its own lines about every 100 ms and has its pin EOI'd, with a WARN line
 (core/kernel/src/arch/x86_64/ioapic.rs § Stuck entries). devmgr gives each PCI driver the mode of
-its `INTx` line, which every driver on the line then passes: on x86-64 the trigger and polarity
-of the MADT Interrupt Source Override that names the line's GSI, field by field, with the PCI
-default (level-triggered, active-low) for a field the override leaves conforming to its bus and
-for a line no override names; on riscv64 level-triggered, active-high
+its `INTx` line, which every driver on the line then passes: on x86-64 the trigger and polarity of
+the MADT Interrupt Source Override that names the line's GSI, field by field, with the PCI default
+(level-triggered, active-low) for a field the override leaves conforming to its bus and for a line
+no override names; on riscv64 level-triggered, active-high
 ([services/devmgr/docs/pci-enumeration.md](../services/devmgr/docs/pci-enumeration.md) step 4). On a
 line programmed edge-triggered and shared, an assertion while the line is masked or another device
 holds it high raises no new edge, and the device stays asserted until its interrupt status is read,
@@ -804,16 +824,18 @@ reports a run of `UNDELIVERED_WARN` interrupts it found with no delivery between
 driver, which logs it at WARN (services/drivers/virtio/core/README.md). A device whose driver asks
 for message-signaled vectors gets them in place of its wired line (below); a vector is its device's
 alone, so none of this applies to it.
-The kernel delivers each routed line to one CPU, chosen when the line is routed by taking the
-CPUs in turn, so the interrupts of several devices spread over the CPUs. On x86-64 with interrupt
-remapping off only CPUs whose APIC id an I/O APIC can name (below `0xFF`, the broadcast id) take
-part; with it on (`SYS_IRQ_REMAP`) only CPUs whose index is below 302, and under `IRQ_REMAP_ON`
-whose APIC id is below `0xFF`. Each x86-64 CPU has its own 217 device vectors, shared by the
-routed lines and the message targets on that CPU, and a route or mint fails only when no
-eligible CPU has a free vector; on riscv64 a hart's IMSIC identities, but the one
-the kernel keeps for its IPIs, are shared the same way by routed APLIC sources and message targets.
-The mechanism is specified
-in [core/kernel/docs/arch-interface.md](../core/kernel/docs/arch-interface.md) § `interrupts`.
+The kernel delivers each routed line to one CPU, chosen when the line is routed: the boot CPU, which
+alone runs when the machine goes to sleep ([power-management.md](power-management.md) § An event
+that arrives before the sleep), or the next online CPU in turn when that cannot take the line. The
+message targets take the CPUs that are online in turn, so the interrupts of devices that use
+messages spread over the CPUs. On x86-64 with interrupt remapping off only CPUs whose APIC id an I/O
+APIC can name (below `0xFF`, the broadcast id) take part; with it on (`SYS_IRQ_REMAP`) only CPUs
+whose index is below 302, and under `IRQ_REMAP_ON` whose APIC id is below `0xFF`. Each x86-64 CPU
+has its own 217 device vectors, shared by the routed lines and the message targets on that CPU, and
+a route or mint fails only when no eligible CPU has a free vector; on riscv64 a hart's IMSIC
+identities, but the one the kernel keeps for its IPIs, are shared the same way by routed APLIC
+sources and message targets. The mechanism is specified in
+[core/kernel/docs/arch-interface.md](../core/kernel/docs/arch-interface.md) § `interrupts`.
 
 ### Message-Signaled Interrupts
 

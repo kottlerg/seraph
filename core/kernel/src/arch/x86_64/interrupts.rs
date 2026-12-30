@@ -795,6 +795,13 @@ pub unsafe fn start_ap(target_apic_id: u32, trampoline_phys: u64)
     }
 }
 
+/// CPU `cpu`'s device-interrupt slots, for `irq::redeliver`.
+#[cfg(not(test))]
+pub fn device_slots(cpu: usize) -> &'static [crate::irq::SlotEntry]
+{
+    super::ioapic::slots_of(cpu)
+}
+
 /// Initialise the local APIC for an AP.
 ///
 /// Software-enables the LAPIC and masks all LVT entries.
@@ -960,8 +967,9 @@ pub fn eoi() {}
 /// and a write of the whole entry, outside the lock its register writes take, so an
 /// entry write landing between the two is lost or restores the Remote IRR the
 /// broadcast cleared. The EOI is a trapping write, done when the broadcast is, and
-/// every entry write ([`super::ioapic::route`], [`mask`], [`unmask`], the
-/// stuck-entry check's pin EOI) holds the same lock, so none overlaps it.
+/// every entry write ([`super::ioapic::route`], [`mask`], [`unmask`], a pin EOI of
+/// [`acknowledge_lost`] or the stuck-entry check) holds the same lock, so none
+/// overlaps it.
 ///
 /// Must be called from within an interrupt handler before returning.
 /// `_irq` is ignored (the local-APIC EOI register is level-independent).
@@ -974,6 +982,18 @@ pub fn acknowledge(_irq: u32)
 /// No-op test stub.
 #[cfg(test)]
 pub fn acknowledge(_irq: u32) {}
+
+/// End a delivery of line `irq` that the executing CPU accepted and lost to the
+/// INIT that started it again, at the line's I/O APIC
+/// ([`super::ioapic::release_lost`]). The INIT cleared the vector from the local
+/// APIC, whose EOI would find nothing in service and broadcast nothing. A message
+/// target has no entry, and needs none. The line is masked, and the CPU serves no
+/// interrupt.
+#[cfg(not(test))]
+pub fn acknowledge_lost(irq: u32)
+{
+    super::ioapic::release_lost(irq);
+}
 
 /// The offset from the ISR or IRR base of the bank holding `vector`'s bit, and the bit
 /// within that bank.
@@ -1156,8 +1176,9 @@ pub fn remap_handles() -> Result<u64, crate::irq::RemapError>
 /// `SYS_IRQ_ACK` once it has registered a handler. Called by `irq::route` for the GSI's
 /// first route holder; the route is kept while a holder or a binding remains.
 ///
-/// The destination is the next CPU in turn (`irq::next_target_cpu`) that the current
-/// formats can name ([`nameable`]) and that has a free device vector. With remapping off
+/// The destination is the boot CPU, or the next CPU in turn when that cannot take the line
+/// (`irq::line_target_cpu`): one the current formats can name ([`nameable`]) and that has
+/// a free device vector. With remapping off
 /// the entry names the CPU's APIC id in the compatibility format; with it on, the
 /// vector's handle in the remappable format ([`super::remap`]), whose remapping entry
 /// devmgr has the IOMMU driver write before the line is unmasked.
@@ -1179,7 +1200,7 @@ pub unsafe fn route_device_irq(
         return Err(crate::irq::RouteError::NoSuchLine);
     }
     let destination =
-        crate::irq::next_target_cpu(can_take_source).ok_or(crate::irq::RouteError::Exhausted)?;
+        crate::irq::line_target_cpu(can_take_source).ok_or(crate::irq::RouteError::Exhausted)?;
     #[expect(
         clippy::cast_possible_truncation,
         reason = "the destination is below CPU_COUNT, which fits u32"
@@ -1193,7 +1214,7 @@ pub unsafe fn route_device_irq(
     };
     let entry_destination = if remap() == crate::irq::Remap::Off
     {
-        // SAFETY: `destination` is below CPU_COUNT (`next_target_cpu`).
+        // SAFETY: `destination` is below CPU_COUNT (`line_target_cpu`).
         let apic_id = unsafe { crate::percpu::apic_id_for(destination) };
         u8::try_from(apic_id)
             .ok()

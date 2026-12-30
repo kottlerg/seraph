@@ -863,7 +863,7 @@ impl IommuClient
         let first = self.step(Link::fail);
         if first
         {
-            std::os::seraph::log!(critical: "IOMMU driver failed: confined devices withdrawn");
+            std::os::seraph::log!(critical: "IOMMU driver failed: every later call to it is refused");
         }
         first
     }
@@ -2280,8 +2280,9 @@ fn take_ready(client: &IommuClient, to: Called, badge: u64, dead: &AtomicBool, u
 /// and keeps for the boot ([`kept_pages`]): the image every restart starts the
 /// driver from. devmgr cannot keep the module's own cap, a derivation of
 /// init's donated pool run, which a retained derivation pins unsplittable
-/// (`spawn::ModuleCapGuard`), nor read the binary from the drivers directory
-/// at a restart, which needs a `DMA_MAP` the IOMMU driver serves. The copy
+/// (`spawn::ModuleCapGuard`), nor count on reading the binary from the drivers
+/// directory at a restart: the root filesystem's mount waits for the
+/// `DMA_MAP`s of its regions, which the IOMMU driver serves. The copy
 /// carries the module's name and size, under which procmgr verifies its
 /// signature. `None`, logged, when the pages cannot be had or written: the
 /// driver is then not restarted.
@@ -2755,60 +2756,60 @@ impl Iommu
         }
     }
 
-    /// One attempt to bring the driver back after a sleep, which the units
-    /// lost their registers in (docs/power-management.md § After the wake): an
-    /// instance started as a restart starts one, but over units it sets up anew
-    /// on the kept anchors ([`UnitStart::Rebuild`]). The `first` attempt
-    /// destroys the instance that served, whatever its state, and is not
-    /// charged to the driver's budget; each later one is. `None`, logged, when
-    /// the attempt failed.
-    ///
-    /// # Errors
-    /// The [`Refusal`] that ends the attempts; the caller fails the driver
-    /// closed.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the kit stays locked across the attempt, which spawns from it and keeps holds \
-                  in it"
-    )]
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "`first` is where the attempt stands in the phase, which its caller holds"
-    )]
+    /// End the instance that served before a sleep, whatever its state, its hold
+    /// kept until a commit: its end is no death to handle, and every call waits
+    /// for the instance [`Self::rebuild`] starts.
+    pub(crate) fn end_serving(&self, registry: &Registry, ipc_buf: *mut u64)
+    {
+        let mut kit = self.kit.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(badge) = self.client.begin_rebuild()
+        {
+            registry.forget_iommu_instance(badge);
+        }
+        if let Some(last) = kit.serving.take()
+        {
+            if let Some(hold) = &last.hold
+            {
+                spawn::send_destroy(hold.process_handle, ipc_buf);
+            }
+            kit.retire(last, ipc_buf);
+        }
+    }
+
+    /// Whether devmgr holds what an instance is started from.
+    pub(crate) fn kept(&self) -> bool
+    {
+        let kit = self.kit.lock().unwrap_or_else(PoisonError::into_inner);
+        kit.image.is_some()
+    }
+
+    /// Charge a restart to the driver's budget; whether it had room.
+    pub(crate) fn charge(&self) -> bool
+    {
+        let mut kit = self.kit.lock().unwrap_or_else(PoisonError::into_inner);
+        kit.budget.try_charge(crate::now_ns())
+    }
+
+    /// Bring the driver back after a sleep, which the units lost their registers
+    /// in (docs/power-management.md § After the wake): an instance started as a
+    /// restart starts one, but over units it sets up anew on the kept anchors,
+    /// unless it finds that every one kept its state ([`UnitStart::Rebuild`]).
+    /// `None`, logged, when the attempt failed.
     pub(crate) fn rebuild(
         &self,
-        first: bool,
         caps: &mut caps::DevmgrCaps,
         watch: &mut settle::DriverWatch,
         catalog: &mut DeviceCatalog,
         registry: &Registry,
         ipc_buf: *mut u64,
-    ) -> Result<Option<Replayed>, Refusal>
+    ) -> Option<Replayed>
     {
         let mut kit = self.kit.lock().unwrap_or_else(PoisonError::into_inner);
-        if first
-        {
-            // Its end is no death to handle.
-            if let Some(badge) = self.client.begin_rebuild()
-            {
-                registry.forget_iommu_instance(badge);
-            }
-            if let Some(last) = kit.serving.take()
-            {
-                if let Some(hold) = &last.hold
-                {
-                    spawn::send_destroy(hold.process_handle, ipc_buf);
-                }
-                kit.retire(last, ipc_buf);
-            }
-        }
-        let kept = kit.image.is_some();
-        iommu_restart::attempt(kept, || first || kit.budget.try_charge(crate::now_ns()))?;
         kit.handed.start_as(UnitStart::Rebuild);
         let replayed = self.attempt(&mut kit, caps, watch, catalog, registry, ipc_buf);
         // An instance restarted later adopts what this one set up.
         kit.handed.start_as(UnitStart::Adopt);
-        Ok(replayed)
+        replayed
     }
 
     /// Run `read` on the PCI function (segment, bus, device, function) of each

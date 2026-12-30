@@ -25,13 +25,20 @@ use ipc::bootstrap::thread_cap_death;
 use ipc::{IpcMessage, procmgr_labels};
 use syscall_abi::{
     CAP_INFO_THREAD_UPCALL, FAULT_CLASS_UPCALL, FAULT_KIND_UPCALL, FAULT_LABEL, FAULT_REPLY_RESUME,
-    THREAD_REGS_FAULT, THREAD_UPCALL_IN_CALL, THREAD_UPCALL_PENDING, UPCALL_ANY_INSTRUCTION,
+    SyscallError, THREAD_REGS_FAULT, THREAD_UPCALL_IN_CALL, THREAD_UPCALL_PENDING,
+    UPCALL_ANY_INSTRUCTION,
 };
 
 use crate::arch::current::{IP_OFFSET, REGS_SIZE};
 
 /// How long svctest waits, at most, for a posted upcall's delivery.
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a thread reads as held at a fault with its upcall still pending
+/// before [`Suspended::new`] takes it for one held behind an earlier upcall.
+/// Most faults of a thread's own resolve sooner; one that does not costs
+/// another try.
+const BEHIND_FOR: Duration = Duration::from_millis(100);
 
 /// The badge svctest's upcall bindings carry: procmgr's debugger binding kind
 /// over identity 2, as procmgr requires of a debugger's binding.
@@ -86,6 +93,7 @@ pub fn release_all()
 /// runs on at its registers.
 pub struct Suspender
 {
+    /// 0 once it is released.
     endpoint: u64,
     send: u64,
 }
@@ -104,6 +112,18 @@ impl Suspender
         let send = syscall::cap_derive_badge(endpoint, syscall::RIGHTS_EP_SEND, DEBUGGER_BADGE)
             .unwrap_or_else(|e| panic!("{what}: an upcall SEND ({e})"));
         Self { endpoint, send }
+    }
+
+    /// Delete the endpoint, unless a failure did first ([`release_all`]). The
+    /// upcall of each delivery queued on it is dropped. The endpoint is then
+    /// forgotten: another one can take its capability slot.
+    fn release(&mut self)
+    {
+        let endpoint = std::mem::take(&mut self.endpoint);
+        if endpoint != 0 && replace(endpoint, 0)
+        {
+            let _ = syscall::cap_delete(endpoint);
+        }
     }
 
     /// Bind `thread`'s upcall class to the endpoint. A delivery of an upcall
@@ -195,16 +215,13 @@ impl Drop for Suspender
     fn drop(&mut self)
     {
         let _ = syscall::cap_delete(self.send);
-        // Unless a failure took it first ([`release_all`]).
-        if replace(self.endpoint, 0)
-        {
-            let _ = syscall::cap_delete(self.endpoint);
-        }
+        self.release();
     }
 }
 
-/// Clear `thread`'s upcall binding, which drops an upcall in delivery or
-/// pending, and the thread runs on. A thread that ended since has none.
+/// Clear `thread`'s upcall binding. An upcall in delivery or pending is dropped
+/// when the thread next comes to deliver it, unless it is bound again before
+/// that, and the thread runs on. A thread that ended since has none.
 fn unbind(thread: u64)
 {
     let _ = syscall::thread_set_fault_handler(thread, 0, FAULT_CLASS_UPCALL);
@@ -220,16 +237,20 @@ pub fn set_word(regs: &mut Regs, offset: usize, value: u64, what: &str)
 
 /// Threads that run no instruction until this is dropped, each suspended in an
 /// upcall's delivery that no thread received, so this thread stays free to
-/// receive. A thread that waited in a blocking syscall other than a call
-/// returns from it, `Interrupted`, when it runs on. One in a call stays in it,
-/// its upcall pending, until the call returns, and is suspended there; a call
-/// to a thread that is itself suspended returns only once this is dropped. A
-/// thread that ended, before or after its upcall was posted, counts as one of
-/// them: a service can have threads that come and go.
+/// receive. Dropping it deletes the endpoint before it clears the bindings:
+/// the deletion drops the upcall of each queued delivery, while a cleared
+/// binding cancels a delivery that is made again under the binding the thread
+/// has when it next runs, which can be the next holder's
+/// (`docs/fault-handling.md` § Asynchronous Upcalls). A thread that waited in
+/// a blocking syscall other than a call returns from it, `Interrupted`, when
+/// it runs on. One in a call stays in it, its upcall pending, until the call
+/// returns, and is suspended there; a call to a thread that is itself
+/// suspended returns only once this is dropped. A thread that ended, before or
+/// after its upcall was posted, counts as one of them: a service can have
+/// threads that come and go.
 pub struct Suspended
 {
     threads: Vec<u64>,
-    /// Dropped after the threads run on.
     suspender: Suspender,
 }
 
@@ -237,7 +258,30 @@ impl Suspended
 {
     /// Suspend `threads`, whose caps the caller keeps. `what` names the phase
     /// and the process in a failure.
+    ///
+    /// The bind and the post are two steps. An upcall an earlier holder posted
+    /// that is delivered between them, or was in delivery before them, holds
+    /// the thread with the new upcall pending behind it. Every thread is then
+    /// let go, which drops that delivery, and held again.
     pub fn new(threads: &[u64], what: &str) -> Self
+    {
+        let start = Instant::now();
+        loop
+        {
+            let suspended = Self::posted(threads, what);
+            if threads.iter().all(|&thread| await_suspended(thread, what))
+            {
+                return suspended;
+            }
+            assert!(
+                start.elapsed() < DELIVERY_TIMEOUT,
+                "{what}: a thread stayed at a fault, its upcall pending, for {DELIVERY_TIMEOUT:?}"
+            );
+        }
+    }
+
+    /// `threads`, each posted the upcall that suspends it.
+    fn posted(threads: &[u64], what: &str) -> Self
     {
         let suspended = Self {
             threads: threads.to_vec(),
@@ -247,15 +291,14 @@ impl Suspended
         {
             if let Err(e) = suspended.suspender.try_post(thread)
             {
+                // An upcall an earlier holder posted, which the thread's call
+                // has kept pending since, suspends it as well: it is delivered
+                // through the binding just made.
                 assert!(
-                    thread_cap_death(thread).is_some(),
+                    e == SyscallError::QueueFull as i64 || thread_cap_death(thread).is_some(),
                     "{what}: posting a thread an upcall ({e})"
                 );
             }
-        }
-        for &thread in threads
-        {
-            await_held(thread, what, is_suspended);
         }
         suspended
     }
@@ -268,7 +311,15 @@ impl Suspended
     {
         for &thread in &self.threads
         {
-            await_held(thread, what, is_delivered);
+            let start = Instant::now();
+            while !is_delivered(thread)
+            {
+                assert!(
+                    start.elapsed() < DELIVERY_TIMEOUT,
+                    "{what}: a thread's upcall was not delivered within {DELIVERY_TIMEOUT:?}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 }
@@ -277,6 +328,7 @@ impl Drop for Suspended
 {
     fn drop(&mut self)
     {
+        self.suspender.release();
         for &thread in &self.threads
         {
             unbind(thread);
@@ -307,16 +359,38 @@ fn is_suspended(thread: u64) -> bool
         || thread_cap_death(thread).is_some()
 }
 
-/// Wait until `held` holds of `thread`.
-fn await_held(thread: u64, what: &str, held: fn(u64) -> bool)
+/// Whether `thread` is held at a fault with its upcall pending: at a fault of
+/// its own, after which it runs on, or in the delivery of an earlier upcall.
+fn is_behind(thread: u64) -> bool
+{
+    let mut word = [0u8; 8];
+    syscall::cap_info(thread, CAP_INFO_THREAD_UPCALL)
+        .is_ok_and(|flags| flags & THREAD_UPCALL_PENDING != 0)
+        && syscall::thread_read_regs(thread, 0, &mut word)
+            .is_ok_and(|read| read.held == THREAD_REGS_FAULT)
+}
+
+/// Wait until `thread` is suspended: `true`, or `false` once it has read as
+/// [`is_behind`] for [`BEHIND_FOR`].
+fn await_suspended(thread: u64, what: &str) -> bool
 {
     let start = Instant::now();
-    while !held(thread)
+    let mut behind = None;
+    while !is_suspended(thread)
     {
+        if !is_behind(thread)
+        {
+            behind = None;
+        }
+        else if behind.get_or_insert_with(Instant::now).elapsed() >= BEHIND_FOR
+        {
+            return false;
+        }
         assert!(
             start.elapsed() < DELIVERY_TIMEOUT,
             "{what}: a thread was not suspended within {DELIVERY_TIMEOUT:?}"
         );
         std::thread::sleep(Duration::from_millis(1));
     }
+    true
 }

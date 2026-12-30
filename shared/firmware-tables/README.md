@@ -1,8 +1,8 @@
 # shared/firmware-tables
 
 The formats of the firmware's tables, decoded once for every consumer: the ACPI RSDP, system
-description table header, XSDT, MCFG and MADT structures, the DMAR's remapping structures, the
-SPCR, and the flattened device tree.
+description table header, XSDT, MCFG and MADT structures, the FADT, the DMAR's remapping
+structures, the SPCR, and the flattened device tree.
 
 ---
 
@@ -19,6 +19,7 @@ firmware-tables/
     ├── lib.rs                  # EcamLocation, and the replay and acceptance tests of the seeds
     ├── bytes.rs                # Fixed-width little- and big-endian field reads
     ├── acpi.rs                 # RSDP, SDT header, XSDT, MCFG entries, MADT structures
+    ├── fadt.rs                 # FADT: register blocks, sleep and reset registers, SCI, DSDT, FACS
     ├── dmar.rs                 # DMAR remapping structures: DRHD units and RMRR regions
     ├── spcr.rs                 # Serial Port Console Redirection table
     ├── fdt.rs                  # Flattened device tree: header, structure events, strings
@@ -26,6 +27,7 @@ firmware-tables/
         │                       #   proofs and fuzzing only)
         ├── mod.rs              # tables_holds and the reading helpers
         ├── acpi.rs
+        ├── fadt.rs
         ├── dmar.rs
         ├── spcr.rs
         └── fdt.rs
@@ -41,6 +43,7 @@ firmware-tables/
 |---|---|
 | `bytes` | A `u8`, and a little- or big-endian `u16`, `u32` and `u64`, read only where it lies wholly inside the buffer, else zero |
 | `acpi` | The RSDP's XSDT address, an SDT header's length, signature and OEM table ID, the XSDT's entries, the MCFG's allocation entries as `EcamLocation` windows, and the MADT's interrupt-controller structures as their type, offset and length (ACPI 6.5 § 5.2) |
+| `fadt` | The fixed register blocks, a hardware-reduced platform's sleep control and status registers, `RESET_REG` and its value, `SCI_INT`, the RTC's alarm date and century register indices and whether its alarm wakes the machine, and the addresses of the DSDT and the FACS (ACPI 6.5 § 5.2.9) |
 | `dmar` | The DMAR's remapping structures: each DRHD unit and RMRR region, with the byte range of its device scopes (Intel VT-d 4.1 chapter 8) |
 | `spcr` | The console UART's interface type, base address and interrupt |
 | `fdt` | A blob's header, the structure block's tokens as an iterator of events (`Fdt::events`, `Fdt::events_at`), a property's value and its offset in the blob, the strings block, the `compatible` list match, and a `reg` property's first pair (Devicetree Specification 0.4 chapter 5) |
@@ -82,8 +85,8 @@ module, whose module comment states their bounds and what lies outside them.
 
 | Consumer | Use |
 |---|---|
-| [devmgr](../../services/devmgr/README.md) | `services/devmgr/firmware` interprets the decoded structures: the FADT, the MADT's overrides, I/O APICs and controller windows, the DMAR's device scopes, the device tree's ECAM nodes; it reads the RSDP, XSDT, MCFG and SPCR and the ECAM windows directly |
-| [bootloader](../../core/boot/firmware/README.md) | Reads the same decoders to find the tables and the device tree it hands over |
+| [devmgr](../../services/devmgr/README.md) | `services/devmgr/firmware` interprets the decoded structures: the MADT's overrides, I/O APICs and controller windows, the DMAR's device scopes, the device tree's ECAM nodes; it reads the RSDP, XSDT, FADT, MCFG and SPCR and the ECAM windows directly |
+| [bootloader](../../core/boot/firmware/README.md) | Reads the same decoders to find the tables and the device tree it hands over, and the FADT's sleep registers and FACS for the kernel |
 
 ---
 

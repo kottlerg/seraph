@@ -227,7 +227,11 @@ label, or a filesystem UUID. The model is:
   `MOUNT` and each `GET_SWAP_PARTITION` resolve their role, vfsd queries again from
   the first ordinal not yet queried and holds each disk devmgr served
   since, a disk added or inserted again after startup among them, so a
-  partition the statement names on such a disk is found. A disk neither
+  partition the statement names on such a disk is found. A disk whose
+  block driver waits for devmgr to map vfsd's transfer page is set
+  aside unread and read by a later discovery, and startup repeats its own
+  while such a disk may be the boot disk
+  ([vfsd README](../services/vfsd/README.md)). A disk neither
   of whose GPT copies can be read and validated contributes no partition.
   The partition's `REGISTER_PARTITION` goes to the block driver of the
   disk that holds it, and each mount and hand-out logs that disk's
@@ -340,19 +344,17 @@ elements:
   region (`BLK_REGISTER_REGION`), as fatfs, swapd, and vfsd's GPT
   discovery do with their transfer buffers, and no Memory cap moves per
   transfer (LBAs and counts are in the device's logical blocks). The
-  driver keeps the region, mapped for the device, and the holder
-  transfers through the region cap it gets back (`BLK_READ_REGION`,
-  `BLK_WRITE_REGION`) with no cap on each request, until the region is
-  unregistered (`BLK_UNREGISTER_REGION`, the end of
-  the holder's lease, or `BLK_RETIRE_PARTITION`, which whoever registered
-  the partition sends on the grant cap it kept, ending that grant of the
-  partition for good). After a request the device loses, the driver
-  resets the device before it replies and then fails every later
-  transfer with `DeviceFault`; if the device does not acknowledge the
-  reset, the driver exits without replying.
+  driver has the region mapped for the device, signals the holder when
+  it is, and keeps it, and the holder transfers through the region cap it gets back
+  (`BLK_READ_REGION`, `BLK_WRITE_REGION`) with no cap on each request, until the region is
+  unregistered (`BLK_UNREGISTER_REGION`, the end of the holder's lease, or `BLK_RETIRE_PARTITION`,
+  which whoever registered the partition sends on the grant cap it kept, ending that grant of the
+  partition for good). After a request the device loses, the driver resets the device before it
+  replies and then fails every later transfer with `DeviceFault`; if the device does not acknowledge
+  the reset, the driver exits without replying.
 
 Authoritative wire shapes for `REGISTER_PARTITION`, `BLK_GET_GEOMETRY`,
-and the region labels 6 to 10 live in
+and the region and grant labels 6 to 11 live in
 [`services/drivers/virtio/blk/README.md`](../services/drivers/virtio/blk/README.md).
 The fs-driver side — `FS_MOUNT`, `FS_UNMOUNT`, `FS_SESSION`, `FS_OPEN`,
 `FS_READ`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, `FS_WRITE`,

@@ -107,6 +107,29 @@ pub const fn gcmd_clear(gsts: u32, bit: u32) -> u32
 /// compatibility-format interrupts blocked.
 pub const REMAP_ON_STEPS: usize = 2;
 
+/// Whether a unit whose `GSTS`, `RTADDR` and `FSTS` read `gsts`, `rtaddr` and
+/// `fsts` translates from the page-aligned root table `anchor` in legacy mode,
+/// its invalidation queue on and not stopped by an error. `RTADDR`'s
+/// translation-table mode (bits 10..12) is legacy (0) when it equals `anchor`.
+#[must_use]
+pub const fn translates_from(gsts: u32, rtaddr: u64, fsts: u32, anchor: u64) -> bool
+{
+    let on = G_TE | G_QIE;
+    gsts & on == on && rtaddr == anchor && fsts & (FSTS_IQE | FSTS_ITE) == 0
+}
+
+/// Whether a unit to be rebuilt after a sleep still stands as an instance
+/// before this one left it: it [translates from its anchor](translates_from)
+/// and remaps interrupts, since the machine did not sleep or an earlier
+/// attempt has set the unit up since. One that translates alone has no
+/// interrupt route to keep, and may be what such an attempt left half set up,
+/// so it does not count.
+#[must_use]
+pub const fn stands(gsts: u32, rtaddr: u64, fsts: u32, anchor: u64) -> bool
+{
+    translates_from(gsts, rtaddr, fsts, anchor) && gsts & G_IRE != 0
+}
+
 /// The next value written to `GCMD` to turn interrupt remapping on with
 /// compatibility-format interrupts blocked, from the `GSTS` the unit reports
 /// now; `None` once both hold. Each write changes one control field, as the
@@ -360,6 +383,32 @@ mod tests
         assert_eq!(gcmd_set(gsts, G_SRTP), G_TE | G_SRTP);
         assert_eq!(gcmd_set(G_SRTP, G_TE), G_TE);
         assert_eq!(gcmd_clear(G_TE | G_QIE | G_SRTP, G_QIE), G_TE);
+    }
+
+    /// Defect caught: a unit that lost its registers in a sleep, or that an
+    /// attempt left half set up, taken for one that still stands.
+    #[test]
+    fn only_a_unit_that_translates_and_remaps_stands()
+    {
+        const ANCHOR: u64 = 0x8_0000;
+        let on = G_TE | G_QIE | G_IRE;
+        assert!(stands(on, ANCHOR, 0, ANCHOR));
+        // A recorded translation fault stops nothing.
+        assert!(stands(on, ANCHOR, FSTS_PPF | FSTS_PFO, ANCHOR));
+        // The registers' reset values, and each state gone alone.
+        assert!(!stands(0, 0, 0, ANCHOR));
+        for lost in [G_TE, G_QIE, G_IRE]
+        {
+            assert!(!stands(on & !lost, ANCHOR, 0, ANCHOR));
+        }
+        // Another root table, or this one in another translation-table mode.
+        assert!(!stands(on, ANCHOR + 0x1000, 0, ANCHOR));
+        assert!(!stands(on, ANCHOR | (1 << 10), 0, ANCHOR));
+        // A stopped queue.
+        assert!(!stands(on, ANCHOR, FSTS_IQE, ANCHOR));
+        assert!(!stands(on, ANCHOR, FSTS_ITE, ANCHOR));
+        // A restart adopts a unit that never remapped.
+        assert!(translates_from(G_TE | G_QIE, ANCHOR, 0, ANCHOR));
     }
 
     /// Defect caught: `IRE` set and `CFI` cleared in one `GCMD` write, two

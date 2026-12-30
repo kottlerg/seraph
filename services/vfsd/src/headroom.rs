@@ -23,7 +23,7 @@ const THREADS: u64 = (crate::SERVICE_THREAD_COUNT
 /// Slots one request takes at once at most: the caps it carries, a relay's
 /// derivations of them and the caps its reply carries, the caps of the
 /// driver's reply to an endpoint's hand-over, and a session's endpoint made
-/// for it (the run, the original, the parent, the receive side and the SEND
+/// for it (the run, the endpoint's two halves, the receive side and the SEND
 /// handed the driver, and the driver's service SEND kept with it) with the
 /// caps of an anchor's walk (its start, the cap of the component walked, the
 /// narrowed cap and the root minted on it), one more than those of the walk of

@@ -3,7 +3,7 @@
 
 // core/kernel/src/cap/slot_header.rs
 
-//! The header word of a capability slot: its tag, in-flight pin, rights and
+//! The header word of a capability slot: its tag, listed bit, rights and
 //! generation in one atomic word, with the slot's read section (the count of
 //! lookups inside the slot and the bit that closes it to new ones) and what
 //! the slot's capability was used for (`HeaderWord::used`) and came from
@@ -18,8 +18,9 @@
 //!     6   barred: no receive through it waits, while a call that carries it
 //!         ends its receives or its transfer decides
 //!     7   sent: the capability came in a message (`Origin::Sent`)
-//!     8   in-flight pin (see `CapabilitySlot::pinned`)
-//!     9   CLOSING: a free has begun; no lookup enters
+//!     8   listed: a revoke of the capability has not ended (`cap::unfinished`)
+//!     9   CLOSING: a free has begun, or the slot is buried until one
+//!         (`cap::unfinished`); no lookup enters
 //! 10-15   readers: lookups inside the read section, 0 to READERS_MAX
 //! 16-31   rights
 //! 32-62   generation (`CAP_GEN_BITS`, 31)
@@ -82,10 +83,11 @@ const _: () = assert!(
     "a tag spills into the bits above it"
 );
 
-/// The in-flight pin.
-const PIN: u64 = 1 << 8;
+/// A revoke of the capability has not ended, and its `CSpace` has an entry for it
+/// (`cap::unfinished`).
+const LISTED: u64 = 1 << 8;
 
-/// A free has begun: no lookup enters the slot.
+/// A free has begun, or the slot is buried until one: no lookup enters it.
 const CLOSING: u64 = 1 << 9;
 
 /// The low bit of the reader count.
@@ -126,7 +128,7 @@ pub enum Origin
 
 /// The entries a lookup tries before it takes the `CSpace` lock instead
 /// ([`SlotHeader::enter`]). Each failed entry lost its compare to a change of
-/// the word: another lookup's entry or exit, the in-flight pin, a receive's
+/// the word: another lookup's entry or exit, the listed bit, a receive's
 /// mark or a call's bar, or a close.
 pub const ENTER_TRIES: u8 = 4;
 
@@ -163,7 +165,7 @@ impl HeaderWord
 
     /// The word of a slot holding a `tag` capability with `rights`, of
     /// `generation` (reduced to the handle's field) and [`Origin::Own`],
-    /// unpinned, with no reader and no receive through it.
+    /// unlisted, with no reader and no receive through it.
     pub const fn occupied(tag: CapTag, rights: Rights, generation: u32) -> Self
     {
         Self(
@@ -272,16 +274,25 @@ impl HeaderWord
         ((self.0 >> GEN_SHIFT) as u32) & syscall::CAP_GEN_MASK
     }
 
-    /// Whether the in-flight pin is set.
-    pub const fn pinned(self) -> bool
+    /// Whether a revoke of the capability is listed as unfinished.
+    pub const fn listed(self) -> bool
     {
-        self.0 & PIN != 0
+        self.0 & LISTED != 0
     }
 
-    /// Whether a free has closed the slot to lookups.
+    /// Whether a free or a burial has closed the slot to lookups. Under
+    /// `DERIVATION_LOCK` it is a buried slot: every free ends in the hold it
+    /// began in.
     pub const fn closing(self) -> bool
     {
         self.0 & CLOSING != 0
+    }
+
+    /// Whether the slot is listed ([`Self::listed`]) or closed
+    /// ([`Self::closing`]), in one test: an unfinished revoke's either way.
+    pub const fn listed_or_closing(self) -> bool
+    {
+        self.0 & (LISTED | CLOSING) != 0
     }
 
     /// The lookups inside the slot's read section.
@@ -358,12 +369,12 @@ impl HeaderWord
         Self(nospec::hide(self.0 as usize) as u64)
     }
 
-    /// The word with the read section's state, the pin, the use and the bar
+    /// The word with the read section's state, the listed bit, the use and the bar
     /// cleared: the capability's identity, as two snapshots of one capability
     /// compare.
     pub const fn identity(self) -> Self
     {
-        Self(self.0 & !(PIN | CLOSING | READERS_MASK | HELD | USED | BARRED))
+        Self(self.0 & !(LISTED | CLOSING | READERS_MASK | HELD | USED | BARRED))
     }
 }
 
@@ -478,10 +489,10 @@ impl SlotHeader
     /// The lock admits one lookup of the fallback at a time, in the order they
     /// asked. The held bit it sets bars every other entry, so from then on the
     /// word changes only when a lookup inside leaves, or marks or unmarks the
-    /// capability's use, the in-flight pin or a transfer's bar changes, or a
+    /// capability's use, the listed bit or a transfer's bar changes, or a
     /// free closes the slot. The wait is therefore at most one read section of
     /// each lookup inside, and the compares lost are at most two for each of
-    /// them and one for each change of the pin and the bar, whatever the rate
+    /// them and one for each change of the listed bit and the bar, whatever the rate
     /// of new lookups. No free takes the lock, so one may run beside this; its
     /// close, or its published word, ends the entry.
     pub fn enter_held(&self, generation: u32) -> Option<HeaderWord>
@@ -557,13 +568,14 @@ impl SlotHeader
         );
     }
 
-    /// Close the slot to new lookups, for a free; returns the word before.
+    /// Close the slot to new lookups, for a free or a burial; returns the word
+    /// before.
     /// A lookup whose entry follows this in the word's order fails its
     /// compare and finds the slot closing.
     ///
     /// Release: a receive that reads its capability's word closing, or a later
-    /// one, then reads the endpoint's count of Receive capabilities as this
-    /// free lowered it, before the close (`core/kernel/src/ipc/recv_park/mod.rs`
+    /// one, then reads the endpoint's count of Receive capabilities as the
+    /// free or burial lowered it, before the close (`core/kernel/src/ipc/recv_park/mod.rs`
     /// § Ordering). Acquire: a free that finds the use cleared comes after the
     /// drain that let [`Self::end_use`] clear it.
     pub fn close(&self) -> HeaderWord
@@ -650,16 +662,16 @@ impl SlotHeader
         self.0.fetch_add(READER, Ordering::Relaxed);
     }
 
-    /// Set the in-flight pin.
-    pub fn pin(&self)
+    /// Set the listed bit.
+    pub fn list(&self)
     {
-        self.0.fetch_or(PIN, Ordering::Relaxed);
+        self.0.fetch_or(LISTED, Ordering::Relaxed);
     }
 
-    /// Clear the in-flight pin.
-    pub fn unpin(&self)
+    /// Clear the listed bit.
+    pub fn unlist(&self)
     {
-        self.0.fetch_and(!PIN, Ordering::Relaxed);
+        self.0.fetch_and(!LISTED, Ordering::Relaxed);
     }
 }
 
@@ -677,7 +689,7 @@ mod tests
         assert_eq!(w.tag(), CapTag::PmuControl);
         assert_eq!(w.rights(), Rights(0xA5C3));
         assert_eq!(w.generation(), syscall::CAP_GEN_MASK);
-        assert!(!w.pinned() && !w.closing() && !w.held());
+        assert!(!w.listed() && !w.closing() && !w.held());
         assert_eq!(w.readers(), 0);
         // Tag byte 0, rights at bytes 2-3, generation at bytes 4-7.
         assert_eq!(w.0 & 0xFF, CapTag::PmuControl as u64);
@@ -719,7 +731,7 @@ mod tests
         assert!(!h.load().enterable(), "a closing slot refuses entry");
     }
 
-    // Defect guarded: an entry on a word read before a close, a pin change, or
+    // Defect guarded: an entry on a word read before a close, a listing, or
     // a free and refill, which must fail rather than enter the changed slot.
     #[test]
     fn an_entry_on_a_stale_word_fails_with_the_word_found()
@@ -733,15 +745,15 @@ mod tests
 
         let h = SlotHeader::new(HeaderWord::occupied(CapTag::Memory, ALL_RIGHTS, 9));
         let seen = h.load();
-        h.pin();
+        h.list();
         let found = h.try_enter(seen).unwrap_err();
         assert!(
-            found.pinned() && found.enterable(),
-            "a pin changes no field a lookup reads"
+            found.listed() && found.enterable(),
+            "the listed bit changes no field a lookup reads"
         );
         assert_eq!(h.try_enter(found), Ok(found));
         h.exit();
-        h.unpin();
+        h.unlist();
 
         let seen = h.load();
         h.close();
@@ -757,12 +769,12 @@ mod tests
     {
         let w = HeaderWord::occupied(CapTag::Thread, Rights(0x0F0F), 77);
         let h = SlotHeader::new(w);
-        h.pin();
+        h.list();
         assert_eq!(h.try_enter(h.load()).map(HeaderWord::identity), Ok(w));
         let before = h.close();
         assert_eq!(before.readers(), 1);
         let closed = h.load();
-        assert!(closed.closing() && closed.pinned());
+        assert!(closed.closing() && closed.listed());
         assert_eq!(closed.identity(), w);
         h.exit();
         assert_eq!(h.wait_drained().readers(), 0);
@@ -887,14 +899,14 @@ mod tests
     {
         let w = HeaderWord::occupied(CapTag::Endpoint, ALL_RIGHTS, 4);
         let h = SlotHeader::new(w);
-        h.pin();
-        let pinned = h.load();
-        assert_eq!(h.enter_held(4), Some(pinned));
+        h.list();
+        let listed = h.load();
+        assert_eq!(h.enter_held(4), Some(listed));
         assert_eq!((h.load().readers(), h.load().held()), (1, false));
         h.exit();
-        assert_eq!(h.load(), pinned);
+        assert_eq!(h.load(), listed);
         assert_eq!(h.enter_held(3), None);
-        assert_eq!(h.load(), pinned, "a stale handle leaves the word");
+        assert_eq!(h.load(), listed, "a stale handle leaves the word");
         h.close();
         let closed = h.load();
         assert_eq!(h.enter_held(4), None);
@@ -941,14 +953,14 @@ mod tests
 
 /// Bounded proofs of the header word (docs/testing.md § Bounded
 /// verification): every operation changes only its own bits, so no entry,
-/// exit, close or pin moves the tag, the rights or the generation a lookup
+/// exit, close or listing moves the tag, the rights or the generation a lookup
 /// checks.
 #[cfg(kani)]
 mod proofs
 {
     use super::*;
 
-    /// Any word a writer stores, with any pin, close, hold and reader count.
+    /// Any word a writer stores, with any listing, close, hold and reader count.
     fn any_word() -> HeaderWord
     {
         let tag: u8 = kani::any();
@@ -957,7 +969,7 @@ mod proofs
         kani::assume(generation <= syscall::CAP_GEN_MASK);
         let rights: u16 = kani::any();
         let state: u64 = kani::any();
-        kani::assume(state & !(PIN | CLOSING | READERS_MASK | HELD | USED | BARRED | SENT) == 0);
+        kani::assume(state & !(LISTED | CLOSING | READERS_MASK | HELD | USED | BARRED | SENT) == 0);
         HeaderWord(
             u64::from(tag)
                 | (u64::from(rights) << RIGHTS_SHIFT)
@@ -978,7 +990,7 @@ mod proofs
         assert_eq!(o.tag_byte(), tag);
         assert_eq!(o.rights(), rights);
         assert_eq!(o.generation(), generation & syscall::CAP_GEN_MASK);
-        assert!(o.enterable() && !o.pinned());
+        assert!(o.enterable() && !o.listed());
         assert_eq!(o.identity(), o);
     }
 
@@ -1012,25 +1024,25 @@ mod proofs
         let inside = h.load();
         assert_eq!(inside.identity(), w.identity());
         assert_eq!(inside.readers(), w.readers() + 1);
-        assert_eq!(inside.pinned(), w.pinned());
+        assert_eq!(inside.listed(), w.listed());
         assert!(!inside.closing());
         h.exit();
         assert_eq!(h.load(), w);
     }
 
     #[kani::proof]
-    fn close_and_pin_change_only_their_bits()
+    fn close_and_listing_change_only_their_bits()
     {
         let w = any_word();
         let h = SlotHeader::new(w);
-        h.pin();
-        let pinned = h.load();
-        assert!(pinned.pinned());
+        h.list();
+        let listed = h.load();
+        assert!(listed.listed());
         assert_eq!(
-            (pinned.identity(), pinned.readers(), pinned.closing()),
+            (listed.identity(), listed.readers(), listed.closing()),
             (w.identity(), w.readers(), w.closing())
         );
-        h.unpin();
+        h.unlist();
         let closed_before = h.close();
         assert_eq!(closed_before.identity(), w.identity());
         let closed = h.load();
@@ -1065,8 +1077,8 @@ mod proofs
         let ended = h.load();
         assert!(!ended.owes_end());
         assert_eq!(
-            (ended.identity(), ended.readers(), ended.pinned()),
-            (w.identity(), w.readers(), w.pinned())
+            (ended.identity(), ended.readers(), ended.listed()),
+            (w.identity(), w.readers(), w.listed())
         );
     }
 

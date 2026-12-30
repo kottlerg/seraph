@@ -27,6 +27,7 @@ pub mod cap_move_into_fresh_cspace_then_ipc;
 pub mod cap_transfer;
 pub mod cap_transfer_large;
 pub mod child_stack_guard;
+pub mod cpu_stop_restart;
 pub mod cross_cspace_revoke_no_alias;
 pub mod cspace_nested_teardown;
 pub mod cspace_release_continued;
@@ -67,8 +68,9 @@ pub mod mem_unmap_preempt;
 pub mod memory_lifecycle;
 pub mod memory_zero_held;
 pub mod memory_zero_preempt;
+pub mod mmio_buried_delete;
+pub mod mmio_mappings_bounded;
 pub mod mmio_revoke_unmaps;
-pub mod mmio_spill_withdrawn;
 pub mod multi_caller_ipc_fifo;
 pub mod numa_topology;
 pub mod numa_wake_placement;
@@ -234,8 +236,12 @@ pub fn run_all(ctx: &TestContext)
         mmio_revoke_unmaps::run(ctx)
     );
     run_integration_test!(
-        "integration::mmio_spill_withdrawn",
-        mmio_spill_withdrawn::run(ctx)
+        "integration::mmio_mappings_bounded",
+        mmio_mappings_bounded::run(ctx)
+    );
+    run_integration_test!(
+        "integration::mmio_buried_delete",
+        mmio_buried_delete::run(ctx)
     );
     run_integration_test!(
         "integration::range_copy_lineage",
@@ -442,4 +448,32 @@ pub fn run_all(ctx: &TestContext)
         "integration::idle_past_watchdog_threshold",
         idle_past_watchdog_threshold::run(ctx)
     );
+    run_integration_test!(
+        "integration::cpu_stop_refusals",
+        cpu_stop_restart::refusals(ctx)
+    );
+    // The rest need the query a release kernel refuses.
+    if cfg!(debug_assertions)
+    {
+        run_integration_test!(
+            "integration::cpu_stop_each_cpu",
+            cpu_stop_restart::each_cpu(ctx)
+        );
+        run_integration_test!(
+            "integration::cpu_stop_others_run_on",
+            cpu_stop_restart::others_run_on(ctx)
+        );
+        run_integration_test!(
+            "integration::cpu_stop_keeps_threads",
+            cpu_stop_restart::keeps_threads(ctx)
+        );
+        run_integration_test!(
+            "integration::cpu_stop_level_line",
+            cpu_stop_restart::level_line(ctx)
+        );
+        run_integration_test!(
+            "integration::cpu_stop_cycles_under_wakes",
+            cpu_stop_restart::cycles_under_wakes(ctx)
+        );
+    }
 }

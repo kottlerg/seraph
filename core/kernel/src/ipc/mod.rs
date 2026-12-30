@@ -137,6 +137,12 @@ impl WaitQueue
         head
     }
 
+    /// The newest thread, or null when empty.
+    pub fn newest(&self) -> *mut ThreadControlBlock
+    {
+        self.tail
+    }
+
     /// Whether `tcb` is on this queue. Reads only `tcb`'s tag.
     ///
     /// # Safety

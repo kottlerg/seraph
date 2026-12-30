@@ -35,6 +35,14 @@ pub unsafe fn select_mitigations() {}
 /// No preconditions; `unsafe` only for signature parity with the x86-64 item.
 pub unsafe fn apply_mitigations_this_cpu() {}
 
+/// Flush the branch predictions of a hart that stops: the ISA defines no
+/// instruction for it, so there is nothing to do.
+///
+/// # Safety
+/// No preconditions; `unsafe` only for signature parity with the x86-64 item.
+#[cfg(not(test))]
+pub unsafe fn flush_predictions_for_stop() {}
+
 /// The mitigation state for `SYS_SYSTEM_INFO`
 /// (`SystemInfoType::SpeculationControls`): `NotSupported` for every view
 /// (`syscall::SPECULATION_VIEW_*`), since riscv64 has no such state, and

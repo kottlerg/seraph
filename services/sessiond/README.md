@@ -186,14 +186,14 @@ record a space, and exits 0 once the header is written. A crash, another exit co
 `READER_DEADLINE_MS` (10000) past, or a stop by oomd (the reader is a stop candidate at the job
 rank, listed first, under a key that names that one run, `sessiond_table::reader_key`) destroys the
 reader and refuses the statement, logged. Only after the reader's exit of 0 does sessiond revoke
-every capability derived from its allocation, map the buffer read-only, copy it once into its own
-memory and decode the records under the parser rule (`record::decode`), so no writer lives at
-decode. It then judges each machine profile as an image profile is judged and within image policy's
-ceiling ([docs/configuration.md](docs/configuration.md) § Machine profiles). The first accepted read
-of a sessiond's start applies the machine profiles: it enters their restarts in the tables, makes
-their endpoints, records the statement as loaded and its machine trust, writes the statement's
-`sequence` as the floor when it is above it, and starts each boot profile among them; a later read
-judges and replies and applies nothing. The floor is
+every capability derived from its allocation, to the revoke's end, map the buffer read-only, copy it
+once into its own memory and decode the records under the parser rule (`record::decode`), so no
+writer lives at decode. It then judges each machine profile as an image profile is judged and within
+image policy's ceiling ([docs/configuration.md](docs/configuration.md) § Machine profiles). The
+first accepted read of a sessiond's start applies the machine profiles: it enters their restarts in
+the tables, makes their endpoints, records the statement as loaded and its machine trust, writes the
+statement's `sequence` as the floor when it is above it, and starts each boot profile among them; a
+later read judges and replies and applies nothing. The floor is
 [docs/owner-registry.md](docs/owner-registry.md) § The sequence record's.
 
 Each session has a view service of its own ([services/viewd/README.md](../viewd/README.md);
@@ -275,9 +275,9 @@ leader's end through procmgr's `OBSERVE`, which posts it to a death queue with t
 the correlator, and no stop or continue of the leader, since the request asks for none. It observes
 the interface's end through the end queue the interface registered on itself with procmgr and handed
 sessiond the receive right of. At the end it destroys the leader, which procmgr does with every
-process below it and then posts the leader's end to the relay, destroys the view service and revokes
-and deletes its four endpoints' originals, releases the session-scratch node, revokes the parent of
-the session's vfsd capabilities, and releases the session's nodes. The end thread then tells vfsd of
+process below it and then posts the leader's end to the relay, destroys the view service and ends
+its four endpoints' originals, releases the session-scratch node, ends the parent of the session's
+vfsd capabilities (§ Ends), and releases the session's nodes. The end thread then tells vfsd of
 the session's end (`END_SESSION`), which can wait on the session's open files, and deletes the
 endpoint's original, so no other thread waits on vfsd at a session's end. sessiond's own death ends
 every session, since svcmgr creates it contained.
@@ -305,7 +305,8 @@ Session log endpoints). The view round thread is the view round endpoint's one r
 each view service's round at once from the rounds the opening threads owe. The resolve thread is the
 resolve endpoint's one receiver, and answers each client's `RESOLVE_ENDPOINT` (§ Server endpoints).
 The main thread is the stop thread, the stop endpoint's one receiver, and the shutdown thread is the
-shutdown endpoint's one receiver (§ Service threads). A boot thread starts the boot profiles and
+shutdown endpoint's one receiver (§ Service threads). The reaper's thread ends what the others left
+of a capability others derive from (§ Ends). A boot thread starts the boot profiles and
 then their restarts as each falls due, and each start that waits for a profile it requires once that
 profile's session has started. The session table grows on demand, by storage made outside its lock,
 with at most `SESSIONS_PER_BADGE` sessions an operator badge, `CONSOLE_RESERVE` slots kept for the
@@ -313,8 +314,9 @@ local console and one slot kept for each restarting profile without a live sessi
 table holds `INTERFACE_MAX`, at most `INTERFACES_PER_BADGE` of a badge's, with `CONSOLE_INTERFACES`
 kept for the local console (docs/limits.md). No thread holds the tables' lock across a call, and the
 stop thread takes no other lock but the configuration reader's, which the read holds only to set or
-clear the running reader, and calls only procmgr and memmgr, so a request on the service endpoint,
-however slow, delays a stop by at most one section under either lock. Each session's entry keeps its
+clear the running reader, and the reaper's, held across no call and no heap allocation, and calls
+only procmgr and memmgr, so a request on the service endpoint, however slow, delays a stop by at
+most one section under each lock. Each session's entry keeps its
 capabilities for the session's life, so sessiond holds its CSpace above a low-water mark of free
 slots (`src/headroom.rs`, docs/limits.md) and makes no session, and no resolved parent of one, whose
 top-up memmgr refuses. The list and stop paths allocate nothing, and the stack they use is touched
@@ -360,10 +362,10 @@ every holder of one name shares one count, and the holders of two names never do
   `END_SESSIONS` and `RESUME_SESSIONS` come on the shutdown endpoint, on which no operator SEND
   exists, and the shutdown thread, its one receiver, serves them. From its receive to its reply that
   thread waits on nothing a service thread holds across a call to another process: it takes the
-  tables' lock and the log sender's queue lock alone, which no thread holds across a call, and never
-  the owners' lock, which a service thread holds across `OWNERS_STATE` to vfsd, nor the death set's
-  or the configuration reader's. It calls only procmgr and memmgr, which never call sessiond, and
-  waits for the sessions' ends only up to their grace, and for the log sender only
+  tables' lock, the reaper's and the log sender's queue lock alone, which no thread holds across a
+  call, and never the owners' lock, which a service thread holds across `OWNERS_STATE` to vfsd, nor
+  the death set's or the configuration reader's. It calls only procmgr and memmgr, which never call
+  sessiond, and waits for the sessions' ends only up to their grace, and for the log sender only
   `SHUTDOWN_LOG_MS`. When every service thread is held, none takes the ends of the sessions'
   leaders; the step then waits its whole grace and ends each session itself. `RESUME_SESSIONS` waits
   for an `END_SESSIONS` in hand, which pwrmgr sends first and gives up after
@@ -381,6 +383,32 @@ every holder of one name shares one count, and the holders of two names never do
   failed receive through `ipc::recv_guard::RecvGuard`, which logs it, backs off, and ends sessiond
   when the failures persist
   ([docs/ipc-design.md](../../docs/ipc-design.md) § Receive-Failure Policy).
+
+---
+
+## Ends
+
+A session's processes, its view service and the servers they reach derive what they like from the
+capabilities sessiond gives them, so how long a revoke takes that ends all of it is their choice
+([docs/threat-model.md](../../docs/threat-model.md) § IPC Handlers). sessiond makes no such revoke
+to its end on a thread that answers a request, a stop or a shutdown, opens or restarts sessions, or
+calls vfsd or logd. It ends through `src/ends.rs` each original and each parent others derive from:
+the parents of a session's vfsd, log and server endpoints, its resolvers, its view service's
+endpoints, the originals and spares of a server profile, and the SEND of each named round. The
+thread that ends one makes one `SYS_CAP_REVOKE`, whose cover the kernel bounds
+([core/kernel/docs/syscalls.md](../../core/kernel/docs/syscalls.md) § `SYS_CAP_REVOKE`), and
+deletes the capability when that left nothing below it. Otherwise it leaves the rest to the
+reaper's thread ([`shared/cap-reaper`](../../shared/cap-reaper/README.md)), which gives each
+unfinished end one such call in turn. Room for each end is promised before its capability is made,
+so an end allocates nothing. The configuration reader's buffer is not ended so: no copy of it may be
+left when sessiond maps it, and the thread of the read, which serves nobody, makes that revoke to
+its end.
+
+What an end leaves to the reaper lives until its turn. A process that kept a capability of an ended
+session or a renewed endpoint so may still use it for that time, and its calls fail once the reaper
+reaches it, or earlier where the server has been told of the end. No session opened and no endpoint
+resolved after the end is given a capability of it: a renewal and a close take the original out of
+the profile's table first, and a resolved parent is kept with the original it was made from.
 
 ---
 
@@ -413,11 +441,12 @@ logs to the session's endpoint under its own badge; the configuration reader, wh
 owns, logs as the system. A session's lines thus carry an origin its processes cannot forge, and
 no name a system service registered.
 
-At a session's end, on whichever thread ends it, sessiond revokes and deletes the parent, which ends
-every process's capability on the endpoint, and posts the original to its end queue, with no call
-and no lock. The log end thread receives it, sends `END_SESSION` on the original under the minter's
-end badge, which logd answers after every line queued before it, and deletes the original. sessiond
-keeps each session it opened on logd, ending ones included, until logd answers its end.
+At a session's end, on whichever thread ends it, sessiond ends the parent, and with it every
+process's capability on the endpoint (§ Ends), and posts the original to its end queue, with no call
+and no lock but the reaper's, held across no syscall and no heap allocation. The log end thread
+receives it, sends `END_SESSION` on the original under the minter's end badge, which logd answers
+after every line queued before it, and deletes the original. sessiond keeps each session it opened
+on logd, ending ones included, until logd answers its end.
 
 logd's end does not end the sessions' endpoints, which sessiond holds. logd's first
 `RESET_SESSIONS`, at sessiond's start, replies a receive copy of logd's end queue, to which
@@ -465,28 +494,29 @@ parent it cannot derive is logged and left out of the granted table. A profile's
 table's `GRANTED_MAX` (16) less `LEADER_GRANTS_RESERVED` (4), which the load of the profile refuses
 past.
 
-At a session's end sessiond revokes and deletes each parent its entry holds, which removes the
-leader's copy and every capability derived from it, wherever it went: a copy of a client's SEND that
-the client gave its server dies with the client's session. When a server profile will not start
-again, its restarts spent, or its session ended or its due or held start dropped once the shutdown
-step has begun, sessiond closes the profile: it marks it closed, then revokes and deletes the
-originals, which ends every client's SEND, and gives no session opened after a capability on them; a
-client's parent derived while the close runs is revoked by the thread that derived it once it finds
-the mark. A client opened before the close whose copy of that SEND cannot be derived receives the
-rest of its granted table without it.
+At a session's end sessiond ends each parent its entry holds (§ Ends), which removes the leader's
+copy and every capability derived from it, wherever it went: a copy of a client's SEND that the
+client gave its server dies with the client's session. When a server profile will not start again,
+its restarts spent, or its session ended or its due or held start dropped once the shutdown step has
+begun, sessiond closes the profile: it marks it closed, then ends the originals, and with them every
+client's SEND, and gives no session opened after a capability on them; a client's parent derived
+while the close runs is ended by the thread that derived it once it finds the mark. A client opened
+before the close whose copy of that SEND cannot be derived receives the rest of its granted table
+without it.
 
 A server's restart keeps the originals, so its clients' SENDs reach its next session, when its
 profile's `endpoint_restart` is `keep`, the default. When it is `revoke`, each end of the server's
 session that a restart follows renews the profile's endpoints: sessiond replaces each original by
-its spare, an endpoint it made while it made the profile's session, then revokes and deletes the old
-one, so every SEND a client held fails closed and the stop thread, which may run the renewal,
-creates nothing, and the next session receives its receive sides from the new originals. A client
-session of such an endpoint holds no SEND on it at its open: the leader's granted table carries,
-under `<profile>:<endpoint>`, a resolver, a SEND on sessiond's resolve endpoint badged with the
-session's bootstrap identity and the `uses` entry's index, on which `RESOLVE_ENDPOINT` hands it a
-SEND on the current original, with an identity drawn for the session after the server's last restart
-(`src/resolve.rs`; [docs/ipc-interface.md](docs/ipc-interface.md) § Label 13). The resolver and the
-SEND it hands out are revoked at the client's end.
+its spare, an endpoint it made while it made the profile's session, then ends the old one (§ Ends),
+so every SEND a client held fails closed and the stop thread, which may run the renewal, creates
+nothing, and the next session receives its receive sides from the new originals. A client session of
+such an endpoint holds no SEND on it at its open: the leader's granted table carries, under
+`<profile>:<endpoint>`, a resolver, a SEND on sessiond's resolve endpoint badged with the session's
+bootstrap identity and the `uses` entry's index, on which `RESOLVE_ENDPOINT` hands it a SEND on the
+current original, with an identity drawn for the session after the server's last restart, made anew
+when the original is another than the one the entry's parent was made from (`src/resolve.rs`;
+[docs/ipc-interface.md](docs/ipc-interface.md) § Label 13). The resolver and the SEND it hands out
+are revoked at the client's end.
 
 A server session's view holds only what its leader's entry asks and its grants give: sessiond's
 `INIT` of its view service carries `viewd_labels::VIEW_SERVER`, under which the view service
@@ -543,6 +573,7 @@ sessiond/
 │   ├── calls.rs           # The calls to procmgr and memmgr, on the calling thread's IPC buffer
 │   ├── deadline.rs        # The hangup deadlines and the service threads' wait bound
 │   ├── endpoints.rs       # Server-session endpoints: their originals, each session's parents
+│   ├── ends.rs            # The end of a capability others derive from: one revoke, then the reaper
 │   ├── headroom.rs        # sessiond's CSpace held above its low-water mark of free slots
 │   ├── logd.rs            # logd's session minter: each session's log endpoint, its end, restarts
 │   ├── machine.rs         # The machine profiles: the records judged and their owners found or made
@@ -612,7 +643,8 @@ retired entry until its last user is done (from many threads at once), the quota
 its nonces, a nonce on another badge, the places of the requests in flight, the console's part of
 each, the claim of a session hung up before its start and the restart reserve, the keys of sessions
 and jobs, the paging of the candidate list, the session names, and a session's held capabilities on
-server-session endpoints, the served ones first, and the hangup deadlines armed, found and expired;
+server-session endpoints, the served ones first, and a resolved parent refused on an original it was
+not made from, and the hangup deadlines armed, found and expired;
 the restarts a server's close waits for; the identities of clients' badges, nonzero, never repeated
 and none past 48 bits; and owner storage: vfsd's reports read as a loss or a return, the starts held
 while it is absent, and the hangup's grace. `config/`'s host tests cover each key of a profile and

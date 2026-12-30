@@ -14,6 +14,9 @@
 //! `suspended_in_call` holds two of svctest's own threads with
 //! [`Suspended`], as other phases hold a service's: a server, then the
 //! client whose call it left unanswered. It also holds one that has ended.
+//!
+//! `suspended_again` holds a thread again and again, each time before it has
+//! run since it was let go, and `suspended_twice` one that is held already.
 
 use std::io::Read;
 use std::os::seraph::process::CommandExt;
@@ -39,6 +42,14 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: "suspended_in_call",
             run: suspended_in_call_phase,
+        },
+        Phase {
+            name: "suspended_again",
+            run: suspended_again_phase,
+        },
+        Phase {
+            name: "suspended_twice",
+            run: suspended_twice_phase,
         },
     ]
 }
@@ -86,7 +97,8 @@ const WATCHED: Duration = Duration::from_millis(50);
 /// A thread in a call that its server, held first, does not answer counts as
 /// suspended: it runs no instruction while the server is held, nor once the
 /// server has run on and answered, when its upcall is delivered instead. It
-/// goes on when it is let go. The client is seen in its call only after the
+/// goes on when it is let go. Let go while still in the call, it can be held
+/// again. The client is seen in its call only after the
 /// server is held, so no answer can end that call before the client is held.
 /// A thread that has ended counts as suspended too.
 fn suspended_in_call_phase(_: &Caps)
@@ -141,6 +153,8 @@ fn suspended_in_call_phase(_: &Caps)
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+        // Let go in its call, its upcall still pending, and held again.
+        drop(Suspended::new(&[client], what));
         let held_client = Suspended::new(&[client], what);
         let before = answered.load(Ordering::Acquire);
         std::thread::sleep(WATCHED);
@@ -178,6 +192,85 @@ fn suspended_in_call_phase(_: &Caps)
         "suspended_in_call: a client held in a call to a held server, answered={}",
         answered.load(Ordering::Acquire)
     );
+}
+
+/// The affinity that lets a thread run on any CPU.
+const AFFINITY_ANY: u32 = u32::MAX;
+
+/// The CPU `suspended_again` shares with the thread it holds.
+const SHARED_CPU: u32 = 0;
+
+/// How many times `suspended_again` lets the thread go and holds it again. One
+/// would do when no slice ends and no wait comes between the two.
+const AGAIN: usize = 50;
+
+/// A thread let go and held again before it has run is held as one that ran
+/// is: the upcall it was let go from does not come back to stand before the
+/// new one. The two threads share a CPU at one level, so the held thread, let
+/// go, does not run until this one waits, which it does only once it has
+/// posted the next upcall. The thread runs on at the end.
+fn suspended_again_phase(_: &Caps)
+{
+    let what = "suspended_again";
+    let endpoint = std::os::seraph::create_endpoint().expect("suspended_again: an endpoint");
+    let send = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND)
+        .expect("suspended_again: a SEND on it");
+    super::threading::pin_self(SHARED_CPU);
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        scope.spawn(move || {
+            super::threading::pin_self(SHARED_CPU);
+            let _ = tx.send(std::os::seraph::thread::current_thread_cap());
+            serve_until_last(endpoint);
+        });
+        let server = rx.recv().expect("suspended_again: the server's cap");
+        let mut held = Suspended::new(&[server], what);
+        for _ in 0..AGAIN
+        {
+            drop(held);
+            held = Suspended::new(&[server], what);
+        }
+        drop(held);
+        call_until(send, &AtomicBool::new(true), &AtomicU64::new(0));
+    });
+    let main = std::os::seraph::thread::current_thread_cap();
+    syscall::thread_set_affinity(main, AFFINITY_ANY)
+        .unwrap_or_else(|e| panic!("{what}: unpinning the main thread ({e})"));
+    std::thread::yield_now();
+    let _ = syscall::cap_delete(send);
+    let _ = syscall::cap_delete(endpoint);
+    std::os::seraph::log!("suspended_again: held a thread {AGAIN} times more before it ran");
+}
+
+/// A thread held already is held by a second holder too: the first holder's
+/// upcall, in delivery when the second binds its endpoint, is delivered again
+/// there with the second's pending behind it, and the second holds the thread
+/// all the same. A holder whose thread returns from a call between its bind and
+/// its post meets the same state. The thread runs on at the end.
+fn suspended_twice_phase(_: &Caps)
+{
+    let what = "suspended_twice";
+    let endpoint = std::os::seraph::create_endpoint().expect("suspended_twice: an endpoint");
+    let send = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND)
+        .expect("suspended_twice: a SEND on it");
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        scope.spawn(move || {
+            let _ = tx.send(std::os::seraph::thread::current_thread_cap());
+            serve_until_last(endpoint);
+        });
+        let server = rx.recv().expect("suspended_twice: the server's cap");
+        let first = Suspended::new(&[server], what);
+        first.await_delivered(what);
+        let second = Suspended::new(&[server], what);
+        second.await_delivered(what);
+        drop(first);
+        drop(second);
+        call_until(send, &AtomicBool::new(true), &AtomicU64::new(0));
+    });
+    let _ = syscall::cap_delete(send);
+    let _ = syscall::cap_delete(endpoint);
+    std::os::seraph::log!("suspended_twice: held a thread that was held already");
 }
 
 /// Answer each request on `endpoint`, up to the one labelled [`LAST`].

@@ -299,8 +299,9 @@ When the session ends, sessiond destroys its services with the leader's tree.
 Every server that mints capabilities a session's processes hold serves the session on an endpoint
 made for that session, so that the session's end revokes every capability minted for it, wherever
 the capability went ([Capability Model](capability-model.md) § Per-session endpoint pattern). The
-creator of a session's endpoint keeps its original for the session's life and revokes it at the
-session's end; no revoke waits on the server the endpoint reaches.
+creator of a session's endpoint keeps its original, or the two capabilities it split the original
+into, for the session's life and revokes it at the session's end; no revoke waits on the server the
+endpoint reaches.
 
 | Server | Endpoint created by | What it mints on it |
 |---|---|---|
@@ -313,10 +314,11 @@ session's end; no revoke waits on the server the endpoint reaches.
 - **Server sessions.** sessiond holds a declared endpoint's original for the server's profile,
   across the profile's sessions, and hands each session's leader the receive side at its start, so a
   restarted server keeps its endpoints and its clients' SENDs reach the next session. A profile that
-  sets `endpoint_restart = revoke` has its originals revoked at each end of its session, so every
-  client's SEND fails closed at once, and fresh ones made for the next session; each client session
-  holds a resolver for such an endpoint in place of a SEND, on which it asks sessiond for a SEND on
-  the current original, with an identity drawn afresh after each restart (`RESOLVE_ENDPOINT`,
+  sets `endpoint_restart = revoke` has its originals replaced by fresh ones at each end of its
+  session and the old ones ended, and with them every client's SEND, at once or as sessiond's reaper
+  reaches it ([sessiond](../services/sessiond/README.md) § Ends); each client session holds a
+  resolver for such an endpoint in place of a SEND, on which it asks sessiond for a SEND on the
+  current original, with an identity drawn afresh after each restart (`RESOLVE_ENDPOINT`,
   [services/sessiond/docs/ipc-interface.md](../services/sessiond/docs/ipc-interface.md)). The
   originals are revoked when the profile's restart limit is spent or sessiond is told to stop the
   profile. By default an endpoint serves only sessions of its server's owner; a client of another
@@ -324,7 +326,9 @@ session's end; no revoke waits on the server the endpoint reaches.
   `clients.<profile>` line, or the `clients` list of the server's own profile, an image profile or a
   statement's machine profile. A client's SEND, and the resolver's, is revoked at the client's end,
   and two servers cannot correlate one client.
-- **At the session's end** sessiond revokes the originals it holds and tells vfsd and logd; vfsd
+- **At the session's end** sessiond revokes the capabilities it holds on the endpoints, in one call
+  each, what a call leaves being ended by a thread of its own
+  ([sessiond](../services/sessiond/README.md) § Ends), and tells vfsd and logd; vfsd
   revokes the fs-driver endpoints it created for the session; logd drains the session's endpoint
   before sessiond destroys it.
 
@@ -403,10 +407,11 @@ own before the header, so the statement is refused rather than taken without tha
 with the counts of both, is written last.
 
 **No writer at decode.** The buffer's writable cap is held only by the reader, whose CSpace dies
-with it. sessiond keeps the allocation cap, revokes every cap derived from it
-(`cap_revoke_all`) once it has observed the reader's exit of 0, maps the buffer read-only only
-then, and copies it once into its own memory before it decodes, so no process can write what
-sessiond reads and a reader that is killed mid-write leaves no header to accept.
+with it. sessiond keeps the allocation cap, revokes every cap derived from it once it has observed
+the reader's exit of 0, repeating `SYS_CAP_REVOKE` until it reports the end, refuses the statement
+when the revoke fails, maps the buffer read-only only then, and copies it once into its own memory
+before it decodes, so no process can write what sessiond reads and a reader that is killed mid-write
+leaves no header to accept.
 
 **Judging and applying.** sessiond decodes the copy under the parser rule
 (`sessiond_config::record::decode`), then judges each profile as an image profile is judged, and by

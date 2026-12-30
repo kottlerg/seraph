@@ -56,13 +56,6 @@ use core::sync::atomic::{AtomicPtr, AtomicU16, AtomicU64, Ordering};
 
 use crate::cpu_mask::{AtomicCpuMask, MaskSource};
 
-/// Largest span (in 4 KiB pages) invalidated per-page rather than by full
-/// flush. Each per-VA invalidation walks the TLB's tags, while a full flush
-/// costs one refill of the CPU's working set — above a few dozen pages the
-/// refill is cheaper (Linux's x86 `tlb_single_page_flush_ceiling` analogue
-/// is 33). Callers with larger spans use the full-flush sentinel.
-pub const RANGE_FLUSH_CEILING_PAGES: usize = 32;
-
 /// Per-CPU TLB shootdown request slot.
 ///
 /// Written only by its owning CPU (the initiator); other CPUs only clear their
@@ -190,6 +183,31 @@ pub fn any_pending() -> bool
     requests()
         .iter()
         .any(|r| !r.pending_cpus.is_empty(Ordering::Acquire))
+}
+
+/// Answer every shootdown request that names this CPU as it stops, once it has
+/// left the online set (`cpu_online`), with a flush of the whole TLB for each.
+///
+/// It reads nothing of a request but this CPU's bit: an initiator that already
+/// released this CPU can be rewriting the slot, so the root, range and tag read
+/// here could belong to two requests. This CPU touches no page a shootdown ends
+/// between its last flush here and the flush of its start.
+///
+/// # Safety
+/// Must run on the CPU `my_cpu` names, at ring 0 / S-mode, with interrupts
+/// disabled from before it left the online set until it halts.
+#[cfg(not(test))]
+pub unsafe fn answer_at_stop(my_cpu: usize)
+{
+    for req in requests()
+    {
+        if req.pending_cpus.test_cpu(my_cpu, Ordering::Acquire)
+        {
+            // SAFETY: ring 0 / S-mode (caller contract).
+            unsafe { crate::arch::current::paging::flush_all_contexts() };
+            req.pending_cpus.clear_cpu(my_cpu, Ordering::Release);
+        }
+    }
 }
 
 /// Service every shootdown request that names this CPU.
@@ -382,9 +400,10 @@ pub unsafe fn shootdown(root_phys: u64, targets: &MaskSource<'_>, virt: u64, tag
 ///   is ignored on that path.
 /// - `pages` must be at least 1 and small enough that the per-page handler
 ///   loop stays cheap — callers cap ranges at
-///   [`RANGE_FLUSH_CEILING_PAGES`] and use the full-flush sentinel above it.
-/// - `targets` must name only online CPU indices; the current CPU is left out
-///   of them here.
+///   `RANGE_FLUSH_CEILING_PAGES` (`mm::page_table::edit`) and use the
+///   full-flush sentinel above it.
+/// - `targets` must name only boot CPU indices; the current CPU and those that are
+///   not online are left out of them here.
 /// - `tag` is the hardware address-space tag (PCID / ASID) to invalidate, or `0`
 ///   for the untagged path. A non-zero `tag` must imply tagging is enabled.
 ///
@@ -444,12 +463,14 @@ pub unsafe fn shootdown_range(
     req.tag.store(tag, Ordering::Release);
     req.pending_cpus.fill_from(targets, me, Ordering::Release);
 
-    // A full fence between the request's publication and the sends. It does
-    // not by itself order the stores before the interrupt: on RISC-V it is
-    // `fence rw, rw`, which does not order the send's device write, and on
+    // Release the targets that are not online, which would never answer: a
+    // stopped CPU flushes its whole TLB when it starts again (`cpu_online`).
+    // Its full fence stands between the request's publication and the sends too.
+    // It does not by itself order the stores before the interrupt: on RISC-V it
+    // is `fence rw, rw`, which does not order the send's device write, and on
     // x86-64 an `mfence`, which does not order a WRMSR; each send path fences
     // itself (`aia::send_ipi`'s `fence rw, o`, `apic_send_icr`).
-    core::sync::atomic::fence(Ordering::SeqCst);
+    crate::cpu_online::release_offline(&req.pending_cpus);
 
     // Helper: send IPIs to every CPU in `mask`.
     let send_ipis = |mask: &AtomicCpuMask| {

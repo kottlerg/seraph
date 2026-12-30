@@ -113,10 +113,9 @@ pub unsafe fn child_args<T: Copy>(arg: u64) -> T
 /// delete took it, or was refused with `InvalidCapability` because the handle
 /// names no cap), so a handle is deleted once, and the drop never deletes a
 /// stale handle a recycled slot's wrapped generation would alias to another
-/// cap. Every other refusal leaves the cap in place (`InvalidState` for a
-/// revoke in flight on the slot; `core/kernel/docs/syscalls.md`
-/// § `SYS_CAP_DELETE`), so the field keeps it and the
-/// drop tries the delete again. A zero field holds nothing:
+/// cap. Every other refusal leaves the cap in place
+/// (`core/kernel/docs/syscalls.md` § `SYS_CAP_DELETE`), so the field keeps it
+/// and the drop tries the delete again. A zero field holds nothing:
 /// [`EMPTY`](Self::EMPTY) fills a guard array before its children exist, and
 /// a thread bound to ktest's own `CSpace` is guarded with `cs: 0`.
 pub struct SpawnedChild

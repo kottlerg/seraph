@@ -416,6 +416,23 @@ pub unsafe fn arm_hardlockup(_state: &ArchPmu) -> Result<u64, NotArmed>
     Ok(period)
 }
 
+/// Disarm the hardlockup detector on this hart, armed or not: unregister its
+/// event, then stop and release its counter. `_state` is this hart's, unread:
+/// the signature is the arch interface's.
+///
+/// # Safety
+/// S-mode on this hart with interrupts disabled, outside the event's handler.
+#[cfg(not(test))]
+pub unsafe fn disarm_hardlockup(_state: &ArchPmu)
+{
+    if let Some(index) = super::sse::armed_counter()
+    {
+        // SAFETY: the caller's contract is the callee's.
+        unsafe { super::sse::disarm() };
+        release(1 << index);
+    }
+}
+
 /// Program the user counters with `events` counting in `mode`, replacing the
 /// configuration `state` holds, or release them for an empty list; the read
 /// handles go to `handles`, in the order of the events.

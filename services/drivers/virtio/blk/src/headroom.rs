@@ -11,9 +11,9 @@
 use std::os::seraph::{CSpaceHeadroom, cspace_slot_headroom, startup_info};
 
 /// Slots a region's registration takes: the lent Memory cap, its copy for
-/// devmgr, the region root and the client's copy of it, the liveness
-/// Notification and the client's child of it, and a new sweep queue. A
-/// partition grant takes three: its endpoint, its partition cap and its grant
+/// devmgr, which the devmgr thread makes for one region at a time, the region root and
+/// the client's copy of it, the liveness Notification and the client's child of it, and a
+/// new sweep queue. A partition grant takes three: its endpoint, its partition cap and its grant
 /// cap.
 const REGISTRATION_SLOTS: u64 = 7;
 
@@ -24,7 +24,7 @@ const RUNTIME_SLOTS: u64 = 3 * syscall_abi::MSG_CAP_SLOTS_MAX as u64;
 
 /// General-allocation headroom of the driver's `CSpace` below which a
 /// registration tops the pool up: the slots one takes, which the service
-/// loop's thread alone makes. 19 slots.
+/// loop makes one at a time. 19 slots.
 const CSPACE_LOW_WATER: u64 = REGISTRATION_SLOTS + RUNTIME_SLOTS;
 
 /// Headroom a top-up funds: about six times the mark, two slot pages.

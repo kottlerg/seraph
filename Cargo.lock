@@ -313,6 +313,7 @@ version = "0.1.8"
 dependencies = [
  "ipc",
  "recv-pool",
+ "syscall",
 ]
 
 [[package]]
@@ -1172,6 +1173,7 @@ dependencies = [
 name = "sessiond"
 version = "0.1.8"
 dependencies = [
+ "cap-reaper",
  "death-set",
  "ipc",
  "namespace-protocol",
@@ -1554,6 +1556,7 @@ name = "vfsd"
 version = "0.1.8"
 dependencies = [
  "boot-protocol",
+ "cap-reaper",
  "ipc",
  "namespace-protocol",
  "ns-client",

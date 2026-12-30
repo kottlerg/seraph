@@ -433,11 +433,139 @@ fn a_field_line_written_twice_counts_once()
         block.fields().iter().filter(|(k, _)| k == "status").count(),
         1
     );
-    // A repeated key with another value is a second line, and breaks the
-    // count.
+    // A repeated key with another value is a difference, not the same line.
     log = log.replacen("status=complete", "status=timeout", 1);
     block = parse(&log).remove(0);
     assert!(!block.is_complete());
+    assert_eq!(block.check(), Err(Defect::Differs("status".into())));
+}
+
+/// The lines of `log` that `keep` selects, its end marker as it is.
+fn only(log: &str, keep: impl Fn(&str) -> bool) -> String
+{
+    log.lines()
+        .filter(|line| keep(line))
+        .flat_map(|line| [line, "\n"])
+        .collect()
+}
+
+/// The log of a block sent twice: the lines of its first copy that `first`
+/// keeps, then those of its second that `second` keeps.
+fn sent_twice(first: impl Fn(&str) -> bool, second: impl Fn(&str) -> bool) -> String
+{
+    let log = complete_main_log(Fault::Exception { code: 1, aux: 0 });
+    only(&log, first) + &only(&log, second)
+}
+
+// Defect caught: a block sent again after the log that took its first lines
+// died, read as two blocks of which neither is complete.
+#[test]
+fn the_copies_of_a_block_sent_twice_read_as_one_block()
+{
+    let head = |l: &str| !l.contains(" frame.") && !l.contains(END_TAG);
+    for log in [
+        sent_twice(head, |_| true),
+        sent_twice(|_| true, |_| true),
+        // The second copy's begin marker is lost, and each copy lacks lines
+        // the other holds.
+        sent_twice(head, |l| !l.contains(BEGIN_TAG) && !l.contains(" reg.")),
+    ]
+    {
+        let blocks = parse(&log);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].check(), Ok(()));
+    }
+}
+
+// Defect caught: two copies that both lack a line, or that disagree, passing as
+// one whole block.
+#[test]
+fn copies_that_lack_the_same_line_or_disagree_fail_the_check()
+{
+    let but_rsp = |l: &str| !l.contains(" reg.rsp=");
+    let block = parse(&sent_twice(but_rsp, but_rsp)).remove(0);
+    assert_eq!(block.unread(), Some(1));
+    assert_eq!(block.check(), Err(Defect::Incomplete));
+
+    let log = sent_twice(|_| true, |_| true);
+    let differing = |from: &str, to: &str| {
+        let at = log.rfind(from).unwrap();
+        let mut log = log.clone();
+        log.replace_range(at..at + from.len(), to);
+        parse(&log).remove(0).check()
+    };
+    assert_eq!(
+        differing("version=1", "version=77"),
+        Err(Defect::Differs("version".into()))
+    );
+    assert_eq!(
+        differing("lines=", "lines=9"),
+        Err(Defect::Differs("lines".into()))
+    );
+    assert_eq!(
+        differing("reg.rsp=0x", "reg.rsp=0x9"),
+        Err(Defect::Differs("reg.rsp".into()))
+    );
+}
+
+// Defect caught: a torn line whose value the check demands, or one counted
+// twice, or beside its own line, so that it covers a line that is absent.
+#[test]
+fn a_torn_line_counts_as_the_line_of_its_key_and_no_other()
+{
+    let log = complete_main_log(Fault::Exception { code: 1, aux: 0 });
+    for key in [
+        "badge", "status", "kind", "ip", "text", "reg.rsp", "frame.0",
+    ]
+    {
+        let line = format!(" {key}=");
+        let mut block = parse(&only(&log, |l| !l.contains(&line))).remove(0);
+        assert_eq!(block.check(), Err(Defect::Incomplete), "{key}");
+        assert!(block.absent_keys().iter().any(|absent| absent == key));
+        // A key the block has read, and the same key twice.
+        block.take_torn("aux");
+        assert_eq!(block.check(), Err(Defect::Incomplete), "{key}");
+        block.take_torn(key);
+        block.take_torn(key);
+        assert_eq!(block.check(), Ok(()), "{key}");
+        assert_eq!(block.get(key), None);
+
+        let two = only(&log, |l| !l.contains(&line) && !l.contains(" code="));
+        let mut block = parse(&two).remove(0);
+        block.take_torn(key);
+        block.take_torn(key);
+        assert_eq!(block.check(), Err(Defect::Incomplete), "{key}");
+    }
+}
+
+// Defect caught: a key `emit` writes that `field_keys` does not hold, whose
+// torn line would never be known.
+#[test]
+fn field_keys_holds_every_key_a_report_emits()
+{
+    for fault in [
+        Fault::Exception { code: 1, aux: 0 },
+        Fault::Vm {
+            access: Access::Read,
+            addr: 0,
+            pager_reason: Some(1),
+        },
+    ]
+    {
+        let block = parse(&complete_main_log(fault)).remove(0);
+        for (key, _) in block.fields()
+        {
+            assert!(field_keys(Some(Arch::X86_64)).contains(key), "{key}");
+            assert!(field_keys(None).contains(key), "{key}");
+        }
+    }
+    let mut unidentified = main_vm_report(&[], &[], &[]);
+    unidentified.thread = Thread::Unidentified;
+    unidentified.fault = Fault::Exception { code: 1, aux: 0 };
+    for (key, _) in parse(&logged(&unidentified))[0].fields()
+    {
+        assert!(field_keys(None).contains(key), "{key}");
+    }
 }
 
 #[test]

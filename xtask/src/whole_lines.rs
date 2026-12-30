@@ -48,7 +48,7 @@ const STALL_REPORT_OPENING: &str = "WARN   [kernel] klog: reader stalled, record
 
 /// The log lines the stall report can fall on: one for its own line, and one
 /// more for each userspace line that ends while the kernel writes it.
-const STALL_REPORT_LINES: usize = 4;
+pub(crate) const STALL_REPORT_LINES: usize = 4;
 
 /// The text of the record the kernel appends when a read attaches a reader a
 /// stall detached, up to the record number it names
@@ -379,6 +379,23 @@ fn stall_spans(lines: &[&str], numbered_prefix: Option<&str>) -> Vec<Span>
         spans.push(Span { first, last: None });
     }
     spans
+}
+
+/// The 1-based numbers of the lines of `log` that are not one console line and
+/// lie inside a stall span that ends in a record of the reader's next attach,
+/// where the kernel's direct writes can tear a line, in order.
+pub(crate) fn torn_in_stalls(log: &str) -> Vec<usize>
+{
+    let all: Vec<&str> = log.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let spans = stall_spans(&all, None);
+    (1usize..)
+        .zip(&all)
+        .filter(|&(number, line)| {
+            spans.iter().any(|s| s.last.is_some() && s.holds(number))
+                && whole_text(line, None).is_err()
+        })
+        .map(|(number, _)| number)
+        .collect()
 }
 
 /// The name the kernel's lines carry.

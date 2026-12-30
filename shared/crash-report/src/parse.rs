@@ -10,13 +10,15 @@
 //! (logd prefixes it with its slot's name: `[crash-report] `, or
 //! `[<profile>:crash-report] ` for a process of a session, with `#<n>` after
 //! the name from its second instance on, or `[crashd] ` for a line crashd
-//! sends on its own log cap), and a field line joins the open block whose id
-//! it carries.
+//! sends on its own log cap), and a field line joins the block whose id it
+//! carries. crashd sends a block again, from its begin marker on, when the logd
+//! instance that took its lines may have died with them, so the lines of every
+//! copy of a block join one block.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::{Arch, BEGIN_TAG, END_TAG, FIELD_TAG, MAX_FRAMES};
+use crate::{Arch, BEGIN_TAG, END_TAG, FIELD_TAG, MAX_FRAMES, field_keys};
 
 /// One block read back from a log.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +30,11 @@ pub struct Block
     pub version: u32,
     fields: Vec<(String, String)>,
     end: Option<usize>,
+    /// The keys whose lines a reader saw torn ([`Block::take_torn`]).
+    torn: Vec<String>,
+    /// What two copies of the block disagree on, the first found: a field's
+    /// key, or `version` or `lines` of the markers.
+    differs: Option<String>,
 }
 
 /// Why [`Block::check`] refuses a block.
@@ -35,8 +42,11 @@ pub struct Block
 pub enum Defect
 {
     /// No end marker, or an end marker whose count is not the number of field
-    /// lines read.
+    /// lines read, those a reader took as torn included.
     Incomplete,
+    /// Two lines of the block give this key, or this word of a marker,
+    /// different values.
+    Differs(String),
     /// A field the block's kind, thread, and status require is absent.
     Missing(String),
     /// A field's value does not parse as its encoding.
@@ -86,11 +96,77 @@ impl Block
     }
 
     /// Whether the block ended with an end marker counting exactly the field
-    /// lines read.
+    /// lines read and those taken as torn, and no two of its lines differ.
     #[must_use]
     pub fn is_complete(&self) -> bool
     {
-        self.end == Some(self.fields.len())
+        self.differs.is_none() && self.unread() == Some(0)
+    }
+
+    /// The field lines the end marker counts beyond those read or taken as
+    /// torn; `None` without an end marker, or with more lines read than it
+    /// counts.
+    #[must_use]
+    pub fn unread(&self) -> Option<usize>
+    {
+        self.end?
+            .checked_sub(self.fields.len())?
+            .checked_sub(self.torn.len())
+    }
+
+    /// Take the field line of `key`, which the block has not read, as torn:
+    /// it was written, and its value cannot be read. It counts as a line of the
+    /// block and [`Block::check`] requires no value of it; [`Block::get`]
+    /// returns none. The caller has seen the line.
+    pub fn take_torn(&mut self, key: &str)
+    {
+        if self.is_absent(key)
+        {
+            self.torn.push(key.to_string());
+        }
+    }
+
+    /// Every key of the format that the block has neither read nor taken as
+    /// torn, the registers those of its `arch`, or of every architecture when
+    /// it names none the reader knows.
+    #[must_use]
+    pub fn absent_keys(&self) -> Vec<String>
+    {
+        field_keys(self.get("arch").and_then(Arch::from_name))
+            .into_iter()
+            .filter(|key| self.is_absent(key))
+            .collect()
+    }
+
+    fn is_absent(&self, key: &str) -> bool
+    {
+        self.get(key).is_none() && !self.is_torn(key)
+    }
+
+    fn is_torn(&self, key: &str) -> bool
+    {
+        self.torn.iter().any(|torn| torn == key)
+    }
+
+    /// Note that two lines of the block differ in `what`.
+    fn differ(&mut self, what: &str)
+    {
+        if self.differs.is_none()
+        {
+            self.differs = Some(what.to_string());
+        }
+    }
+
+    /// Add the field line `key`=`value`. One already read, key and value
+    /// alike, is read once; another value of the key is a difference.
+    fn add(&mut self, key: &str, value: &str)
+    {
+        match self.get(key).map(|read| read == value)
+        {
+            None => self.fields.push((key.to_string(), value.to_string())),
+            Some(true) => (),
+            Some(false) => self.differ(key),
+        }
     }
 
     /// Check that the block is complete and holds every field its kind,
@@ -101,7 +177,9 @@ impl Block
     ///
     /// A value this reader does not know of a field that names one of a set
     /// is not a defect, since a value a later writer adds does not bump the
-    /// format's version (block-format.md § Lines). It requires what the
+    /// format's version (block-format.md § Lines), and neither is a line taken
+    /// as torn ([`Block::take_torn`]), which is read as such a value. It
+    /// requires what the
     /// block-format document says: an `arch` or `thread` value no register
     /// lines, a `status` value only the fault message's fields, as for
     /// `unattached`, and a `kind` value neither kind's fields; an `access`,
@@ -111,6 +189,10 @@ impl Block
     /// The first [`Defect`] found.
     pub fn check(&self) -> Result<(), Defect>
     {
+        if let Some(what) = &self.differs
+        {
+            return Err(Defect::Differs(what.clone()));
+        }
         if !self.is_complete()
         {
             return Err(Defect::Incomplete);
@@ -140,6 +222,7 @@ impl Block
             let text = self.require("text")?;
             text.split_once('-')
                 .and_then(|(a, b)| Some((parse_hex(a)?, parse_hex(b)?)))
+                .or_else(|| self.is_torn("text").then_some((0, 0)))
                 .ok_or_else(|| Defect::Malformed("text".to_string()))?;
             if matches!(thread, "main" | "spawned")
             {
@@ -154,87 +237,78 @@ impl Block
         Ok(())
     }
 
+    /// The value of the required field `key`; the empty text, a value the
+    /// reader does not know, for a line taken as torn.
     fn require(&self, key: &str) -> Result<&str, Defect>
     {
         self.get(key)
+            .or_else(|| self.is_torn(key).then_some(""))
             .ok_or_else(|| Defect::Missing(key.to_string()))
     }
 
-    fn require_hex(&self, key: &str) -> Result<u64, Defect>
+    fn require_hex(&self, key: &str) -> Result<(), Defect>
     {
-        parse_hex(self.require(key)?).ok_or_else(|| Defect::Malformed(key.to_string()))
+        let value = self.require(key)?;
+        (self.is_torn(key) || parse_hex(value).is_some())
+            .then_some(())
+            .ok_or_else(|| Defect::Malformed(key.to_string()))
     }
 
-    fn require_dec(&self, key: &str) -> Result<u64, Defect>
+    fn require_dec(&self, key: &str) -> Result<(), Defect>
     {
-        self.require(key)?
-            .parse()
-            .map_err(|_| Defect::Malformed(key.to_string()))
+        let value = self.require(key)?;
+        (self.is_torn(key) || value.parse::<u64>().is_ok())
+            .then_some(())
+            .ok_or_else(|| Defect::Malformed(key.to_string()))
     }
 }
 
-/// Every block in `log`, in the order of their begin markers. A block whose
-/// end marker never comes is returned incomplete; a field or end line whose id
-/// no open block carries is ignored, and so is a second begin marker for an
-/// id already open, which restarts nothing. A field line that repeats one
-/// already read, key and value alike, is read once: crashd writes a line
-/// again when its first write was cancelled, and may have landed.
+/// Every block in `log`, in the order of their first begin markers. A block
+/// whose end marker never comes is returned incomplete, and a field or end line
+/// whose id no begin marker before it carries is ignored.
+///
+/// Lines of one id are one block, whichever copy of it they are of: crashd
+/// writes a line again when its first write was cancelled, and may have
+/// landed, and the whole block again when the logd instance that took its lines
+/// may have died with them. A second begin marker so opens no second block, and
+/// a field line that repeats one already read is read once. Copies that
+/// disagree, in a field's value or in a word of a marker, make a block that
+/// [`Block::check`] refuses ([`Defect::Differs`]), so two blocks under one id
+/// never read as one.
 #[must_use]
 pub fn parse(log: &str) -> Vec<Block>
 {
     let mut blocks: Vec<Block> = Vec::new();
-    let mut open: Vec<usize> = Vec::new();
-    for line in log.lines()
+    for record in log.lines().filter_map(record_of)
     {
-        let Some(record) = record_of(line)
-        else
+        let (Record::Begin { id, .. } | Record::Field { id, .. } | Record::End { id, .. }) = record;
+        let known = blocks.iter_mut().find(|b| b.id == id);
+        match (record, known)
         {
-            continue;
-        };
-        match record
-        {
-            Record::Begin { id, version } =>
+            (Record::Begin { version, .. }, None) => blocks.push(Block {
+                id,
+                version,
+                fields: Vec::new(),
+                end: None,
+                torn: Vec::new(),
+                differs: None,
+            }),
+            (Record::Begin { version, .. }, Some(block)) =>
             {
-                if !open
-                    .iter()
-                    .any(|&i| blocks.get(i).is_some_and(|b| b.id == id))
+                if block.version != version
                 {
-                    open.push(blocks.len());
-                    blocks.push(Block {
-                        id,
-                        version,
-                        fields: Vec::new(),
-                        end: None,
-                    });
+                    block.differ("version");
                 }
             }
-            Record::Field { id, key, value } =>
+            (Record::Field { key, value, .. }, Some(block)) => block.add(key, value),
+            (Record::End { count, .. }, Some(block)) =>
             {
-                let i = open
-                    .iter()
-                    .copied()
-                    .find(|&i| blocks.get(i).is_some_and(|b| b.id == id));
-                if let Some(block) = i.and_then(|i| blocks.get_mut(i))
+                if *block.end.get_or_insert(count) != count
                 {
-                    // A line written again after a cancelled write, which
-                    // may have landed, counts once.
-                    let fields = &mut block.fields;
-                    if !fields.iter().any(|(k, v)| k == key && v == value)
-                    {
-                        fields.push((key.to_string(), value.to_string()));
-                    }
+                    block.differ("lines");
                 }
             }
-            Record::End { id, count } =>
-            {
-                let pos = open
-                    .iter()
-                    .position(|&i| blocks.get(i).is_some_and(|b| b.id == id));
-                if let Some(block) = pos.and_then(|pos| blocks.get_mut(open.remove(pos)))
-                {
-                    block.end = Some(count);
-                }
-            }
+            (Record::Field { .. } | Record::End { .. }, None) => (),
         }
     }
     blocks

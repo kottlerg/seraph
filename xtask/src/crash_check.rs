@@ -8,9 +8,17 @@
 //! No harness can read the system log from inside the guest, so the reports
 //! crashd logs are checked on the host, in a boot's serial log
 //! (docs/testing.md § Crash reports), by `cargo xtask run --crash-reports` on
-//! each passing run's log. Every block in the log must be complete and hold the fields its kind, thread, and status require
-//! (`crash_report::Block::check`, the parser of the format crashd emits,
-//! services/crashd/docs/block-format.md).
+//! each passing run's log. Every block in the log must be complete and hold the
+//! fields its kind, thread, and status require (`crash_report::Block::check`,
+//! the parser of the format crashd emits, services/crashd/docs/block-format.md).
+//!
+//! One span is exempt, as for `--whole-lines`: while the kernel's log reader is
+//! detached after a stall, the kernel writes its lines directly to the UART and
+//! can tear a line (docs/console-model.md; `whole_lines::torn_in_stalls`). A
+//! field line torn there counts as a line of its block whose value is not read
+//! ([`take_torn_lines`]). Only a line the console shows counts so, one for each
+//! line it is: a line that is absent, or torn anywhere else, still leaves its
+//! block incomplete, and a block's markers must be whole.
 //!
 //! With [`CrashReportExpect::Reports`], the log must also hold, for the
 //! `crashme` fixture the svctest boot runs, one `vm` and one `exception`
@@ -23,13 +31,14 @@
 //! the process's death names. With [`CrashReportExpect::None`], the log must
 //! hold no block: the boot of an image that does not stage crashd.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::error::{Context as _, Result, bail};
 use crash_report::Block;
 
 use crate::cli::CrashReportExpect;
 use crate::crash_log::reclaimed_names;
+use crate::whole_lines::{STALL_REPORT_LINES, torn_in_stalls};
 
 /// The log name of the fixture whose three reports the svctest boot leaves.
 const FIXTURE: &str = "crashme";
@@ -147,11 +156,138 @@ fn check_fixture_block(block: &Block, thread: &str, log: &str) -> Result<()>
     Ok(())
 }
 
-/// Check one boot's serial log against `expect`; the number of blocks it
-/// holds, every one checked.
-pub(crate) fn check_log(log: &str, expect: CrashReportExpect) -> Result<usize>
+/// What a passing log held, for the run's report.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Summary
 {
-    let blocks = crash_report::parse(log);
+    /// The report blocks, every one checked.
+    pub(crate) blocks: usize,
+    /// The field lines taken as torn, as `<id> <key>`.
+    torn: Vec<String>,
+}
+
+impl Summary
+{
+    /// The note a run's report carries for the lines taken as torn, or `None`.
+    pub(crate) fn note(&self) -> Option<String>
+    {
+        (!self.torn.is_empty()).then(|| {
+            format!(
+                "{} report line(s) torn by the kernel's direct writes after a stall of its log \
+                 reader, their values not read: {}",
+                self.torn.len(),
+                self.torn.join(", ")
+            )
+        })
+    }
+}
+
+/// Whether the torn `line` still ends in one whole field line whose value is a
+/// hexadecimal word, which the tear left readable. The kernel's bytes only add
+/// to a line's, so a word of exactly its sixteen digits, under a key of the
+/// format, at the line's end is the one crashd wrote. No other value has a
+/// length to tell it by.
+fn ends_in_whole_field(line: &str) -> bool
+{
+    let is_word = |digits: &str| {
+        digits.len() == 16
+            && digits
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let field = line
+        .trim_end_matches('\r')
+        .split_once("CRASH id=")
+        .and_then(|(_, rest)| rest.split_once(' '))
+        .and_then(|(id, field)| is_word(id).then_some(field))
+        .and_then(|field| field.split_once("=0x"));
+    field.is_some_and(|(key, digits)| {
+        is_word(digits)
+            && crash_report::field_keys(None)
+                .iter()
+                .any(|known| known == key)
+    })
+}
+
+/// Whether `needle`'s bytes occur in `hay` in order, not necessarily
+/// together.
+fn holds_in_order(hay: &str, needle: &str) -> bool
+{
+    let mut hay = hay.bytes();
+    needle.bytes().all(|want| hay.any(|b| b == want))
+}
+
+/// Take, in each of `blocks` that lacks field lines its end marker counts,
+/// the lines that `torn`, the log's torn lines by number, show; what was
+/// taken, as `<id> <key>`.
+///
+/// The kernel's bytes stand between a torn line's own, which keep their order,
+/// so the line of a key is there when `CRASH id=<id> <key>=` can be read in
+/// order in the torn lines, at most [`STALL_REPORT_LINES`] that follow each
+/// other, and not before the last of them. A log line ends at the first line
+/// end of either writer, so each holds the end of one userspace line at most
+/// and is taken for one field at most. A key that stands whole in the last line
+/// goes before one whose bytes are only there in order.
+fn take_torn_lines(blocks: &mut [Block], torn: &BTreeMap<usize, &str>) -> Vec<String>
+{
+    let mut taken = Vec::new();
+    for (&number, &last) in torn.iter().filter(|(_, line)| !ends_in_whole_field(line))
+    {
+        let mut before = String::new();
+        for back in (1..STALL_REPORT_LINES).rev()
+        {
+            match number.checked_sub(back).and_then(|n| torn.get(&n))
+            {
+                Some(line) => before.push_str(line),
+                // The lines further back do not adjoin the last.
+                None => before.clear(),
+            }
+        }
+        let run = format!("{before}{last}");
+        let found = blocks
+            .iter_mut()
+            .filter(|block| block.unread().is_some_and(|n| n > 0))
+            .find_map(|block| {
+                let needle = |key: &str| format!("CRASH id={:016x} {key}=", block.id);
+                let mut keys = block.absent_keys();
+                keys.retain(|key| {
+                    let needle = needle(key);
+                    holds_in_order(&run, &needle) && !holds_in_order(&before, &needle)
+                });
+                let whole = keys.iter().find(|key| last.contains(&format!(" {key}=")));
+                let key = whole.or_else(|| keys.first()).cloned()?;
+                block.take_torn(&key);
+                Some(format!("{:016x} {key}", block.id))
+            });
+        taken.extend(found);
+    }
+    taken
+}
+
+/// The blocks of `log`, those lines torn inside a stall span taken as the
+/// module documentation says, and what was taken.
+fn read_blocks(log: &str) -> (Vec<Block>, Vec<String>)
+{
+    let numbers = torn_in_stalls(log);
+    let torn: BTreeMap<usize, &str> = (1usize..)
+        .zip(log.lines())
+        .filter(|(number, _)| numbers.binary_search(number).is_ok())
+        .collect();
+    let readable: String = (1usize..)
+        .zip(log.lines())
+        .filter(|(number, line)| !torn.contains_key(number) || ends_in_whole_field(line))
+        .flat_map(|(_, line)| [line, "\n"])
+        .collect();
+    let mut blocks = crash_report::parse(&readable);
+    let taken = take_torn_lines(&mut blocks, &torn);
+    (blocks, taken)
+}
+
+/// Check one boot's serial log against `expect`; what it holds, every block
+/// checked.
+pub(crate) fn check_log(log: &str, expect: CrashReportExpect) -> Result<Summary>
+{
+    let (blocks, torn) = read_blocks(log);
     for block in &blocks
     {
         block
@@ -194,7 +330,10 @@ pub(crate) fn check_log(log: &str, expect: CrashReportExpect) -> Result<usize>
             }
         }
     }
-    Ok(blocks.len())
+    Ok(Summary {
+        blocks: blocks.len(),
+        torn,
+    })
 }
 
 #[cfg(test)]
@@ -318,7 +457,10 @@ mod tests
         regs[RSP] = 0x7fff_f000;
         assert_eq!(
             check_log(&fixture_reports(&regs), CrashReportExpect::Reports).unwrap(),
-            3
+            Summary {
+                blocks: 3,
+                torn: Vec::new()
+            }
         );
     }
 
@@ -440,8 +582,132 @@ mod tests
     fn expecting_none_passes_a_log_without_blocks_and_fails_one_with_a_block()
     {
         let quiet = "[    1.000000] WARN   [kernel] USERSPACE FAULT: tid=27 cpu=1 cause=#PF\n";
-        assert_eq!(check_log(quiet, CrashReportExpect::None).unwrap(), 0);
+        assert_eq!(check_log(quiet, CrashReportExpect::None).unwrap().blocks, 0);
         let regs = [0u64; 21];
         check_log(&fixture_reports(&regs), CrashReportExpect::None).unwrap_err();
+    }
+
+    /// The id of the block in [`stalled_log`].
+    const TORN_ID: u64 = 0xd18d_d52b_8d44_bef1;
+
+    /// A log of one block, of a process that is not the fixture, with two of
+    /// its lines written while the kernel reports a stalled log reader:
+    /// `reg.rcx` after a report that broke its prefix, and `reg.rsp` with the
+    /// second report's bytes among its own, both as a boot's console showed
+    /// them (Issue #2809).
+    fn stalled_log() -> String
+    {
+        let mut regs = [0u64; 21];
+        regs[2] = 0x4018_a2b4_fd8d;
+        regs[RSP] = 0x4018_a2b4_ff90;
+        let whole = death(
+            &fixture_report(TORN_ID, Fault::Exception { code: 1, aux: 0 }, &regs),
+            "other",
+        );
+        let mut log = String::new();
+        for line in whole.lines().map(|l| l.trim_end_matches('\r'))
+        {
+            let line = line.replace("[2.5] [crashd]", "[  366.185738] NOTICE [crash-report]");
+            if line.contains(" reg.rcx=")
+            {
+                log.push_str(
+                    "[  366.185738] N[  367.188344] WARN   [kernel] klog: reader stalled, \
+                     record=347 stalled_for=1001 ms\r\nOTICE [crash-report] \
+                     CRASH id=d18dd52b8d44bef1 reg.rcx=0x00004018a2b4fd8d\r\n",
+                );
+            }
+            else if line.contains(" reg.rsp=")
+            {
+                log.push_str(
+                    "[  367.126626] I[  368NFO   [oomd] me.m685ory normal after 15790 ms\r\n\
+                     402] WARN   [kernel] klog: reader sta[l  367.312395] NOTICE \
+                     [crash-report] CRASH id=led, drecor1d=348 stalle8ddd52_bf8odr4=41bef1 \
+                     reg.rsp=0x00004018a2b4ff90\r\n000 ms[\r\n",
+                );
+            }
+            else
+            {
+                writeln!(log, "{line}\r").unwrap();
+            }
+        }
+        log.push_str(
+            "[  367.684469] INFO   [kernel] klog: reader attached again, record=347\r\n\
+             [  368.843940] INFO   [kernel] klog: reader attached again, record=348\r\n",
+        );
+        log
+    }
+
+    /// [`stalled_log`] without the line that holds `text`.
+    fn stalled_log_without(text: &str) -> String
+    {
+        let log = stalled_log();
+        assert_eq!(log.matches(text).count(), 1);
+        log.lines()
+            .filter(|l| !l.contains(text))
+            .flat_map(|l| [l, "\n"])
+            .collect()
+    }
+
+    // Defect caught: a block refused because the kernel's direct write tore a
+    // line of it that the console shows.
+    #[test]
+    fn a_line_torn_inside_a_stall_span_is_a_line_of_its_block()
+    {
+        let (blocks, _) = read_blocks(&stalled_log());
+        // The first tear left the field whole, so its value is read.
+        assert_eq!(blocks[0].hex("reg.rcx"), Some(0x4018_a2b4_fd8d));
+        assert_eq!(blocks[0].get("reg.rsp"), None);
+        assert_eq!(blocks[0].check(), Ok(()));
+        let (blocks, taken) = read_blocks(&stalled_log());
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(taken, ["d18dd52b8d44bef1 reg.rsp"]);
+    }
+
+    // Defect caught: a torn line that stands in for one that is absent, the
+    // block's own or, with the torn line another sender's, a line of no copy.
+    #[test]
+    fn a_torn_line_covers_no_absent_line()
+    {
+        for absent in [" reg.rdx=", " reg.rcx=", " frame.1="]
+        {
+            let (blocks, _) = read_blocks(&stalled_log_without(absent));
+            assert_eq!(
+                blocks[0].check(),
+                Err(crash_report::Defect::Incomplete),
+                "{absent}"
+            );
+        }
+        let (blocks, taken) = read_blocks(&stalled_log_without(" reg.rsp="));
+        assert_eq!(taken, [""; 0]);
+        assert_eq!(blocks[0].check(), Err(crash_report::Defect::Incomplete));
+    }
+
+    // Defect caught: a torn copy of a line the block holds whole, counted for
+    // another line that is absent.
+    #[test]
+    fn a_torn_copy_of_a_line_read_whole_covers_no_absent_line()
+    {
+        let copy = "[  369.000000] NOTICE [crashd] CRASH id=d18dd52b8d44bef1 \
+                    reg.rsp=0x00004018a2b4ff90\r\n";
+        let whole = stalled_log() + copy;
+        let (blocks, taken) = read_blocks(&whole);
+        assert_eq!(taken, [""; 0]);
+        assert_eq!(blocks[0].check(), Ok(()));
+        let (blocks, _) = read_blocks(&(stalled_log_without(" reg.rdx=") + copy));
+        assert_eq!(blocks[0].check(), Err(crash_report::Defect::Incomplete));
+    }
+
+    // Defect caught: a tear accepted with no stall to explain it, or after a
+    // report no record of the next attach closes.
+    #[test]
+    fn a_line_torn_outside_a_closed_stall_span_fails()
+    {
+        let open: String = stalled_log()
+            .lines()
+            .filter(|l| !l.contains("attached again"))
+            .flat_map(|l| [l, "\n"])
+            .collect();
+        let error = check_log(&open, CrashReportExpect::None).unwrap_err();
+        assert!(format!("{error:#}").contains("Incomplete"), "{error:#}");
     }
 }

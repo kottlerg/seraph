@@ -11,7 +11,8 @@
 //! back with [`parse`], which yields one [`Block`] per begin marker, and
 //! [`Block::check`] tells whether a block holds every field its kind requires.
 //! [`BlockLines`] is how crashd sends a block within its report's bound,
-//! keeping the lines the log did not take to send after it.
+//! keeping its lines to send after it those the log did not take, or every
+//! line when the log may have lost those it took.
 //! [`walk::scan`] is the stack walk crashd runs for the block's frames.
 //!
 //! `no_std` with `alloc`: the parser builds owned blocks, and [`BlockLines`]
@@ -69,6 +70,44 @@ else
 {
     RISCV64_REGISTERS.len()
 };
+
+/// The field keys other than the registers' and the frames', in the order
+/// [`Report::emit`] writes them.
+const PLAIN_KEYS: [&str; 15] = [
+    "badge",
+    "arch",
+    "thread",
+    "status",
+    "kind",
+    "access",
+    "addr",
+    "pager_reason",
+    "exception",
+    "aux",
+    "ip",
+    "load_bias",
+    "text",
+    "code",
+    "walk",
+];
+
+/// Every key a field line can carry: the registers those of `arch`, or of
+/// every architecture without one.
+#[must_use]
+pub fn field_keys(arch: Option<Arch>) -> Vec<String>
+{
+    let registers = [Arch::X86_64, Arch::Riscv64]
+        .into_iter()
+        .filter(|&a| arch.is_none_or(|own| own == a))
+        .flat_map(Arch::register_names)
+        .map(|&name| Key::Reg(name).to_string());
+    PLAIN_KEYS
+        .iter()
+        .map(|&name| Key::Plain(name).to_string())
+        .chain(registers)
+        .chain((0..MAX_FRAMES).map(|n| Key::Frame(n).to_string()))
+        .collect()
+}
 
 /// The architecture of the faulting process, which names its registers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -526,6 +565,13 @@ impl BlockLines
         let taken_now = owed.iter().take_while(|line| send(line)).count();
         self.taken = self.taken.saturating_add(taken_now);
         self.owed().is_empty()
+    }
+
+    /// Owe every line again, from the begin marker on: the log that took
+    /// some may have lost them. A reader joins the copies ([`parse`]).
+    pub fn restart(&mut self)
+    {
+        self.taken = 0;
     }
 
     /// The lines the log has not taken, in order: from the first line it

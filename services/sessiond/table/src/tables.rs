@@ -2175,6 +2175,7 @@ mod tests
             served: core::array::from_fn(|i| 200 + i as u64),
             used: core::array::from_fn(|i| 300 + i as u64),
             resolved: core::array::from_fn(|i| 400 + i as u64),
+            resolved_on: core::array::from_fn(|i| 500 + i as u64),
         };
         let session = Session {
             interface: 1,

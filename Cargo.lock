@@ -752,6 +752,7 @@ name = "logd"
 version = "0.1.8"
 dependencies = [
  "ansi",
+ "cap-reaper",
  "death-set",
  "ipc",
  "logd-codec",
@@ -1172,6 +1173,7 @@ dependencies = [
 name = "sessiond"
 version = "0.1.8"
 dependencies = [
+ "cap-reaper",
  "death-set",
  "ipc",
  "namespace-protocol",

@@ -4,7 +4,8 @@
 // services/sessiond/src/stop.rs
 
 //! The stop endpoint's handlers: the work of the stop thread, which takes no
-//! lock but the tables' and the configuration reader's (`statement::Reader`),
+//! lock but the tables', the configuration reader's (`statement::Reader`) and
+//! the reaper's (`crate::ends`), held across no syscall and no heap allocation,
 //! and allocates nothing. A candidate's caps are used under a pin on its
 //! session's slot, so a session another thread ends meanwhile keeps its caps
 //! until the walk lets it go; the reader's are used under its lock, which its

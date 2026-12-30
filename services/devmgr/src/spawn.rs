@@ -192,36 +192,50 @@ pub fn destroy_held(child: HeldChild, ipc_buf: *mut u64)
 }
 
 /// Destroy a `CREATE_DMA_HOLD` child as [`destroy_child`] does, then release
-/// its held pages to memmgr (`RELEASE_HOLD` on its release token), and
-/// release both caps. Called only once the child's device is confirmed quiet;
-/// procmgr has the child stopped for good, by this destroy or since its death,
-/// before it replies to the destroy, and takes the release from then on,
-/// whether or not it has torn the child down (services/procmgr/README.md
-/// § Process Ends): memmgr has the pages back once it has. Returns whether
-/// procmgr took the release; `false` is logged.
+/// its held pages ([`release_held`]), and release both caps. Called only once
+/// the child's device can no longer reach them. Returns whether procmgr took
+/// the release.
 pub fn destroy_and_release(child: HeldChild, ipc_buf: *mut u64) -> bool
 {
     send_destroy(child.process_handle, ipc_buf);
-    let release_msg = IpcMessage::new(procmgr_labels::RELEASE_HOLD);
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    let released = unsafe { ipc::ipc_call(child.release_token, &release_msg, ipc_buf) };
-    let released = matches!(released, Ok(r) if r.label == 0);
-    if !released
-    {
-        std::os::seraph::log!(warn: "driver memory hold not released");
-    }
+    let released = release_held(child.release_token, ipc_buf);
     let _ = syscall::cap_delete(child.process_handle);
     let _ = syscall::cap_delete(child.release_token);
     released
 }
 
-/// Send `DESTROY_PROCESS` on `process_handle`, keeping the handle; procmgr
-/// replies success whatever the child's state.
+/// Release the held pages of a `CREATE_DMA_HOLD` child to memmgr
+/// (`RELEASE_HOLD` on its release token), keeping the token. Called only
+/// after [`send_destroy`], and once the child's device can no longer reach
+/// the pages: procmgr takes the release from the destroy's reply on, whether
+/// or not it has torn the child down (services/procmgr/README.md § Process
+/// Ends), and memmgr has the pages back once it has. Returns whether procmgr
+/// took the release; `false` is logged.
+pub fn release_held(release_token: u64, ipc_buf: *mut u64) -> bool
+{
+    let release_msg = IpcMessage::new(procmgr_labels::RELEASE_HOLD);
+    // SAFETY: ipc_buf is the registered IPC buffer.
+    let released = unsafe { ipc::ipc_call(release_token, &release_msg, ipc_buf) };
+    let released = matches!(released, Ok(r) if r.label == 0);
+    if !released
+    {
+        std::os::seraph::log!(warn: "driver memory hold not released");
+    }
+    released
+}
+
+/// Send `DESTROY_PROCESS` on `process_handle`, keeping the handle. procmgr
+/// replies success whatever the child's state, and no thread of the child
+/// runs from the reply on (`services/procmgr/docs/ipc-interface.md` § Label
+/// 8); a call that failed is logged.
 pub fn send_destroy(process_handle: u64, ipc_buf: *mut u64)
 {
     let destroy_msg = IpcMessage::new(procmgr_labels::DESTROY_PROCESS);
     // SAFETY: ipc_buf is the registered IPC buffer.
-    let _ = unsafe { ipc::ipc_call(process_handle, &destroy_msg, ipc_buf) };
+    if let Err(e) = unsafe { ipc::ipc_call(process_handle, &destroy_msg, ipc_buf) }
+    {
+        std::os::seraph::log!(warn: "driver not destroyed: {}", e);
+    }
 }
 
 /// procmgr's `QUERY_PROCESS` answer for the child `process_handle` names:
@@ -537,7 +551,7 @@ fn serve_list_round(
 /// its memory before a demand fault could back it, and `CREATE_DMA_HOLD`,
 /// since it may write it after the driver dies until devmgr has stopped its
 /// DMA; procmgr then holds its pages after it is torn down until devmgr
-/// releases them on its release token ([`destroy_and_release`]). Any other
+/// releases them on its release token ([`release_held`]). Any other
 /// driver is created demand-paged, with no hold and no release token. A
 /// `phys_access` driver is created `CREATE_PHYS_ACCESS`, and a `reserve` one
 /// `CREATE_RESERVE`.

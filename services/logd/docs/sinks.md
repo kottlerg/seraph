@@ -951,17 +951,24 @@ session's receive side, so no sender can fill logd's capability space.
   session thread makes it and lends it to the owner, and the owner installs it and takes the
   subscription, so the owner makes no object. A reader within its quota is refused when logd
   cannot make the chunk, and `QUERY_FULL` while the pool's bound is reached briefly: an ended
-  session's subscriptions keep their indices until the main thread drains their posts, at the
-  latest after the deleting CPU's next timer tick (below), so once the open sessions'
-  subscriptions and the undrained ones of ended sessions together hold every index, however few
-  sessions are open, the pool holds no free one until a drain
+  session's subscriptions keep their indices until logd has revoked their tokens' copies and the
+  main thread has drained their posts, at the latest after the freeing CPU's next timer tick
+  (below), so once the open sessions' subscriptions and the held ones of ended sessions together
+  hold every index, however few sessions are open, the pool holds no free one until one of those
+  has ended
   ([ipc-interface.md](ipc-interface.md) § Session readers;
   [docs/limits.md](../../../docs/limits.md), the `READER_SUBSCRIBERS_MAX` row).
 - **A session's end.** When a session ends, logd revokes the subscriber's copies of the token of
   each subscription its readers hold, so the subscription ends as on a subscriber's own end (below)
   and its index is free for the open sessions; the subscriber's binding posts as on logd's end
   (below). Without that, a subscriber that outlived its session would hold an index the pool's
-  bound counts for an open session's quota. The reply carries
+  bound counts for an open session's quota. The subscriber chooses how many copies it derives from
+  its token, and so how long the revoke takes, so the owner hands it to logd's token reaper
+  ([ipc-interface.md](ipc-interface.md) § Owner thread), and the session's end is answered without
+  waiting for it. The index takes no subscription until the reaper reports the revoke's end, even
+  when the subscriber's own deletes ended its subscription before: the revoke would take the next
+  subscriber's copy too.
+- **The answer to a subscription.** The reply carries
   the subscription's index, the instance epoch (the monotonic time logd started, which no other
   instance shares), the oldest `seq` held and the `seq` the next entry takes.
 - logd signals every subscriber's Notification when it retains an entry, a session reader's only

@@ -636,7 +636,10 @@ service executes as built, since procmgr verified it.
   (`LIST_TIMEOUT` in `services/devmgr/src/decls.rs`), vfsd's mount probe and its `FS_UNMOUNT`
   (`PROBE_TIMEOUT_MS` in `services/vfsd/src/driver.rs`, `FS_UNMOUNT_TIMEOUT_MS` in
   `services/vfsd/src/main.rs`) and its requests to a block driver, a disk's whole partition read
-  together (`BLK_ANSWER_TIMEOUT_MS` in `shared/ipc/src/blk_labels.rs`), devmgr's requests to the
+  together (`BLK_ANSWER_TIMEOUT_MS` in `shared/ipc/src/blk_labels.rs`, which an honest driver can
+  outlast while a system sleep holds it,
+  [power-management.md](power-management.md#what-a-client-sees) § What a client sees), devmgr's
+  requests to the
   IOMMU driver (`IOMMU_ANSWER_TIMEOUT_MS` in `shared/ipc/src/iommu_labels.rs`), a child's bootstrap
   rounds (`ROUNDS_BOUND_MS` in `shared/ipc/src/bootstrap.rs`), svcmgr's file operations
   (`FILE_OP_BOUND_MS` in `services/svcmgr/svc-defs/src/file_ops.rs`; a listing also ends at
@@ -685,8 +688,12 @@ service executes as built, since procmgr verified it.
   with every other holder's and after vfsd's (`next_turn` in
   `services/drivers/virtio/blk/src/main.rs`), and one step of the clean-up of each region or
   grant it ended in turn with every other's (`Reaper` in
-  `shared/cap-reaper/src/reaper.rs`), a device's DMA mappings in devmgr
-  (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`),
+  `shared/cap-reaper/src/reaper.rs`), what was derived from a capability sessiond gave a session,
+  ended likewise past one call (`services/sessiond/src/ends.rs`), the copies a session's reader
+  derived from its log subscription's token, which logd revokes on such a thread too, one step of
+  each ended subscription in turn (`revoke_ended_readers` in `services/logd/src/main.rs`), a
+  device's DMA mappings in devmgr (`MAX_MAPPINGS_PER_DEVICE` in
+  `services/devmgr/firmware/src/dma.rs`),
   the requests that hold one of devmgr's registry workers
   while they wait for its control thread, at most as many of one badge as acpid has threads that
   call it and one fewer in all than the workers (`Waits` in

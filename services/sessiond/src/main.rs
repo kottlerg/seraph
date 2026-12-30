@@ -64,27 +64,27 @@
 //! # Threads and locks
 //!
 //! [`SERVICE_THREADS`] service threads wait on one wait set over the service
-//! endpoint, the death queues procmgr posts each leader's end to, vfsd's owners Notification, and each
-//! interface's end queue, each wait bounded by the earliest armed hangup
-//! deadline, after which the thread ends the sessions
+//! endpoint, the death queues procmgr posts each leader's end to, vfsd's owners
+//! Notification, and each interface's end queue, each wait bounded by the
+//! earliest armed hangup deadline, after which the thread ends the sessions
 //! whose deadline passed; the main thread is the stop thread, the stop
 //! endpoint's one receiver. The shutdown thread is the shutdown endpoint's one
 //! receiver, on which pwrmgr alone holds a SEND, so no caller of the service
-//! endpoint, however many threads it calls from, stands ahead of
-//! `END_SESSIONS` or `RESUME_SESSIONS`. The end thread tells vfsd of each session's end
-//! (`vfsd::Vfsd::serve_ends`), so no other thread waits on vfsd at a
-//! session's end; the log end thread tells logd (`logd::Logd::serve_ends`),
-//! and the restart thread opens the sessions' log endpoints again on a logd
-//! that follows one that ended (`logd::Logd::serve_restarts`). The resolve
-//! thread is the resolve endpoint's one receiver (`resolve`), and takes
-//! the tables' lock only to pin and release a session and to keep a resolved
-//! parent. A thread that arms a deadline waits next with it
-//! in view, so a deadline is acted on by its time, or once that thread's
-//! request in hand is done. Each thread calls on its own IPC buffer
-//! ([`calls::call`]) and sends each reply before it waits again. The boot
-//! thread starts the boot profiles, then waits on [`Sessiond::changed`] for
-//! a restart to fall due, or for the profiles a waiting start requires to
-//! start.
+//! endpoint, however many threads it calls from, stands ahead of `END_SESSIONS`
+//! or `RESUME_SESSIONS`. The end thread tells vfsd of each session's end
+//! (`vfsd::Vfsd::serve_ends`), so no other thread waits on vfsd at a session's
+//! end; the log end thread tells logd (`logd::Logd::serve_ends`), and the
+//! restart thread opens the sessions' log endpoints again on a logd that
+//! follows one that ended (`logd::Logd::serve_restarts`). The resolve thread is
+//! the resolve endpoint's one receiver (`resolve`), and takes the tables' lock
+//! only to pin and release a session and to keep a resolved parent. The
+//! reaper's thread ends what a revoke of another's left of a capability others
+//! derive from (`ends`). A thread that arms a deadline waits next with it in
+//! view, so a deadline is acted on by its time, or once that thread's request
+//! in hand is done. Each thread calls on its own IPC buffer ([`calls::call`])
+//! and sends each reply before it waits again. The boot thread starts the boot
+//! profiles, then waits on [`Sessiond::changed`] for a restart to fall due, or
+//! for the profiles a waiting start requires to start.
 //!
 //! - [`Sessiond::tables`] holds the sessions, the interfaces and each
 //!   profile's restarts. No thread
@@ -101,30 +101,32 @@
 //!   thread that applies a statement, and a service thread to wait and to
 //!   drain; the stop thread never does, and no thread does with the tables'
 //!   lock held.
-//! - The stop thread takes no lock but the tables' and the configuration
-//!   reader's (`statement::Reader::running`), and waits otherwise only in its
-//!   calls to procmgr and memmgr, which never call sessiond. It holds the
-//!   reader's lock across its calls on the reader; the read holds it only to
-//!   set or clear the running reader, across no call. A request on the service
-//!   endpoint, however slow, delays a stop by at most one section under the
-//!   tables' lock or one such set or clear. The stop path allocates nothing: its
-//!   reply is built in a fixed array, its stack is touched at start, and the
-//!   thread parks once at start, so the notification its locks wait on is made
-//!   before memory runs short.
-//! - The shutdown thread, from its receipt of a request to its reply, takes no
-//!   lock but the tables' and the log queue's, neither of which a thread holds
-//!   across a call, and its calls are to procmgr and memmgr, which never call
-//!   sessiond: the ends it makes post to the end threads' queues. It never
-//!   takes [`Sessiond::owners`], [`Sessiond::deaths`], [`Sessiond::registry`]
-//!   or the reader's locks, which a service thread holds while it waits on
-//!   another process. It waits for what other threads do in two places alone,
-//!   each bounded: for the sessions to end, by their profiles' longest grace,
-//!   after which it ends the rest itself, and for the log sender
-//!   (`service::SHUTDOWN_LOG_MS`).
+//! - The stop thread takes no lock but the tables', the configuration
+//!   reader's (`statement::Reader::running`) and the reaper's (`cap_reaper`,
+//!   held across no syscall and no heap allocation), and waits otherwise only
+//!   in its calls to procmgr and memmgr, which never call sessiond. It holds
+//!   the reader's lock across its calls on the reader; the read holds it only
+//!   to set or clear the running reader, across no call. A request on the
+//!   service endpoint, however slow, delays a stop by at most one section under
+//!   the tables' lock or one such set or clear. The stop path allocates
+//!   nothing: its reply is built in a fixed array, its stack is touched at
+//!   start, and the thread parks once at start, so the notification its locks
+//!   wait on is made before memory runs short.
+//! - The shutdown thread, from its receipt of a request to its reply, takes
+//!   no lock but the tables', the reaper's and the log queue's, none of which a
+//!   thread holds across a call, and its calls are to procmgr and memmgr, which
+//!   never call sessiond: the ends it makes post to the end threads' queues. It
+//!   never takes [`Sessiond::owners`], [`Sessiond::deaths`],
+//!   [`Sessiond::registry`] or the reader's locks, which a service thread holds
+//!   while it waits on another process. It waits for what other threads do in
+//!   two places alone, each bounded: for the sessions to end, by their
+//!   profiles' longest grace, after which it ends the rest itself, and for the
+//!   log sender (`service::SHUTDOWN_LOG_MS`).
 
 mod calls;
 mod deadline;
 mod endpoints;
+mod ends;
 mod headroom;
 mod logd;
 mod machine;
@@ -259,6 +261,8 @@ struct Sessiond
     /// The endpoints the taken server profiles declare, and the identities
     /// of their clients' badges.
     endpoints: endpoints::Endpoints,
+    /// What a capability others derive from is made and ended through.
+    ends: ends::Ends,
     /// The origin of sessiond's millisecond clock, on which the hangup
     /// deadlines are kept.
     epoch: Instant,
@@ -512,6 +516,22 @@ pub(crate) fn setup_failed() -> !
     std::process::exit(ipc::setup_failure::EXIT_SETUP_FAILED.cast_signed())
 }
 
+/// The reaper, and vfsd's and logd's session minters, on the seeds
+/// `vfsd_sessions` and `logd_sessions`, whose sessions' parents it ends;
+/// `None`, logged, when one of them does not start.
+fn start_minters(
+    vfsd_sessions: u64,
+    logd_sessions: u64,
+) -> Option<(vfsd::Vfsd, logd::Logd, ends::Ends)>
+{
+    let ends = ends::Ends::start()
+        .inspect_err(|e| std::os::seraph::log!(error: "reaper thread not started: {e}"))
+        .ok()?;
+    let vfsd = vfsd::Vfsd::start(vfsd_sessions, ends.clone())?;
+    let logd = logd::Logd::start(logd_sessions, ends.clone())?;
+    Some((vfsd, logd, ends))
+}
+
 fn main() -> !
 {
     std::os::seraph::log::register_name(b"sessiond");
@@ -567,12 +587,7 @@ fn main() -> !
     let mut loaded = profiles::load(held_seeds);
     let mut registry = owners::report(&loaded);
     spaces::image(&mut loaded, &mut registry);
-    let Some(vfsd) = vfsd::Vfsd::start(vfsd_sessions)
-    else
-    {
-        setup_failed();
-    };
-    let Some(logd) = logd::Logd::start(logd_sessions)
+    let Some((vfsd, logd, ends)) = start_minters(vfsd_sessions, logd_sessions)
     else
     {
         setup_failed();
@@ -582,7 +597,9 @@ fn main() -> !
             (service, stop, shutdown, session_creator),
             (loaded, registry),
             (named, hold),
-            (vfsd, logd),
+            vfsd,
+            logd,
+            ends,
         )
     })
     else
@@ -640,7 +657,9 @@ impl Sessiond
         (service, stop, shutdown, session_creator): (u64, u64, u64, u64),
         (loaded, registry): (profiles::Loaded, sessiond_owners::Registry),
         (named, hold): (named::Named, bool),
-        (vfsd, logd): (vfsd::Vfsd, logd::Logd),
+        vfsd: vfsd::Vfsd,
+        logd: logd::Logd,
+        ends: ends::Ends,
     ) -> Option<&'static Self>
     {
         // The interfaces' end queues and the owners Notification.
@@ -705,13 +724,14 @@ impl Sessiond
         }
         restarts.extend(loaded.records.iter().map(statement::restarts_of));
         tables.restarts = restarts;
-        let view_rounds = view::ViewRounds::new()?;
+        let view_rounds = view::ViewRounds::new(ends.clone())?;
         let _ = tables.owners_read(vfsd::mount_of(&owners), owners.losses);
         if !owners.present
         {
             std::os::seraph::log!(warn: "/data/owners is not mounted: no profile that uses owner storage starts");
         }
-        let endpoints = endpoints::Endpoints::make(&loaded.records, endpoints::draw_key());
+        let endpoints =
+            endpoints::Endpoints::make(&loaded.records, endpoints::draw_key(), ends.clone());
         let trust = trust::Trust::new(loaded.machine.as_ref(), trust::Floor::read());
         Some(Box::leak(Box::new(Self {
             service,
@@ -722,6 +742,7 @@ impl Sessiond
             vfsd,
             logd,
             endpoints,
+            ends: ends.clone(),
             epoch: Instant::now(),
             loaded,
             tables: Mutex::new(tables),
@@ -731,7 +752,7 @@ impl Sessiond
             hold,
             view_rounds,
             trust,
-            reader: statement::Reader::new(seed),
+            reader: statement::Reader::new(seed, ends),
             registry: Mutex::new(registry),
         })))
     }
@@ -977,22 +998,22 @@ impl Sessiond
         }
     }
 
-    /// Delete what an ended session's entry holds: its view service destroyed
-    /// and its endpoints revoked first (`view::end`), then its vfsd endpoint
-    /// closed, the parent revoked so every capability vfsd minted for the
-    /// session dies, and the endpoint's original queued for the end thread's
+    /// End what an ended session's entry holds: its view service destroyed
+    /// and its endpoints ended first (`view::end`), then its vfsd endpoint
+    /// closed, every capability vfsd minted for the session ended with the
+    /// parent and the endpoint's original queued for the end thread's
     /// `END_SESSION` (`vfsd::Vfsd::close`); its log endpoint closed alike,
-    /// every process's log capability ended with the parent's revoke and the
+    /// every process's log capability ended with the parent and the
     /// original queued for the log end thread (`logd::Logd::close`); the
-    /// parents of its copies on server-session endpoints, revoked so every
-    /// capability derived from them goes with them, its tree creator, released
+    /// parents of its copies on server-session endpoints, ended with every
+    /// capability derived from them, its tree creator, released
     /// (`trust::release`), the leader's handle and job-root capability, and its
     /// budget nodes, released, the sub-nodes first. vfsd's page of the session
     /// stays charged to the services node until vfsd frees it: a node outlives
     /// its handle while a charge refers to it.
     fn finish(&self, session: &Session)
     {
-        view::end(&session.view);
+        view::end(&self.ends, &session.view);
         self.vfsd.close(
             &vfsd::Opened {
                 endpoint: session.vfsd_endpoint,
@@ -1006,7 +1027,7 @@ impl Sessiond
             endpoint: session.log_endpoint,
             parent: session.log_parent,
         });
-        endpoints::release_held(&session.held);
+        self.endpoints.release_held(&session.held);
         trust::release(session.tree);
         for cap in [session.handle, session.jobs]
         {

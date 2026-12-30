@@ -34,6 +34,7 @@ mod internal;
 mod pstore;
 mod sessions;
 
+use cap_reaper::{End, Reap, Reaper};
 use core::cell::RefCell;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -72,7 +73,7 @@ use logd_codec::settings::{
 };
 use logd_codec::sink::SINK_STALL_MS;
 use std::os::seraph::startup_info;
-use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use syscall::RIGHTS_EQ_POST;
 
@@ -211,13 +212,27 @@ fn bootstrap_caps(creator_endpoint: u64, ipc_buf: *mut u64) -> Option<BootCaps>
     })
 }
 
-/// Start the session thread on `end_queue`, and give logd's state its table.
-/// The thread is started outside the state's borrow, since a failed start
-/// logs its line.
+/// The thread that revokes the copies of an ended session's tokens
+/// ([`revoke_ended_readers`]). An end is of a subscription's index, and its
+/// report says that the index's token has no copy left.
+type TokenReaper = Reaper<usize, usize, 1>;
+
+/// Start the session thread on `end_queue`, and give logd's state its table;
+/// and start the token reaper, without which no session reader subscribes. The
+/// threads are started outside the state's borrow, since a failed start logs
+/// its line.
 fn start_sessions(end_queue: u64)
 {
     let table = sessions::start(end_queue);
-    let _ = owned(|st| st.sessions = table);
+    let reaper = Reaper::start("logd-reaper", Some).ok();
+    if reaper.is_none()
+    {
+        self_log("sessions: token reaper start failed; no session reader can subscribe");
+    }
+    let _ = owned(|st| {
+        st.sessions = table;
+        st.token_reaper = reaper;
+    });
 }
 
 fn main() -> !
@@ -519,6 +534,9 @@ struct LogdState
     epoch: u64,
     /// The subscriptions ([`answer_subscribe`]).
     subs: Subscriptions,
+    /// The token reaper, which holds room for the revoke of each session
+    /// reader's subscription ([`subscribe`]); `None` when it did not start.
+    token_reaper: Option<Arc<TokenReaper>>,
     /// The `seq` the subscribers were last signalled up to
     /// ([`signal_subscribers`]).
     signalled: u64,
@@ -564,6 +582,7 @@ impl LogdState
             open: false,
             epoch: elapsed_us().max(1),
             subs: Subscriptions::new(),
+            token_reaper: None,
             signalled: 0,
             idle: [false; MARKS],
             klog: None,
@@ -1695,9 +1714,11 @@ impl Owner
 
 /// The owner thread's loop: receive each request on `endpoint`, serve it
 /// from the state the thread owns, and send its reply with the next receive.
-/// It waits on no Notification and calls no thread of logd's; the one lock it
-/// takes is the runtime heap's, as it allocates a retained line and frees an
-/// evicted one (`services/logd/docs/ipc-interface.md` § Owner thread).
+/// It waits on no Notification and calls no thread of logd's. It takes two
+/// locks: the runtime heap's, as it allocates a retained line and frees an
+/// evicted one, and the token reaper's queue's, as a session's reader
+/// subscribes and as such a subscription ends
+/// (`services/logd/docs/ipc-interface.md` § Owner thread).
 fn serve_owner(endpoint: u64, logd: &Logd, ipc_buf: *mut u64) -> !
 {
     let mut guard = RecvGuard::new(recv_diag);
@@ -2339,9 +2360,11 @@ enum NotSubscribed
 /// [`answer_subscribe`] does once the pool is chosen, for the session reader
 /// `reader` when there is one: such a session holding
 /// `SESSION_SUBSCRIBERS_QUOTA` subscriptions is refused `QUERY_FULL`, and
-/// a readers' pool with no free index asks to grow. The answer, which carries
-/// the token's copy and keeps the request's signal, or why there is none,
-/// which keeps neither.
+/// a readers' pool with no free index asks to grow. A reader's subscription
+/// takes room in the token reaper for the revoke its session's end makes
+/// ([`revoke_ended_readers`]), and is refused `QUERY_FULL` without. The
+/// answer, which carries the token's copy and keeps the request's signal, or
+/// why there is none, which keeps neither.
 fn subscribe(
     st: &mut LogdState,
     msg: &IpcMessage,
@@ -2354,15 +2377,32 @@ fn subscribe(
     {
         return Err(NotSubscribed::Refused(QUERY_INVALID));
     }
+    if pool == Pool::Reader
+    {
+        take_revoked(st);
+    }
     let (index, token) = match st.subs.vacancy(pool, reader)
     {
         Ok(free) => free,
         Err(Refused::Grow { chunk, len }) => return Err(NotSubscribed::Grow { chunk, len }),
         Err(Refused::Quota | Refused::Full) => return Err(NotSubscribed::Refused(QUERY_FULL)),
     };
+    let promised = st
+        .token_reaper
+        .as_deref()
+        .filter(|tokens| reader.is_some() && tokens.promise());
+    if reader.is_some() && promised.is_none()
+    {
+        return Err(NotSubscribed::Refused(QUERY_FULL));
+    }
     let held = Subscription::new(signal, reader);
-    let token =
-        take_subscription(&mut st.subs, index, token, held).map_err(NotSubscribed::Refused)?;
+    let token = take_subscription(&mut st.subs, index, token, held).map_err(|code| {
+        if let Some(tokens) = promised
+        {
+            tokens.withdraw();
+        }
+        NotSubscribed::Refused(code)
+    })?;
     let next = st.table.history().next_seq();
     let answer = Subscribed {
         token,
@@ -2539,7 +2579,8 @@ fn signal_subscribers(st: &mut LogdState)
 /// End each subscription whose token's binding posted to subscription chunk
 /// `chunk`'s event queue: the subscriber deleted its copy of the token, or
 /// died, or its session ended ([`revoke_ended_readers`]), and the token fell
-/// to logd's one reference. Deletes its signal; the token stays its index's,
+/// to logd's one reference. Deletes its signal, and takes back the token
+/// reaper's room for a revoke that was not needed; the token stays its index's,
 /// for the next subscription there. A post for an index since reused, by its
 /// generation, is dropped. The owner's, when the main thread finds the queue
 /// ready ([`internal::END_SUBSCRIPTIONS`]).
@@ -2555,25 +2596,62 @@ fn end_subscriptions(st: &mut LogdState, chunk: u64)
         if let Some(sub) = st.subs.end(post.tag)
         {
             let _ = syscall::cap_delete(sub.signal);
+            if sub.reader.is_some()
+                && !sub.revoked()
+                && let Some(reaper) = &st.token_reaper
+            {
+                reaper.withdraw();
+            }
         }
     }
 }
 
-/// End the subscriptions of each session reader whose session has ended:
-/// revoke the subscriber's copies of its token, so the token falls to logd's
-/// one reference and its binding's post ends the subscription
-/// ([`end_subscriptions`]). So an ended session holds no index of the
-/// readers' pool, whose bound holds every open session's quota. The owner's,
-/// after each `END_SESSION` and `RESET_SESSIONS`.
+/// End the subscriptions of each session reader whose session has ended: hand
+/// the token reaper the revoke of the subscriber's copies of its token, so the
+/// token falls to logd's one reference and its binding's post ends the
+/// subscription ([`end_subscriptions`]). The subscriber chose how many copies
+/// it derived, so the owner, which every sender waits on, does not make the
+/// revoke itself. An ended session's index is free for the open sessions, whose
+/// quotas the readers' pool's bound holds, once the post and the reaper's
+/// report are in ([`take_revoked`]). The owner's, after each `END_SESSION` and
+/// `RESET_SESSIONS`.
 fn revoke_ended_readers(st: &mut LogdState)
 {
-    let LogdState { subs, sessions, .. } = st;
+    let LogdState {
+        subs,
+        sessions,
+        token_reaper: Some(reaper),
+        ..
+    } = st
+    else
+    {
+        // No session reader subscribed.
+        return;
+    };
     let _ = subs.revoke_ended(
         |reader| sessions.scope_of(reader.slot, reader.generation).is_some(),
-        |token| {
-            let _ = syscall::cap_revoke_all(token);
-        },
+        |index, token| reaper.hand(Reap::new(index, [(token, End::Descendants)])),
     );
+}
+
+/// Free the index of each token whose copies the token reaper has revoked. The
+/// owner's, before it looks for a session reader's free index, the one use of
+/// what this frees.
+fn take_revoked(st: &mut LogdState)
+{
+    let LogdState {
+        subs,
+        token_reaper: Some(reaper),
+        ..
+    } = st
+    else
+    {
+        return;
+    };
+    while let Some(index) = reaper.take_done()
+    {
+        subs.revoke_done(index);
+    }
 }
 
 /// Answer a `SINK_LIST` request (`services/logd/docs/ipc-interface.md`

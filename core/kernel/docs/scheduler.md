@@ -1900,7 +1900,8 @@ the rule of § Thread Assignment and the turn of § Time Slice Policy:
   keeps the precondition by holding its state in one owner thread that receives every request and
   waits on no other thread of logd's, but for the runtime heap's lock, which logd's other threads
   take only to start, in a death-queue resync, and as the session thread makes a chunk of its
-  readers' subscriptions or its wait set again
+  readers' subscriptions or its wait set again, and the lock of its token reaper's queue, which it
+  takes only as a session's reader subscribes and as such a subscription ends
   ([logd IPC interface](../../../services/logd/docs/ipc-interface.md) § Owner thread).
 - **A turn that runs out.** A caller whose turn runs out during the request is sent to the tail
   by the reply, where it starts a fresh turn (§ Time Slice Policy), so a thread that calls in a

@@ -398,6 +398,13 @@ Architecture-specific hardware initialization; x86-64 and RISC-V diverge here.
    - TLB-shootdown (250) and wakeup (251) IPI vectors
    - Device IRQ vectors 33–249, one generated stub each; a vector is assigned to a GSI when
      the GSI is routed (`SYS_IRQ_ROUTE`)
+   Then turn machine checks on (`machine_check::enable_this_cpu`): where CPUID reports the
+   machine-check banks, write all ones to IA32_MCG_CTL, where IA32_MCG_CAP reports it, and to
+   each bank's control register, acknowledge each of AMD's scalable banks
+   (MCA_CONFIG.McaXEnable), log an error a bank holds from before and clear it; where CPUID
+   reports #MC, set CR4.MCE. Until then a machine check resets the machine or, on the BSP with
+   CR4.MCE left set by the firmware, goes to the firmware's IDT (each AP does the same in
+   interrupts::init_ap)
    Then set the user-visible MSR controls (`cpu::set_user_msr_controls`): IA32_TSC_AUX = 0
    where CPUID reports RDTSCP or RDPID, CPUID faulting off where the CPU has it, and
    IA32_U_CET = 0 where it has CET (each AP repeats this in interrupts::init_ap)

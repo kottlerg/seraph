@@ -17,6 +17,7 @@ mod hotplug;
 mod kaslr;
 mod lanes;
 mod launch_stall;
+mod machine_check;
 mod pstore;
 mod pstore_logd;
 mod rollback;

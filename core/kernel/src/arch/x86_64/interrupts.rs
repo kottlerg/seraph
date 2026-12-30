@@ -14,7 +14,9 @@
 //! 2. Carve IST stacks (2 × [`IST_STACK_SIZE`]) out of the [`BSP_IST_STACKS`] BSS array.
 //! 3. Load GDT + TSS with the IST stack pointers.
 //! 4. Load IDT.
-//!    4a. Switch to x2APIC mode when CPUID.01H:ECX[21] advertises it.
+//!    4a. Turn machine checks on ([`super::machine_check`]).
+//!    4b. Set the user-visible MSR controls.
+//!    4c. Switch to x2APIC mode when CPUID.01H:ECX[21] advertises it.
 //! 5. Software-enable the local APIC: set SVR bit 8, spurious vector 255, and clear bit 12
 //!    (EOI-broadcast suppression).
 //! 6. Mask all LVT entries.
@@ -306,7 +308,14 @@ pub unsafe fn init(allocator: &mut crate::mm::BuddyAllocator)
         idt::init();
     }
 
-    // 4a. Set the user-visible MSR controls (TSC_AUX, CPUID faulting, U_CET), with
+    // 4a. Turn machine checks on, now that #MC has a gate and its stack.
+    // SAFETY: ring 0 on the kernel's GDT and TSS with the IDT loaded, interrupts
+    // off.
+    unsafe {
+        super::machine_check::enable_this_cpu();
+    }
+
+    // 4b. Set the user-visible MSR controls (TSC_AUX, CPUID faulting, U_CET), with
     //     the IDT loaded so the probe table copies its NMI and #MC gates.
     // SAFETY: ring 0 on the kernel's GDT, interrupts off, before
     //     `shadow_stack::enable` (`msr_recovering`'s contract).
@@ -314,7 +323,7 @@ pub unsafe fn init(allocator: &mut crate::mm::BuddyAllocator)
         cpu::set_user_msr_controls();
     }
 
-    // 4b. Switch into x2APIC mode when the CPU advertises it, before any APIC
+    // 4c. Switch into x2APIC mode when the CPU advertises it, before any APIC
     //     register access below: once EXTD is set the xAPIC MMIO window is
     //     gone, so the SVR/LVT writes must route through the x2APIC MSRs.
     // SAFETY: ring-0 boot; the MSR write is gated on CPUID advertisement.
@@ -804,7 +813,8 @@ pub fn device_slots(cpu: usize) -> &'static [crate::irq::SlotEntry]
 
 /// Initialise the local APIC for an AP.
 ///
-/// Software-enables the LAPIC and masks all LVT entries.
+/// Also sets the CPU's control registers and MSRs, and turns its machine checks
+/// on. Software-enables the LAPIC and masks all LVT entries.
 /// Call before `timer::init_ap` so the APIC is active before the timer starts.
 ///
 /// # Safety
@@ -823,6 +833,10 @@ pub unsafe fn init_ap()
     // SAFETY: as for SMEP/SMAP: ring-0 AP boot, IDT loaded, CPUID-gated.
     unsafe {
         fpu::enable_xsave();
+    }
+    // SAFETY: ring 0 on the AP's GDT and TSS, IDT loaded, interrupts off.
+    unsafe {
+        super::machine_check::enable_this_cpu();
     }
     // SAFETY: ring 0 on the AP's GDT, IDT loaded, interrupts off, before
     // `shadow_stack::enable` (`msr_recovering`'s contract).

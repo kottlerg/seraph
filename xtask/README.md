@@ -94,9 +94,9 @@ xtask/
 │   │       ├── mod.rs          # Dispatch: the unit tests, a case, a cell
 │   │       ├── cases.rs        # The case registry; the runners of a case and of a cell
 │   │       ├── host.rs         # The unit tests (TEST_RELAXED_LINTS)
-│   │       ├── terminal.rs     # One module per case: terminal, wedge, cet, vmgenid, tpm,
-│   │       │                   #   kaslr, signing, dma_confinement, rollback, enrolment,
-│   │       │                   #   secureboot, hotplug, zicfiss
+│   │       ├── terminal.rs     # One module per case: terminal, wedge, machine_check, cet,
+│   │       │                   #   vmgenid, tpm, kaslr, signing, dma_confinement,
+│   │       │                   #   rollback, enrolment, secureboot, hotplug, zicfiss
 │   │       ├── debug_port/     # The debug-port case: mod.rs; echo.rs (the transport boot),
 │   │       │                   #   gdb.rs (the GDB stub boot)
 │   │       └── shutdown/       # The shutdown case: mod.rs; reboot.rs, power_button.rs,
@@ -1162,6 +1162,7 @@ options it takes:
 | `wedge` | x86_64 (2), riscv64 (4) | init | usertest | none |
 | `cet` | x86_64 (2) | ktest | host run | none |
 | `zicfiss` | riscv64 (2) | ktest | ktest | none |
+| `machine-check` | x86_64 (1) | init | usertest | none |
 | `vmgenid` | x86_64 (2) | init | usertest | none |
 | `tpm` | x86_64 (2) | init | host run | none |
 | `kaslr` | x86_64 (3), riscv64 (3) | ktest | ktest | `--riscv-mmu`, `--x86-paging` |
@@ -1340,6 +1341,25 @@ icount), each gdbstub reply by twenty seconds, the search for the CPU halted in 
 for every CPU halted there at once, by 100 stops 100 ms apart, and the report by two minutes (five
 for the spin boots'). The case fails, killing QEMU, on any of those bounds, on a gdbstub it cannot
 reach, and on a report line that is missing or wrong.
+
+#### The `machine-check` case
+
+Raise a machine check on the last application processor and then on the boot CPU, and check the
+kernel's report of each, x86_64 only
+([docs/testing.md](../docs/testing.md#machine-checks-machine-check-case) § Machine checks). Boots
+the current sysroot's default boot headless with a QMP socket, waits for the terminal's `terminal:
+READY for injection` line, and runs the monitor's `mce` command for each CPU.
+
+```sh
+cargo xtask build
+cargo xtask mkdisk
+cargo xtask test machine-check [--cpus N] [--mem MIB]
+```
+
+The boot to the READY line is bounded by five minutes and each report by 30 s. The case fails,
+killing QEMU, on either bound, on a line of a report that is missing or wrong, and when QEMU resets
+the machine or says that it raised no machine check. With `--cpus 1` it raises one on the boot CPU
+alone.
 
 #### The `cet` case
 
@@ -3876,7 +3896,7 @@ error prints no `tip:` lines. An argument that is not valid UTF-8 is refused wit
 `InvalidUtf8` error wherever it stands, a path value among them, which clap passed on as its
 bytes.
 
-`src/argparse/reference/` holds the evidence: every help screen of the table (113), and 7340 command
+`src/argparse/reference/` holds the evidence: every help screen of the table (113), and 7341 command
 lines with their outcome (the command and the values parsed, or the error's kind and message),
 recorded from clap 4.6 before the parser replaced it. `cargo xtask test` parses each command line
 and prints each screen through the table, and fails on any difference. A change to the table that

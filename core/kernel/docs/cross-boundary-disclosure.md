@@ -440,47 +440,45 @@ any userspace-reachable IPC or log channel.
 
 **KASLR values and physical addresses are serial-only.** The randomized kernel image base,
 direct-map base, and slide, and any kernel virtual address derived from them (an image VA or a
-direct-map VA), are secrets whose disclosure defeats KASLR. The framebuffer the console mirrors
-to is written by the kernel directly (not as a driver client), but its *memory* is later handed to
-the userspace framebuffer driver ([docs/console-model.md](../../../docs/console-model.md) § The
+direct-map VA), are secrets whose disclosure defeats KASLR. The framebuffer the console mirrors to
+is written by the kernel directly (not as a driver client), but its *memory* is later handed to the
+userspace framebuffer driver ([docs/console-model.md](../../../docs/console-model.md) § The
 framebuffer driver as sole userspace framebuffer owner), which can read the pixels back, and a
 `kprintln!` or `kprintln_fault!` line is a record the kernel log's reader receives — so a KASLR
-value printed through either becomes userspace-recoverable. These values, and every physical
-address a line carries, must be emitted **only** via the serial-only sinks (`kprintln_serial!` /
+value printed through either becomes userspace-recoverable. These values, and every physical address
+a line carries, must be emitted **only** via the serial-only sinks (`kprintln_serial!` /
 `console::print_serial`; on the panic, NMI and SBI SSE paths the lock-bypassing
-`console::panic_write_fmt` and `kprintln_nmi!` / `console::nmi_write_fmt`), never
-`kprintln!`, `kprintln_fault!` or `kprintln_direct!`, and never through any IPC channel or the
-kernel log. The physical addresses the kernel prints (the Phase 2 memory map, the device-tree
-refusals, the MMIO aperture refusals, the retype free-list corruption reports, the frame map's
-underflow report, the I/O APIC report and the VM generation ID's address) are printed this way.
-The panic handler's backtrace and the x86-64 NMI backtrace print their kernel addresses through
-those two sinks, and so does the panic handler's message line: a panic or assertion message that
-formats a kernel pointer (the run-queue link and use-after-free checks print a TCB address, the
+`console::panic_write_fmt` and `kprintln_nmi!` / `console::nmi_write_fmt`), never `kprintln!`,
+`kprintln_fault!` or `kprintln_direct!`, and never through any IPC channel or the kernel log. The
+physical addresses the kernel prints (the Phase 2 memory map, the device-tree refusals, the MMIO
+aperture refusals, the retype free-list corruption reports, the frame map's underflow report, the
+I/O APIC report, the VM generation ID's address and the address in a machine-check bank) are printed
+this way. The panic handler's backtrace and the x86-64 NMI backtrace print their kernel addresses
+through those two sinks, and so does the panic handler's message line: a panic or assertion message
+that formats a kernel pointer (the run-queue link and use-after-free checks print a TCB address, the
 sleep list's binding check a source address, and the reference-count checks an object address)
-reaches only `console::panic_write_fmt`, and each such format carries the
-`clippy::pointer_format` expectation that
-[docs/coding-standards.md](../../../docs/coding-standards.md) § Cross-Boundary Data Hygiene
-requires.
-The Phase-1 KASLR report
-prints address-free status lines (one for the image, one for the direct map) via `kprintln!` and the
-slide/bases only via `kprintln_serial!`; the Phase-9 init-thread report prints the thread id and
-priority on one `kprintln!` line and init's kernel stack top (a direct-map VA) on a separate
-`kprintln_serial!` line; the watchdog dump's lock-wait line prints the lock kind via
-`kprintln_direct!` and the lock word's address (an image VA for a static lock, revealing the
-slide, or a direct-map VA for a slab-resident one) only via `kprintln_serial!`, and the rest of the
-watchdog dump (the per-CPU snapshot, the sleep list, the registry walk and its blocking-object
-decode) names threads by id and objects by kind, printing no pointer; the bootloader's console
-(which also mirrors to the framebuffer) prints only the opaque `kaslr_flags`. Paths that end in
-`fatal`, which halts only the faulting CPU (so on SMP the rest of the system, userspace included,
-keeps running), print an address-free header via `kprintln_direct!` and every value that can be a
-kernel VA via `kprintln_serial!`:
-the x86-64 `KERNEL EXCEPTION` dump (`rip`, `cr2`, the register file, and, with `CR4.CET` set,
-the CET registers serial-only; the vector, error code, `cs`, and `rflags` on the console), the
-riscv64 `kernel stack overflow` dump (`sepc`, `stval`, `sp`, and `floor` serial-only; the CPU on
-the console), the riscv64 `KERNEL EXCEPTION` dump (`sepc`, `stval`, `satp`, and the register file
-serial-only; `scause` and `sstatus` on the console), the riscv64 unknown-interrupt path (`sepc`
-serial-only), and the riscv64 `ecall return: sepc in the kernel range` path (`sepc`, `ra`, `sp`,
-and `a7` serial-only).
+reaches only `console::panic_write_fmt`, and each such format carries the `clippy::pointer_format`
+expectation that [docs/coding-standards.md](../../../docs/coding-standards.md) § Cross-Boundary Data
+Hygiene requires. The Phase-1 KASLR report prints address-free status lines (one for the image, one
+for the direct map) via `kprintln!` and the slide/bases only via `kprintln_serial!`; the Phase-9
+init-thread report prints the thread id and priority on one `kprintln!` line and init's kernel stack
+top (a direct-map VA) on a separate `kprintln_serial!` line; the watchdog dump's lock-wait line
+prints the lock kind via `kprintln_direct!` and the lock word's address (an image VA for a static
+lock, revealing the slide, or a direct-map VA for a slab-resident one) only via `kprintln_serial!`,
+and the rest of the watchdog dump (the per-CPU snapshot, the sleep list, the registry walk and its
+blocking-object decode) names threads by id and objects by kind, printing no pointer; the
+bootloader's console (which also mirrors to the framebuffer) prints only the opaque `kaslr_flags`.
+Paths that end in `fatal`, which halts only the faulting CPU (so on SMP the rest of the system,
+userspace included, keeps running), print an address-free header via `kprintln_direct!` and every
+value that can be a kernel VA via `kprintln_serial!`: the x86-64 `KERNEL EXCEPTION` dump (`rip`,
+`cr2`, the register file, and, with `CR4.CET` set, the CET registers serial-only; the vector, error
+code, `cs`, and `rflags` on the console), the machine-check banks printed before it for an `#MC`
+(serial-only through `kprintln_nmi!`, since a machine check can interrupt the holder of the
+console's lock), the riscv64 `kernel stack overflow` dump (`sepc`, `stval`, `sp`, and `floor`
+serial-only; the CPU on the console), the riscv64 `KERNEL EXCEPTION` dump (`sepc`, `stval`, `satp`,
+and the register file serial-only; `scause` and `sstatus` on the console), the riscv64
+unknown-interrupt path (`sepc` serial-only), and the riscv64 `ecall return: sepc in the kernel
+range` path (`sepc`, `ra`, `sp`, and `a7` serial-only).
 
 ## User-mode hardware controls
 

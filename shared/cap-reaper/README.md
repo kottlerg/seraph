@@ -46,6 +46,14 @@ client bounds what the reaper owes that client. Every other end waits while `fin
 waits for no client. No lock is held across a capability syscall, a heap allocation or `finish`, so
 a thread that must go on while memory is short may hand over an end.
 
+The crate does not serve a server whose request threads would wait for its thread at a lower level.
+The thread takes the queue's lock, which `promise`, `hand` and the others take on the server's own
+threads. A server that must run its revokes below the level of those threads, and makes the calls
+under a lock they share, would have them all wait for a thread that others keep from a CPU. procmgr
+is one ([README.md](../../services/procmgr/README.md) § Process Ends): it keeps what it owes in the
+table its lock guards, and its own thread is at the lower level for the capability syscalls alone.
+Every consumer below leaves the thread at its own level.
+
 The order of the calls, the queue's room and turns, and the thread itself are host-tested, with
 functions in place of the capability syscalls.
 

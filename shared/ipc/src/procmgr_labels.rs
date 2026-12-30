@@ -774,7 +774,7 @@ pub const REGISTER_CRASH_SERVICE: u64 = 19;
 /// [`ATTACH_FLAG_RESERVE`]), and with the caps of threads `data[1]..` of the
 /// request, at most [`ATTACH_THREADS_PAGE`]; `INVALID_BADGE` when no live
 /// process carries the badge (memmgr and procmgr, which procmgr did not
-/// create, among them); `NOT_ATTACHABLE` when the target sent
+/// create, among them), or its create is not answered yet; `NOT_ATTACHABLE` when the target sent
 /// [`DECLARE_NO_DEBUG`]; `SPACE_HELD` for a request with a watch while a dump
 /// holds the target ([`HOLD_FAULTED`]). Specified in
 /// `services/procmgr/docs/ipc-interface.md` § `ATTACH_PROCESS`.
@@ -892,7 +892,8 @@ pub const THREAD_CRASH_BINDING: Kind = Kind::new::<1>();
 /// names the process) by each thread the runtime spawns, before it runs
 /// its code. Caps: `[thread]`, a Thread cap of the sending thread with
 /// `OBSERVE`, `CONTROL`, and `UPCALL`, which procmgr keeps until the
-/// thread exits, its cap is revoked, or the process is torn down. procmgr
+/// thread exits, its cap is revoked, or the process is torn down, and, when an
+/// attach listed the thread, until the copies made of its cap have ended. procmgr
 /// binds the thread's exception class to the crash endpoint under a
 /// badge of the thread's own when the thread's binding is the process's,
 /// or a debugger's ([`DEBUGGER_BINDING`]) while the process has no
@@ -936,8 +937,9 @@ pub const REGISTERED_THREADS_PER_PAGE: usize = 32;
 /// The caller declares itself undebuggable, on its own procmgr cap (its
 /// process badge names it): procmgr first has memmgr mark it no-lend
 /// (`crate::memmgr_labels::MARK_NO_LEND`), so none of its chunks is lent to
-/// a committed draw, then unbinds the exception class of its
-/// main thread and of every thread it registered ([`REGISTER_THREAD`])
+/// a committed draw, then revokes the copies [`ATTACH_PROCESS`] gave a
+/// debugger of the caps of the threads it registered ([`REGISTER_THREAD`]),
+/// and unbinds the exception class of its main thread and of each of those
 /// wherever procmgr or a debugger ([`DEBUGGER_BINDING`]) bound it, and
 /// the upcall class wherever a debugger bound it, releases the registered
 /// threads, drops the debugger it watched for the process, and refuses
@@ -950,9 +952,17 @@ pub const REGISTERED_THREADS_PER_PAGE: usize = 32;
 /// marked no-opt-out ([`TREE_NO_OPT_OUT`]); `INVALID_BADGE` when the badge
 /// names no live process, or one memmgr holds no record of; or
 /// `OUT_OF_MEMORY` when the call to memmgr failed. Either failure declares
-/// nothing: the caller stays debuggable. Specified in
+/// nothing: the caller stays debuggable. [`DECLARE_MORE`] is no failure: the
+/// process is declared, and the caller asks again (`crate::declare_no_debug`
+/// does). Specified in
 /// `services/procmgr/docs/ipc-interface.md` § `DECLARE_NO_DEBUG`.
 pub const DECLARE_NO_DEBUG: u64 = 21;
+
+/// [`DECLARE_NO_DEBUG`]'s reply while a debugger may still hold the cap of a
+/// thread the process registered: procmgr refuses an attach from then on, and
+/// the next request goes on with the revokes. Past every code of
+/// `crate::procmgr_errors`, since it refuses nothing.
+pub const DECLARE_MORE: u64 = 1 << 32;
 
 /// Kind of a process handle on procmgr's main endpoint, kind 1 with no
 /// rights: the SEND a create reply carries as its first cap, whose identity

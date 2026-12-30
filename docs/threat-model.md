@@ -691,7 +691,11 @@ service executes as built, since procmgr verified it.
   `shared/cap-reaper/src/reaper.rs`), what was derived from a capability sessiond gave a session,
   ended likewise past one call (`services/sessiond/src/ends.rs`), the copies a session's reader
   derived from its log subscription's token, which logd revokes on such a thread too, one step of
-  each ended subscription in turn (`revoke_ended_readers` in `services/logd/src/main.rs`), a
+  each ended subscription in turn (`revoke_ended_readers` in `services/logd/src/main.rs`), what a
+  client of a filesystem driver or of the view service derived from a page it was lent, a liveness
+  capability, a socket's or a FIFO's capability or a job badge, of which one request or sweep ends
+  at most `FIRST_CALLS` with one call each and leaves the rest to such a thread
+  (`services/fs/session/src/ends.rs`), a
   device's DMA mappings in devmgr (`MAX_MAPPINGS_PER_DEVICE` in
   `services/devmgr/firmware/src/dma.rs`),
   the requests that hold one of devmgr's registry workers

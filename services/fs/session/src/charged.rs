@@ -24,41 +24,15 @@
 //! highest page in use at once. The layout and lifetimes of the session
 //! records the pages hold are [`crate::pool`]'s.
 
+use core::num::NonZeroU64;
+
+use crate::ends::{Backing, Ends};
+pub use crate::page::Grant;
 use crate::page::{Page, PageStore};
 use crate::pool::MAX_PAGES;
 use ipc::{IpcMessage, fs_errors, memmgr_errors, memmgr_labels};
 use std::os::seraph::{mem_map_funded, reserve_pages, startup_info};
 use syscall_abi::{MAP_WRITABLE, MSG_DATA_WORDS_MAX, PAGE_SIZE, SyscallError};
-
-/// One page memmgr granted a session: its Memory cap and the region id that
-/// gives it back.
-#[derive(Clone, Copy)]
-pub struct Grant
-{
-    pub cap: u64,
-    pub region_id: u64,
-}
-
-impl Grant
-{
-    /// The two words a session record keeps of the page
-    /// ([`crate::pool::Frame`]).
-    #[must_use]
-    pub const fn words(self) -> [u64; 2]
-    {
-        [self.cap, self.region_id]
-    }
-
-    /// The grant the two words of a record's frame name.
-    #[must_use]
-    pub const fn from_words(words: [u64; 2]) -> Self
-    {
-        Self {
-            cap: words[0],
-            region_id: words[1],
-        }
-    }
-}
 
 /// The window of the driver's address space that maps charged pages, by page
 /// number: page `n` lies at `base + n * PAGE_SIZE`. Implements
@@ -278,6 +252,92 @@ impl PageStore for PageWindow
     }
 }
 
+/// What a driver's sessions keep their pages in: the window that maps them, and
+/// the process's reaper, to which their ends go.
+pub struct Held
+{
+    window: PageWindow,
+    ends: Ends,
+}
+
+impl Held
+{
+    /// Pages mapped in `window`, their capabilities ended through `ends`.
+    #[must_use]
+    pub const fn new(window: PageWindow, ends: Ends) -> Self
+    {
+        Self { window, ends }
+    }
+}
+
+impl PageStore for Held
+{
+    fn page(&self, no: u32) -> Option<&Page>
+    {
+        self.window.page(no)
+    }
+
+    fn page_mut(&mut self, no: u32) -> Option<&mut Page>
+    {
+        self.window.page_mut(no)
+    }
+}
+
+impl Backing for Held
+{
+    type Ends = Ends;
+
+    fn ends(&self) -> &Ends
+    {
+        &self.ends
+    }
+
+    fn map(&mut self, cap: u64) -> Result<u32, u64>
+    {
+        self.window.map(cap)
+    }
+
+    fn unmap(&mut self, no: u32) -> bool
+    {
+        let unmapped = self.window.unmap(no);
+        if !unmapped
+        {
+            std::os::seraph::log!(warn: "session: a page would not unmap");
+        }
+        unmapped
+    }
+
+    fn release(&self, grant: Grant)
+    {
+        release_page(grant);
+    }
+
+    fn revoke(&self, cap: u64) -> Result<(), i64>
+    {
+        syscall::cap_revoke(cap)
+    }
+
+    fn delete(&self, cap: u64)
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+
+    fn derive_lent(&self, cap: u64) -> Option<u64>
+    {
+        syscall::cap_derive(cap, syscall_abi::RIGHTS_MEM_MAP).ok()
+    }
+
+    fn sole_reference(&self, cap: u64) -> bool
+    {
+        syscall::cap_info(cap, syscall::CAP_INFO_SOLE_REFERENCE) == Ok(1)
+    }
+
+    fn mapped_once(&self, cap: u64) -> bool
+    {
+        syscall::cap_info_memory_mappings(cap, 0, 1) == Ok(1)
+    }
+}
+
 /// Ask memmgr for one page charged to the node of `handle`, a session
 /// client's charge-only handle or the full handle of the driver's own node
 /// (`REQUEST_MEMORY_CAPS` with `REQUEST_CHARGE_NODE` and a copy of the
@@ -363,11 +423,21 @@ pub unsafe fn request_page(handle: u64, ipc_buf: *mut u64) -> Result<Grant, u64>
 pub fn release_page(grant: Grant)
 {
     let _ = syscall::cap_delete(grant.cap);
+    if let Some(region) = NonZeroU64::new(grant.region_id)
+    {
+        release_region(region);
+    }
+}
+
+/// Give the page of the region id `region`, whose capability is deleted, back
+/// to memmgr, as [`release_page`] does.
+pub fn release_region(region: NonZeroU64)
+{
     // SAFETY: current_ipc_buf is this thread's registered IPC buffer.
     let released = unsafe {
         release_regions(
             startup_info().memmgr_endpoint,
-            &[grant.region_id],
+            &[region.get()],
             std::os::seraph::current_ipc_buf(),
         )
     };

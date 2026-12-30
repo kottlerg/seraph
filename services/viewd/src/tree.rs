@@ -46,6 +46,7 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use fs_session::ends::Ends;
 use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::viewd_errors;
@@ -482,7 +483,7 @@ impl Viewd
     /// the owner root `owner`, served on `namespace`, its
     /// in-memory trees `tmpfs`'s and its app trees `apps`'s, its launches
     /// ruled by `rules` and granting of the named capabilities `named`, and
-    /// holding the spaces `spaces`.
+    /// holding the spaces `spaces`; its job badges end through `ends`.
     pub(crate) fn new(
         view: View,
         stores: Vec<Vec<u8>>,
@@ -490,6 +491,7 @@ impl Viewd
         namespace: u64,
         (rules, named): (SessionRules, NamedTable),
         (spaces, server): (SpacesTable, bool),
+        ends: Ends,
     ) -> Self
     {
         Self {
@@ -502,7 +504,7 @@ impl Viewd
             forwards: Mutex::new(Vec::new()),
             admissions: Mutex::new(Forwards::new()),
             volumes: Mutex::new(Vec::new()),
-            launches: Launches::new(),
+            launches: Launches::new(ends),
             rules,
             named,
             spaces,

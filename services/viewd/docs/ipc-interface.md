@@ -149,7 +149,7 @@ verified-index handle once it has composed the view.
 | `INVALID_ARGUMENT` | A flag outside `VIEW_FLAGS`, an owner root with `VIEW_OWNER_IN_MEMORY`, fewer than two caps, `VIEW_MACHINE_SET` without a handle or a fourth cap without it, more than `SETS_MAX` sets, a name block that does not read, `VIEW_GRANTS` or `VIEW_MACHINE_GRANTS` without the profile's name block and its digest, `VIEW_MACHINE_GRANTS` without `VIEW_MACHINE_SET`, a word after the last block or the digests, or a path that is not a set's install path |
 | `ALREADY_INIT` | The view is composed already |
 | `SET_REFUSED` | A set, or one of its sub-listings, cannot be read, does not verify or does not parse; logged |
-| `OUT_OF_MEMORY` | The in-memory trees cannot be made, their thread started, or the leader's root or the in-memory owner root minted |
+| `OUT_OF_MEMORY` | The in-memory trees cannot be made, their thread or the reaper's started, or the leader's root or the in-memory owner root minted |
 | `IO_ERROR` | memmgr does not state the max of the jobs node, which sizes the windows of the sessions ([tmpfs.md](tmpfs.md) § Charging) |
 
 A refused `INIT`'s caps are deleted.
@@ -337,11 +337,12 @@ a volume by its placement and a space by `SPACES`. An app's tree and an app's ow
 part of a ceiling: a tree passes down a job whatever its ceiling, and own storage is held by
 declaration.
 
-Reply `SUCCESS` with no word and cap[0] the job badge: a SEND on the request endpoint of kind
-`JOB` (3) carrying `JOB_RIGHT_LAUNCH` and `JOB_RIGHT_LEADER`, whose identity names the job and
-the leader's view. It is a copy of an original the view service keeps, which it revokes when the
-job ends. The job's `/scratch`, an empty tree charged through `cap[0]`, is made before the reply
-and ended with the job ([tmpfs.md](tmpfs.md) § A job's scratch).
+Reply `SUCCESS` with no word and cap[0] the job badge: a SEND on the request endpoint of kind `JOB`
+(3) carrying `JOB_RIGHT_LAUNCH` and `JOB_RIGHT_LEADER`, whose identity names the job and the
+leader's view. It is a copy of an original the view service keeps and revokes when the job ends;
+what a holder derived past what one call ends goes with the view service's reaper
+([launch.md](launch.md) § Lifetimes). The job's `/scratch`, an empty tree charged through `cap[0]`,
+is made before the reply and ended with the job ([tmpfs.md](tmpfs.md) § A job's scratch).
 
 | Code | Meaning |
 |---|---|
@@ -350,7 +351,7 @@ and ended with the job ([tmpfs.md](tmpfs.md) § A job's scratch).
 | `NOT_IN_VIEW` | The leader's view does not hold a path, a volume the session has not placed or a space it does not hold among them |
 | `LIMIT` | The view service holds `JOBS_MAX` (16) jobs, the places its ended jobs left taken leave no share of `PROCESSES_PER_JOB` (96) for one more ([launch.md](launch.md) § Bounds), the session has spent its job serials, or no job tree id is free |
 | `IO_ERROR` | The call to memmgr for the `/scratch` root's page failed |
-| `OUT_OF_MEMORY` | The badge could not be minted, or the node gave no page for the `/scratch` root |
+| `OUT_OF_MEMORY` | The badge could not be minted, the reaper has no room for its end, or the node gave no page for the `/scratch` root |
 
 ---
 
@@ -423,7 +424,7 @@ stays unstarted. `TICKET` on the same badge reads the referral's end (§ Label 8
 | `LIMIT` | The job holds its `PROCESSES_PER_JOB` (96) places, one for each of its processes and each observer whose end the view service has not received, no view serial is left for it ([launch.md](launch.md) § Bounds), or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256) |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
 | `IO_ERROR` | A call to procmgr or a read failed, or the walk to the working directory failed |
-| `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, or the event queue was not made |
+| `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, the reaper has no room for the badge's end, or the event queue was not made |
 
 ---
 
@@ -620,7 +621,7 @@ Reply `SUCCESS` with no word and no cap: the view is installed, and the child ma
 | `LIMIT` | The job holds its `PROCESSES_PER_JOB` (96) places, as for `LAUNCH_VIEW` |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
 | `IO_ERROR` | A call to procmgr failed, or the walk to the working directory failed |
-| `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, or the event queue was not made |
+| `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, the reaper has no room for the badge's end, or the event queue was not made |
 
 ---
 

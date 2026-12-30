@@ -30,6 +30,8 @@ The crate owns:
 - The table: `sessions::Sessions` puts the pool behind the operations a driver calls under one
   lock, and makes the cap calls each takes (the liveness inquiry, the revocation of a client's cap
   on a lent page and of a session's liveness copies).
+- The ends: `ends::Ends`, the process's one reaper thread, to which the revokes a request or a
+  sweep does not finish go (§ Ends).
 - The request steps: `request` holds `FS_SESSION` after the driver's node check, the session and the
   record of an `FS_OPEN`, the page an `FS_READ_MEMORY` lends (`request::lend_page`), the liveness
   Notification, and the mint of the session and open caps on the endpoint the driver passes.
@@ -67,6 +69,8 @@ A driver implements `Driver`, and gives the crate these as data:
   driver's next sequential offset and cluster-chain cursor).
 - The index's `PageSource` (the fat driver's pages charged to its store node outside the
   reserve), and the two windows: one for session pages, one for the source.
+- The reaper (`ends::start`), started before the driver serves and shared by every table of the
+  process (`charged::Held`).
 - What else a session's requests cost the driver, charged through the session's own charge-only
   handle, which `Sessions::charge_handle` reads by the session's id; the view service's app trees
   read it to learn that a session is live before they call a store for it.
@@ -81,6 +85,33 @@ the sessions unlocked. The call that takes a lent page from memmgr is one: memmg
 while it serves a request, so the driver lock waits on memmgr alone. Another thread of a driver can
 close opens meanwhile without that lock (`Sessions::close_nodes_where`, as the view service does
 when a job's `/scratch` ends), and a page of records leaves its session with its last record.
+
+---
+
+## Ends
+
+A client derives what it likes from its capability on a lent page and from its copy of a liveness
+cap, and one `SYS_CAP_REVOKE` ends a bounded part of that
+([syscalls.md](../../../core/kernel/docs/syscalls.md) § `SYS_CAP_REVOKE`), so how long such a
+capability takes to end is its client's choice. The thread that serves every client makes no such
+revoke to its end. One request, or one sweep, makes at most `ends::FIRST_CALLS` calls to end
+capabilities, one each: the pages an open can hold and one session's liveness cap. What a call left,
+or it had no call for, goes to the process's reaper thread
+([`shared/cap-reaper`](../../../shared/cap-reaper/README.md)), which gives a page back to memmgr
+once its capability is gone.
+
+- **What is done at the reply.** The record is gone, so the cookie, the open or the session names
+  nothing, and the page is unmapped from the driver. A client that derived nothing has its page's
+  charge back too; one that derived more than a call covers has it back once the reaper is through,
+  and until then the page stays on its node.
+- **Room.** Each end's place in the reaper's queue is promised before the capability it is for is
+  handed out, so handing over neither fails nor allocates. A request the queue has no room for is
+  refused `OUT_OF_MEMORY` and leaves every other session as it was.
+- **A page that will not unmap** is not handed over: it gets the one call and stays mapped, and
+  charged, until the driver exits.
+
+`ends::EndCaps` and `ends::Backing` are what the table asks of the kernel and of memmgr, so the
+count of calls and what is handed over are host-tested.
 
 ---
 
@@ -107,25 +138,25 @@ copy of its liveness cap outside the driver, by `FS_UNMOUNT`, or by the driver's
   sessions' lock.
 - **Lent pages.** An open holds at most `PAGES_PER_OPEN`. A lent page holds zeros but for the bytes
   the driver copied in. Each is released once: the client's caps on it are revoked, and it is kept
-  for the session's next read only when that revoke completed, the kernel counts the driver's
-  mapping alone and the session keeps none; otherwise it is unmapped and given back to memmgr. So
-  no page a client may still see is written again.
+  for the session's next read only when that one call ended them all, the kernel counts the driver's
+  mapping alone and the session keeps none; otherwise it is unmapped, its caps ended (§ Ends), and
+  it is given back to memmgr. So no page a client may still see is written again.
 - **Session end.** It releases every open of the session and every page they are lent, gives the
-  kept page back, revokes the
-  copies of its liveness cap, deletes its charge-only handle, and gives back every page; it
-  touches no other session. Only a session whose client holds no copy of its liveness cap is
-  swept.
+  kept page back, ends its liveness cap with every copy (§ Ends), deletes its charge-only handle,
+  and gives back every page; it touches no other session. Only a session whose client holds no copy
+  of its liveness cap is swept.
 - **Endpoints.** A slot is *joining* from `Endpoints::add` until the driver has put its receive
   side in its wait set, and only then *open*: `get`, what the set's receive thread reads, finds
   an open slot alone. A key names at most one slot, and a slot no tag of the service endpoint. An
   add past `MAX_SESSION_ENDPOINTS` is refused, and an end frees the slot for the next add. A
   session keeps the tag it was started with until it ends, and the end of an endpoint ends the
   sessions with its tag alone.
-- **Bounded work.** A sweep reads each live session once, and a scheduled sweep falls due only
-  once the sessions started since the last reach the larger of `SWEEP_FLOOR` and those the last
-  sweep left, so a sweep's work is spread over as many `FS_SESSION` requests. The id index keeps
-  at most two heads per live record and at least `MIN_HEADS`, so a lookup walks a short chain; a
-  refused index page lengthens the chains and loses no record.
+- **Bounded work.** A request or a sweep makes at most `ends::FIRST_CALLS` calls to end
+  capabilities, whatever their clients derived (§ Ends). A sweep reads each live session once, and a
+  scheduled sweep falls due only once the sessions started since the last reach the larger of
+  `SWEEP_FLOOR` and those the last sweep left, so a sweep's work is spread over as many `FS_SESSION`
+  requests. The id index keeps at most two heads per live record and at least `MIN_HEADS`, so a
+  lookup walks a short chain; a refused index page lengthens the chains and loses no record.
 
 ---
 
@@ -151,12 +182,14 @@ refuses every page, and an id counter that runs out:
 | The close of a node reaches every session | `the_opens_of_a_node_go_from_every_session_with_their_pages` |
 | The index stays bounded and loses nothing | `the_index_grows_with_its_records_and_shrinks_after_them`, `a_refused_index_page_lengthens_the_chains_and_loses_no_record`, `links_refuse_headers_and_out_of_range_places`, and the property |
 | Sweeps fall due on their schedule | `src/sweep.rs`: `a_sweep_falls_due_after_the_floor_while_few_sessions_live`, `a_sweep_that_leaves_many_live_sessions_waits_for_as_many_more` |
+| A request or a sweep gives at most `FIRST_CALLS` ends a call and hands the rest over; a page is unmapped before its caps are ended | `src/sessions.rs`: `every_path_makes_a_requests_calls_at_most_and_hands_over_the_rest`, `a_close_of_a_full_open_ends_it_and_its_session_with_nothing_handed_over`, `a_release_one_call_does_not_end_gives_the_page_up`, `a_page_that_will_not_unmap_is_not_handed_over` |
+| A refused place in the reaper's queue refuses its request alone | `src/sessions.rs`: `a_refused_promise_answers_its_request_and_leaves_the_rest` |
 | A paged table keeps its records' words and pages | `src/paged.rs`: every test |
 | A session keeps its own endpoint tag | `a_session_keeps_its_own_endpoint_tag` |
 | An endpoint slot is found only once joined; a key names one slot; the bound refuses the next and an end makes room; no slot tags the service endpoint | `src/endpoints.rs`: `a_slot_is_found_only_once_joined`, `a_key_names_at_most_one_endpoint`, `the_bound_refuses_the_next_and_an_end_makes_room`, `no_slot_tags_the_service_endpoint` |
 
 Which sessions a sweep ends depends on the kernel's answer to `CAP_INFO_SOLE_REFERENCE`, and the
-release of a lent page on its revocation and its mapping count: the seraph-only part, which
+release of a lent page on its revocation and its mapping count: the kernel's part, which
 svctest's `fs_opens`, `fs_sessions` and `fs_lent_pages` phases exercise through the fat driver
 ([docs/testing.md](../../../docs/testing.md) § Coverage tiers). The `test-source` feature gives
 the host page source (`paged::test_source::BoxSource`) to the host tests of a driver's own paged
@@ -172,14 +205,15 @@ session/
 ├── README.md
 └── src/
     ├── lib.rs                  # Crate root: the modules, the Driver trait
-    ├── page.rs                 # Page and PageStore: the pages the pure code reaches by number
+    ├── page.rs                 # Page, PageStore, Grant: the pages the pure code reaches by number
     ├── paged.rs                # PageSource, PagedWords, PagedU32: tables in granted pages
     ├── pool.rs                 # SessionPool: session, open and lent-page records
     ├── pool_model.rs           # The pool's model-based property (test only)
     ├── sweep.rs                # SweepSchedule: when FS_SESSION sweeps; SweepMark: a donation's end
     ├── endpoints.rs            # Endpoints: the per-session endpoints vfsd adds
-    ├── charged.rs              # Grant, PageWindow, request_page, release_page (seraph)
-    ├── sessions.rs             # Sessions: the driver's table and its cap calls (seraph)
+    ├── charged.rs              # PageWindow, Held, request_page, release_page (seraph)
+    ├── ends.rs                 # FirstCalls, EndCaps, Backing; Ends: the reaper thread (seraph)
+    ├── sessions.rs             # SessionTable, and Sessions: the driver's table and its cap calls
     ├── lent.rs                 # What a lent page is, its bound, the reply that lends it
     ├── request.rs              # FS_SESSION, FS_OPEN and FS_READ_MEMORY steps (seraph)
     └── donation.rs             # Donation-end thread and the loop wake (seraph)
@@ -194,7 +228,8 @@ session/
 | [services/fs/docs/fs-driver-protocol.md](../docs/fs-driver-protocol.md) | The session, open and lent-page labels |
 | [services/fs/fat/docs/storage-layout.md](../fat/docs/storage-layout.md) | The fat driver's use: its store node and read state |
 | [services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md) | Charge nodes and `REQUEST_CHARGE_NODE` |
-| [docs/limits.md](../../../docs/limits.md) | The pool's, the window's and the sweep's limits |
+| [shared/cap-reaper/README.md](../../../shared/cap-reaper/README.md) | The reaper: its queue, its room and its turns |
+| [docs/limits.md](../../../docs/limits.md) | The pool's, the window's, the sweep's and the reaper's limits |
 
 ---
 

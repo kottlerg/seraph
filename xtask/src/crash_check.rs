@@ -30,9 +30,12 @@
 //! that crashd's bounds passed (services/svctest/README.md). The phase that wrote
 //! the line had measured the times, and the block then holds what crashd sent
 //! until it gave up. Two phases write the line ([`UNCHECKED_PHASES`]), each once
-//! at the most, and a log with another of them fails. Such a block is excused
-//! what is absent and nothing else, and the run's report names each
-//! ([`Summary::note`]).
+//! at the most, and a log with another of them fails. crashd sends a block's
+//! lines in order and stops at the first the log does not take, so such a block
+//! is excused its last lines and nothing else
+//! (`crash_report::Block::check_cut`): one with an end marker, a line missing
+//! before one that is there, a malformed value, or copies that differ fails. The
+//! run's report names each ([`Summary::note`]).
 //!
 //! With [`CrashReportExpect::Reports`], the log must also hold, for the
 //! `crashme` fixture the svctest boot runs, one `vm` and one `exception`
@@ -515,6 +518,11 @@ fn read_lines(log: &str) -> Vec<Line<'_>>
 /// many as torn, if there are as many torn ones of `lines` between its first
 /// begin marker and its last end marker; what was taken, by block.
 ///
+/// A block with no end marker does not say what it lacks. All the torn lines
+/// between its first begin marker and its last line are taken in it, as lines it
+/// may lack there ([`Block::check_cut`]); it stays incomplete, and they are not
+/// counted as taken.
+///
 /// A torn crash line that is not read leaves one of them, the log line that
 /// holds the bracket that ends its sender's name ([`read_lines`]), and shares it
 /// with no other crash line.
@@ -524,14 +532,27 @@ fn take_torn_lines(blocks: &mut [Block], lines: &[Line<'_>]) -> Vec<(u64, usize)
     let mut taken = Vec::new();
     for block in blocks
     {
-        let marks = |line: &Line<'_>, tag: &str| match *line
+        let id = format!("{:016x}", block.id);
+        let marks = |line: &Line<'_>, is: &dyn Fn(&str) -> bool| match *line
         {
-            Line::Whole(line) | Line::Doubtful(line) => ending(line)
-                .is_some_and(|end| end.what == tag && end.id == format!("{:016x}", block.id)),
+            Line::Whole(line) | Line::Doubtful(line) =>
+            {
+                ending(line).is_some_and(|end| is(end.what) && end.id == id)
+            }
             Line::Torn | Line::Other => false,
         };
-        let begin = lines.iter().position(|line| marks(line, BEGIN_TAG));
-        let end = lines.iter().rposition(|line| marks(line, END_TAG));
+        let cut = !block.has_end();
+        let begin = lines
+            .iter()
+            .position(|line| marks(line, &|what| what == BEGIN_TAG));
+        let end = lines
+            .iter()
+            .rposition(|line| marks(line, &|what| cut || what == END_TAG));
+        if cut && let (Some(begin), Some(last)) = (begin, end)
+        {
+            let torn = free.get(begin..last).unwrap_or_default();
+            block.take_torn(torn.iter().filter(|free| **free).count());
+        }
         let (Some(begin), Some(end), Some(lacks)) = (begin, end, block.unread())
         else
         {
@@ -609,12 +630,17 @@ pub(crate) fn check_log(log: &str, expect: CrashReportExpect) -> Result<Summary>
     let mut whole: Vec<&Block> = Vec::new();
     for block in &blocks
     {
-        match block.check()
+        let checked = match block.check()
         {
-            Ok(()) => whole.push(block),
             Err(Defect::Incomplete) if unchecked.values().any(|&id| id == Some(block.id)) =>
-            {}
-            Err(defect) => bail!("block {:016x}: {defect:?}", block.id),
+            {
+                block.check_cut()
+            }
+            checked => checked.map(|()| whole.push(block)),
+        };
+        if let Err(defect) = checked
+        {
+            bail!("block {:016x}: {defect:?}", block.id);
         }
     }
     match expect
@@ -913,9 +939,19 @@ mod tests
                 "[    2.600000] NOTICE [crashd] {FIELD_TAG} id=00000000000000dd badge=43\r\n{said}"
             ),
         );
-        let malformed = log_cut_after(usize::MAX, &said)
-            .replace("id=00000000000000dd text=0x", "id=00000000000000dd text=0y");
-        for (log, defect) in [(differs, "Differs"), (malformed, "Malformed")]
+        let malformed = |lines| {
+            log_cut_after(lines, &said)
+                .replace("id=00000000000000dd ip=0x", "id=00000000000000dd ip=0y")
+        };
+        // A line lost before one crashd sent after it, the last the end marker.
+        let lost = |lines| without(&log_cut_after(lines, &said), "dd ip=");
+        for (log, defect) in [
+            (differs, "Differs"),
+            (malformed(12), "Malformed"),
+            (malformed(usize::MAX), "Malformed"),
+            (lost(12), "Missing"),
+            (lost(usize::MAX), "Incomplete"),
+        ]
         {
             let err = check_log(&log, CrashReportExpect::Reports).unwrap_err();
             assert!(format!("{err:#}").contains(defect), "{err:#}");
@@ -931,6 +967,26 @@ mod tests
         let summary = check_log(&log, CrashReportExpect::Reports).unwrap();
         assert_eq!(summary.blocks, 4);
         assert!(summary.note().unwrap().contains("00000000000000dd"));
+    }
+
+    // Defect caught: a line the kernel's direct write tore within a report crashd
+    // gave up partway, taken for one the log lost.
+    #[test]
+    fn a_torn_line_of_a_block_svctest_did_not_check_is_not_lost()
+    {
+        let log = log_cut_after(12, &unchecked_line("svctest", 0xdd));
+        let line = log
+            .split_inclusive('\n')
+            .find(|line| line.contains("dd ip="))
+            .unwrap();
+        let torn = spanned("OTICE [crashd] CRASH id=[00ms]\r\n");
+        let torn = log.replacen(line, &torn, 1);
+        let summary = check_log(&torn, CrashReportExpect::Reports).unwrap();
+        assert_eq!(summary.torn, []);
+        // As many as are torn, and none after the block's last line.
+        check_log(&without(&torn, "dd aux="), CrashReportExpect::Reports).unwrap_err();
+        let after = without(&log, "dd ip=") + &spanned("a torn line\r\n");
+        check_log(&after, CrashReportExpect::Reports).unwrap_err();
     }
 
     #[test]

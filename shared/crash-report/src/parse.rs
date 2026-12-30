@@ -45,7 +45,8 @@ pub struct Block
 pub enum Defect
 {
     /// No end marker, or an end marker whose count is not the number of field
-    /// lines read, those a reader took as torn included.
+    /// lines read, those a reader took as torn included; of a block checked as
+    /// one given up partway ([`Block::check_cut`]), an end marker.
     Incomplete,
     /// Two lines of the block give this key, or this word of a marker,
     /// different values.
@@ -123,6 +124,13 @@ impl Block
     pub const fn take_torn(&mut self, lines: usize)
     {
         self.torn = self.torn.saturating_add(lines);
+    }
+
+    /// Whether an end marker of the block was read.
+    #[must_use]
+    pub const fn has_end(&self) -> bool
+    {
+        self.end.is_some()
     }
 
     /// How many of the fields the block should hold it may lack: one for each
@@ -227,9 +235,42 @@ impl Block
         {
             return Err(Defect::Incomplete);
         }
+        self.check_fields(Sent::Whole)
+    }
+
+    /// Check a block its writer gave up partway, which so holds the first of its
+    /// lines (services/crashd/docs/block-format.md § Delivery): no end marker of
+    /// it was read, of the fields [`Block::check`] requires and the frames none
+    /// is absent before one that is there, and each that is there is in its
+    /// encoding. As many may be absent before another as lines were taken as torn
+    /// ([`Block::take_torn`]). A field `check` does not require, absent before
+    /// another, is not missed.
+    ///
+    /// # Errors
+    /// The first [`Defect`] found, [`Defect::Incomplete`] for an end marker.
+    pub fn check_cut(&self) -> Result<(), Defect>
+    {
+        if let Some(what) = &self.differs
+        {
+            return Err(Defect::Differs(what.clone()));
+        }
+        if self.has_end()
+        {
+            return Err(Defect::Incomplete);
+        }
+        self.check_fields(Sent::Partway)
+    }
+
+    /// Go through the fields the block's kind, thread and status require, in the
+    /// order its writer sends them; those of a block given up partway with the
+    /// frames past the first.
+    fn check_fields(&self, sent: Sent) -> Result<(), Defect>
+    {
         let mut fields = Required {
             block: self,
             may_lack: self.may_lack(),
+            sent,
+            absent: None,
         };
         fields.require_dec("badge")?;
         let arch = Arch::from_name(fields.require("arch")?);
@@ -264,19 +305,41 @@ impl Block
                     fields.require_hex(&alloc::format!("reg.{name}"))?;
                 }
                 fields.require("walk")?;
-                fields.require_hex("frame.0")?;
+                let frames = match sent
+                {
+                    Sent::Whole => 1,
+                    Sent::Partway => MAX_FRAMES,
+                };
+                for n in 0..frames
+                {
+                    fields.require_hex(&alloc::format!("frame.{n}"))?;
+                }
             }
         }
         Ok(())
     }
 }
 
-/// The fields [`Block::check`] requires, as it goes through them.
+/// How far the writer sent a block's lines.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sent
+{
+    /// To the end marker.
+    Whole,
+    /// Until it gave the block up: the last fields may be absent.
+    Partway,
+}
+
+/// The fields [`Block::check`] and [`Block::check_cut`] require, as they go
+/// through them.
 struct Required<'a>
 {
     block: &'a Block,
     /// How many more of them may be absent.
     may_lack: usize,
+    sent: Sent,
+    /// In a block given up partway, the first field absent beyond `may_lack`.
+    absent: Option<String>,
 }
 
 impl<'a> Required<'a>
@@ -287,12 +350,23 @@ impl<'a> Required<'a>
     {
         if let Some(value) = self.block.get(key)
         {
-            return Ok(value);
+            return self
+                .absent
+                .take()
+                .map_or(Ok(value), |key| Err(Defect::Missing(key)));
         }
-        self.may_lack = self
-            .may_lack
-            .checked_sub(1)
-            .ok_or_else(|| Defect::Missing(key.to_string()))?;
+        if let Some(left) = self.may_lack.checked_sub(1)
+        {
+            self.may_lack = left;
+        }
+        else if self.sent == Sent::Partway
+        {
+            self.absent.get_or_insert_with(|| key.to_string());
+        }
+        else
+        {
+            return Err(Defect::Missing(key.to_string()));
+        }
         Ok("")
     }
 

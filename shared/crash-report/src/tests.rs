@@ -542,6 +542,59 @@ fn as_many_lines_may_be_absent_as_were_taken_as_torn()
     assert_eq!(block.check(), Err(Defect::Missing("reg.rsp".into())));
 }
 
+// Defect caught: a block given up partway refused for the lines never sent; or
+// one that lost a line, or holds a malformed value, passed for such a block.
+#[test]
+fn a_block_given_up_partway_holds_its_first_lines_each_well_formed()
+{
+    let regs: Vec<u64> = (0..21).collect();
+    let vm = main_vm_report(&regs, &[0x90], &[0x1000, 0x1008, 0x1010]);
+    let mut exception = main_vm_report(&regs, &[0x90], &[0x1000, 0x1008, 0x1010]);
+    exception.fault = Fault::Exception { code: 1, aux: 0 };
+    for log in [logged(&vm), logged(&exception)]
+    {
+        assert_eq!(parse(&log)[0].check(), Ok(()));
+        let lines: Vec<&str> = log.lines().collect();
+        let cut = |to: usize| lines[..to].join("\n");
+        let ends = lines.len() - 1;
+        for to in 1..=ends
+        {
+            let block = parse(&cut(to)).remove(0);
+            assert_eq!(block.check(), Err(Defect::Incomplete), "{to}");
+            assert_eq!(block.check_cut(), Ok(()), "{to}");
+        }
+        // With its end marker it was sent to the end, whole or not.
+        let block = parse(&only(&log, |l| !l.contains(" ip="))).remove(0);
+        assert_eq!(block.check_cut(), Err(Defect::Incomplete));
+
+        for key in [
+            "badge", "arch", "thread", "status", "kind", "ip", "text", "reg.rsp", "walk",
+            "frame.0", "frame.1",
+        ]
+        {
+            let field = format!(" {key}=");
+            let mut block = parse(&only(&cut(ends), |l| !l.contains(&field))).remove(0);
+            assert_eq!(block.check_cut(), Err(Defect::Missing(key.into())));
+            block.take_torn(1);
+            assert_eq!(block.check_cut(), Ok(()), "{key}");
+        }
+        for key in ["badge", "ip", "text", "reg.rsp", "frame.0", "frame.1"]
+        {
+            let field = format!(" {key}=");
+            let bad = cut(ends).replace(&field, &format!("{field}y"));
+            assert_eq!(
+                parse(&bad)[0].check_cut(),
+                Err(Defect::Malformed(key.into()))
+            );
+        }
+        let differs = cut(ends) + "\n" + &lines[1].replace("badge=", "badge=9");
+        assert_eq!(
+            parse(&differs)[0].check_cut(),
+            Err(Defect::Differs("badge".into()))
+        );
+    }
+}
+
 // Defect caught: a line that may be damaged read against a whole one, or past
 // the lines the block lacks.
 #[test]

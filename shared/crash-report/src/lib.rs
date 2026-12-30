@@ -51,7 +51,8 @@ pub const END_TAG: &str = "CRASH-END";
 /// What svctest's log line of a report it did not check, for a restart of logd
 /// that outlasted crashd's bounds, holds before the block's id, sixteen
 /// hexadecimal digits, or before `unknown`. `cargo xtask run --crash-reports`
-/// reads the line, and accepts that block incomplete.
+/// reads the line, and accepts that block without its last lines
+/// ([`Block::check_cut`]).
 pub const UNCHECKED_TAG: &str = "NOT CHECKED, id=";
 
 /// Most instruction bytes a report carries, from the instruction pointer on.

@@ -398,7 +398,7 @@ responsibilities are:
   death, so step 2 and the hold of step 7 run: behind an IOMMU the block lets
   `RELEASE_HOLD` return the fixture's memory, and without one its reset is
   never confirmed, so the memory stays quarantined. Every svctest boot runs it on live
-  drivers too: its `devmgr_sleep_refused` phase has devmgr withdraw the serial, virtio-input and
+  drivers too: its `devmgr_sleep` phase has devmgr withdraw the serial, virtio-input and
   virtio-rng drivers for a sleep, the last two DMA-capable, and the framebuffer driver where one
   runs, while a client keeps the serial driver at its registers, and fails on a crash report of any
   of them. No svctest boot withdraws a live virtio-blk driver, since a sleep keeps it: the

@@ -28,7 +28,8 @@ use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 /// `data[0]` is the delay in milliseconds after which the machine is to wake,
 /// 0 for none; an `rtc` driver alone acts on it. No capability. On
 /// [`SUCCESS`], `data[0]` of the reply is [`ALARM_SET`] or 0. On [`BUSY`] or
-/// [`FAILED`] the driver starts no request either until [`RESUME`].
+/// [`FAILED`] the driver may start no request either until [`RESUME`], which
+/// follows a refusal too.
 pub const SUSPEND: u64 = 1;
 
 /// Set the device up again and serve. No data word and no capability. After a

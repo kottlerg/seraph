@@ -21,14 +21,18 @@
 //! registrations need them ([`SweepQueues`]); the work the service loop hands the
 //! thread that calls devmgr ([`JobQueue`]); and the record of a request's time
 //! ([`RequestTiming`]), from which the driver logs a request slower than
-//! [`SLOW_REQUEST`] with the reading of where its time went ([`SlowCause`]).
+//! [`SLOW_REQUEST`] with the reading of where its time went ([`SlowCause`]); and
+//! the hold of a system sleep on the device ([`Hold`]), with the control
+//! thread's side of it ([`Relay`]).
 
 mod jobs;
+mod sleep;
 
 use core::fmt;
 use core::time::Duration;
 
 pub use jobs::{JobQueue, Work};
+pub use sleep::{Hold, Relay, Relayed};
 
 use ipc::badge::{Badge, IDENTITY_MASK, Rights};
 use ipc::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
@@ -317,6 +321,10 @@ pub const SWEEPER_BADGE: u64 = Badge::with_identity_bits(blk_labels::DRIVER, Rig
 /// calls devmgr reports each registration's result to the service loop.
 pub const DMA_BADGE: u64 = Badge::with_identity_bits(blk_labels::DRIVER, Rights::NONE, 2).raw();
 
+/// Badge of the SEND on its own service endpoint through which the control
+/// thread passes devmgr's `SUSPEND` and `RESUME` to the service loop.
+pub const POWER_BADGE: u64 = Badge::with_identity_bits(blk_labels::DRIVER, Rights::NONE, 3).raw();
+
 /// Label of the sweeper thread's request to the service loop: `data[0]` the
 /// correlator of a sole-reference post a sweep queue received, `data[1]` the
 /// key of that queue ([`SweepQueues`]). Served on the driver's own kind
@@ -330,6 +338,15 @@ pub const SWEEP: u64 = 0x100;
 /// `SUCCESS` otherwise. Served as [`SWEEP`] is.
 pub const MAPPED: u64 = 0x101;
 
+/// Label of the control thread's request to the service loop to take the device
+/// down ([`Hold::suspend`]), with no data word. The reply is a
+/// `driver_power_labels` code. Served as [`SWEEP`] is.
+pub const SUSPEND: u64 = 0x102;
+
+/// Label of the control thread's request to the service loop to set the device
+/// up again ([`Hold::resume`]); as [`SUSPEND`] otherwise.
+pub const RESUME: u64 = 0x103;
+
 /// The operations of the driver's own threads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnOp
@@ -338,6 +355,10 @@ pub enum OwnOp
     Sweep,
     /// [`MAPPED`].
     Mapped,
+    /// [`SUSPEND`].
+    Suspend,
+    /// [`RESUME`].
+    Resume,
 }
 
 /// The table the service loop checks a request from the driver's own threads
@@ -346,6 +367,8 @@ pub enum OwnOp
 pub const OWN_TABLE: Table<OwnOp, BadgeLayout> = Table::new(&[
     own_row(OwnOp::Sweep, SWEEP, 2),
     own_row(OwnOp::Mapped, MAPPED, 3),
+    own_row(OwnOp::Suspend, SUSPEND, 0),
+    own_row(OwnOp::Resume, RESUME, 0),
 ]);
 
 /// A row of [`OWN_TABLE`]: `op` on the label `opcode`, with `words` data words.
@@ -363,7 +386,7 @@ const fn own_row(op: OwnOp, opcode: u64, words: u8) -> Row<OwnOp>
 }
 
 const _: () = assert!(
-    OWN_TABLE.serves_labels(&[SWEEP, MAPPED]),
+    OWN_TABLE.serves_labels(&[SWEEP, MAPPED, SUSPEND, RESUME]),
     "a label of the driver's own threads has no row"
 );
 
@@ -2242,6 +2265,8 @@ mod tests
         for (label, own, op, words) in [
             (SWEEP, SWEEPER_BADGE, OwnOp::Sweep, 2),
             (MAPPED, DMA_BADGE, OwnOp::Mapped, 3),
+            (SUSPEND, POWER_BADGE, OwnOp::Suspend, 0),
+            (RESUME, POWER_BADGE, OwnOp::Resume, 0),
         ]
         {
             let decide =
@@ -2256,7 +2281,7 @@ mod tests
             {
                 assert_eq!(decide(badge, words, 0), Err(Refusal::WrongKind));
             }
-            assert_eq!(decide(own, words - 1, 0), Err(Refusal::WordCount));
+            assert_eq!(decide(own, words + 1, 0), Err(Refusal::WordCount));
             assert_eq!(decide(own, words, 1), Err(Refusal::CapCount));
             assert_eq!(
                 blk_labels::TABLE.admit(label, own, words, 0),
@@ -2271,6 +2296,7 @@ mod tests
             }
         }
         assert_ne!(SWEEPER_BADGE, DMA_BADGE);
+        assert!(![SWEEPER_BADGE, DMA_BADGE].contains(&POWER_BADGE));
     }
 
     // Defect caught: a region that waits for devmgr, or that devmgr refused,

@@ -301,11 +301,59 @@ impl SplitVirtqueue
         })
     }
 
+    /// Return the queue to the state [`SplitVirtqueue::new`] left it in: the
+    /// rings zeroed, every descriptor free and both indices at 0. The chains
+    /// outstanding are forgotten. Nothing is allocated.
+    ///
+    /// For a queue whose device was reset, before it is enabled again. The
+    /// device MUST have acknowledged the reset (`PciTransport::try_reset`),
+    /// since what it wrote into the rings later would be read as completions.
+    pub fn restart(&mut self)
+    {
+        self.chains.restart();
+        let size = usize::from(self.chains.queue_size);
+        // Each ring as words of its alignment: a descriptor is two `u64`s; the
+        // available ring's header and entries are `u16`s; the used ring's
+        // header is one `u32`, and each of its elements two.
+        let doubled = size.saturating_mul(2);
+        // SAFETY: `new`'s contract keeps `queue_size * 16` bytes at `desc_va`
+        // valid, writable and aligned to `VirtqDesc`'s 8 bytes.
+        unsafe { zero_words(self.desc_va.cast::<u64>(), doubled) };
+        // SAFETY: `new`'s contract keeps `4 + 2 * queue_size` bytes at
+        // `avail_va` valid, writable and aligned to `VirtqAvail`'s 2 bytes.
+        unsafe { zero_words(self.avail_va.cast::<u16>(), size.saturating_add(2)) };
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "`new`'s contract aligns the used ring to `VirtqUsedElem`'s 4 bytes"
+        )]
+        let used = self.used_va.cast::<u32>();
+        // SAFETY: `new`'s contract keeps `4 + 8 * queue_size` bytes at
+        // `used_va` valid, writable and aligned to 4 bytes.
+        unsafe { zero_words(used, doubled.saturating_add(1)) };
+    }
+
     /// Return the queue size.
     #[must_use]
     pub fn queue_size(&self) -> u16
     {
         self.chains.queue_size
+    }
+}
+
+/// Zero `count` words from `base`.
+///
+/// # Safety
+/// `base` is aligned to `T`, and the `count` words from it are valid for
+/// writes.
+unsafe fn zero_words<T: Default>(base: *mut T, count: usize)
+{
+    for at in 0..count
+    {
+        // SAFETY: the word at `at` is one of the `count` the caller gives.
+        let word = unsafe { base.add(at) };
+        // SAFETY: `word` is aligned and valid for writes (above). Volatile,
+        // since the device reads the memory.
+        unsafe { core::ptr::write_volatile(word, T::default()) };
     }
 }
 
@@ -415,6 +463,22 @@ impl Chains
             writable,
             links,
         })
+    }
+
+    /// Return to the bookkeeping [`Chains::new`] gave, in the memory it has.
+    pub(crate) fn restart(&mut self)
+    {
+        for (link, next) in self.links.iter_mut().zip(1..=self.queue_size)
+        {
+            *link = next;
+        }
+        self.chain_len.fill(0);
+        self.writable.fill(0);
+        self.free_head = 0;
+        self.num_free = self.queue_size;
+        self.outstanding = 0;
+        self.avail_idx = 0;
+        self.last_used_idx = 0;
     }
 
     /// Allocate a single descriptor from the free list.
@@ -681,7 +745,8 @@ pub const fn ring_pages(queue_size: u16) -> usize
 /// invariant [`Chains`] states; each step proof runs one step from any
 /// bookkeeping of a queue of 1 or 4 descriptors that holds the invariant,
 /// on any operands, and checks its contract and that the invariant still
-/// holds (`crate::property`'s `reserve_holds` and `used_holds`). Every step
+/// holds (`crate::property`'s `reserve_holds`, `used_holds` and
+/// `restart_holds`). Every step
 /// the shell takes on the bookkeeping is one of these, so the invariant
 /// holds over any sequence of them, whatever the device writes. What lies
 /// outside the proofs is the shell's volatile access to the rings, and the
@@ -820,6 +885,22 @@ mod proofs
     fn every_used_element_taken_on_four_descriptors_keeps_the_invariant()
     {
         used_step(4);
+    }
+
+    /// Any bookkeeping of a queue of 1 or 4 descriptors, restarted, is that of
+    /// a new queue. The loops are the walks over the queue's descriptors and
+    /// the two sizes, each at most 4 steps.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_restarted_queue_is_a_new_one()
+    {
+        for size in [1, 4]
+        {
+            if let Some(mut chains) = any_chains(size)
+            {
+                property::restart_holds(&mut chains);
+            }
+        }
     }
 }
 

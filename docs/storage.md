@@ -228,9 +228,9 @@ label, or a filesystem UUID. The model is:
   the first ordinal not yet queried and holds each disk devmgr served
   since, a disk added or inserted again after startup among them, so a
   partition the statement names on such a disk is found. A disk whose
-  block driver waits for devmgr to map vfsd's transfer page is set
-  aside unread and read by a later discovery, and startup repeats its own
-  while such a disk may be the boot disk
+  block driver waits for devmgr to map vfsd's transfer page, or is held
+  by a system sleep, is set aside unread and read by a later discovery,
+  and startup repeats its own while such a disk may be the boot disk
   ([vfsd README](../services/vfsd/README.md)). A disk neither
   of whose GPT copies can be read and validated contributes no partition.
   The partition's `REGISTER_PARTITION` goes to the block driver of the

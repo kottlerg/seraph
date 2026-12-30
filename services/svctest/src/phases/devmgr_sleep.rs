@@ -3,36 +3,42 @@
 
 // services/svctest/src/phases/devmgr_sleep.rs
 
-//! The device phase of a system sleep, up to a driver that refuses it
+//! The whole device phase of a system sleep, with no sleep in it
 //! (docs/power-management.md § Devices).
 //!
-//! The block driver refuses, so a phase opened on `devmgr.sleep` always ends in
-//! a refusal, and the abort that follows takes the machine back. The phase
-//! asserts that devmgr gives the steps to the sleep authority alone, takes none
-//! out of order, withdraws the serial, input, hwrng and framebuffer drivers and
-//! has the RTC driver suspend before it asks the block one, and after the abort
-//! serves each driver withdrawn again at a later ordinal of its class, as often
-//! as it is asked, while the block and RTC drivers' capabilities from before
-//! still reach drivers that serve. The RTC driver sets its alarm for the delay
-//! each time, and says at the abort whether it passed and its line's
-//! notification was signalled, which only the interrupt does while no CPU
-//! stops.
+//! devmgr takes the steps after a wake on a machine that did not sleep, so the
+//! phase opens one on `devmgr.sleep`, takes every step before the sleep, and
+//! ends it by the steps after the wake, or by the abort. It asserts that devmgr
+//! gives the steps to the sleep authority alone, takes none out of order,
+//! withdraws the serial, input, hwrng and framebuffer drivers and serves each
+//! again at a later ordinal of its class, as often as it is asked, while the
+//! block and RTC drivers' capabilities from before still reach drivers that
+//! serve. The RTC driver sets its alarm for the delay each time, and says when
+//! it is resumed whether it passed and its line's notification was signalled,
+//! which only the interrupt does while no CPU stops.
 //!
-//! The `device-sleep` role takes the same phase and abort on a machine whose
-//! `hwrng` driver is the TPM's, for the `tpm` case.
+//! A thread writes and reads files throughout on the disk that holds the root
+//! filesystem ([`FileLoad`]), so the block driver suspends with requests under
+//! way, and each must come back with its data. While the disk is held, a holder of
+//! its whole-disk cap is answered at once whatever it asks ([`HeldDisk`]).
 //!
 //! A thread keeps the serial driver at its registers until devmgr withdraws it,
 //! and logd's history must hold no crash report of a driver that ends in the
 //! phase: a driver withdrawn while it runs ends without a fault.
 //!
-//! The serial driver is withdrawn from the first steps to the abort's end, so
+//! The `device-sleep` role takes the phase to its last step before the sleep and
+//! aborts it, on a machine whose `hwrng` driver is the TPM's, for the `tpm` case.
+//!
+//! The serial driver is withdrawn from the first steps to the phase's end, so
 //! no line reaches the console meanwhile: logd holds them and writes them when
 //! the driver is back. That holds for a failure in between too, since devmgr
 //! ends the phase of an owner that sends no step for
 //! `devmgr_labels::STEP_TIMEOUT_MS`.
 
 use std::cell::RefCell;
-use std::sync::mpsc;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -41,13 +47,14 @@ use ipc::serial_labels::{SERIAL_WRITE_BYTES, SERIAL_WRITE_SENT};
 use ipc::{IpcMessage, blk_labels, devmgr_errors, rtc_errors, rtc_labels, serial_errors};
 
 use crate::bootstrap::Caps;
+use crate::phases::blk_regions::HeldDisk;
 use crate::phases::crash::find_listed;
 use crate::phases::devmgr::{await_class, query_class, registry_check};
 use crate::phases::drivers::hwrng_read;
 use crate::phases::procmgr::{logd_history_with, logd_newest_seq};
 use crate::runner::Phase;
 
-const PHASE: &str = "devmgr_sleep_refused";
+const PHASE: &str = "devmgr_sleep";
 
 /// The role of the `device-sleep` test recipe
 /// (`rootfs/system/config/svcmgr/tests/device-sleep.svc`), which the `tpm`
@@ -60,6 +67,18 @@ const MAX_STEPS: usize = 256;
 /// How long the RTC driver's lines may take to reach logd's history.
 const LOGGED_BOUND: Duration = Duration::from_secs(10);
 
+/// The file [`FileLoad`] writes.
+const LOAD_FILE: &str = "/data/owners/svctest/sleep_load.bin";
+
+/// The file of the root filesystem [`FileLoad`] reads.
+const ROOT_FILE: &str = "/system/services/vfsd";
+
+/// The bytes a round of [`FileLoad`] writes, and reads of each file.
+const LOAD_BYTES: usize = 64 * 1024;
+
+/// How long two rounds of [`FileLoad`] may take on a disk that serves.
+const LOAD_BOUND: Duration = Duration::from_mins(1);
+
 /// The directory of the drivers devmgr starts, which their process names begin
 /// with.
 const DRIVER_DIR: &[u8] = b"/system/services/drivers/";
@@ -69,7 +88,8 @@ const DRIVER_DIR: &[u8] = b"/system/services/drivers/";
 /// host.
 const WRITE_MS: u32 = 30_000;
 
-/// What the RTC's alarm does between the `SUSPEND` that sets it and the abort.
+/// What the RTC's alarm does between the `SUSPEND` that sets it and the
+/// `RESUME`.
 #[derive(Clone, Copy)]
 enum Alarm
 {
@@ -89,7 +109,7 @@ impl Alarm
         }
     }
 
-    /// How long the phase waits before it aborts: past the up to 2 s by which
+    /// How long the phase waits before it ends: past the up to 2 s by which
     /// an alarm may be late.
     const fn wait(self) -> Duration
     {
@@ -100,7 +120,7 @@ impl Alarm
         }
     }
 
-    /// What the RTC driver logs at the abort.
+    /// What the RTC driver logs when it is resumed.
     const fn outcome(self) -> &'static str
     {
         match self
@@ -115,7 +135,7 @@ pub fn phases() -> &'static [Phase]
 {
     &[Phase {
         name: PHASE,
-        run: sleep_refused_phase,
+        run: sleep_phase,
     }]
 }
 
@@ -229,7 +249,7 @@ fn kept(before: &Before) -> bool
         what,
         ordinal,
     } = before;
-    // The query waits for the driver's start, which the abort's end set off.
+    // The query waits for the driver's start, which the phase's end set off.
     match query_class(class, ordinal, what)
     {
         Ok(cap) =>
@@ -296,6 +316,116 @@ fn assert_serves(cap: u64, label: u64, success: u64, what: &str)
     let reply = unsafe { ipc::ipc_call(cap, &IpcMessage::new(label), ipc_buf) }
         .unwrap_or_else(|e| panic!("{PHASE}: the {what} driver was not kept: {e}"));
     assert_eq!(reply.label, success, "{PHASE}: the {what} driver's status");
+}
+
+/// The byte `at` of what round `round` of a [`FileLoad`] writes.
+fn load_byte(round: u64, at: usize) -> u8
+{
+    let [low, ..] = round.wrapping_mul(31).wrapping_add(at as u64).to_le_bytes();
+    low
+}
+
+/// A thread that writes and reads files on the disk the drivers under test
+/// serve, from [`Self::start`] to [`Self::stop`], so that a `SUSPEND` finds
+/// requests under way: each round writes a file of [`LOAD_BYTES`] bytes on
+/// `/data`, syncs it, reads it back, and reads a part of a file of the root
+/// filesystem. Any error, and any byte that is not what it wrote or what the
+/// root's file held before, fails the run.
+struct FileLoad
+{
+    rounds: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
+impl FileLoad
+{
+    fn start() -> Self
+    {
+        let rounds = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let (rounds, stop) = (Arc::clone(&rounds), Arc::clone(&stop));
+            move || {
+                let root = std::fs::read(ROOT_FILE)
+                    .unwrap_or_else(|e| panic!("{PHASE}: reading {ROOT_FILE}: {e}"));
+                assert!(!root.is_empty(), "{PHASE}: {ROOT_FILE} is empty");
+                while !stop.load(Ordering::Acquire)
+                {
+                    Self::round(rounds.load(Ordering::Relaxed), &root);
+                    rounds.fetch_add(1, Ordering::Release);
+                }
+                std::fs::remove_file(LOAD_FILE)
+                    .unwrap_or_else(|e| panic!("{PHASE}: removing {LOAD_FILE}: {e}"));
+            }
+        });
+        Self {
+            rounds,
+            stop,
+            thread,
+        }
+    }
+
+    fn round(round: u64, root: &[u8])
+    {
+        let written: Vec<u8> = (0..LOAD_BYTES).map(|at| load_byte(round, at)).collect();
+        let mut file = std::fs::File::create(LOAD_FILE)
+            .unwrap_or_else(|e| panic!("{PHASE}: round {round}: creating {LOAD_FILE}: {e}"));
+        file.write_all(&written)
+            .and_then(|()| file.sync_all())
+            .unwrap_or_else(|e| panic!("{PHASE}: round {round}: writing {LOAD_FILE}: {e}"));
+        drop(file);
+        let read = std::fs::read(LOAD_FILE)
+            .unwrap_or_else(|e| panic!("{PHASE}: round {round}: reading {LOAD_FILE}: {e}"));
+        assert!(
+            read == written,
+            "{PHASE}: round {round}: {LOAD_FILE} changed"
+        );
+
+        let parts = root.len().div_ceil(LOAD_BYTES);
+        let part = usize::try_from(round)
+            .ok()
+            .and_then(|round| round.checked_rem(parts))
+            .unwrap_or(0);
+        let want = root
+            .chunks(LOAD_BYTES)
+            .nth(part)
+            .expect("the part is one of the file's");
+        let mut got = vec![0u8; want.len()];
+        let offset = part.saturating_mul(LOAD_BYTES) as u64;
+        std::fs::File::open(ROOT_FILE)
+            .and_then(|mut file| {
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(&mut got)
+            })
+            .unwrap_or_else(|e| panic!("{PHASE}: round {round}: reading {ROOT_FILE}: {e}"));
+        assert!(got == want, "{PHASE}: round {round}: {ROOT_FILE} changed");
+    }
+
+    /// Wait until a whole round that began after this call is done.
+    fn await_round(&self)
+    {
+        // The one under way, and the next.
+        let done = self.rounds.load(Ordering::Acquire).saturating_add(2);
+        let begun = Instant::now();
+        while self.rounds.load(Ordering::Acquire) < done
+        {
+            assert!(
+                begun.elapsed() < LOAD_BOUND,
+                "{PHASE}: the files' round did not end"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// End the thread, its last round done and its file removed.
+    fn stop(self) -> u64
+    {
+        self.stop.store(true, Ordering::Release);
+        // A failed round has ended the run from its own thread.
+        let _ = self.thread.join();
+        self.rounds.load(Ordering::Acquire)
+    }
 }
 
 /// The badges of the drivers that run now.
@@ -375,62 +505,95 @@ fn assert_none_crashed(caps: &Caps, since: u64, before: &[u64])
     );
 }
 
-/// Take the phase up to the driver that refuses it and back: every driver
-/// withdrawn is served again, none left a crash report, and the RTC's `alarm`
-/// was set.
-fn refused_once(caps: &Caps, alarm: Alarm)
+/// How a phase whose every function is quiet ends.
+#[derive(Clone, Copy)]
+enum End
+{
+    /// By the steps after a wake, which devmgr takes on a machine that did not
+    /// sleep too.
+    Woken,
+    /// By the abort.
+    Aborted,
+}
+
+/// Take the whole phase and end it by `end`, with `load` under way: every kept
+/// driver suspends and serves again, a client of the block driver on `disk` sees
+/// it held and not failed, every driver withdrawn is served again, none left a
+/// crash report, and the RTC's `alarm` was set.
+fn whole_once(caps: &Caps, disk: u64, load: &FileLoad, alarm: Alarm, end: End)
 {
     let send = caps.devmgr_sleep;
     let before = served_before(caps);
     let drivers = drivers_running(caps.debug_authority);
     let since = logd_newest_seq(caps.logd_query);
+    let held = HeldDisk::new(disk);
+    load.await_round();
     let writer = keep_serial_busy(caps);
 
     let delay_ms = alarm.delay_ms();
     let (taken, status) = steps(send, SLEEP_STEP, delay_ms);
-    let refused = step(send, SLEEP_STEP, delay_ms);
-    let woken = step(send, WAKE_STEP, 0);
+    let past_last = step(send, SLEEP_STEP, delay_ms);
+    let rounds = load.rounds.load(Ordering::Acquire);
+    // Nothing is asserted before the end, whose failure the console would miss.
+    let answers = held.ask(disk);
     std::thread::sleep(alarm.wait());
-    let (aborted, ended) = steps(send, ABORT_STEP, 0);
+    let moved = load.rounds.load(Ordering::Acquire).saturating_sub(rounds);
+    let (label, other) = match end
+    {
+        End::Woken => (WAKE_STEP, ABORT_STEP),
+        End::Aborted => (ABORT_STEP, WAKE_STEP),
+    };
+    let first = step(send, label, 0);
+    let crossed = step(send, other, 0);
+    let (_, ended) = steps(send, label, 0);
+
     assert_eq!(
         status,
-        devmgr_errors::DRIVER_REFUSED,
-        "{PHASE}: the block driver refuses"
+        devmgr_errors::SUCCESS,
+        "{PHASE}: the last step before the sleep"
     );
-    for (what, answer) in [("sleep", refused), ("wake", woken)]
+    assert_eq!(
+        first,
+        (devmgr_errors::SUCCESS, true),
+        "{PHASE}: the first step {label} once every function is quiet"
+    );
+    for (what, answer) in [
+        ("sleep step after the last", past_last),
+        ("crossed step", crossed),
+    ]
     {
         assert_eq!(
             answer,
             (devmgr_errors::OUT_OF_ORDER, false),
-            "{PHASE}: a {what} step after a refused one"
+            "{PHASE}: a {what}"
         );
     }
-    // The RTC's driver, and the TPM's where there is one.
-    let suspended = before
-        .iter()
-        .filter(|driver| kept(driver))
-        .count()
-        .saturating_add(1);
-    assert_eq!(
-        (aborted, ended),
-        (suspended.saturating_add(1), devmgr_errors::SUCCESS),
-        "{PHASE}: the abort resumes each driver that suspended and the one that refused"
-    );
+    assert_eq!(ended, devmgr_errors::SUCCESS, "{PHASE}: the end");
+    answers.assert();
+    held.assert_kept();
+    load.await_round();
+    // The round whose requests were done when the disk went down can end, and
+    // none after it.
+    assert!(moved <= 1, "{PHASE}: {moved} rounds on a disk that is held");
+    // Beside each driver withdrawn, the RTC's and the block one, the TPM's
+    // where there is one being among `before`, and the last step.
     assert!(
-        taken > before.len(),
-        "{PHASE}: {taken} drivers withdrawn or suspended before the block one was asked"
+        taken >= before.len().saturating_add(3),
+        "{PHASE}: {taken} steps for {} drivers withdrawn and two kept",
+        before.len()
     );
+    let kept = before.iter().filter(|driver| kept(driver)).count();
     assert_alarm(caps.logd_query, since, alarm);
     writer
         .join()
         .unwrap_or_else(|_| panic!("{PHASE}: the serial driver's writer panicked"));
     assert_none_crashed(caps, since, &drivers);
-    std::os::seraph::log!("{PHASE}: withdrawn={}", taken.saturating_sub(suspended));
+    std::os::seraph::log!("{PHASE}: steps={taken} hwrng_kept={kept}");
 }
 
 /// The `device-sleep` role: drain the bootstrap round (`devmgr.sleep`,
-/// `devmgr.class.hwrng`), wait for the `hwrng` driver, take the device phase as
-/// far as it goes and abort it, and read the driver, which serves on when it is
+/// `devmgr.class.hwrng`), wait for the `hwrng` driver, take every step
+/// before the sleep and abort the phase, and read the driver, which serves on when it is
 /// the TPM's. Exits 1 on a missing seed. Returns on any other role.
 pub fn reentry_main(role: &str)
 {
@@ -457,12 +620,12 @@ pub fn reentry_main(role: &str)
     };
     let driver = await_class(hwrng_class, "hwrng")
         .unwrap_or_else(|l| panic!("device-sleep fixture: no hwrng driver (status {l:#x})"));
-    let (taken, _) = steps(send, SLEEP_STEP, 0);
+    let (taken, quiet) = steps(send, SLEEP_STEP, 0);
     let (_, ended) = steps(send, ABORT_STEP, 0);
     assert_eq!(
-        ended,
-        devmgr_errors::SUCCESS,
-        "device-sleep fixture: the abort"
+        (quiet, ended),
+        (devmgr_errors::SUCCESS, devmgr_errors::SUCCESS),
+        "device-sleep fixture: the last step and the abort"
     );
     let mut bytes = [0u8; 16];
     let read = hwrng_read(driver, &mut bytes);
@@ -470,7 +633,7 @@ pub fn reentry_main(role: &str)
     std::process::exit(0);
 }
 
-fn sleep_refused_phase(caps: &Caps)
+fn sleep_phase(caps: &Caps)
 {
     let send = caps.devmgr_sleep;
     let sleep = registry_check(send, "devmgr.sleep", PHASE);
@@ -493,13 +656,17 @@ fn sleep_refused_phase(caps: &Caps)
 
     let (_, block) = live(caps.block_class, "block");
     let (_, rtc) = live(caps.rtc_class, "rtc");
+    let load = FileLoad::start();
     // One more than a restart budget admits in its window, so a start after the
     // phase that was charged would leave a driver withdrawn.
     for _ in 0..restart_budget::RESTART_BURST
     {
-        refused_once(caps, Alarm::Pends);
+        whole_once(caps, block, &load, Alarm::Pends, End::Woken);
     }
-    refused_once(caps, Alarm::Passes);
+    whole_once(caps, block, &load, Alarm::Passes, End::Woken);
+    whole_once(caps, block, &load, Alarm::Pends, End::Aborted);
+    let rounds = load.stop();
+    std::os::seraph::log!("{PHASE}: rounds={rounds}");
     assert_serves(
         block,
         blk_labels::BLK_GET_GEOMETRY,

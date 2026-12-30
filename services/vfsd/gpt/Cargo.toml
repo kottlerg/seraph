@@ -7,5 +7,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[dev-dependencies]
+# The wait for a block driver's region (`blk_region::mapped`), which vfsd's
+# reads go through.
+ipc = { path = "../../../shared/ipc" }
+
 [lints]
 workspace = true

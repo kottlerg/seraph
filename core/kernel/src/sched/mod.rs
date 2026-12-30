@@ -7662,7 +7662,7 @@ unsafe fn wake_linking<const LINK: u8>(tcb: *mut ThreadControlBlock, target_cpu:
 /// Take `tcb`'s `sched_lock` for a wake and settle every wake that links
 /// nothing: a live thread's coalesce, an already `Ready`, `Stopped` or
 /// `Exited` thread, and a parked thread an address-space hold diverts. Each of
-/// those releases the lock and the wake's pin and returns `None`. A `Blocked`
+/// those settles the wake, releases the lock and returns `None`. A `Blocked`
 /// or `Created` thread no hold diverts is left to the caller with its
 /// `sched_lock` held, whose saved flags are returned: [`wake_linking`] links
 /// it, [`wake_passing`] links it or reserves it for the waker's dispatch.
@@ -7770,8 +7770,8 @@ unsafe fn lock_for_wake(tcb: *mut ThreadControlBlock) -> Option<u64>
 }
 
 /// The [`hold::ParkEnd`] of the parked `tcb` whose wake is in progress: its
-/// fault delivery, if its park is one, and the outcome the wake's claim
-/// stored before the wake.
+/// fault delivery, if its park is one, and the outcome that whoever ended the
+/// wait stored before the wake.
 ///
 /// # Safety
 /// `tcb` must be a valid TCB, its `sched_lock` held.
@@ -7783,7 +7783,7 @@ unsafe fn park_end_of(tcb: *mut ThreadControlBlock) -> hold::ParkEnd
     // SAFETY: as for in_fault_delivery.
     let class = usize::from(unsafe { (*tcb).fault_delivery_class });
     // SAFETY: tcb valid; fault_outcome is atomic, and Acquire pairs with the
-    // Release of the claim that stored it.
+    // Release of the store.
     let outcome = unsafe { &(*tcb).fault_outcome }.load(core::sync::atomic::Ordering::Acquire);
     hold::park_end(in_delivery, class, outcome)
 }
@@ -7794,7 +7794,7 @@ unsafe fn park_end_of(tcb: *mut ThreadControlBlock) -> hold::ParkEnd
 /// [`LINK_HOME`]) made there at a fair level, else at the tail. A link at
 /// the fair queue's tail is made by [`link_woken_fair_tail`], out of line, so
 /// that every other wake carries none of its work and saves no register for a
-/// call. Writes the wake under both locks, releases the pin and both locks,
+/// call. Writes and settles the wake under both locks, releases both locks,
 /// and wakes `link_cpu` when it is another CPU's ([`link_woken_at`]).
 ///
 /// # Safety
@@ -7861,7 +7861,7 @@ unsafe fn link_woken_fair_tail(
 
 /// The locked section of [`link_woken`]: the link at `link` on `link_cpu`
 /// at `priority`, at the fair queue's tail when `FAIR_TAIL`, under both
-/// locks, then the release of the pin and both locks, and the wake of
+/// locks, then the wake's settling, the release of both locks, and the wake of
 /// `link_cpu` when it is another CPU's. A home pass linked there then asks
 /// `link_cpu` to displace the thread it runs
 /// (`PerCpuScheduler::request_displacement`).

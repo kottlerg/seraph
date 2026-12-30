@@ -547,7 +547,9 @@ unsafe fn bind_server(
 /// queued receiver, else a receiver published in any CPU's slot, its own NUMA
 /// node's CPUs first ([`claim_slot_receiver`]); with none,
 /// it queues as a sender, publishes `send_nonempty`, and scans the slots
-/// again, the rendezvous of core/kernel/docs/ipc-internals.md § Wait Queues.
+/// again, the rendezvous of core/kernel/docs/ipc-internals.md § Wait Queues. A
+/// receiver whose wait is over is passed, a bounded number in each hold of the
+/// lock (core/kernel/docs/wait-protocol.md).
 ///
 /// `parked_state` is the blocked state the caller commits when a receiver was
 /// waiting: [`IpcThreadState::BlockedOnReply`] for a normal `SYS_IPC_CALL`, or

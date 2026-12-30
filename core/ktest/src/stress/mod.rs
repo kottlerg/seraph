@@ -56,6 +56,7 @@ mod thread_cap_delete_under_use;
 mod thread_churn;
 mod thread_mutual_delete;
 mod timed_expiry_contended;
+mod timed_out_waiters_passed;
 mod timed_wait_reuse;
 mod timed_wait_source_delete;
 mod timed_waiter_thread_delete;
@@ -271,6 +272,10 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "stress::timed_expiry_contended",
         timed_expiry_contended::run(ctx)
+    );
+    run_integration_test!(
+        "stress::timed_out_waiters_passed",
+        timed_out_waiters_passed::run(ctx)
     );
     run_integration_test!(
         "stress::double_enqueue_storm",

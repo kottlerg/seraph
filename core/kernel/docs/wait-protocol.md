@@ -462,7 +462,8 @@ no run of the kernel took.
   kernel log's flag, and the refusal of the system's sleep have no test.
 - **The count of the rounds.** Its wrap has tests of its own (`ipc/pass.rs`). The model takes the
   threads that an event has still to meet as a set, and one of them in each hold, as the kernel's
-  host tests do (`PAST_PER_HOLD`).
+  host tests do (`PAST_PER_HOLD`). ktest runs the kernel's own bound with more such threads than
+  three holds go past (`stress::timed_out_waiters_passed`).
 - **Larger scenes.** A defect that needs a fifth thread or a fourth CPU is outside the search.
 
 ---

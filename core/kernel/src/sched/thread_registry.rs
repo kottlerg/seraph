@@ -139,7 +139,7 @@ pub enum Visit
     /// The visit read the thread, at most under its `sched_lock` and the lock
     /// of the CPU it resides on, and acted on nothing: one unit.
     Passed,
-    /// The visit acted on the thread: a park's cancel and a commit under its
+    /// The visit acted on the thread: the end of a wait and a commit under its
     /// `sched_lock` and the lock of the CPU it resides on, a hold's stop or
     /// start under the same two locks, or the free of its port-binding table;
     /// [`VISIT_ACTED_COST`] units.
@@ -149,8 +149,8 @@ pub enum Visit
 /// Cost units one registry walk spends before it releases the list lock it
 /// holds (and, in a syscall, opens an `interrupt_window`): 64 threads passed
 /// or lists taken, or 8 threads acted on. The live threads
-/// are as many as their creators made, and a visit costs at most a park's
-/// cancel and a commit under two locks or the free of a port-binding table, so
+/// are as many as their creators made, and a visit costs at most the end of a
+/// wait and a commit under two locks or the free of a port-binding table, so
 /// each hold, and each stretch with interrupts masked, is one such batch.
 pub const REGISTRY_BATCH_COST: u32 = 64;
 

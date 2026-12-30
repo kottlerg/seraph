@@ -122,7 +122,7 @@ use ipc::stream_labels::{
 };
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use logd_codec::sink::SINK_STALL_MS;
-use logd_slot_table::{HISTORY_BYTES_MAX, HISTORY_BYTES_MIN, HOLD_WINDOW, PER_SLOT_HISTORY_MIN};
+use logd_slot_table::{HOLD_WINDOW, PER_SLOT_HISTORY_MAX};
 use syscall_abi::FAULT_CLASS_EXCEPTION;
 
 use crate::bootstrap::Caps;
@@ -172,7 +172,7 @@ const RUNNING_BURST: usize = 8;
 /// stopped framebuffer sink writes them whatever logd's bounds, and counts at
 /// least one dropped, since the entry the sink's writer has taken is not
 /// counted; and more than the sink's backlog on a new driver.
-const FLOOD_LINES: usize = PER_SLOT_HISTORY_MIN * (HISTORY_BYTES_MAX / HISTORY_BYTES_MIN) + 2;
+const FLOOD_LINES: usize = PER_SLOT_HISTORY_MAX + 2;
 
 /// The log client's bound on a log call.
 const LOG_CALL_BOUND: Duration = Duration::from_millis(log::LOG_CALL_TIMEOUT_MS as u64);
@@ -188,7 +188,7 @@ const ANSWERED: Duration = Duration::from_millis(SINK_STALL_MS as u64 / 2);
 
 /// How long the phase waits, at most, for a flush that ends once the serial
 /// driver runs: one made before its first case, and one made to restore it.
-const FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// logd's answer to one line ([`send_line`]).
 enum Answer
@@ -215,9 +215,7 @@ pub fn logd_sinks_phase(caps: &Caps)
     framebuffer_cases(caps);
     flush_while_running(caps, "logd_sinks", FLUSH_TIMEOUT).unwrap_or_else(|e| panic!("{e}"));
 
-    let serial = super::crash::badge_named(authority, SERIAL_NAME)
-        .expect("logd_sinks: LIST_PROCESSES lists no serial driver");
-    let threads = attach(authority, serial, "serial");
+    let (serial, threads) = attach_serial(authority);
     let suspended = stop(&threads, "serial");
     let stopped = serial_stopped(Instant::now());
     drop(suspended);
@@ -387,7 +385,7 @@ fn send_lines(case: &str, count: usize, level: u64) -> Result<Vec<Vec<u8>>, Stri
 /// is taken, sending a line refused `WINDOW_FULL` again after its hint, as
 /// the log client does, for at most the log client's bound; the failure
 /// otherwise.
-fn send_taken(text: &[u8], level: u64, case: &str, i: usize) -> Result<(), String>
+pub(super) fn send_taken(text: &[u8], level: u64, case: &str, i: usize) -> Result<(), String>
 {
     let start_at = Instant::now();
     while let Answer::Refused(hint) = send_line(text, level, case, i)?
@@ -540,9 +538,7 @@ pub fn logd_flush_phase(caps: &Caps)
         took.as_millis()
     );
 
-    let serial = super::crash::badge_named(authority, SERIAL_NAME)
-        .expect("logd_flush: LIST_PROCESSES lists no serial driver");
-    let threads = attach(authority, serial, "serial");
+    let (serial, threads) = attach_serial(authority);
     let suspended = stop(&threads, "serial");
     // The line is retained at once and its write waits on the stopped driver.
     // No assertion panics until the driver runs again, since its message
@@ -578,7 +574,11 @@ pub fn logd_flush_phase(caps: &Caps)
 /// again after 10 ms for twice the stall bound. `phase` names the phase in
 /// the burst's lines and the failure. The time from the pending answer to
 /// flushed, or the first failure.
-fn flush_while_running(caps: &Caps, phase: &str, within: Duration) -> Result<Duration, String>
+pub(super) fn flush_while_running(
+    caps: &Caps,
+    phase: &str,
+    within: Duration,
+) -> Result<Duration, String>
 {
     let start_at = Instant::now();
     loop
@@ -647,10 +647,16 @@ fn await_flushed(flush: u64, answer: FlushAnswer, within: Duration) -> Result<Du
     let mut answer = answer;
     loop
     {
-        let FlushAnswer::Pending { token, retry_ms } = answer
-        else
+        let (token, retry_ms) = match answer
         {
-            return Ok(start_at.elapsed());
+            FlushAnswer::Pending { token, retry_ms } => (token, retry_ms),
+            FlushAnswer::Flushed { .. } => return Ok(start_at.elapsed()),
+            FlushAnswer::Gone =>
+            {
+                return Err(
+                    "logd_flush: logd ended while the phase ran: its token is gone".to_string(),
+                );
+            }
         };
         if start_at.elapsed() > within
         {
@@ -666,7 +672,7 @@ fn await_flushed(flush: u64, answer: FlushAnswer, within: Duration) -> Result<Du
 
 /// One `LOG_FLUSH` call on `flush`, a new flush (`None`) or one asked again
 /// for `token`: logd's answer, or the failure.
-fn flush_answer(flush: u64, token: Option<u64>) -> Result<FlushAnswer, String>
+pub(super) fn flush_answer(flush: u64, token: Option<u64>) -> Result<FlushAnswer, String>
 {
     let reply = flush_call(
         flush,
@@ -742,6 +748,14 @@ pub(super) fn attach(authority: u64, process: u64, what: &str) -> Vec<u64>
          crash service"
     );
     threads
+}
+
+/// [`attach`] to the serial driver: its badge and its threads.
+pub(super) fn attach_serial(authority: u64) -> (u64, Vec<u64>)
+{
+    let serial = super::crash::badge_named(authority, SERIAL_NAME)
+        .expect("logd_sinks: LIST_PROCESSES lists no serial driver");
+    (serial, attach(authority, serial, "serial"))
 }
 
 /// Stop every thread in `threads`, of the driver `what` names, until the value

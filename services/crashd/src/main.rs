@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use core_file::notes::Cause;
 use core_file::policy::Policy;
 use core_file::store::{self, Owner};
+use crash_report::deliver::{Bounds, Log, Undelivered, deliver};
 use crash_report::{Access, BlockLines, Fault, Image, Report, Status, Thread};
 use ipc::gate::gate;
 use ipc::log_query::{crash_origin, crash_origin_request};
@@ -53,13 +54,19 @@ use syscall_abi::{
 /// writes, which can wait on a driver logd writes through.
 pub(crate) const FAULT_BOUND: Duration = Duration::from_millis(2000);
 
-/// How long crashd goes on, in all, sending the lines of a report the log did
-/// not take before the decline ([`send_owed`]): as long as the log library
-/// waits for one call to be answered (`LOG_CALL_TIMEOUT_MS`), which covers
-/// logd's restart after a fault of its own.
+/// How long crashd goes on, in all, after the decline, sending the lines of a
+/// report the log did not take before it and waiting for logd to write the
+/// block ([`finish_block`]), while the logd instance that took its lines
+/// serves: as long as the log library waits for one call to be answered
+/// (`LOG_CALL_TIMEOUT_MS`).
 const OWED_BOUND: Duration = Duration::from_millis(5000);
 
-/// How long [`send_owed`] waits before it sends a line the log did not take
+/// How long it goes on while that instance is not known to serve, and once it
+/// sends the whole block again because that instance has ended: twice
+/// [`OWED_BOUND`], for logd's restart and then the block.
+const AGAIN_BOUND: Duration = Duration::from_millis(10_000);
+
+/// How long [`finish_block`] waits before it sends a line the log did not take
 /// again.
 const OWED_POLL: Duration = Duration::from_millis(20);
 
@@ -520,7 +527,8 @@ enum Dump
 /// write a core of the process when `policy` may name it, `dump`, asked once
 /// the block is logged, allows one, and the report read it whole, under the dump's own deadline, and log
 /// the dump's line, wait for logd to write what was logged
-/// ([`await_log_written`], within what is left of the report's deadline),
+/// ([`LogdFlush::written`], within what is left of the report's deadline, since
+/// the decline can kill logd itself, whose unwritten lines die with it),
 /// then end the thread with the report id as the decline reason, and wait
 /// until procmgr has torn the process down ([`await_teardown`]) before
 /// logging anything more. The block's lines the log takes within the deadline
@@ -531,9 +539,11 @@ enum Dump
 /// window with less of the deadline left than the wait for room or because
 /// another thread's exit had ended the process. That line and
 /// the ones after it follow the teardown wait, when nothing can wait on the
-/// faulting thread any more, on crashd's own log cap ([`send_owed`]), so the
-/// block reaches the log whole, short of the lines the log does not take
-/// within the bound they share (services/crashd/docs/block-format.md
+/// faulting thread any more, on crashd's own log cap ([`finish_block`]), and
+/// so does the whole block when the logd instance that took its lines has ended
+/// with them unwritten, which a mark taken before the first line tells. So the
+/// block reaches the log whole, short of the lines the log does not take or
+/// write within the bound they share (services/crashd/docs/block-format.md
 /// § Delivery). A report that passes its deadline ends there: the thread is
 /// declined at once, with no dump. The decline goes through `slot` and is
 /// sent at once, before the teardown wait.
@@ -550,7 +560,7 @@ fn handle_fault(
     let ip = msg.word(3);
     let (fault, cause) = decode(msg);
     let deadline = deadline_in(FAULT_BOUND);
-    let (gathered, mut lines, cancelled, reporter, owner) =
+    let (gathered, mut lines, mark, cancelled, reporter, owner) =
         std::os::seraph::with_call_deadline(deadline, || {
             let gathered = gather(msg.badge, ip, authority, ipc_buf);
             let reporter = crash_reporter(gathered.badge, authority, ipc_buf);
@@ -568,6 +578,9 @@ fn handle_fault(
                 frames: &gathered.frames,
             };
             let mut lines = BlockLines::of(&report);
+            // Before the first line, so an instance that serves with this mark
+            // has taken every line logged since.
+            let mark = LogdFlush::until(deadline, ipc_buf).mark();
             // The block's logging stops at the first line the log does not
             // take: its call failed at the deadline, or logd refused it, past
             // crashd's window with less of the deadline left than the wait for
@@ -585,7 +598,7 @@ fn handle_fault(
                 report_owner(reporter, ipc_buf)
             };
             let cancelled = expired();
-            (gathered, lines, cancelled, reporter, owner)
+            (gathered, lines, mark, cancelled, reporter, owner)
         });
 
     // A dump only after a report that ran within its bound and read the
@@ -623,7 +636,9 @@ fn handle_fault(
     {
         bounded(|| log_core(id, &outcome));
     }
-    await_log_written(deadline, ipc_buf);
+    // The next instance, or the lines still to be written, are for after the
+    // decline (finish_block): what this wait shows changes nothing here.
+    let _ = LogdFlush::until(deadline, ipc_buf).written();
 
     let decline = IpcMessage::builder(FAULT_REPLY_KILL).word(0, id).build();
     let _ = slot.send_now(&decline, ipc_buf);
@@ -632,33 +647,106 @@ fn handle_fault(
         await_teardown(gathered.badge, authority, ipc_buf);
     }
 
-    send_owed(id, &mut lines);
+    finish_block(id, &mut lines, mark, ipc_buf);
     delete_caps(&[reporter.unwrap_or(0)]);
 }
 
-/// Log the lines of the block `id` the log did not take within the report's
-/// bound, from the first on, on crashd's own log cap: the process has died,
-/// and logd retires the crash report's slot at the death, after which it
-/// refuses every line on the `SEND`. All of them have one deadline,
-/// [`OWED_BOUND`], so a log that answers no line holds crashd from the next
-/// fault no longer than that; a line it does not take is sent again until
-/// then, and what is left at the end is counted on a line of its own. A reader
-/// counts once a line whose failed call had landed.
-fn send_owed(id: u64, lines: &mut BlockLines)
+/// Finish the block `id` after the decline, on crashd's own log cap: the
+/// process has died, and logd retires the crash report's slot at the death,
+/// after which it refuses every line on the `SEND`. The lines the log did not
+/// take within the report's bound are sent, from the first on, and logd is
+/// waited for until it has written the block. When the logd instance that gave
+/// `mark` has ended, or none gave one, every line is sent again to the one that
+/// serves ([`deliver`]), whatever a flush answered before the end: logd waits
+/// for no sink that is stalled, so `FLUSHED` does not show the lines written.
+/// [`OWED_BOUND`] and [`AGAIN_BOUND`] bound it all, so a log that answers
+/// nothing holds crashd from the next fault no longer than that, and what is
+/// not known to have reached the log by then is counted on a line of its own. A
+/// reader counts once a line it finds twice.
+fn finish_block(id: u64, lines: &mut BlockLines, mark: Option<u64>, ipc_buf: *mut u64)
 {
-    std::os::seraph::with_call_deadline(deadline_in(OWED_BOUND), || {
-        while !lines.send_until_refused(|line| report_line(None, line)) && !expired()
-        {
-            std::thread::sleep(OWED_POLL);
-        }
-    });
-    let left = lines.owed().len();
-    if left > 0
+    let bounds = Bounds {
+        owed_ms: millis(OWED_BOUND),
+        again_ms: millis(AGAIN_BOUND),
+    };
+    let mut log = OwnLog {
+        start: Instant::now(),
+        ipc_buf,
+    };
+    let left = deliver(lines, mark, bounds, &mut log);
+    if !left.is_none()
     {
+        let Undelivered { refused, unsure } = left;
         bounded(|| {
             // log-lint: allow(hex-prefix) the id in its crash block's form (block-format.md)
-            std::os::seraph::log!(warn: "report id={id:016x} cut: {left} lines not logged");
+            std::os::seraph::log!(
+                warn: "report id={id:016x} cut: {refused} lines not logged, {unsure} not known \
+                       to be written"
+            );
         });
+    }
+}
+
+/// `time` in whole milliseconds.
+fn millis(time: Duration) -> u64
+{
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The log as [`finish_block`] uses it: lines on crashd's own log cap, and
+/// logd's flush barrier for the rest.
+struct OwnLog
+{
+    start: Instant,
+    ipc_buf: *mut u64,
+}
+
+impl OwnLog
+{
+    /// The instant `until_ms` after the start.
+    fn instant(&self, until_ms: u64) -> Instant
+    {
+        self.start
+            .checked_add(Duration::from_millis(until_ms))
+            .unwrap_or(self.start)
+    }
+
+    fn flush(&self, until_ms: u64) -> LogdFlush
+    {
+        LogdFlush::until(self.instant(until_ms), self.ipc_buf)
+    }
+}
+
+impl Log for OwnLog
+{
+    fn elapsed_ms(&mut self) -> u64
+    {
+        millis(self.start.elapsed())
+    }
+
+    fn take(&mut self, line: &str, until_ms: u64) -> bool
+    {
+        std::os::seraph::with_call_deadline(self.instant(until_ms), || report_line(None, line))
+    }
+
+    fn mark(&mut self, until_ms: u64) -> Option<u64>
+    {
+        self.flush(until_ms).mark()
+    }
+
+    fn serves(&mut self, mark: u64, until_ms: u64) -> Option<bool>
+    {
+        self.flush(until_ms).serves(mark)
+    }
+
+    fn written(&mut self, until_ms: u64) -> bool
+    {
+        self.flush(until_ms).written()
+    }
+
+    fn pause(&mut self)
+    {
+        std::thread::sleep(OWED_POLL);
     }
 }
 
@@ -731,33 +819,87 @@ fn call_within(cap: u64, request: &IpcMessage, ipc_buf: *mut u64) -> Option<IpcM
     }
 }
 
-/// Wait, until `deadline`, the report's own (one bound over the block and the
-/// wait), for logd to write the lines it took before the wait to the sinks
-/// that hold the log (its flush barrier, through [`LOG_FLUSH`];
-/// `ipc::log_flush::wait` holds the steps). The decline that follows can kill
-/// logd itself, whose unwritten lines die with it
-/// (`services/logd/docs/ipc-interface.md` § Flush barrier), so the report of
-/// logd's own fault reaches the sinks first. Returns at once without the seed
-/// or with the deadline passed, and as soon as logd answers flushed, refuses,
-/// or does not answer; the decline follows in every case.
-fn await_log_written(deadline: Instant, ipc_buf: *mut u64)
+/// logd's flush barrier, through [`LOG_FLUSH`]
+/// (`services/logd/docs/ipc-interface.md` § Flush barrier), each use bounded
+/// by one deadline; `ipc::log_flush` holds the steps. Without the seed crashd
+/// cannot ask logd anything: every mark is 0, its instance is taken to serve,
+/// and the lines logd took count as written.
+struct LogdFlush
 {
-    let cap = LOG_FLUSH.load(Ordering::Relaxed);
-    if cap == 0
+    cap: u64,
+    start: Instant,
+    bound_ms: u32,
+    ipc_buf: *mut u64,
+}
+
+impl LogdFlush
+{
+    fn until(deadline: Instant, ipc_buf: *mut u64) -> Self
     {
-        return;
+        let start = Instant::now();
+        let left = deadline.saturating_duration_since(start);
+        Self {
+            cap: LOG_FLUSH.load(Ordering::Relaxed),
+            start,
+            bound_ms: u32::try_from(left.as_millis()).unwrap_or(u32::MAX),
+            ipc_buf,
+        }
     }
-    let start = Instant::now();
-    let bound_ms =
-        u32::try_from(deadline.saturating_duration_since(start).as_millis()).unwrap_or(u32::MAX);
-    ipc::log_flush::wait(
-        bound_ms,
-        ipc::log_flush::Flush::Barrier,
-        || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+
+    fn elapsed_ms(&self) -> u64
+    {
+        millis(self.start.elapsed())
+    }
+
+    fn call(&self, request: &IpcMessage, timeout_ms: u32) -> Option<IpcMessage>
+    {
         // SAFETY: ipc_buf is the registered IPC buffer page.
-        |request, timeout| unsafe { ipc::ipc_call_timeout(cap, request, ipc_buf, timeout) }.ok(),
-        |ms| std::thread::sleep(Duration::from_millis(ms)),
-    );
+        unsafe { ipc::ipc_call_timeout(self.cap, request, self.ipc_buf, timeout_ms) }.ok()
+    }
+
+    /// A mark of the logd instance that serves (`ipc::log_flush::mark`).
+    fn mark(&self) -> Option<u64>
+    {
+        if self.cap == 0
+        {
+            return Some(0);
+        }
+        ipc::log_flush::mark(
+            self.bound_ms,
+            || self.elapsed_ms(),
+            |request, timeout| self.call(request, timeout),
+            |ms| std::thread::sleep(Duration::from_millis(ms)),
+        )
+    }
+
+    /// Whether the instance that gave `mark` serves
+    /// (`ipc::log_flush::issuer_serves`).
+    fn serves(&self, mark: u64) -> Option<bool>
+    {
+        if self.cap == 0
+        {
+            return Some(true);
+        }
+        ipc::log_flush::issuer_serves(mark, |request| {
+            let timeout = ipc::log_flush::call_timeout(self.elapsed_ms(), self.bound_ms)?;
+            self.call(request, timeout)
+        })
+    }
+
+    /// Wait for logd to write the lines it took before the wait to the sinks
+    /// that hold the log: whether it did.
+    fn written(&self) -> bool
+    {
+        self.cap == 0
+            || ipc::log_flush::wait(
+                self.bound_ms,
+                ipc::log_flush::Flush::Barrier,
+                || self.elapsed_ms(),
+                |request, timeout| self.call(request, timeout),
+                |ms| std::thread::sleep(Duration::from_millis(ms)),
+            )
+            .flushed
+    }
 }
 
 /// Wait, for at most [`TEARDOWN_BOUND`], until procmgr no longer lists the

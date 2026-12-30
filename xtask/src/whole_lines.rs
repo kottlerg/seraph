@@ -381,8 +381,42 @@ fn stall_spans(lines: &[&str], numbered_prefix: Option<&str>) -> Vec<Span>
     spans
 }
 
+/// What a line of a closed stall span is ([`stall_lines`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StallLine
+{
+    /// One console line of the kernel's.
+    Kernel,
+    /// One console line of another sender's.
+    Whole,
+    /// Not one console line: torn, or the rest of a line cut short.
+    Broken,
+}
+
+/// The lines of `log`, by their 1-based numbers, that lie inside a stall span
+/// that ends in a record of the reader's next attach, where the kernel's direct
+/// writes can tear a line.
+pub(crate) fn stall_lines(log: &str) -> BTreeMap<usize, StallLine>
+{
+    let all: Vec<&str> = log.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let spans = stall_spans(&all, None);
+    (1usize..)
+        .zip(&all)
+        .filter(|&(number, _)| spans.iter().any(|s| s.last.is_some() && s.holds(number)))
+        .map(|(number, line)| {
+            let kind = match console_line(line)
+            {
+                _ if whole_text(line, None).is_err() => StallLine::Broken,
+                Some((name, _)) if name == KERNEL_NAME => StallLine::Kernel,
+                _ => StallLine::Whole,
+            };
+            (number, kind)
+        })
+        .collect()
+}
+
 /// The name the kernel's lines carry.
-const KERNEL_NAME: &str = "kernel";
+pub(crate) const KERNEL_NAME: &str = "kernel";
 
 /// The 0-based index of the line a stall report that ends on line `at` starts
 /// on, when one does, looking no further back than line `from`: the latest
@@ -436,7 +470,7 @@ fn report_start(
 
 /// Whether `needle`'s bytes occur in `hay` in order, not necessarily
 /// together, a `0` of `needle` matching any digit.
-fn is_subsequence(hay: impl Iterator<Item = u8>, needle: &str) -> bool
+pub(crate) fn is_subsequence(hay: impl Iterator<Item = u8>, needle: &str) -> bool
 {
     let mut want = needle.bytes().peekable();
     for b in hay
@@ -519,7 +553,7 @@ fn console_text(line: &str) -> Option<&str>
 
 /// The sender's name and the text of a console line; `None` for a line of
 /// any other shape.
-fn console_line(line: &str) -> Option<(&str, &str)>
+pub(crate) fn console_line(line: &str) -> Option<(&str, &str)>
 {
     let rest = strip_stamp(line)?;
     let name_and_text = strip_level_tag(rest)?.strip_prefix('[')?;

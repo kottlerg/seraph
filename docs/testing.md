@@ -1201,11 +1201,18 @@ dies on a fault ([services/crashd/README.md](../services/crashd/README.md)). No 
 system log from inside the guest, so `cargo xtask run --runs N --crash-reports reports|none` checks
 the blocks in each boot's serial log, with the parser of the format crashd emits
 ([services/crashd/docs/block-format.md](../services/crashd/docs/block-format.md)): every block must
-be complete and hold the fields its kind, thread, and status require. That includes a block crashd
-logs across logd's restart, svctest's `logd_reserve` phase faulting a fixture's worker right after
-logd: crashd logs nothing after a decline until procmgr has torn the declined process down, so no
-line of it reaches a dying logd ([crashd Operation § Per
-Fault](../services/crashd/docs/operation.md#per-fault)).
+be complete and hold the fields its kind, thread, and status require. That includes a block whose
+logd died with it: crashd logs nothing after a decline until procmgr has torn the declined process
+down, so no line of it reaches a dying logd ([crashd Operation § Per
+Fault](../services/crashd/docs/operation.md#per-fault)), and sends a block again whole when the logd
+instance that took it has ended ([crashd Block Format §
+Delivery](../services/crashd/docs/block-format.md#delivery)), which svctest's `logd_reserve`,
+`logd_restart` and `logd_crash_block` phases make happen. Copies of a block read as one. A line
+inside a stall span of the kernel's log reader, where the kernel's own output can tear it, is read
+when it still ends in a marker or value, and its value is held against nothing. Otherwise it counts
+as torn, and a block may lack as many lines as are torn in such spans between its markers ([crashd
+Block Format § Delivery](../services/crashd/docs/block-format.md#delivery) says which lines count).
+A line that is absent beyond those, or torn elsewhere, fails the check.
 - `--crash-reports reports` reads an svctest boot of a set that stages crashd, whose `crashd_faults`
   phase runs the `crashme` fixture
   ([services/fixtures/crashme/README.md](../services/fixtures/crashme/README.md)): the log must also

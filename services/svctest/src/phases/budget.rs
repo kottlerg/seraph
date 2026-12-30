@@ -559,10 +559,33 @@ pub(crate) fn try_create_role(
     what: &str,
 ) -> ipc::IpcMessage
 {
+    try_create_named(
+        "/system/tests/svctest",
+        role,
+        flags,
+        max,
+        charge,
+        creator,
+        what,
+    )
+}
+
+/// [`try_create_role`] with `name` as the child's `argv[0]`, which procmgr
+/// lists it by.
+pub(crate) fn try_create_named(
+    name: &str,
+    role: &str,
+    flags: u64,
+    max: Option<u64>,
+    charge: Option<u64>,
+    creator: Option<u64>,
+    what: &str,
+) -> ipc::IpcMessage
+{
     use ipc::procmgr_labels;
     use std::os::seraph::process::ArgvEnvCap;
 
-    let args = format!("/system/tests/svctest\0{role}\0");
+    let args = format!("{name}\0{role}\0");
     let argv_env = ArgvEnvCap::new(args.as_bytes(), 2, b"", 0)
         .unwrap_or_else(|e| panic!("building the argv/env cap of {what} failed ({e:?})"))
         .expect("a nonempty argv builds a cap");

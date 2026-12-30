@@ -124,4 +124,5 @@ pub fn dispatch(role: &str)
     phases::std_runtime::reentry_main(role);
     phases::thread_bound::reentry_main(role);
     phases::crash::reentry_main(role);
+    phases::crash_block::reentry_main(role);
 }

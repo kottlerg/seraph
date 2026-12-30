@@ -1340,6 +1340,7 @@ version = "0.1.8"
 dependencies = [
  "bench",
  "byte-size",
+ "crash-report",
  "crashd-core-file",
  "crashd-oom-hold",
  "driver-binding",

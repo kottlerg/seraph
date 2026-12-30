@@ -144,6 +144,7 @@ pub mod charge_node;
 pub mod checkpoint;
 pub mod console_whole_lines;
 pub mod crash;
+pub mod crash_block;
 pub mod crash_origin;
 pub mod crash_reports;
 pub mod crashd;

@@ -62,6 +62,7 @@ use ipc::stream_labels::{
     sender_named,
 };
 use ipc::{IpcMessage, memmgr_labels, procmgr_errors, procmgr_labels};
+use logd_codec::flush;
 use logd_codec::history::ENTRY_MAX_BYTES;
 use logd_codec::kernel::{Accept, KERNEL_NAME, KernelLine};
 use logd_codec::origin::OwnerKey;
@@ -2792,21 +2793,22 @@ fn answer_flush(st: &mut LogdState, msg: &IpcMessage) -> IpcMessage
                 Flush::Barrier =>
                 {}
             }
-            flush_answer(st, request.token).reply()
+            flush_answer(st, request.token)
         }
         Err(status) => ipc::log_flush::refusal(status),
     }
 }
 
-/// The answer to a flush for `token`, or for a new one (`None`): the `seq`
-/// the next retained entry takes. Flushed once every `hold` sink's cursor is
-/// at or past the token, a sink that holds nobody (stalled, unserved,
-/// absent, or `off`, [`Sink::holding`]) not waited for, and at once for a
-/// token past every entry retained, one of an earlier logd instance's;
-/// pending otherwise, with the entries' expected time as the retry hint.
-fn flush_answer(st: &LogdState, token: Option<u64>) -> FlushAnswer
+/// The answer to a flush for `token`, or for a new one (`None`), as
+/// [`flush::judge`] judges it from the instance's epoch, the journal's next
+/// `seq` and the cursors of the sinks that hold the log, one that holds
+/// nobody (stalled, unserved, absent, or `off`, [`Sink::holding`]) not waited
+/// for: flushed once each is at or past the token, pending until then, with the
+/// entries' expected time as the retry hint, and gone for an earlier
+/// instance's token. A new flush that finds no token to give yet is answered
+/// pending with token 0, on which the client asks for a new flush again.
+fn flush_answer(st: &LogdState, token: Option<u64>) -> IpcMessage
 {
-    let next = st.table.history().next_seq();
     let holding = st.holding();
     let behind = SINKS
         .iter()
@@ -2814,18 +2816,25 @@ fn flush_answer(st: &LogdState, token: Option<u64>) -> FlushAnswer
         .filter(|&(_, &holds)| holds)
         .filter_map(|(sink, _)| st.cursors.get(sink.index).map(Cursor::next))
         .min();
-    let token = token.unwrap_or(next);
-    match behind
+    let next = st.table.history().next_seq();
+    let answer = match flush::judge(token, st.epoch, elapsed_us(), next, behind)
     {
-        Some(cursor) if cursor < token && token <= next => FlushAnswer::Pending {
+        flush::Verdict::Flushed { token } => FlushAnswer::Flushed { token },
+        flush::Verdict::Pending { token, entries } => FlushAnswer::Pending {
             token,
-            retry_ms: logd_codec::sink::hint_ms(
-                token.saturating_sub(cursor),
-                slowest_entry_us(holding),
-            ),
+            retry_ms: logd_codec::sink::hint_ms(entries, slowest_entry_us(holding)),
         },
-        _ => FlushAnswer::Flushed { token },
-    }
+        flush::Verdict::Early { wait_us } => FlushAnswer::Pending {
+            token: 0,
+            retry_ms: logd_codec::sink::hint_ms(1, wait_us),
+        },
+        flush::Verdict::Gone => FlushAnswer::Gone,
+        flush::Verdict::NeverGiven =>
+        {
+            return ipc::log_flush::refusal(ipc::log_flush::FLUSH_INVALID);
+        }
+    };
+    answer.reply()
 }
 
 /// Append `byte_len` bytes from the IPC payload onto the slot for

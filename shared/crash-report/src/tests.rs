@@ -50,7 +50,7 @@ fn main_vm_report<'a>(regs: &'a [u64], code: &'a [u8], frames: &'a [u64]) -> Rep
 }
 
 // Defect caught: a block longer than `MAX_LINES`, whose head logd would drop
-// from a crash report's slot, so the slot's history no longer holds the block;
+// from the slot it is in, so the slot's history no longer holds the block;
 // a field or a register added to the block without `MAX_LINES` growing.
 #[test]
 fn the_longest_block_is_max_lines_long_and_no_block_is_longer()
@@ -433,11 +433,189 @@ fn a_field_line_written_twice_counts_once()
         block.fields().iter().filter(|(k, _)| k == "status").count(),
         1
     );
-    // A repeated key with another value is a second line, and breaks the
-    // count.
+    // A repeated key with another value is a difference, not the same line.
     log = log.replacen("status=complete", "status=timeout", 1);
     block = parse(&log).remove(0);
     assert!(!block.is_complete());
+    assert_eq!(block.check(), Err(Defect::Differs("status".into())));
+}
+
+/// The lines of `log` that `keep` selects, its end marker as it is.
+fn only(log: &str, keep: impl Fn(&str) -> bool) -> String
+{
+    log.lines()
+        .filter(|line| keep(line))
+        .flat_map(|line| [line, "\n"])
+        .collect()
+}
+
+/// The log of a block sent twice: the lines of its first copy that `first`
+/// keeps, then those of its second that `second` keeps.
+fn sent_twice(first: impl Fn(&str) -> bool, second: impl Fn(&str) -> bool) -> String
+{
+    let log = complete_main_log(Fault::Exception { code: 1, aux: 0 });
+    only(&log, first) + &only(&log, second)
+}
+
+// Defect caught: a block sent again after the log that took its first lines
+// died, read as two blocks of which neither is complete.
+#[test]
+fn the_copies_of_a_block_sent_twice_read_as_one_block()
+{
+    let head = |l: &str| !l.contains(" frame.") && !l.contains(END_TAG);
+    for log in [
+        sent_twice(head, |_| true),
+        sent_twice(|_| true, |_| true),
+        // The second copy's begin marker is lost, and each copy lacks lines
+        // the other holds.
+        sent_twice(head, |l| !l.contains(BEGIN_TAG) && !l.contains(" reg.")),
+    ]
+    {
+        let blocks = parse(&log);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].check(), Ok(()));
+    }
+}
+
+// Defect caught: two copies that both lack a line, or that disagree, passing as
+// one whole block.
+#[test]
+fn copies_that_lack_the_same_line_or_disagree_fail_the_check()
+{
+    let but_rsp = |l: &str| !l.contains(" reg.rsp=");
+    let block = parse(&sent_twice(but_rsp, but_rsp)).remove(0);
+    assert_eq!(block.unread(), Some(1));
+    assert_eq!(block.check(), Err(Defect::Incomplete));
+
+    let log = sent_twice(|_| true, |_| true);
+    let differing = |from: &str, to: &str| {
+        let at = log.rfind(from).unwrap();
+        let mut log = log.clone();
+        log.replace_range(at..at + from.len(), to);
+        parse(&log).remove(0).check()
+    };
+    assert_eq!(
+        differing("version=1", "version=77"),
+        Err(Defect::Differs("version".into()))
+    );
+    assert_eq!(
+        differing("lines=", "lines=9"),
+        Err(Defect::Differs("lines".into()))
+    );
+    assert_eq!(
+        differing("reg.rsp=0x", "reg.rsp=0x9"),
+        Err(Defect::Differs("reg.rsp".into()))
+    );
+}
+
+// Defect caught: a block whose torn lines a reader saw refused for the values it
+// cannot read; and more lines absent, or more required fields, than were torn.
+#[test]
+fn as_many_lines_may_be_absent_as_were_taken_as_torn()
+{
+    let log = complete_main_log(Fault::Exception { code: 1, aux: 0 });
+    for key in [
+        "badge", "status", "kind", "ip", "text", "reg.rsp", "frame.0",
+    ]
+    {
+        let line = format!(" {key}=");
+        let mut block = parse(&only(&log, |l| !l.contains(&line))).remove(0);
+        assert_eq!(block.check(), Err(Defect::Incomplete), "{key}");
+        block.take_torn(1);
+        assert_eq!(block.check(), Ok(()), "{key}");
+        assert_eq!((block.get(key), block.may_lack()), (None, 1));
+
+        let two = only(&log, |l| !l.contains(&line) && !l.contains(" code="));
+        let mut block = parse(&two).remove(0);
+        block.take_torn(1);
+        assert_eq!(block.check(), Err(Defect::Incomplete), "{key}");
+    }
+    // A field the emitter left out is not one the torn line held.
+    let short = only(&log, |l| {
+        !l.contains(" reg.rsp=") && !l.contains(" reg.rdx=")
+    });
+    let lines = short.matches("CRASH id=").count();
+    let count = log.split_once("lines=").unwrap().1.trim();
+    let short = short.replace(&format!("lines={count}"), &format!("lines={}", lines + 1));
+    let mut block = parse(&short).remove(0);
+    block.take_torn(1);
+    assert_eq!(block.check(), Err(Defect::Missing("reg.rsp".into())));
+}
+
+// Defect caught: a line that may be damaged read against a whole one, or past
+// the lines the block lacks.
+#[test]
+fn a_doubtful_line_is_read_only_where_the_block_lacks_one()
+{
+    let log = complete_main_log(Fault::Exception { code: 1, aux: 0 });
+    let id = "CRASH id=0123456789abcdef";
+    let mut whole = parse(&log).remove(0);
+    let ip = String::from(whole.get("ip").unwrap());
+    assert!(whole.read_absent(&format!("{id} ip={ip}")));
+    assert!(!whole.read_absent(&format!("{id} ip=0x0000000000000001")));
+    assert!(!whole.read_absent(&format!("{id} frame.31=0x0000000000000001")));
+    assert!(!whole.read_absent("CRASH id=0000000000000001 frame.31=0x0000000000000001"));
+    assert_eq!(whole, parse(&log).remove(0));
+
+    let mut lacking = parse(&only(&log, |l| !l.contains(" frame.0="))).remove(0);
+    // Its key damaged: the count holds, and the field it was is not required.
+    assert!(lacking.read_absent(&format!("{id} frame.30={ip}")));
+    assert_eq!(lacking.check(), Ok(()));
+
+    let mut open = parse(&only(&log, |l| !l.contains("CRASH-END"))).remove(0);
+    let end = log.lines().find(|l| l.contains("CRASH-END")).unwrap();
+    assert!(open.read_absent(end));
+    assert_eq!(open.check(), Ok(()));
+}
+
+// Defect caught: a key whose value the emitter writes in another form than the
+// one `is_field` gives it, so a reader takes a whole line as torn, or a
+// damaged value of a key, which the check then refuses, as whole.
+#[test]
+fn every_value_a_report_emits_has_the_form_of_its_key_and_a_damaged_one_has_not()
+{
+    let frames: Vec<u64> = (0..u64::try_from(MAX_FRAMES).unwrap()).collect();
+    for arch in [Arch::X86_64, Arch::Riscv64]
+    {
+        let regs: Vec<u64> = (0..u64::try_from(arch.register_names().len()).unwrap()).collect();
+        for fault in [
+            Fault::Vm {
+                access: Access::Write,
+                addr: 0,
+                pager_reason: Some(3),
+            },
+            Fault::Exception { code: 0, aux: 0 },
+        ]
+        {
+            let report = Report {
+                arch,
+                fault,
+                ..main_vm_report(&regs, &[0x90, 0xc3], &frames)
+            };
+            let block = parse(&logged(&report)).remove(0);
+            for (key, value) in block.fields()
+            {
+                assert!(is_field(key, value), "{key}={value}");
+                if value.starts_with("0x")
+                {
+                    for damaged in [&format!("l{value}"), &value[..value.len() - 1], "0", ""]
+                    {
+                        assert!(!is_field(key, damaged), "{key}={damaged}");
+                    }
+                }
+            }
+        }
+    }
+    for damaged in ["", "4l2", "+42", "18446744073709551616"]
+    {
+        assert!(!is_field("badge", damaged), "{damaged}");
+    }
+    for key in ["", "reg.", "reg.r1", "frame.32", "frame.01", "ipp"]
+    {
+        assert!(!is_field(key, "0x0000000000000000"), "{key}");
+    }
+    assert!(!is_field("kind", "v[  12.5"));
+    assert!(!is_field("code", "90c"));
 }
 
 #[test]

@@ -34,8 +34,8 @@ where
 {
     /// Start the reaper's thread, named `name`, for the process's life.
     ///
-    /// `finish` runs on that thread each time the last capability of an end is
-    /// gone, with what the end was of. What it returns is kept for
+    /// `finish` runs on that thread each time the last capability of an end has
+    /// ended, with what the end was of. What it returns is kept for
     /// [`Reaper::take_done`]; `None` reports nothing. Every other end waits for
     /// it, so it must not wait for a client.
     ///

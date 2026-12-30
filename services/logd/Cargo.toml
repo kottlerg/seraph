@@ -10,6 +10,8 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+# The thread that revokes the copies of an ended session's subscription tokens.
+cap-reaper = { path = "../../shared/cap-reaper" }
 # The overflow watch of the death-queue drain (`OverflowWatch`).
 death-set = { path = "../../shared/death-set" }
 # The terminal's palette, which the framebuffer sink colours a level tag

@@ -2075,8 +2075,9 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
 
     // 4. Software-enable local APIC and mask all LVT entries.
     // SAFETY: direct physical map active (Phase 3, BSP); APIC MMIO region
-    // accessible; this CPU's per-CPU pointer and trap vector are installed
-    // (above), and its interrupts are disabled.
+    // accessible, its mode chosen in Phase 5 (BSP); this CPU's descriptor
+    // tables, per-CPU pointer and trap vector are installed (above), its
+    // interrupts are disabled, and its shadow stack comes later (below).
     unsafe {
         arch::current::interrupts::init_ap();
     }

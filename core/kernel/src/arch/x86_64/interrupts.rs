@@ -837,8 +837,11 @@ pub fn device_slots(cpu: usize) -> &'static [crate::irq::SlotEntry]
 /// Call before `timer::init_ap` so the APIC is active before the timer starts.
 ///
 /// # Safety
-/// Ring 0, interrupts disabled. The AP must have loaded its GDT and IDT, and
-/// `percpu::init_ap` must have installed its per-CPU pointer, before the call.
+/// Ring 0, interrupts disabled. The AP must have loaded its GDT, TSS and IDT, and
+/// `percpu::init_ap` must have installed its per-CPU pointer. It must have no
+/// supervisor shadow stack yet: the call comes before `shadow_stack::enable`. The
+/// boot CPU has run [`init`], which chooses the APIC mode, with the direct map
+/// active.
 #[cfg(not(test))]
 pub unsafe fn init_ap()
 {

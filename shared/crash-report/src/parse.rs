@@ -126,6 +126,25 @@ impl Block
         }
     }
 
+    /// Read the field or end marker `line` carries if it is this block's and the
+    /// block has not read one of its key, or an end marker. For a line whose
+    /// value may be damaged, which so stands against no other line's.
+    pub fn read_absent(&mut self, line: &str)
+    {
+        match record_of(line)
+        {
+            Some(Record::Field { id, key, value }) if id == self.id && self.is_absent(key) =>
+            {
+                self.fields.push((key.to_string(), value.to_string()));
+            }
+            Some(Record::End { id, count }) if id == self.id =>
+            {
+                self.end.get_or_insert(count);
+            }
+            _ => (),
+        }
+    }
+
     /// Every key of the format, the registers those of the block's `arch`, or of
     /// every architecture when it names none the reader knows.
     #[must_use]

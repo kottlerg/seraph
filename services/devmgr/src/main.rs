@@ -1026,7 +1026,8 @@ impl RegistryState
 struct Registry
 {
     state: Mutex<RegistryState>,
-    /// Signalled whenever a job is done ([`Self::finish_job`]).
+    /// Signalled whenever a job is done ([`Self::finish_job`]) or a withdrawal
+    /// a restart may follow is over ([`Self::returned`]).
     settled: Condvar,
     /// The control thread's job notification ([`settle::DriverWatch::job_note`]).
     job_note: u64,

@@ -31,6 +31,7 @@
 //! `devmgr_labels::STEP_TIMEOUT_MS`.
 
 use std::cell::RefCell;
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -63,8 +64,9 @@ const LOGGED_BOUND: Duration = Duration::from_secs(10);
 const DRIVER_DIR: &[u8] = b"/system/services/drivers/";
 
 /// The bound on one write to the serial driver: past the driver's stall bound
-/// (`TX_STALL_MS`, 1 s), so the driver ends a write first.
-const WRITE_MS: u32 = 5000;
+/// (`TX_STALL_MS`, 1 s), so the driver ends a write first, however slow the
+/// host.
+const WRITE_MS: u32 = 30_000;
 
 /// What the RTC's alarm does between the `SUSPEND` that sets it and the abort.
 #[derive(Clone, Copy)]
@@ -312,24 +314,29 @@ fn drivers_running(authority: u64) -> Vec<u64>
 /// Keep the serial driver at its registers until it is withdrawn: a thread
 /// asks it again and again to see a write of no bytes leave the UART, for
 /// which its transmitter reads the line status, and no byte reaches the
-/// console. The thread ends at the first write not answered `SUCCESS`, with
-/// the number that were.
-fn keep_serial_busy(caps: &Caps) -> JoinHandle<u64>
+/// console. Returns once the driver has answered the first write. The thread
+/// ends at the first write not answered `SUCCESS`.
+fn keep_serial_busy(caps: &Caps) -> JoinHandle<()>
 {
     let (_, serial) = live(caps.serial_class, "serial");
-    std::thread::spawn(move || {
+    let (answered, first) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
         let ipc_buf = std::os::seraph::current_ipc_buf();
         let write = IpcMessage::new(SERIAL_WRITE_BYTES | SERIAL_WRITE_SENT);
-        let mut answered = 0u64;
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.
         while unsafe { ipc::ipc_call_timeout(serial, &write, ipc_buf, WRITE_MS) }
             .is_ok_and(|reply| reply.label & 0xFFFF == serial_errors::SUCCESS)
         {
-            answered = answered.saturating_add(1);
+            // The phase takes the first alone, and leaves the channel.
+            let _ = answered.send(());
         }
         let _ = syscall::cap_delete(serial);
-        answered
-    })
+    });
+    // The sender goes with the thread, whose write is bounded.
+    first
+        .recv()
+        .unwrap_or_else(|_| panic!("{PHASE}: the serial driver answered no write"));
+    writer
 }
 
 /// The process badge a crash report's line `CRASH id=<id> badge=<badge>`
@@ -413,10 +420,9 @@ fn refused_once(caps: &Caps, alarm: Alarm)
         "{PHASE}: {taken} drivers withdrawn or suspended before the block one was asked"
     );
     assert_alarm(caps.logd_query, since, alarm);
-    let written = writer
+    writer
         .join()
         .unwrap_or_else(|_| panic!("{PHASE}: the serial driver's writer panicked"));
-    assert_ne!(written, 0, "{PHASE}: the serial driver answered no write");
     assert_none_crashed(caps, since, &drivers);
     std::os::seraph::log!("{PHASE}: withdrawn={}", taken.saturating_sub(suspended));
 }

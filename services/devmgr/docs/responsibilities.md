@@ -398,11 +398,13 @@ responsibilities are:
   death, so step 2 and the hold of step 7 run: behind an IOMMU the block lets
   `RELEASE_HOLD` return the fixture's memory, and without one its reset is
   never confirmed, so the memory stays quarantined. Every svctest boot runs it on live
-  drivers too: its `devmgr_sleep_refused` phase has devmgr withdraw the serial, framebuffer,
-  virtio-input and virtio-rng drivers for a sleep, the last two DMA-capable, while a client keeps
-  the serial driver at its registers, and fails on a crash report of any of them. No boot withdraws
-  a virtio-blk driver, since the only one of a test boot serves its root filesystem and is kept
-  through a sleep. Nor could a boot place a late device
+  drivers too: its `devmgr_sleep_refused` phase has devmgr withdraw the serial, virtio-input and
+  virtio-rng drivers for a sleep, the last two DMA-capable, and the framebuffer driver where one
+  runs, while a client keeps the serial driver at its registers, and fails on a crash report of any
+  of them. No svctest boot withdraws a virtio-blk driver, since a sleep keeps it; the `hotplug`
+  case withdraws one, idle, when it removes a disk
+  ([docs/testing.md](../../../docs/testing.md#pci-express-hotplug-hotplug-case) § PCI Express
+  hotplug). No boot can place a late device
   write after a free, since the emulated devices complete a request on their
   own event loop, with nothing a guest can hold in flight. What every boot does
   run is the carve of each bound function's configuration page, the bind's

@@ -724,9 +724,9 @@ A `std::fs::File` write larger than the inline `FS_WRITE` threshold (504 bytes) 
 in the process's own address space. A `File` takes its frame at its first such write and keeps it
 across later writes, so a write after the first makes no memmgr call. Each chunk of a write is
 copied into the frame and lent to the driver through a fresh `MAP`-only derivation, which is
-deleted once the driver's reply settles the chunk, or revoked when the driver received it, so no
-derivation outlives its chunk. The frame is unmapped, its cap deleted and its run returned to memmgr
-when the `File` drops.
+deleted once the driver's reply settles the chunk. When the driver received it, one `SYS_CAP_REVOKE`
+ends what the driver kept of it, so no derivation of a frame that is used again outlives its chunk.
+The frame is unmapped, its cap deleted and its run returned to memmgr when the `File` drops.
 
 One write holds the frame at a time. A write of the same `File` on another thread that finds it
 held takes a frame of its own, and returns it when it ends if the first is back by then. A chunk
@@ -735,9 +735,17 @@ call deadline, [Call deadline](#call-deadline)) leaves the driver free to go on 
 frame, so that frame is abandoned: it stays mapped and charged to the process until it exits, and
 the next write takes a fresh one. Only the process's budget node bounds the frames so abandoned: a
 driver that receives each call and never replies costs the writer one page per write until memmgr
-refuses the next frame's charge, and that write fails. A write that fails otherwise leaves the frame
-idle and the `File`'s. The cost is one page for each open `File` that has written through the frame
-path.
+refuses the next frame's charge, and that write fails.
+
+A driver that replies but has derived more from the frame than one revoke ends (256 capabilities),
+which § Label 12 forbids, does not choose how long the writer spends on their end: the frame is
+abandoned as above, the write ends there with the bytes the driver took, and the `File` takes no
+other frame, so its later writes through the frame path fail, each at once. Its inline writes go on.
+Such a driver costs the writer one page for each `File`, and one more for each write of the `File`
+that is under way on another thread meanwhile.
+
+A write that fails otherwise leaves the frame idle and the `File`'s. The cost is one page for each
+open `File` that has written through the frame path.
 
 `std::os::seraph::fs::write_frame_memmgr_calls` counts the memmgr calls the calling thread has
 made for write frames, one for each frame taken and one for each returned; svctest's `std::fs`

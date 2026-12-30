@@ -161,8 +161,10 @@ acpid logs after it. So between that line and the write, acpid waits on the barr
 `LOG_FLUSH` with the `ORDERLY` flag for `END_ORDERLY` (logd then also clears its persistent store)
 and a plain flush for `END_ABRUPT`, through its `logd.flush` seed (`seed = devmgr.acpi logd.flush`,
 `caps[2]`; [logd IPC interface](../logd/docs/ipc-interface.md#flush-barrier)), for at most 5 s
-(`log::LOG_CALL_TIMEOUT_MS`), and writes when the wait ends, however it ends. Without the seed it
-writes at once. The seed carries the barrier's authority and nothing else.
+(`log::LOG_CALL_TIMEOUT_MS`), and writes when the wait ends, however it ends. When logd ends within
+the wait, the wait asks its next instance for a new flush of the same kind within the same bound,
+and the lines the ended one held unwritten are lost with it. Without the seed it writes at once. The
+seed carries the barrier's authority and nothing else.
 
 ---
 

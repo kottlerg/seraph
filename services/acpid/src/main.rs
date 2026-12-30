@@ -46,8 +46,9 @@ const FLUSH_BOUND_MS: u32 = log::LOG_CALL_TIMEOUT_MS;
 /// ends the machine and the lines logd holds unwritten with it. `flush` is
 /// the request's kind: the orderly end of a power-off or reset pwrmgr marked
 /// orderly (`acpid_labels::END_ORDERLY`), on which logd clears its
-/// persistent store, or a plain barrier. A refused, failed or timed-out wait
-/// returns all the same, and the caller writes
+/// persistent store, or a plain barrier. A logd that dies within the wait is
+/// followed by its next instance, which takes the flush, its kind included. A
+/// refused, failed or timed-out wait returns all the same, and the caller writes
 /// (`services/logd/docs/ipc-interface.md` § Flush barrier).
 pub fn flush_log(flush: ipc::log_flush::Flush)
 {
@@ -58,7 +59,7 @@ pub fn flush_log(flush: ipc::log_flush::Flush)
     }
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let start = Instant::now();
-    ipc::log_flush::wait(
+    let _ = ipc::log_flush::wait(
         FLUSH_BOUND_MS,
         flush,
         || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),

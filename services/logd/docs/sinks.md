@@ -17,7 +17,7 @@ journal the sinks write from, the serial and framebuffer outputs as two sinks wi
 writer thread each, the hold window and its `WINDOW_FULL` refusal, the serial sink's `hold` pace
 (its writes of an entry as plain chunks and then a zero-length `SERIAL_WRITE_SENT` barrier, its
 cursor moving once the entry is sent) and the framebuffer's `skip` pace, the drop lines,
-`LOG_FLUSH` over the `hold` sinks' cursors, whose token is the next `seq`, the record's slot
+`LOG_FLUSH` over the `hold` sinks' cursors, whose token names the instance, the record's slot
 serial, name generation and `live` and `relayed` origins, the reads, subscriptions and sink
 control of § Queries, follow and control, and the `logd.query`, `logd.follow` and `logd.control`
 names ([ipc-interface.md](ipc-interface.md) § Levels, § Output sinks, § Hold window, § Flush
@@ -214,9 +214,9 @@ each in its format, and writes it to its output.
   ([ipc-interface.md](ipc-interface.md) § Retired slots).
 - A `skip` sink holds no sender and keeps no entry: what the history evicts before it is read is
   counted as dropped.
-- A crash-report block reaches the history whole and in order, except a line crashd sends after
-  the decline that logd does not take within that call's bound: crashd's log library counts one
-  logd refused, and not one whose call logd left unanswered, which may have reached the history
+- A crash-report block reaches the history of a logd instance whole and in order, except a line that
+  instance does not take within crashd's bounds, which crashd counts on a line of its own; when the
+  instance ends before the block's delivery does, crashd sends the whole block again to the next
   ([crashd block format](../../crashd/docs/block-format.md#delivery) § Delivery). A `hold` sink that
   shows notice writes every line of the block the history took unless it stalls, and a `skip` sink
   writes the lines the history still holds when its cursor reaches them; each counts a line it lost

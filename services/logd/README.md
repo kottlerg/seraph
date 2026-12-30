@@ -171,13 +171,15 @@ under its sender's name, the first after the restart included
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Queries, § Subscriptions and § Sink control).
 * **Flush barrier.** `LOG_FLUSH` answers whether the sink that holds the log (serial) has written
   the lines logd had taken when the barrier was first asked, `FLUSHED` at once when no sink holds it
-  or that sink is stalled, unserved or off, and `FLUSH_PENDING` with a retry hint otherwise. It is
-  served only on a SEND badged `LOG_FLUSH_AUTHORITY`, which svcmgr mints from its master-log source
-  and publishes seed-only as `logd.flush`; pwrmgr and acpid wait on it before every power-off and
-  reset, with `ORDERLY` before a `SHUTDOWN` without `SHUTDOWN_AFTER_FAILURE`, a `REBOOT` or the
-  power button, which also clears the persistent store, and pwrmgr with `RESUME` when such an end
-  returns, which reopens it, and crashd before it declines a fault (see
-  [`docs/ipc-interface.md`](docs/ipc-interface.md) § Flush barrier).
+  or that sink is stalled, unserved or off, `FLUSH_PENDING` with a retry hint while lines are
+  unwritten, and `FLUSH_GONE` for the token of a logd instance that has ended. It is served only on
+  a SEND badged `LOG_FLUSH_AUTHORITY`, which svcmgr mints from its master-log source and publishes
+  seed-only as `logd.flush`; pwrmgr and acpid wait on it before every power-off and reset, with
+  `ORDERLY` before a `SHUTDOWN` without `SHUTDOWN_AFTER_FAILURE`, a `REBOOT` or the power button,
+  which also clears the persistent store, and pwrmgr with `RESUME` when such an end returns, which
+  reopens it, and crashd before it declines a fault and after it, when a token of an ended instance
+  tells it to send its report again (see [`docs/ipc-interface.md`](docs/ipc-interface.md) § Flush
+  barrier).
 
 * **Per-sender slot reclamation.** logd creates an `EventQueue` and
   registers it with procmgr via `procmgr_labels::REGISTER_DEATH_EQ`

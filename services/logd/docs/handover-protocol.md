@@ -236,7 +236,7 @@ origin, with the answer that holds, never with an empty reply that reads as succ
 | Label | init-logd's answer |
 |---|---|
 | `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`, `QUERY_SLOT_IDENTITY`, `LOG_SUBSCRIBE`, `SINK_LIST`, `SINK_SET` | `QUERY_STALE` |
-| `LOG_FLUSH` | `FLUSH_INVALID` for a request logd would refuse so, otherwise `FLUSHED` before real-logd's first `HANDOVER_PULL` or `HANDOVER_RELEASE`, and `FLUSH_PENDING` (token 0, which asks the client for a new flush, and a 10 ms retry hint) from then on |
+| `LOG_FLUSH` | `FLUSH_INVALID` for a request logd would refuse so, otherwise `FLUSHED` (token 0 for a new flush, the token asked again otherwise) before real-logd's first `HANDOVER_PULL` or `HANDOVER_RELEASE`, and `FLUSH_PENDING` (token 0, which asks the client for a new flush, and a 10 ms retry hint) from then on |
 | `CRASH_ORIGIN` | the system's origin (`CrashOrigin::System`): every sender init-logd receives from is on the master log endpoint |
 | `OPEN_SESSION`, `RESET_SESSIONS` | `SESSION_NOT_SERVED`, on which the session minter asks again |
 

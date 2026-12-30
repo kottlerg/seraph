@@ -12,7 +12,8 @@
 //! [`Block::check`] tells whether a block holds every field its kind requires.
 //! [`BlockLines`] is how crashd sends a block within its report's bound,
 //! keeping its lines to send after it those the log did not take, or every
-//! line when the log may have lost those it took.
+//! line when the log instance that took them has ended, which
+//! [`deliver::deliver`] tells and does.
 //! [`walk::scan`] is the stack walk crashd runs for the block's frames.
 //!
 //! `no_std` with `alloc`: the parser builds owned blocks, and [`BlockLines`]
@@ -22,6 +23,7 @@
 
 extern crate alloc;
 
+pub mod deliver;
 mod parse;
 pub mod walk;
 
@@ -572,6 +574,14 @@ impl BlockLines
     pub fn restart(&mut self)
     {
         self.taken = 0;
+    }
+
+    /// How many lines the log has taken since the block, or the last
+    /// [`Self::restart`], began.
+    #[must_use]
+    pub fn taken(&self) -> usize
+    {
+        self.taken
     }
 
     /// The lines the log has not taken, in order: from the first line it

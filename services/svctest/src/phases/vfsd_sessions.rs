@@ -42,7 +42,8 @@
 //!   the roots; `END_SESSION` ends the driver's service of its caps, and so the
 //!   filesystem session, whose page leaves the node it was charged to; vfsd's
 //!   reaper then ends the caps, with every cap the session derived from one of
-//!   them, and gives the run back.
+//!   them, and gives the run back. The driver's reaper ends the filesystem
+//!   session's liveness cap with every copy the client derived from its own.
 //! - `vfsd_session_receive_revoked`: svctest revokes the receive side it
 //!   handed vfsd and queues a call on the session's endpoint, which the wait
 //!   set vfsd serves the session from still reports. vfsd's receive threads
@@ -123,7 +124,7 @@ use super::fs_sessions::{charge_handle, sub_node};
 use super::node_handle::{expect, handle_of, node_usage, notification};
 use super::unmount::{
     OWNERS, assert_copies_end, await_sessiond_mount, await_sessiond_unmount, data_drivers,
-    derive_copies, force_unmount_data, mount_data, new_data_driver, set_cwd_to_owners,
+    derive_copies, derive_many, force_unmount_data, mount_data, new_data_driver, set_cwd_to_owners,
 };
 use crate::bootstrap::Caps;
 use crate::ipc_util::fs::{fs_create, fs_open_in, fs_session};
@@ -905,6 +906,10 @@ fn reset_phase(caps: &Caps)
     std::os::seraph::log!("{phase}: RESET_SESSIONS ended the minter's 2 sessions");
 }
 
+/// Copies of a filesystem session's liveness cap [`driver_caps_phase`] derives:
+/// past what one `SYS_CAP_REVOKE` covers.
+const LIVENESS_COPIES: usize = 600;
+
 /// See the module documentation.
 fn driver_caps_phase(caps: &Caps)
 {
@@ -933,10 +938,13 @@ fn driver_caps_phase(caps: &Caps)
     );
     let (fs_session_cap, liveness) = fs_session(file, charge_handle(fs_node, phase), ipc_buf)
         .unwrap_or_else(|e| panic!("{phase}: FS_SESSION replied {e:#x}"));
+    // The driver goes on serving after the session's end, so nothing but its
+    // own revoke of its liveness cap ends these, past what one call covers.
+    let mut copies = derive_many(liveness, 0, LIVENESS_COPIES, phase);
     let _ = syscall::cap_delete(liveness);
     let opened = fs_open_in(file, fs_session_cap, ipc_buf)
         .unwrap_or_else(|e| panic!("{phase}: FS_OPEN replied {e:#x}"));
-    let copies = derive_copies(opened, phase);
+    copies.extend(derive_copies(opened, phase));
     let owner = owner_root(minter, &session, OWNER, vfsd_errors::SUCCESS).unwrap_or(0);
     // vfsd's roots are minted on the session's endpoint, the driver's caps on
     // the session's endpoint to the driver, which END_SESSION ends.

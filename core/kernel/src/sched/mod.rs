@@ -7550,12 +7550,11 @@ const fn wake_link_of(link: u8) -> WakeLink
 }
 
 /// A thread a [`wake_passing`] reserved for its waker's dispatch: woken (`Ready`,
-/// its park's binding cleared, its placement counted, as a pass's link leaves
-/// it), linked on no run queue, and with its wake still owed, which
-/// [`schedule_passing`] releases once the thread is this CPU's current thread or
-/// linked, or [`link_passed_now`] once it is linked
-/// (core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants, "The
-/// direct switch").
+/// its placement counted, as a pass's link leaves it), linked on no run queue, and
+/// with its wake still owed, which [`schedule_passing`] releases once the thread
+/// is this CPU's current thread or linked, or [`link_passed_now`] once it is
+/// linked (core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants,
+/// "The direct switch").
 #[must_use = "a reserved thread is on no run queue until schedule_passing or link_passed_now \
               settles it"]
 pub struct PassedThread

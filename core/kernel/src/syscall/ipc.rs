@@ -2021,7 +2021,7 @@ impl ReplyFinish for KernelReply
     unsafe fn is_fault(&self) -> bool
     {
         // SAFETY: caller is pinned by the won claim (finish_reply's contract);
-        // its ipc_state is stable until enqueue_and_wake clears it.
+        // nobody writes its ipc_state between that claim and its next wait.
         let state = unsafe { (*self.caller).ipc_state };
         state == crate::sched::thread::IpcThreadState::BlockedOnFault
     }

@@ -616,7 +616,7 @@ responsibilities are:
   the only reference left to the Notification (`CAP_INFO_SOLE_REFERENCE`); a watch whose consumer
   deleted its copy or exited is deleted and dropped. A registration past either bound with no watch
   gone is refused `WATCHERS_FULL`, so one holder leaves places to the others. A class therefore
-  holds at most 8 Notifications of 64 B each. The handler logs nothing, as the query does not.
+  holds at most 8 Notifications of 80 B each. The handler logs nothing, as the query does not.
 
   `QUERY_DEVICE_LOCATION` on a class SEND answers where the device of the
   driver at an ordinal sits: the segment, bus, device, and function of the

@@ -2518,7 +2518,7 @@ pub enum SystemInfoType
     /// § `SYS_SYSTEM_INFO`).
     IdleHalts = 15,
     /// Raw retype debit of one `Endpoint`, in bytes: the 32-byte object
-    /// wrapper, the endpoint's 48-byte state, and the slot hints of the CPUs'
+    /// wrapper, the endpoint's 56-byte state, and the slot hints of the CPUs'
     /// parked-receiver tables, two bits for each CPU of the boot, so fixed for
     /// a boot but not across machines. The kernel rounds the debit up to its
     /// size class (128 bytes up to 160 CPUs, 512 up to 1696, whole pages

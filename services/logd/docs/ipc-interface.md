@@ -895,13 +895,15 @@ sender with the owner's answer. A message of a session that ended meanwhile is d
 as an evicted sender's (§ Wait-set).
 
 `END_SESSION` takes no word and no cap. The minter sends it after it revoked the parent of the
-session's SENDs and ended the session's processes, so by the endpoint's order every line queued
-before it has been served: the owner then takes the receive side out of the wait set, deletes the
-session's caps, and replies `SESSION_OK`; the origin stays while a live or retired slot of it
-remains (`QUERY_ORIGIN`). A cap whose receive side the session thread may still be waiting on is
-deleted only once the thread has left it: the thread names the slot it serves, and the owner, which
-clears the slot's receive side first, defers the delete of the one the thread is at to its next
-call.
+session's SENDs, or began a revoke that takes more than one call
+([services/sessiond/README.md](../../sessiond/README.md) § Ends), and ended the session's processes,
+so by the endpoint's order every line queued before it has been served: the owner then takes the
+receive side out of the wait set, deletes the session's caps, and replies `SESSION_OK`; the origin
+stays while a live or retired slot of it remains (`QUERY_ORIGIN`). A SEND the minter's revoke has
+not reached yet is dead once the minter has deleted its own receive side too. A cap whose receive
+side the session thread may still be waiting on is deleted only once the thread has left it: the
+thread names the slot it serves, and the owner, which clears the slot's receive side first, defers
+the delete of the one the thread is at to its next call.
 
 A minter ends each session it opened with `END_SESSION` or `RESET_SESSIONS`. Revoking the receive
 side ends no session by itself: the session holds its place among the `LOG_SESSIONS_MAX`, its origin
@@ -980,8 +982,8 @@ The session thread hands each admitted reader request to the owner by a call wit
   an ended session's reader holds, so the token falls to logd's reference and its binding's post
   ends the subscription (§ Subscriptions). Its index is free once the revoke has ended too. The
   reply to either request does not wait for that. The subscriber's own binding on the token
-  posts too, as when logd ends a subscription ([sinks.md](sinks.md) § Subscriptions), and its
-  reader, which the session's end revoked, is dead.
+  posts too, as when logd ends a subscription ([sinks.md](sinks.md) § Subscriptions), and logd
+  serves no request of its reader any more.
 
 A reader badge serves no other label: the request gate refuses every label but those five on it, a
 stream label with `WrongKind`, and the refused message makes no slot. A process or service badge
@@ -1088,21 +1090,21 @@ label has no row in. The owner receives on its own IPC buffer page and keeps
   subscriptions queues, a kernel log read, the derive, bind and delete of a subscription) or the
   runtime heap's work. It calls no thread of logd's and waits on no notification. It takes two
   locks. One is the token reaper's queue's, as a session's reader subscribes and as such a
-  subscription ends, which the reaper holds across no capability syscall
+  subscription ends, which no thread holds across a syscall on a capability or a heap allocation
   ([shared/cap-reaper/README.md](../../../shared/cap-reaper/README.md)). The other is the heap's, as
-  it allocates a retained line's bytes and frees an evicted entry's, and the heap's growth and its
-  return of pages call memmgr under that lock
+  it allocates a retained line's bytes or the reaper's room and frees an evicted entry's, and the
+  heap's growth and its return of pages call memmgr under that lock
   ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)). memmgr logs nothing and calls
   no logd thread, so every chain of calls among logd's threads ends at the owner or at memmgr, and
-  none can deadlock. logd's other threads take the heap lock only to start, in a death-queue
-  resync (its helper thread, the helper's list of live processes and the channel that returns it, §
+  none can deadlock. logd's other threads take the heap lock only to start, in a death-queue resync
+  (its helper thread, the helper's list of live processes and the channel that returns it, §
   Death-queue resync), and on the session thread while it makes a chunk of the session readers'
   subscription pool or deletes one it could not complete (§ Session readers), or makes the session
   wait set again (§ Session endpoints), when it takes the object slab's lock too, so outside those
   the owner is its only taker. A resync's holder, or the session thread, that waits for a CPU while
   it holds the heap's lock, and the token reaper while it holds its queue's, are the request path's
-  only waits on another thread. A debug build asserts
-  that the owner makes none of the calls of logd's own threads.
+  only waits on another thread. A debug build asserts that the owner makes none of the calls of
+  logd's own threads.
 - **Start.** logd spawns the owner and the sinks' writers before the handover pull, while
   init-logd still serves the endpoint. The main thread owns the state until
   the release is acknowledged, then hands it to the owner, which receives from then on (the gate,
@@ -1484,9 +1486,9 @@ owner receives. An owner's call to procmgr at the same moment would leave each
 blocked on the other. The main thread, which
 runs the resync, calls only the owner and devmgr, whose log calls the owner
 serves meanwhile. The owner calls no thread of logd's and no service but memmgr,
-and waits on another thread of logd's only for the runtime heap's lock and the
-lock of the token reaper's queue, whose holders call only memmgr (§ Owner thread,
-No call out). The walk therefore runs
+and waits on another thread of logd's only for the runtime heap's lock, whose
+holders call only memmgr, and the lock of the token reaper's queue, whose holders
+call nobody (§ Owner thread, No call out). The walk therefore runs
 on the helper thread, and the owner keeps receiving procmgr's log calls throughout;
 procmgr answers the walk whether or not it logs meanwhile. The one call the main
 thread makes, `REGISTER_DEATH_EQ`, and the

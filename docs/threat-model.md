@@ -692,7 +692,8 @@ service executes as built, since procmgr verified it.
   ended likewise past one call (`services/sessiond/src/ends.rs`), the copies a session's reader
   derived from its log subscription's token, which logd revokes on such a thread too, one step of
   each ended subscription in turn (`revoke_ended_readers` in `services/logd/src/main.rs`), a
-  device's DMA mappings in devmgr (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`),
+  device's DMA mappings in devmgr (`MAX_MAPPINGS_PER_DEVICE` in
+  `services/devmgr/firmware/src/dma.rs`),
   the requests that hold one of devmgr's registry workers
   while they wait for its control thread, at most as many of one badge as acpid has threads that
   call it and one fewer in all than the workers (`Waits` in

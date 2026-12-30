@@ -199,10 +199,11 @@ and enable registers, disables each event whose status and enable are both set, 
 set, hands it on and acknowledges the interrupt; it runs no AML and makes no IPC. The evaluation
 thread runs each GPE's method: for `_Exx` it clears the status first, for `_Lxx` after the method,
 and then enables the GPE again. A `Notify` the method makes of a PCI hotplug slot is acted on after
-it (§ Hotplug); any other is logged and dropped ([docs/startup.md](docs/startup.md) § The host). A
-power-button press is posted for `WAIT_EVENT`, and the evaluation thread logs it as `power button
-pressed`; its status is cleared and the button enabled again once a `WAIT_EVENT` reply that carries
-it is delivered. pwrmgr waits in `WAIT_EVENT` and powers the platform off on a press
+it (§ Hotplug), one that reports a press of a control-method power button is posted (§ Event
+devices), and any other is logged and dropped ([docs/startup.md](docs/startup.md) § The host). A
+press of the fixed power button is posted for `WAIT_EVENT`, and the evaluation thread logs it as
+`power button pressed`; its status is cleared and the button enabled again once a `WAIT_EVENT` reply
+that carries it is delivered. pwrmgr waits in `WAIT_EVENT` and powers the platform off on a press
 ([pwrmgr](../pwrmgr/README.md#responsibilities)). A hardware-reduced platform, which every RISC-V
 one is, has no fixed events and no GPE; its events are those of § Event devices.
 
@@ -259,7 +260,7 @@ GPE method (`\_GPE._E01`) notifies the device of each slot that changed. acpid k
 ([docs/limits.md](../../docs/limits.md)), and after the method acts on each:
 
 - a Bus Check (0) or a Device Check (1) is a device check, an Eject Request (3) an eject request;
-  any other value is logged and dropped;
+  any other value is logged and dropped, but for a power button's press (§ Event devices);
 - the slot's port is resolved: the notified device has an `_ADR`, and its parent and each
   device above it up to a host bridge acpid found are PCI-to-PCI bridges, each named by its
   `_ADR`; the port is the parent, on the bus each bridge above it leads to, read from its

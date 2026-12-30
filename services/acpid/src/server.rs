@@ -33,7 +33,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use acpid::event_device;
-use acpid::events::{self, Fired, Handled, Handler, Layout, Start};
+use acpid::events::{self, Fired, Handled, Handler, Layout, Presses, Start};
 use acpid::hotplug::{self, Event, Held, HotplugJob, HotplugSlots, Outcome};
 use acpid::power::{self, Derived, Request};
 use aml::namespace::NodeId;
@@ -72,8 +72,8 @@ enum Work
     QuerySleep(u8, SyncSender<Result<SleepControl, u64>>),
     /// The power button was pressed, which is logged.
     Pressed,
-    /// A power-button press was delivered: clear the fixed button's, and
-    /// enable the button.
+    /// A press of the fixed power button was delivered: clear its status and
+    /// enable the button again.
     Rearm,
     /// Run the method of the event line of this index, which fired.
     EventLine(usize),
@@ -122,8 +122,8 @@ struct Mail
     /// can be reported ([`event_device::reported`]). `WAIT_EVENT` replies
     /// `NO_DEVICE` otherwise.
     waitable: bool,
-    /// The events not yet delivered, a mask of `acpid_labels::EVENT_*`.
-    pending: u64,
+    /// The presses not yet delivered.
+    pending: Presses,
     /// The number of the latest `WAIT_EVENT`; an earlier one sees it change
     /// and is superseded.
     waiter: u64,
@@ -136,10 +136,10 @@ impl Mailbox
         self.mail.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Post `events` and wake the waiting `WAIT_EVENT`.
-    fn post(&self, events: u64)
+    /// Post `presses` and wake the waiting `WAIT_EVENT`.
+    fn post(&self, presses: Presses)
     {
-        self.lock().pending |= events;
+        self.lock().pending.add(presses);
         self.changed.notify_all();
     }
 }
@@ -211,7 +211,7 @@ pub fn serve(
     let mailbox = Arc::new(Mailbox {
         mail: Mutex::new(Mail {
             waitable: false,
-            pending: 0,
+            pending: Presses::default(),
             waiter: 0,
         }),
         changed: Condvar::new(),
@@ -240,7 +240,7 @@ pub fn serve(
         {
             // Logged first, so the line precedes the sleep the press brings.
             std::os::seraph::log!("power button pressed");
-            mailbox.post(acpid_labels::EVENT_POWER_BUTTON);
+            mailbox.post(Presses::CONTROL_METHOD);
         }
         if let Some(ns) = ns.as_deref_mut()
         {
@@ -289,10 +289,7 @@ pub fn serve(
             Work::Pressed => std::os::seraph::log!("power button pressed"),
             Work::Rearm =>
             {
-                // The press can be a control-method button's, which leaves
-                // the fixed one as it is.
                 if let Some(armed) = &armed
-                    && armed.handled.power_button
                 {
                     events::rearm_power_button(&mut *lock(&armed.regs), &armed.layout);
                 }
@@ -735,7 +732,7 @@ fn deliver(fired: &Fired, mailbox: &Mailbox, work: &Sender<Work>)
     if fired.power_button
     {
         let _ = work.send(Work::Pressed);
-        mailbox.post(acpid_labels::EVENT_POWER_BUTTON);
+        mailbox.post(Presses::FIXED);
     }
     for &gpe in &fired.gpes
     {
@@ -859,12 +856,12 @@ fn reply_sleep_control(control: Result<SleepControl, u64>, slot: &mut Reply)
 }
 
 /// `WAIT_EVENT`: wait until an event is pending, or a later `WAIT_EVENT`
-/// supersedes this one, and reply. A delivered power-button press is
-/// cleared and the fixed button enabled again; one whose reply fails, its caller
-/// gone, is posted again for the next `WAIT_EVENT`. Either follows the
-/// reply, which reads its outcome, so the events' reply is sent first
-/// through `slot`, alone from a receiver's pooled slot, while a call waiting
-/// on `service` stays queued for the next free receiver.
+/// supersedes this one, and reply. A delivered press of the fixed power button
+/// has its status cleared and the button enabled again; a press whose reply
+/// fails, its caller gone, is posted again for the next `WAIT_EVENT`. Either
+/// follows the reply, which reads its outcome, so the events' reply is sent
+/// first through `slot`, alone from a receiver's pooled slot, while a call
+/// waiting on `service` stays queued for the next free receiver.
 fn wait_event(
     mailbox: &Mailbox,
     work: &Sender<Work>,
@@ -882,13 +879,13 @@ fn wait_event(
     mail.waiter = mail.waiter.wrapping_add(1);
     let me = mail.waiter;
     mailbox.changed.notify_all();
-    let events = loop
+    let presses = loop
     {
         if mail.waiter != me
         {
-            break 0;
+            break Presses::default();
         }
-        if mail.pending != 0
+        if mail.pending != Presses::default()
         {
             break core::mem::take(&mut mail.pending);
         }
@@ -898,6 +895,7 @@ fn wait_event(
             .unwrap_or_else(PoisonError::into_inner);
     };
     drop(mail);
+    let events = presses.events();
     if events == 0
     {
         return reply(acpid_errors::SUPERSEDED, slot);
@@ -910,9 +908,9 @@ fn wait_event(
     unsafe { slot.flush(service, ipc_buf) };
     if slot.undelivered()
     {
-        mailbox.post(events);
+        mailbox.post(presses);
     }
-    else if events & acpid_labels::EVENT_POWER_BUTTON != 0
+    else if presses.fixed
     {
         let _ = work.send(Work::Rearm);
     }

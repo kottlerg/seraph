@@ -306,6 +306,54 @@ pub fn clear(regs: &mut impl Registers, layout: &Layout)
     let _ = disable_and_clear(regs, layout, 0);
 }
 
+/// Power-button presses a `WAIT_EVENT` has to deliver, by the button pressed.
+/// The reply names them as one event, but only the fixed button waits
+/// disabled for the delivery ([`rearm_power_button`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Presses
+{
+    /// The fixed button was pressed.
+    pub fixed: bool,
+    /// A control-method button was pressed ([`crate::event_device`]).
+    pub control_method: bool,
+}
+
+impl Presses
+{
+    /// A press of the fixed button.
+    pub const FIXED: Self = Self {
+        fixed: true,
+        control_method: false,
+    };
+    /// A press of a control-method button.
+    pub const CONTROL_METHOD: Self = Self {
+        fixed: false,
+        control_method: true,
+    };
+
+    /// Add the presses of `other`.
+    pub fn add(&mut self, other: Self)
+    {
+        self.fixed |= other.fixed;
+        self.control_method |= other.control_method;
+    }
+
+    /// The events of a `WAIT_EVENT` reply that delivers these presses, a mask
+    /// of `ipc::acpid_labels::EVENT_*`; 0 when there is none.
+    #[must_use]
+    pub fn events(self) -> u64
+    {
+        if self.fixed || self.control_method
+        {
+            ipc::acpid_labels::EVENT_POWER_BUTTON
+        }
+        else
+        {
+            0
+        }
+    }
+}
+
 /// Before the `PM1a_CNT` writes that enter a sleep state (ACPI 6.5
 /// § 16.1.6): disable every GPE and every fixed event but the power button,
 /// S5's wake event, whose enable is left as it reads, and clear every
@@ -884,6 +932,27 @@ mod tests
         rearm_power_button(&mut r, &l);
         assert_eq!((r.get(0x628), r.get(0x629)), (0b110, 0b10));
         assert_eq!(r.word(0x602) & PWRBTN, PWRBTN);
+    }
+
+    // Defect caught: the delivery of a control-method button's press clearing
+    // the status of a fixed button's press nobody took, or an undelivered
+    // press posted again as another button's.
+    #[test]
+    fn a_reply_names_either_button_and_only_a_fixed_press_enables_the_fixed_button()
+    {
+        assert_eq!(Presses::default().events(), 0);
+        let mut mail = Presses::default();
+        mail.add(Presses::CONTROL_METHOD);
+        assert_eq!(mail.events(), ipc::acpid_labels::EVENT_POWER_BUTTON);
+        assert!(!mail.fixed);
+        let undelivered = core::mem::take(&mut mail);
+        assert_eq!(mail, Presses::default());
+        mail.add(undelivered);
+        assert_eq!(mail, Presses::CONTROL_METHOD);
+        mail.add(Presses::FIXED);
+        mail.add(Presses::CONTROL_METHOD);
+        assert_eq!(mail.events(), ipc::acpid_labels::EVENT_POWER_BUTTON);
+        assert!(mail.fixed);
     }
 
     #[test]

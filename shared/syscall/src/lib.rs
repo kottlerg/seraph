@@ -1718,6 +1718,12 @@ pub fn cap_bind_sole_reference(cap: u64, event_queue_cap: u64, correlator: u64) 
 /// to it, the caller among them, later. A caller that needs one of these
 /// effects waits for it.
 ///
+/// A delete that tears the object down itself, or wakes threads that waited on
+/// it, gives its CPU up between two bounded steps to a thread that is to run
+/// there, and goes on when the caller runs again. A second delete the caller
+/// makes meanwhile (in an upcall handler) can return with its rest left to the
+/// reaper.
+///
 /// Deleting an `Mmio` or `IoPort` capability unmaps the mappings and withdraws
 /// the port bindings made through it. Deleting the caller's own Thread
 /// capability is refused instead. A teardown of a Thread left `current` on a

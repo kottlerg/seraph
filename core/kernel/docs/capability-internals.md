@@ -540,14 +540,25 @@ delete can give up its CPU there, and the reaper does.
 methods are the steps. The kernel implements them (`Kernel`, `cap/object/teardown.rs`), each with
 the place of its own walk, and polls the future: a poll makes one step. The compiler makes the state
 machine, so the order of about ten walks nested in each other reads as the loops they are, and a
-walk added later cannot forget to keep its place. Asynchronous code is confined to that crate, and
-these rules make it safe in a kernel that has no executor:
+walk added later cannot forget to keep its place.
+
+An object to which no thread is bound has a short order, which the crate writes as phases
+(`Place`, over the trait `Objects`): a thread's stop, its observers and its free; the waiters of an
+event queue, a wait set or a notification, its storage and its free; the wakes of an endpoint's
+ended receivers, or the release of its waiters, and then its reference. The future goes through the
+same phases, so each order is written once. A `Place` is three words, and can be dropped at any
+pause: a teardown begun again at the object, at its first phase, goes on with what is left. So
+where a teardown leaves only such objects, its state is a `Place` and the stack of the objects left
+unreferenced (`Rest`), which its driver keeps where it likes and moves.
+
+Asynchronous code is confined to that crate, and these rules make it safe in a kernel that has no
+executor:
 
 - **Nothing is held across a pause.** The crate names no kernel type, and a step takes and returns
   plain values, so no guard and no lock can live in the future. A step that returned with a hold
-  would be the one way left: `poll_step`, the only function that polls, asserts in a debug build
-  that each step returns with the preemption depth and the interrupt state it found and without
-  `DERIVATION_LOCK`.
+  would be the one way left: `one_step`, through which every step is made, the polls included,
+  asserts in a debug build that each returns with the preemption depth and the interrupt state it
+  found and without `DERIVATION_LOCK`.
 - **There is no executor and no waker.** A pause registers nothing; whoever has the teardown polls
   it again.
 - **There is no allocation and no recursion.** The future's size is a constant of the build,
@@ -563,7 +574,8 @@ this.
 | Teardown | State | Run by |
 |---|---|---|
 | of a `CSpace` or an `AddressSpace` whose last capability a delete frees, that capability being the `CSpace`'s own | in the object's own first page (`Host`) | the delete, a step at a time, and the reaper while the delete does not ([§ Unfinished Deletes](#unfinished-deletes)) |
-| of a `CSpace` or an `AddressSpace` a create could not finish | there too | the create, to the end; the reaper when the creating thread is stopped meanwhile |
+| of any other object whose last capability a delete frees so, and the wakes and releases of an endpoint's waiters that a delete owes | a `Rest`, on the thread's stack, or in its TCB while the delete is stopped | as above |
+| of a `CSpace` or an `AddressSpace` a create could not finish | in the object's first page | the create, to the end; the reaper when the creating thread is stopped meanwhile |
 | of an object handed to the reaper ([§ Reaper](#reaper)) | on the reaper's stack | the reaper |
 | of any other object | on the stack of the thread that released it | that thread, to the end (`dealloc_object`) |
 
@@ -579,12 +591,13 @@ and every step's bound is a constant but two, which the table names.
 
 | Step | At most |
 |---|---|
+| stop a thread whose last reference is gone, and take it out of every wait | that thread, with the wait until it has left its CPU |
 | stop the threads bound to a space | 64 threads passed, or 8 stopped (`REGISTRY_BATCH_COST`), then the wait until each has left its CPU ([scheduling-internals.md](scheduling-internals.md) § Thread Registry) |
 | free their port-binding tables | the same walk |
-| free the slot of a device capability, with its object | one object: every mapping made through an `Mmio` capability, every thread bound through an `IoPort` one |
+| free the slot of a device capability, with its object | one object: the mappings made through an `Mmio` capability, at most `MMIO_MAPPINGS` (4) times its region, with one TLB shootdown for each 2 MiB; the threads bound through an `IoPort` one, at most four |
 | take slots out of the derivation forest | `MAX_DRAIN_EDITS` (256) slots |
 | release the slots' references | `RELEASE_BATCH_LEAVES` (4) leaves, 224 slots |
-| release the waiters of an endpoint, a notification, an event queue or a wait set | `DRAIN_BATCH_WAITERS` (16) waiters |
+| wake the receivers of an endpoint whose receives a delete ended; release the waiters of an endpoint, a notification, an event queue or a wait set | `DRAIN_BATCH_WAITERS` (16) waiters |
 | detach a wait set's members | `DETACH_BATCH_MEMBERS` (16) |
 | part the arena's pages from the `CSpace`; lease them; release the hold on them | `ARENA_BATCH_PAGES` (64) pages |
 | sort a donation's kept pages | `SORT_BATCH` (256) steps of the sort |
@@ -596,11 +609,14 @@ and every step's bound is a constant but two, which the table names.
 | open a page of donation records | the sort of its `RECORDS_PER_PAGE` (127) records |
 | free any other object | that object |
 
-The two are the device capability, whose object's length is the number of mappings or bindings made
-through it ([docs/threat-model.md](../../../docs/threat-model.md) § IPC Handlers), and the walk of a
-Memory object's page free list, whose nodes are at most the pages of the object
+The two are the device capability, whose length grows with the size of its region
+([docs/threat-model.md](../../../docs/threat-model.md) § IPC Handlers), and the walk of a Memory
+object's page free list, whose nodes are at most the pages of the object
 ([docs/limits.md](../../../docs/limits.md)) and as many as its owner's splits, retypes and frees
-left. Both hold the CPU in every call that makes them, a teardown's or not.
+left. Both hold the CPU in every call that makes them, a teardown's or not. A delete of an `Mmio`
+capability is one such step: it has no pause, since the mappings are to be gone when a
+revoke above the capability answers ([§ What a Leaving Capability
+Owes](#what-a-leaving-capability-owes)).
 
 A step runs with preemption disabled, because it can wait for another CPU, and masks interrupts
 except in the windows (`interrupt_window`) that the longest steps open within themselves. Between
@@ -623,10 +639,11 @@ a queued `CSpace`'s through the registry when it pins its receiver's (`ReceiverP
 field too, so every type the reaper stops threads for has it. An object reaches zero once, so only
 the call that took it there queues it, at most once at a time, and the stack holds any number of
 objects without allocating. The reaper's queue uses the same links: an object is on the queue or on
-a stack, never on both. The one object queued twice is a `CSpace` wrapper: once its slots are out of
-the forest it goes back on the stack, beneath the objects its slots hold, so its memory, which holds
-bodies of theirs, goes back after their teardowns and everything those leave ([§ Body
-Arena](#body-arena)). Every release a teardown makes pushes the object it orphans: an ancestor
+a stack, never on both, and an `Endpoint`, which can be given to the queue once for each reference,
+is on it once ([§ Reaper](#reaper)). The one object queued twice is a `CSpace` wrapper: once its
+slots are out of the forest it goes back on the stack, beneath the objects its slots hold, so its
+memory, which holds bodies of theirs, goes back after their teardowns and everything those leave ([§
+Body Arena](#body-arena)). Every release a teardown makes pushes the object it orphans: an ancestor
 Memory object's retype lease, a donation's lease, the references a dying `CSpace`'s slots hold (a
 nested `CSpace` among them), a thread's fault-handler binding and fault redirect, and the queue
 references of an owner's chain of death-observer nodes. The most recent object is torn down next,
@@ -646,17 +663,20 @@ before the locks are taken ([memory-internals.md](memory-internals.md) § Kernel
 
 So a teardown's time grows with what the owner held: with its slots, with how much was donated, each
 page of which is cleared once, and with how finely, the same memory donated as single pages costing
-one record per page. No thread waits for all of it but one that asked for it: the deleter of a
-capability of its own. The standard runtime's map retry donates one page per page-table shortfall
-(its budget top-up donates the shortfall in one call), so a process's count is of the order of its
-page-table page count, one per 2 MiB of mapped span.
+one record per page. No thread waits for all of it but one that asked for it, the deleter of a
+capability of its own, and that one gives its CPU up between two steps. The standard runtime's map
+retry donates one page per page-table shortfall (its budget top-up donates the shortfall in one
+call), so a process's count is of the order of its page-table page count, one per 2 MiB of mapped
+span.
 
 ### Unfinished Deletes
 
-A delete whose teardown lies in the dying object's page (`Host`) runs steps until the teardown is
-over or a pause finds return work that may not wait ([syscalls.md](syscalls.md) § Continued
-Syscalls). Then it gives the teardown up on a list (`cap::hosted::List`) and its call is continued.
-From there whoever comes first goes on:
+A delete runs the steps of what it owes until nothing is left or a pause finds return work that may
+not wait ([syscalls.md](syscalls.md) § Continued Syscalls). Then it gives the teardown up on a list
+(`cap::hosted::List`) and its call is continued. The state of the teardown lies in the dying
+object's page (`Host`), or, for any object but a `CSpace` and an `AddressSpace`, in the thread's TCB
+(`Rest`, a few words); a delete that is never stopped writes neither the list nor the TCB. From
+there whoever comes first goes on:
 
 - **Its thread**, when it makes the call again, takes the teardown off the list wherever it stands
   on it, and runs further steps. While the reaper is in a step of it, the thread waits for that one
@@ -669,11 +689,20 @@ The teardown therefore ends whether its thread runs again, is held, ends, or nev
 again, and its memory never waits for that thread.
 
 The thread's record of the delete is in its TCB (`OwedDelete`): the handle the call was made with,
-and the teardown. The teardown's node names the record. Either can go first, so both names are
-written under the list's lock alone, a leaf, and each is cut before what it names is freed: the
-teardown cuts the record's before its page goes back, and the dealloc of the thread cuts the node's.
-In between, while the page is being returned, the record says so (`ENDING`), and the thread's call
-or dealloc waits for the end of that one free, so a delete that returns finds the memory back.
+and the teardown, whose words lie there too when it is a `Rest`. The teardown's node, in the dying
+page or in the record, names the record. Either can go first, so both names are written under the
+list's lock alone, a leaf, and each is cut before what it names is freed: the teardown cuts the
+record's before its page goes back, and the dealloc of the thread cuts the node's. In between, while
+the page is being returned, the record says so (`ENDING`), and the thread's call or dealloc waits
+for the end of that one free, so a delete that returns finds the memory back.
+
+**The end of a thread waits for no step of the reaper.** That step can be the stop of a thread that
+waits in turn for the ending one to leave its CPU. So the reaper takes the words of a `Rest` out of
+the record for its step (`List::take`) and gives them back after it (`List::give_back`). When the
+thread ends in between, its dealloc marks that the words the reaper has belong to no record
+(`List::forget`), and the reaper puts what is left on its own queue. When the thread ends while the
+words are in the record, its dealloc puts them there (`reaper::hand_over_rest`): the object the
+teardown stands at, which the reaper begins again at its first phase, and those left unreferenced.
 
 The handle stays in the record until the call made with it returns. The slot is empty by then, so
 without the record the repeated call would fail with `InvalidCapability`; with it, the call returns
@@ -681,8 +710,9 @@ without the record the repeated call would fail with `InvalidCapability`; with i
 
 A thread has one record. A delete it makes between two entries of another, in an upcall handler or
 through a debugger's register write, runs its own teardown as long as nothing asks for the CPU; when
-it has to stop and the record is taken, it leaves its teardown to the reaper for good and returns 0.
-The effects a caller can then wait for are those of an object the reaper has ([§ Reaper](#reaper)).
+it has to stop and the record is taken, it leaves what is left to the reaper for good and returns 0.
+That holds for every object, and for the wakes and releases of an endpoint's waiters. The effects a
+caller can then wait for are those of an object the reaper has ([§ Reaper](#reaper)).
 
 ### Reaper
 
@@ -693,13 +723,14 @@ choice of whoever filled the object, and a server that deletes what a client sen
 
 **Who tears an object down.** The free of a slot releases the slot's reference through one function,
 `cap::object::release_freed`, as the last act of what the hold's capabilities owe ([§ What a Leaving
-Capability Owes](#what-a-leaving-capability-owes)), except that a delete goes on itself with a
-`CSpace` or an `AddressSpace` whose last reference it holds; every other release of a reference
-goes through `release_ref`. When the reference was the last one:
+Capability Owes](#what-a-leaving-capability-owes)); a delete has its own
+(`teardown::release_deleted`), which goes on itself with what the caller made; every other release
+of a reference goes through `release_ref`. When the reference was the last one:
 
 | Last reference dropped by | Teardown |
 |---|---|
-| a delete of a capability of the `CSpace`'s own, or a merge of the tail it consumes ([§ Origin of a Capability](#origin-of-a-capability)) | here: a `CSpace` or an `AddressSpace` with pauses ([§ Unfinished Deletes](#unfinished-deletes)), any other object to the end (`dealloc_object`), but for a device capability's |
+| a delete of a capability of the `CSpace`'s own ([§ Origin of a Capability](#origin-of-a-capability)) | here, with pauses ([§ Unfinished Deletes](#unfinished-deletes)), but for a device capability's; a `CSpace` or an `AddressSpace` that another object's teardown leaves unreferenced goes to the reaper |
+| a merge, of the tail it consumes | `LastRef::teardown`, which frees such an object in place |
 | the free of a device capability (`Mmio`, `IoPort`, `Interrupt`) by a delete or a teardown | `LastRef::teardown`, as each release that a revoke waits for ([§ What a Leaving Capability Owes](#what-a-leaving-capability-owes)) |
 | the free of any capability by a revoke, or of a buried one ([§ Unfinished Revokes](#unfinished-revokes)) by the reaper | `LastRef::teardown`: a revoke frees what others derived, whose size its caller did not choose |
 | the free of a capability that came in a message, or the source of a move | `LastRef::teardown` |
@@ -717,11 +748,20 @@ Memory object, the arena page that held its body, the Memory object that page wa
 what a delete or a merge gives back is back when the call returns.
 
 **Endpoints.** The free of the last Receive capability on an endpoint releases every thread that
-waits on it. When the capability had been sent, the free ends only the receives that came through
-it, and gives an endpoint that still has a waiter to the reaper together with the slot's reference,
-which keeps it live; the reaper releases the waiters, then the reference
-([ipc-internals.md](ipc-internals.md) § Wait Queues). An endpoint at a reference count of zero has
-no waiter left and is torn down in place.
+waits on it. A delete of a capability of the `CSpace`'s own does so itself, a batch a step. Every
+other free ends only the receives that came through the capability, and gives an endpoint that still
+has a waiter to the reaper together with the slot's reference, which keeps it live; the reaper
+releases the waiters, then the reference ([ipc-internals.md](ipc-internals.md) § Wait Queues). A
+delete that leaves its wakes to the reaper gives it the endpoint with the reference too, and the
+reaper finds from the endpoint which of the two is owed (`kind_of`): the release of every waiter
+when no Receive capability is left, the wakes of the ended receivers otherwise. An endpoint at a
+reference count of zero has no waiter left and is torn down in place.
+
+Two references on one endpoint can be given up so, one after the other, while the endpoint is on the
+queue. Its link says that it is there, the last object's naming itself, and is written under the
+queue's lock alone. The second hand-over finds it and releases its reference, since what the reaper
+does for the first does for both; when that reference is the last one after all, the reaper having
+taken the endpoint and released its own meanwhile, the thread that gave it tears the endpoint down.
 
 **Device capabilities never wait.** An `Mmio`, `IoPort` or `Interrupt` object is torn down by the
 thread that frees it, whatever its origin: a delete promises that the mappings and bindings made
@@ -1096,13 +1136,14 @@ each of which dispatches on the slot's tag and rights (a Memory slot to `slot_co
 slot with the Receive right to `receivers`). A slot without the Receive right and a fault-handler
 binding are not counted, and a wait-set membership is no reference at all. Where a release leaves
 the count at zero, the endpoint's queued callers and parked receivers are released before the
-reference goes, by `end_receives` or, for a capability that had been sent, by the reaper ([§
-Reaper](#reaper)). `CSpace::free_slot` puts the slot's reference into its batch as a `FreedRef`
-(`cap/freed_ref.rs`), which carries the capability's origin and what the free owes the endpoint: the
-end of the receives, when one may wait that came through the capability, and the release of every
-waiter, when it was the last with the Receive right. Any other freed capability costs one test ([§
-Receives Through a Capability](#receives-through-a-capability); [ipc-internals.md](ipc-internals.md)
-§ Wait Queues, Interrupt drain).
+reference goes, by the delete of a capability of the `CSpace`'s own, or by the reaper, which
+`end_receives` gives the endpoint to ([§ Reaper](#reaper)). `CSpace::free_slot` puts the slot's
+reference into its batch as a `FreedRef` (`cap/freed_ref.rs`), which carries the capability's origin
+and what the free owes the endpoint: the end of the receives, when one may wait that came through
+the capability, and the release of every waiter, when it was the last with the Receive right. Any
+other freed capability costs one test ([§ Receives Through a
+Capability](#receives-through-a-capability); [ipc-internals.md](ipc-internals.md) § Wait Queues,
+Interrupt drain).
 
 The count is the low 31 bits of the 32-bit word and cannot wrap; bit 31 is `REF_OBSERVED`, set while
 a sole-reference observer is bound (§ Sole-Reference Observers), and every reader masks it
@@ -1876,7 +1917,9 @@ reference in it. `settle` does, in this order:
 2. The end of the count.
 3. The wakes of the receivers whose receives ended, as many as the endpoint's holders made wait, and
    then the release of the references left: those to such endpoints, and those a delete took from
-   the `CSpace`'s own capabilities, whose objects its caller made as large as it chose.
+   the `CSpace`'s own capabilities, whose objects its caller made as large as it chose. This is the
+   only part at which a delete can stop and leave the rest to a later entry or to the reaper ([§
+   Unfinished Deletes](#unfinished-deletes)): what an answer waits for is over in its first entry.
 
 **The count.** `Releases` counts the batches under way in two counts in turn. One that begins counts
 in the count of the present phase, and the phase advances only when the other count is zero, so two

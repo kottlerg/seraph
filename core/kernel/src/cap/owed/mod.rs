@@ -203,15 +203,11 @@ pub enum Act<'a>
     /// given to one of them ([`cut_freed`](crate::ipc::endpoint::cut_freed)). The
     /// caller keeps the reference.
     Cut(FreedRef),
-    /// Release the reference of a sent capability
+    /// Release the reference of a sent capability, which owes no wake
     /// ([`release_freed`](super::object::release_freed)).
     Release(FreedRef),
     /// Everything a revoke's answer waits for is done: drop the count.
     Settled(UnderWay<'a>),
-    /// Wake the receivers whose receives a cut ended
-    /// ([`wake_freed`](crate::ipc::endpoint::wake_freed)), as many as the
-    /// endpoint's holders made wait. The caller keeps the reference.
-    Wake(FreedRef),
 }
 
 impl<'a> Owed<'a>
@@ -223,8 +219,13 @@ impl<'a> Owed<'a>
     /// Within the count: the cut of the receives each owes an end, once for a run
     /// of capabilities on one endpoint ([`DrainRun`]), and the release of each
     /// reference of a sent capability, a device capability's among them, whose
-    /// work no client can size. After it: the wakes, and the release of what the
-    /// caller made itself, which it can have made as long as it likes.
+    /// work no client can size. After it, with `release`: the wakes of the receivers
+    /// whose receives a cut ended, as many as the endpoint's holders made wait,
+    /// which a reference still owes that has [`Receives::used`] set, and the
+    /// release of what the caller made itself, which it can have made as long as it
+    /// likes.
+    ///
+    /// [`Receives::used`]: super::freed_ref::Receives::used
     #[inline]
     pub fn settle(mut self, act: impl FnMut(Act<'a>), mut release: impl FnMut(FreedRef))
     {
@@ -293,16 +294,12 @@ unsafe fn kernel_acts<'a>() -> impl FnMut(Act<'a>)
             unsafe { super::object::release_freed(freed) }
         }
         Act::Settled(count) => drop(count),
-        Act::Wake(freed) =>
-        {
-            // SAFETY: contract.
-            unsafe { crate::ipc::endpoint::wake_freed(freed) }
-        }
     }
 }
 
-/// The counted part of [`Owed::settle`] of the references `freed`, and the wakes
-/// it leaves. What is left in `freed` owes its release alone.
+/// The counted part of [`Owed::settle`] of the references `freed`. What is left
+/// there owes its release, and the wakes when it has
+/// [`Receives::used`](super::freed_ref::Receives::used) set.
 #[cold]
 #[inline(never)]
 fn settle_counted<'a>(
@@ -331,14 +328,6 @@ fn settle_counted<'a>(
         *entry = Some(freed);
     }
     act(Act::Settled(count));
-    for freed in freed.iter_mut().flatten()
-    {
-        if freed.receives().used
-        {
-            act(Act::Wake(*freed));
-            *freed = freed.owing_no_end();
-        }
-    }
 }
 
 #[cfg(test)]
@@ -561,7 +550,10 @@ mod tests
                 let release = |freed: FreedRef| {
                     let own = freed.origin() == Origin::Own;
                     assert_eq!(own, by == By::Delete && !device, "{by:?} {tag:?}");
-                    assert!(!freed.receives().used, "{by:?} {tag:?}");
+                    if freed.receives().used
+                    {
+                        log("wake");
+                    }
                     log("release");
                 };
                 owed.settle(
@@ -570,7 +562,6 @@ mod tests
                         Act::Cut(_) => log("cut"),
                         Act::Release(freed) => release(freed),
                         Act::Settled(_) => counted.set(false),
-                        Act::Wake(_) => log("wake"),
                     },
                     release,
                 );

@@ -984,13 +984,14 @@ fn end_self_delete(
 /// left, whoever freed the slot, unless a move or a message emptied it, which took
 /// the capability and what was made through it on to its destination.
 ///
-/// The delete of the caller's own last capability to a `CSpace` or an address
-/// space tears the object down, for a time whoever filled it chose, and ends its
-/// entry between two steps when its CPU has other work
-/// ([`super::long_call::stops_after_batch`]). It is a continued call: its thread
-/// makes it again with the same handle, which by then names no slot, and it goes
-/// on with the teardown its thread's TCB names, or finds that the reaper has
-/// ended it meanwhile (`cap::hosted`).
+/// A delete can owe work whose length others chose: the teardown of an object
+/// whose last capability was the caller's own, the wakes of the receivers whose
+/// receives the free ended, and the release of the waiters of an endpoint nobody
+/// can receive on any more. It does that in steps, and ends its entry between two
+/// when its CPU has other work ([`super::long_call::stops_after_batch`]). It is a
+/// continued call: its thread makes it again with the same handle, which by then
+/// names no slot, and it goes on with what its thread's TCB names, or finds that
+/// the reaper has ended it meanwhile (`cap::hosted`).
 #[cfg(not(test))]
 pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
 {
@@ -1093,7 +1094,7 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
         // SAFETY: the running thread's syscall with no lock held; the freed slot's
         // reference is the batch's.
         deleted = unsafe {
-            crate::cap::object::release_deleted(
+            crate::cap::object::teardown::release_deleted(
                 freed,
                 tcb,
                 slot_handle,

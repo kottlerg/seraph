@@ -881,14 +881,14 @@ service executes as built, since procmgr verified it.
   it: those of its own tree, all of them in turn, and one of each other tree of its class for each
   teardown it makes. The part that grows runs in the fair class, below the services' levels, and
   lasts longer while they are busy. It gives way to them between its syscalls and between two steps
-  of the deletes that free the process's `CSpace` and address space, none of which grows with the
-  capabilities the process held but the step that ends the mappings of an `Mmio` object, which the
-  process needs a device capability for
+  of the deletes that free the process's threads, `CSpace` and address space, none of which grows
+  with the capabilities the process held but the step that ends the mappings of an `Mmio` object,
+  which the process needs a device capability for
   ([capability-internals.md](../core/kernel/docs/capability-internals.md#teardown) § Teardown). So
-  two sessions that end such processes can keep a
-  third session's processes waiting for their teardown, one teardown of each session between two of
-  its own, and a service that ends them can do so to another service, whose restart then waits, by
-  svcmgr's retries, for the memory of its last instance
+  two sessions that end such processes can keep a third session's processes waiting for their
+  teardown, one teardown of each session between two of its own, and a service that ends them can do
+  so to another service, whose restart then waits, by svcmgr's retries, for the memory of its last
+  instance
   ([services/svcmgr/docs/restart-protocol.md](../services/svcmgr/docs/restart-protocol.md)). A
   client's memory stays charged to it until the teardown, so the delay gives it none.
 - A session's compromised view service chooses which verified seal of the profile's leader runs.

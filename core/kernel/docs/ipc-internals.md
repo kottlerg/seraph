@@ -255,16 +255,19 @@ whether the capability had been sent, so a freed capability that owes nothing co
 bits, and the endpoint is not read. What it owes is paid once `DERIVATION_LOCK` is dropped and
 before the reference is released, which keeps the endpoint to the drain's end: the end of the
 receives by the two parts of the interrupt drain (below), of which a revoke on another CPU waits for
-the first, and then the release of every waiter by `end_receives`, which `release_freed` calls. A
-dying CSpace's release of its slots owes the second alone, for the last capability. An interrupt
-window precedes each drain, so a syscall that runs many masks interrupts for one batch of one drain
-at a time. One free takes the count to zero, and it is the one that releases every waiter:
+the first, and then the release of every waiter, by the delete a batch a step
+([capability-internals.md](capability-internals.md#unfinished-deletes) § Unfinished Deletes), or by
+the reaper, to which `release_freed` gives the endpoint (`end_receives`). A dying CSpace's release
+of its slots owes the second alone, for the last capability. An interrupt window precedes each
+drain, so a syscall that runs many masks interrupts for one batch of one drain at a time. One free
+takes the count to zero, and it is the one that has every waiter released:
 
-- when the capability was the `CSpace`'s own, in place (below);
-- when it had been sent, by the reaper: the free ends the receives that came through it, if any, and
-  gives an endpoint that still has a waiter to the reaper with the slot's reference
-  ([capability-internals.md](capability-internals.md) § Reaper). Those waiters are its sender's to
-  choose, and none of them can be served meanwhile, since no receiver is left.
+- a delete of a capability of the `CSpace`'s own releases them itself (below), and gives its CPU up
+  between two batches when a thread is to run there;
+- any other free (a delete of one that had been sent, a revoke, a move) ends the receives that came
+  through it, if any, and gives an endpoint that still has a waiter to the reaper with the slot's
+  reference ([capability-internals.md](capability-internals.md) § Reaper). None of those waiters can
+  be served meanwhile, since no receiver is left.
 
 **Release when no receiver is left.** `release_waiters` releases the waiters of both queues,
 `DRAIN_BATCH_WAITERS` (16) per hold of `ep.lock` (`ipc::drain_in_batches`), with an interrupt window
@@ -308,7 +311,9 @@ endpoint is left, as a receive that begins then fails:
    whose round is older than the one it read when it began, however many the endpoint's holders have
    waiting. The first receiver of that round or a later one ends it: a receiver that receives again
    meanwhile joins behind it and is not ended twice, and receivers that keep joining do not prolong
-   it.
+   it. A delete makes it one batch a step (`wake_ended_batch`), with that round kept from one to the
+   next. When the reaper goes on with a wake that a delete left for good, it begins again with the
+   round of then, which wakes what is left.
 
 Between the two the ended receivers are the front of the queue. A call that comes then takes the
 newest queued receiver, unless that one's receive has ended too, so it finds one that may take it,
@@ -703,7 +708,7 @@ same `(*tcb).sched_lock`, which carries it to the refusing parker (see
 | `dealloc_object(Notification)` wake of every waiter (`interrupt_waiters_batch`) | removal from the waiter queue under `sig.lock` | INTERRUPTED |
 | `event_queue_drop` (`dealloc_object(EventQueue)`) wake of every waiter | removal from the waiter queue under `eq.lock` | INTERRUPTED |
 | `wait_set_drop` (`dealloc_object(WaitSet)`) wake of every waiter | removal from the waiter queue under `ws.lock` | INTERRUPTED |
-| the endpoint's send-queue drain (`release_waiters`, run by `end_receives` when the last capability with the Receive right left its slot, by the reaper when that capability had been sent, and by `dealloc_object(Endpoint)`) | dequeue under `ep.lock`, one batch per hold | episode + NO_RECEIVER (faulter: episode, `fault_outcome` = `FAULT_OUTCOME_NO_RECEIVER` (8)) |
+| the endpoint's send-queue drain (`release_waiters` and its batches, run, when the last capability with the Receive right left its slot, by the delete of a capability of the `CSpace`'s own, by the teardown of a `CSpace` that held it, and by the reaper otherwise, and by `dealloc_object(Endpoint)`) | dequeue under `ep.lock`, one batch per hold | episode + NO_RECEIVER (faulter: episode, `fault_outcome` = `FAULT_OUTCOME_NO_RECEIVER` (8)) |
 | the endpoint's recv-queue drain (`release_waiters`) | dequeue under `ep.lock`, one batch per hold | NO_RECEIVER |
 | the endpoint's interrupt drain (`cut_receives` and `wake_ended`, run when a capability that a receive came through left its slot, and by `end_carried_receives` before a call sends one) | the slot record's claim, or the dequeue, under `ep.lock`, one batch per hold | INTERRUPTED |
 | park-helper refused-commit rollbacks (`notification_wait`, `event_queue_recv`, `waitset_wait`, `endpoint_recv`'s recv-queue park) | source lock held continuously from publish to rollback — no waker ever saw the queued entry | INTERRUPTED on `ParkCommit::RefusedCancel` only; a `RefusedWake` rollback must leave the coalesced deposit deliverable |

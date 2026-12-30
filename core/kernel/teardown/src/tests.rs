@@ -11,9 +11,11 @@ use core::num::NonZeroUsize;
 use core::pin::{Pin, pin};
 use core::ptr::NonNull;
 use core::task::{Context, Poll, Waker};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
-use super::{Kind, Object, Page, Released, SORT_BATCH, Step, Steps, Stopped, teardown};
+use super::{
+    Kind, Object, Objects, Page, Place, Released, SORT_BATCH, Step, Steps, Stopped, teardown,
+};
 
 /// One step the model made, with the object it made it on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,11 +32,14 @@ enum Made
     Unload(usize),
     Frames(usize),
     DropAspace(usize),
+    SpaceObservers,
     StopThread(usize),
     FreeThread(usize),
-    Observers,
+    Observers(usize),
+    Receivers(usize),
     Waiters(usize),
     Reference(usize),
+    Sent(usize),
     Clear(usize),
     Free(usize),
     Donations(usize),
@@ -55,6 +60,11 @@ struct Model
     holds: Vec<usize>,
     /// The kept pages of each donation, by group.
     donations: Vec<Vec<Vec<usize>>>,
+    /// Observers or waiters that nobody has released yet. A step releases one.
+    waits: usize,
+    /// It has storage that is cleared before its free.
+    storage: bool,
+    freed: bool,
 }
 
 fn model(kind: Kind, refs: usize, holds: &[usize]) -> Model
@@ -64,10 +74,14 @@ fn model(kind: Kind, refs: usize, holds: &[usize]) -> Model
         refs,
         holds: holds.to_vec(),
         donations: vec![vec![vec![]], vec![vec![]]],
+        waits: 0,
+        storage: true,
+        freed: false,
     }
 }
 
-/// The model kernel. A walk takes `batches` steps.
+/// The model kernel. A walk takes `batches` steps, and each object has as many
+/// waiters.
 #[derive(Clone)]
 struct Fake
 {
@@ -93,8 +107,13 @@ impl Fake
 {
     fn new(objects: &[(usize, Model)], batches: usize) -> Self
     {
+        let waiting = |(at, object): &(usize, Model)| {
+            let mut object = object.clone();
+            object.waits = batches;
+            (*at, object)
+        };
         Self {
-            objects: objects.iter().cloned().collect(),
+            objects: objects.iter().map(waiting).collect(),
             stack: Vec::new(),
             batches,
             walked: 0,
@@ -131,6 +150,39 @@ impl Fake
         }
     }
 
+    /// Release one that waits on `object`, which is not freed.
+    fn wake(&mut self, object: Object, made: Made) -> Step
+    {
+        self.made.push(made);
+        let model = self.live(object);
+        model.waits = model.waits.saturating_sub(1);
+        if model.waits == 0
+        {
+            Step::Done
+        }
+        else
+        {
+            Step::More
+        }
+    }
+
+    fn live(&mut self, object: Object) -> &mut Model
+    {
+        let model = self.objects.get_mut(&number(object)).unwrap();
+        assert!(!model.freed, "a step on a freed object");
+        model
+    }
+
+    /// Free `object`, with what it holds.
+    fn end(&mut self, object: Object, made: Made)
+    {
+        self.made.push(made);
+        let model = self.live(object);
+        assert_eq!((model.refs, model.waits), (0, 0), "still in use: {made:?}");
+        model.freed = true;
+        self.release_all(number(object));
+    }
+
     fn release_all(&mut self, holder: usize)
     {
         for held in core::mem::take(&mut self.objects.get_mut(&holder).unwrap().holds)
@@ -165,9 +217,101 @@ fn page(page: usize) -> Page
     Page(address(page))
 }
 
+impl Objects for Fake
+{
+    fn stop_thread(&mut self, thread: Object) -> Stopped
+    {
+        self.made.push(Made::StopThread(number(thread)));
+        if self.running == Some(number(thread))
+        {
+            Stopped::GivenAway
+        }
+        else if self.live(thread).waits == 0
+        {
+            Stopped::Yes
+        }
+        else
+        {
+            Stopped::Observed
+        }
+    }
+
+    fn release_thread_observers(&mut self, thread: Object) -> Step
+    {
+        self.wake(thread, Made::Observers(number(thread)))
+    }
+
+    fn free_thread(&mut self, thread: Object)
+    {
+        self.end(thread, Made::FreeThread(number(thread)));
+    }
+
+    fn wake_receivers(&mut self, endpoint: Object, at: &mut u64) -> Step
+    {
+        let step = self.wake(endpoint, Made::Receivers(number(endpoint)));
+        *at = u64::from(step == Step::More);
+        step
+    }
+
+    fn release_waiters(&mut self, source: Object, _: &mut u64) -> Step
+    {
+        self.wake(source, Made::Waiters(number(source)))
+    }
+
+    fn release_reference(&mut self, endpoint: Object) -> bool
+    {
+        self.made.push(Made::Reference(number(endpoint)));
+        let model = self.live(endpoint);
+        model.refs = model.refs.checked_sub(1).expect("released too often");
+        model.refs == 0
+    }
+
+    fn release_sent(&mut self, endpoint: Object)
+    {
+        self.made.push(Made::Sent(number(endpoint)));
+        self.live(endpoint).refs -= 1;
+    }
+
+    fn has_storage(&self, source: Object) -> bool
+    {
+        self.objects[&number(source)].storage
+    }
+
+    fn clear_storage(&mut self, source: Object, at: &mut u64) -> Step
+    {
+        assert_eq!(self.live(source).waits, 0, "the storage is still in use");
+        self.made.push(Made::Clear(number(source)));
+        *at += 1;
+        if *at < self.batches as u64
+        {
+            Step::More
+        }
+        else
+        {
+            Step::Done
+        }
+    }
+
+    fn free(&mut self, object: Object)
+    {
+        // What waits on a plain object is not the teardown's to know.
+        if self.kind(object) == Kind::Plain
+        {
+            self.live(object).waits = 0;
+        }
+        self.end(object, Made::Free(number(object)));
+    }
+}
+
 impl Steps for Fake
 {
     type Left = Self;
+    type Objects = Self;
+
+    fn objects(&mut self) -> &mut Self
+    {
+        self
+    }
 
     fn next(&mut self) -> Option<Object>
     {
@@ -176,7 +320,12 @@ impl Steps for Fake
 
     fn kind(&self, object: Object) -> Kind
     {
-        self.objects[&number(object)].kind
+        let model = &self.objects[&number(object)];
+        if model.refs == 0 && matches!(model.kind, Kind::Ended | Kind::Unreceived)
+        {
+            return Kind::Plain;
+        }
+        model.kind
     }
 
     fn stop_bound(&mut self, space: Object) -> Step
@@ -255,50 +404,9 @@ impl Steps for Fake
         self.made.push(Made::DropAspace(number(aspace)));
     }
 
-    fn stop_thread(&mut self, thread: Object) -> Stopped
-    {
-        self.made.push(Made::StopThread(number(thread)));
-        if self.running == Some(number(thread))
-        {
-            Stopped::GivenAway
-        }
-        else
-        {
-            Stopped::Yes
-        }
-    }
-
-    fn free_thread(&mut self, thread: Object)
-    {
-        self.made.push(Made::FreeThread(number(thread)));
-        self.release_all(number(thread));
-    }
-
     fn release_observers(&mut self) -> Step
     {
-        self.walk(Made::Observers)
-    }
-
-    fn release_waiters(&mut self, source: Object) -> Step
-    {
-        self.walk(Made::Waiters(number(source)))
-    }
-
-    fn release_reference(&mut self, endpoint: Object)
-    {
-        self.made.push(Made::Reference(number(endpoint)));
-        self.release(number(endpoint));
-    }
-
-    fn clear_storage(&mut self, source: Object) -> Step
-    {
-        self.walk(Made::Clear(number(source)))
-    }
-
-    fn free(&mut self, object: Object)
-    {
-        self.made.push(Made::Free(number(object)));
-        self.release_all(number(object));
+        self.walk(Made::SpaceObservers)
     }
 
     fn next_donations(&mut self, owner: Object) -> bool
@@ -434,7 +542,7 @@ fn a_space_is_stopped_drained_released_and_only_then_given_back()
     let objects = [
         (1, model(Kind::CSpace, 0, &[2, 3, 4])),
         (2, model(Kind::AddressSpace, 1, &[])),
-        (3, model(Kind::Plain, 1, &[])),
+        (3, model(Kind::Unreceived, 1, &[])),
         (4, model(Kind::Thread, 1, &[5])),
         (5, model(Kind::Waited, 1, &[])),
     ];
@@ -449,6 +557,7 @@ fn a_space_is_stopped_drained_released_and_only_then_given_back()
         Made::Slots(1),
         Made::Waiters(3),
         Made::Reference(3),
+        Made::Free(3),
         Made::DropSlots(1),
         Made::PartPages(1),
         Made::Donations(1),
@@ -465,6 +574,7 @@ fn a_space_is_stopped_drained_released_and_only_then_given_back()
     assert!(aspace.is_sorted_by_key(|&made| done.at(made)));
     let thread = [
         Made::StopThread(4),
+        Made::Observers(4),
         Made::FreeThread(4),
         Made::Waiters(5),
         Made::Clear(5),
@@ -501,16 +611,11 @@ fn a_poll_makes_one_step_whatever_the_size_of_the_walks()
     {
         let (done, pauses) = run(Fake::new(&objects, batches), 1, || {});
         // The steps made in the poll of another one: the drop of the slots and
-        // the release of an endpoint's or a group's references.
+        // the release of a group's references.
         let joined = done
             .made
             .iter()
-            .filter(|made| {
-                matches!(
-                    made,
-                    Made::DropSlots(_) | Made::Reference(_) | Made::DonationsGone
-                )
-            })
+            .filter(|made| matches!(made, Made::DropSlots(_) | Made::DonationsGone))
             .count();
         assert_eq!(pauses + 1, done.made.len() - joined, "{batches} batches");
         assert_eq!(done.times(Made::Drain(1)), batches);
@@ -549,6 +654,123 @@ fn a_running_thread_is_left_to_another()
     fake.running = Some(1);
     let (done, _) = run(fake, 1, || {});
     assert_eq!(done.made, [Made::StopThread(1)]);
+}
+
+/// Take the teardown of `first` on without a future, a step at a time, and lose
+/// where it stands before each step of `lost`: what is left begins again from the
+/// objects, as the kernel's reaper finds them on its queue. Returns the steps.
+fn in_pieces(fake: &mut Fake, first: usize, lost: &[usize]) -> usize
+{
+    let mut lost: Vec<usize> = lost.to_vec();
+    let mut queue = VecDeque::from([first]);
+    let mut steps = 0;
+    while let Some(object) = queue.pop_front()
+    {
+        let begin = |fake: &Fake, object: usize| {
+            let object = Object(address(object));
+            Place::first(object, fake.kind(object)).unwrap()
+        };
+        let mut place = begin(fake, object);
+        loop
+        {
+            if let Some(at) = lost.iter().position(|&at| at == steps)
+            {
+                lost.remove(at);
+                queue.push_back(number(place.object()));
+                queue.extend(fake.stack.drain(..).rev());
+                break;
+            }
+            steps += 1;
+            if place.step(fake) == Step::More
+            {
+                continue;
+            }
+            let Some(next) = fake.stack.pop()
+            else
+            {
+                break;
+            };
+            place = begin(fake, next);
+        }
+    }
+    steps
+}
+
+// Guards: a teardown left at a pause to a thread that has only the object, and
+// that releases an observer or a waiter twice or not at all, frees an object
+// twice or while it is in use, or never ends.
+#[test]
+fn a_teardown_lost_at_any_pause_ends_the_same_from_the_object()
+{
+    let mut bare = model(Kind::Waited, 1, &[]);
+    bare.storage = false;
+    let objects = [
+        (1, model(Kind::Thread, 0, &[2, 3, 4])),
+        (2, model(Kind::Waited, 1, &[])),
+        (3, bare),
+        (4, model(Kind::Plain, 1, &[5])),
+        (5, model(Kind::Thread, 1, &[])),
+        (6, model(Kind::Unreceived, 1, &[4])),
+        (7, model(Kind::Ended, 1, &[4])),
+        // Another reference is left.
+        (8, model(Kind::Ended, 2, &[])),
+        (9, model(Kind::Unreceived, 2, &[])),
+    ];
+    for (first, freed) in [
+        (1, &[1, 2, 3, 4, 5][..]),
+        (6, &[6, 4, 5]),
+        (7, &[7, 4, 5]),
+        (8, &[]),
+        (9, &[]),
+    ]
+    {
+        let whole = in_pieces(&mut Fake::new(&objects, 3), first, &[]);
+        for one in 0..whole
+        {
+            // One loss, and a second at every later pause.
+            for two in one..whole * 2
+            {
+                let mut fake = Fake::new(&objects, 3);
+                in_pieces(&mut fake, first, &[one, two]);
+                let lost = format!("object {first}, lost at {one} and {two}");
+                assert!(fake.stack.is_empty(), "{lost}");
+                assert_eq!(fake.objects[&first].waits, 0, "{lost}");
+                for (&at, object) in &fake.objects
+                {
+                    assert_eq!(object.freed, freed.contains(&at), "{lost}: {at}");
+                    let frees = fake.times(Made::Free(at)) + fake.times(Made::FreeThread(at));
+                    assert_eq!(frees, usize::from(object.freed), "{lost}: {at}");
+                }
+                let kept = fake.objects[&first].refs;
+                assert_eq!(kept, usize::from(freed.is_empty()), "{lost}");
+            }
+        }
+    }
+}
+
+// Guards: a thread that deletes a capability it was sent, and pays for the
+// endpoint and what that held; and a pause where a small object needs none.
+#[test]
+fn an_object_goes_in_the_steps_its_kind_owes()
+{
+    let mut bare = model(Kind::Waited, 0, &[]);
+    bare.storage = false;
+    let objects = [
+        (1, model(Kind::Ended, 1, &[2])),
+        (2, model(Kind::Plain, 1, &[])),
+        (3, bare),
+    ];
+    let mut fake = Fake::new(&objects, 2);
+    let mut place = Place::sent_receivers(Object(address(1)));
+    assert_eq!(place.step(&mut fake), Step::More);
+    assert_eq!(place.step(&mut fake), Step::Done);
+    let made = [Made::Receivers(1), Made::Receivers(1), Made::Sent(1)];
+    assert_eq!(fake.made, made);
+    assert_eq!(fake.stack, [] as [usize; 0]);
+
+    let mut fake = Fake::new(&objects, 1);
+    assert_eq!(in_pieces(&mut fake, 3, &[]), 1);
+    assert_eq!(fake.made, [Made::Waiters(3), Made::Free(3)]);
 }
 
 // Guards: a sort that drops, repeats or misplaces a kept page, so that its

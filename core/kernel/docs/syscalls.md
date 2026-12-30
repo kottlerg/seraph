@@ -223,9 +223,9 @@ stored.
 | `SYS_MEMORY_WRITE` | `offset_pages` (1), `page_count` (2), `src_va` (3) |
 | `SYS_MEMORY_COPY` | `dst_offset` (1), `page_count` (2), `src_offset` (4) |
 
-`SYS_CAP_DELETE` is continued too, between two steps of the teardown of a `CSpace` or an
-`AddressSpace` it freed. It advances no argument: the next entry, made with the same handle, goes on
-with the teardown (§ `SYS_CAP_DELETE` (31)).
+`SYS_CAP_DELETE` is continued too, between two steps of the teardown of the object it freed, or of
+the wakes of threads that waited on an endpoint. It advances no argument: the next entry, made with
+the same handle, goes on with what is left (§ `SYS_CAP_DELETE` (31)).
 
 Every other register keeps what the thread entered with, the syscall number's among them (`rax`
 on x86-64, `a7` on RISC-V). The argument registers of the seven calls in the table are therefore not
@@ -1460,12 +1460,14 @@ binding's reference; see
 [capability-internals.md](capability-internals.md#kernel-object-reference-counting) § Kernel Object
 Reference Counting). The caller's own `Thread` object is treated differently, as below.
 
-How long the free of a `CSpace` or an `AddressSpace` takes is the choice of whoever filled it, so
-when the capability was the `CSpace`'s own the delete makes it in steps, each of a length that does
-not grow with what the object held but for the object of a device capability a `CSpace` holds, which
-goes in one step with every mapping or binding made through it
-([capability-internals.md](capability-internals.md#teardown) § Teardown). Between two steps the call
-gives its CPU up as § Continued Syscalls describes, with these points of its own:
+How long the free of an object takes is the choice of whoever filled it, or attached to it: the
+slots of a `CSpace`, the death observers of a `Thread`, the threads that wait on an endpoint, an
+event queue, a wait set or a notification. So when the capability was the `CSpace`'s own the delete
+makes the free in steps, each of a length that does not grow with what the object held, but for the
+object of a device capability, which goes in one step with every mapping or binding made through it
+([capability-internals.md](capability-internals.md#teardown) § Teardown). The wakes of the receives
+that a delete ends (below) are made in the same steps, whoever's the capability was. Between two
+steps the call gives its CPU up as § Continued Syscalls describes, with these points of its own:
 
 - The slot is freed by the first entry, and the handle names nothing from then on, for every thread.
   A later entry with the same handle by the same thread goes on with the free.
@@ -1474,19 +1476,20 @@ gives its CPU up as § Continued Syscalls describes, with these points of its ow
   delete leaves nothing behind.
 - To its caller the call returns once, 0, with the object's memory back in the Memory object it was
   retyped from.
-- No other object is freed in steps: a delete that frees an event queue, a wait set or a `Thread` of
-  the caller's own takes the interrupts pending on its CPU between two steps, and gives the CPU to
-  no thread until it returns.
-- The exception: a thread that makes a delete of another such object before the first has returned
-  (in an upcall handler, at a run-limit fault, or because a debugger wrote its registers) has the
-  second freed without it when that one must give up the CPU. The second call then returns 0 at
-  once, and its object is freed soon after, as one the reaper has; the first is unaffected.
+- What was made through the capability has ended when the first entry leaves the CPU: the mappings
+  and bindings made through a device capability are gone, and no call is given to a receive made
+  through a Receive one. What a later entry goes on with is the free, and the wakes.
+- The exception: a thread that makes another delete before the first has returned (in an upcall
+  handler, at a run-limit fault, or because a debugger wrote its registers) has the second finished
+  without it when that one must give up the CPU, whatever its object is. The second call then
+  returns 0 at once with the rest left to the reaper: its object is freed, and the threads that
+  waited on its endpoint return, soon after. The first is unaffected.
 
 Deleting a capability with the Receive right on an endpoint that a receive was made through ends
 every receive waiting on that endpoint, whichever capability it was made through, before the call
-returns: with `Interrupted`, or, when the capability was the last such one, with `NoReceiver`, as
-every queued call ends then. When the last one had come in a message, or was derived from one that
-had, the reaper ends the queued calls, soon after the call returns
+returns (but for the exception above): with `Interrupted`, or, when the capability was the last such
+one, with `NoReceiver`, as every queued call ends then. When the last one had come in a message, or
+was derived from one that had, the reaper ends the queued calls, soon after the call returns
 ([ipc-design.md](../../../docs/ipc-design.md) § Endpoints).
 
 Refused with `InvalidState`, the capability left in place, for one case: a thread may not delete any

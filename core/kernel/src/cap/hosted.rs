@@ -5,18 +5,27 @@
 
 //! Who runs a teardown that a delete began and that outlives one entry of it.
 //!
-//! The delete of a `CSpace` or an address space runs its teardown a step at a
-//! time and gives up its CPU between two steps (`syscall::long_call`). The
-//! teardown's state lies in the dying object's own page, so it needs no memory
-//! and no thread: whenever the delete stops, it offers the teardown to the
-//! reaper on the list here, and takes it back when its thread runs again.
-//! Meanwhile the reaper takes it on by a step whenever its turn comes, so it
-//! ends whether or not that thread ever runs again.
+//! A delete runs the teardown it owes a step at a time and gives up its CPU
+//! between two steps (`syscall::long_call`). The teardown's state needs no
+//! memory of its own and no thread. That of a `CSpace` or an address space lies
+//! in the dying object's page. That of anything else is a few words
+//! ([`Rest`]), which the thread keeps in its TCB while its delete is stopped.
+//! Whenever the delete stops, it offers the teardown to the reaper on the list
+//! here, and takes it back when its thread runs again. Meanwhile the reaper
+//! takes it on by a step whenever its turn comes, so it ends whether or not that
+//! thread ever runs again.
 //!
 //! A [`Node`] is the teardown's part of the protocol, an [`OwedDelete`] its
 //! thread's. Either can go first, the thread with its TCB or the teardown with
 //! the page it lies in, and each names the other, so both names are written
 //! only under the list's lock, and each is cut before what it names is freed.
+//!
+//! A [`Rest`] goes with the thread, whose end must not wait for a step of the
+//! reaper: that step can be the stop of a thread that waits, in turn, for the
+//! one that ends. The reaper therefore takes the words out of the record for its
+//! step and gives them back after it. A thread that ends meanwhile cuts the
+//! record off ([`List::forget`]), and the reaper is left with the words
+//! ([`List::give_back`]).
 //!
 //! Design: [capability-internals.md](../../docs/capability-internals.md)
 //! § Teardown.
@@ -25,7 +34,25 @@ use core::cell::UnsafeCell;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
+use kernel_teardown::Place;
+
+use super::object::CascadeStack;
 use crate::sync::Spinlock;
+
+/// What is left of a teardown that keeps no state in the object: where that of
+/// one object stands, and the objects left unreferenced so far.
+///
+/// One owner has it at a time. The place can be dropped, since a teardown begun
+/// again at the object goes on with what is left ([`Place`]), but the objects
+/// cannot: whoever has it and does not go on hands it over
+/// (`cap::reaper::hand_over_rest`).
+#[must_use = "the objects in it are leaked unless they are torn down"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Rest
+{
+    pub place: Place,
+    pub stack: CascadeStack,
+}
 
 /// Who has a teardown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +106,10 @@ const ENDING: *mut Node = core::ptr::without_provenance_mut(1);
 /// One a thread: a delete made between two entries of another (in an upcall
 /// handler) finds it taken, and leaves its own teardown to the reaper when it
 /// has to stop.
+///
+/// [`Self::node`] names either the node in the page of a dying `CSpace` or
+/// address space, or [`Self::own`], for a teardown whose state is
+/// [`Self::rest`].
 pub struct OwedDelete
 {
     /// The handle the delete was called with; 0, which names no slot, when the
@@ -89,6 +120,11 @@ pub struct OwedDelete
     /// The teardown; null once it is over. Read and written under the list's
     /// lock.
     node: AtomicPtr<Node>,
+    /// The node of the teardown in `rest`.
+    own: Node,
+    /// The teardown that `own` stands for, while nobody runs it. Read and written
+    /// under the list's lock.
+    rest: UnsafeCell<Option<Rest>>,
 }
 
 impl OwedDelete
@@ -98,7 +134,25 @@ impl OwedDelete
         Self {
             handle: AtomicU64::new(0),
             node: AtomicPtr::new(core::ptr::null_mut()),
+            own: Node::new(),
+            rest: UnsafeCell::new(None),
         }
+    }
+
+    /// The record's own node.
+    fn own(&self) -> NonNull<Node>
+    {
+        NonNull::from(&self.own)
+    }
+
+    /// Take the teardown out of the record, or put `rest` there.
+    ///
+    /// # Safety
+    /// The list's lock is held.
+    unsafe fn swap(&self, rest: Option<Rest>) -> Option<Rest>
+    {
+        // SAFETY: the field is reached only here, under the lock (contract).
+        core::mem::replace(unsafe { &mut *self.rest.get() }, rest)
     }
 
     /// Whether the running thread, whose record this is, has a delete of
@@ -117,16 +171,27 @@ impl OwedDelete
 }
 
 /// What [`List::reclaim`] found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Reclaimed
 {
     /// The caller has the teardown.
     Held(NonNull<Node>),
+    /// The caller has the teardown, which its record no longer holds.
+    Rest(Rest),
     /// The teardown is over, and its memory is back; the record is free again.
     Over,
     /// The caller's thread was stopped while it waited; the reaper keeps the
     /// teardown.
     Stopped,
+}
+
+/// Which entry of a delete offers its words ([`List::offer_rest`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry
+{
+    First,
+    /// One that took them back from the record, which is still its delete's.
+    Later,
 }
 
 /// What [`List::offer`] did.
@@ -139,11 +204,25 @@ pub struct Offered
     pub first: bool,
 }
 
+/// What [`List::take`] gives the reaper for one step.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Taken
+{
+    /// A teardown whose state lies in its object's page
+    /// ([`List::put_back`], [`List::end`]).
+    Hosted(NonNull<Node>),
+    /// One whose state is these words ([`List::give_back`], [`List::finish`]).
+    Rest(Rest),
+}
+
 /// The ends of the list.
 struct Ends
 {
     head: Option<NonNull<Node>>,
     tail: Option<NonNull<Node>>,
+    /// The record whose teardown the reaper has taken out ([`Taken::Rest`]); null
+    /// when it has none, or the thread of the record is gone.
+    lent: *const OwedDelete,
 }
 
 /// The teardowns nobody runs at the moment, in the order they are to be taken
@@ -156,7 +235,7 @@ pub struct List
 }
 
 // SAFETY: the ends, every listed or held node's state and every record's `node`
-// are read and written only under `lock`.
+// and `rest` are read and written only under `lock`.
 unsafe impl Sync for List {}
 
 /// The kernel's one list.
@@ -172,6 +251,7 @@ impl List
             ends: UnsafeCell::new(Ends {
                 head: None,
                 tail: None,
+                lent: core::ptr::null(),
             }),
         }
     }
@@ -276,6 +356,46 @@ impl List
         })
     }
 
+    /// Give up `rest`, which the delete of `handle` by the thread of `record`
+    /// holds, to whoever takes it first: the reaper, or that delete's next entry.
+    /// Returns whether the list was empty, so that the reaper may be waiting, or
+    /// `rest` when `entry` is the first and the record is another delete's.
+    ///
+    /// # Safety
+    /// `record` is the running thread's own, and its thread calls
+    /// [`Self::forget`] before it goes.
+    pub unsafe fn offer_rest(
+        &self,
+        rest: Rest,
+        record: &OwedDelete,
+        handle: u64,
+        entry: Entry,
+    ) -> Result<bool, Rest>
+    {
+        self.with(|ends| {
+            if entry == Entry::First && record.handle.load(Ordering::Relaxed) != 0
+            {
+                return Err(rest);
+            }
+            debug_assert!(
+                record.node.load(Ordering::Relaxed).is_null(),
+                "offer_rest: the record names a teardown"
+            );
+            record.handle.store(handle, Ordering::Relaxed);
+            // SAFETY: the lock is held.
+            let none = unsafe { record.swap(Some(rest)) };
+            debug_assert!(none.is_none(), "offer_rest: the record holds a teardown");
+            let own = record.own();
+            record.node.store(own.as_ptr(), Ordering::Relaxed);
+            // SAFETY: the record is live until its thread forgets the teardown;
+            // the lock is held.
+            unsafe { Self::state(own) }.owner = record;
+            // SAFETY: as above; the record named no teardown, so its node is on no
+            // list.
+            Ok(unsafe { Self::link(ends, own) })
+        })
+    }
+
     /// Take the teardown `record` names back, for its thread's next step. While
     /// the reaper has it, wait for that step to end: until `stopped` says that
     /// the thread was stopped, since the step may be waiting for it to leave its
@@ -326,6 +446,14 @@ impl List
                         return gives_up.then_some(Reclaimed::Stopped);
                     }
                 }
+                if node == record.own()
+                {
+                    record.node.store(core::ptr::null_mut(), Ordering::Relaxed);
+                    // SAFETY: the lock is held.
+                    let rest = unsafe { record.swap(None) };
+                    debug_assert!(rest.is_some(), "reclaim: the words are gone");
+                    return Some(rest.map_or(Reclaimed::Over, Reclaimed::Rest));
+                }
                 Some(Reclaimed::Held(node))
             });
             if let Some(found) = found
@@ -337,18 +465,85 @@ impl List
     }
 
     /// Take the first teardown of the list, for the reaper's next step.
-    pub fn take(&self) -> Option<NonNull<Node>>
+    pub fn take(&self) -> Option<Taken>
     {
         self.with(|ends| {
             let node = ends.head?;
             // SAFETY: on the list.
             unsafe { Self::unlink(ends, node, Holder::Reaper) };
-            Some(node)
+            // SAFETY: as above, so live; the lock is held.
+            let owner = unsafe { Self::state(node) }.owner;
+            // SAFETY: an owner is live until its thread forgets the teardown, under
+            // this lock.
+            if let Some(record) = unsafe { owner.as_ref() }
+                && record.own() == node
+            {
+                ends.lent = owner;
+                // SAFETY: the lock is held.
+                let rest = unsafe { record.swap(None) };
+                debug_assert!(rest.is_some(), "take: the words are gone");
+                return rest.map(Taken::Rest);
+            }
+            Some(Taken::Hosted(node))
         })
     }
 
-    /// Give up `node` after a step of the reaper's: to the delete that waits
-    /// for it, or to the end of the list.
+    /// Give up `rest`, of [`Taken::Rest`], after a step of the reaper's: to the
+    /// delete that waits for it, or to the end of the list. Returns it when its
+    /// thread is gone, whose record held it: it is the reaper's from here on.
+    ///
+    /// # Safety
+    /// The caller is the reaper, and `rest` is what [`Self::take`] gave it last.
+    pub unsafe fn give_back(&self, rest: Rest) -> Option<Rest>
+    {
+        self.with(|ends| {
+            let lent = core::mem::replace(&mut ends.lent, core::ptr::null());
+            // SAFETY: a record is live until `forget` has cut it from `lent`, under
+            // this lock.
+            let Some(record) = (unsafe { lent.as_ref() })
+            else
+            {
+                return Some(rest);
+            };
+            // SAFETY: the lock is held.
+            let none = unsafe { record.swap(Some(rest)) };
+            debug_assert!(none.is_none(), "give_back: the record holds a teardown");
+            let own = record.own();
+            // SAFETY: in the live record; the lock is held.
+            let state = unsafe { Self::state(own) };
+            if core::mem::take(&mut state.wanted)
+            {
+                state.holder = Holder::Deleter;
+            }
+            else
+            {
+                // SAFETY: as above; the reaper's node is on no list.
+                unsafe { Self::link(ends, own) };
+            }
+            None
+        })
+    }
+
+    /// The teardown of [`Taken::Rest`] is over: its record names none any more.
+    ///
+    /// # Safety
+    /// The caller is the reaper, and ended what [`Self::take`] gave it last.
+    pub unsafe fn finish(&self)
+    {
+        self.with(|ends| {
+            let lent = core::mem::replace(&mut ends.lent, core::ptr::null());
+            // SAFETY: as in `give_back`.
+            if let Some(record) = unsafe { lent.as_ref() }
+            {
+                record.node.store(core::ptr::null_mut(), Ordering::Relaxed);
+                // SAFETY: in the live record; the lock is held.
+                unsafe { Self::state(record.own()) }.wanted = false;
+            }
+        });
+    }
+
+    /// Give up `node`, of [`Taken::Hosted`], after a step of the reaper's: to the
+    /// delete that waits for it, or to the end of the list.
     ///
     /// # Safety
     /// The caller is the reaper and has `node` from [`Self::take`]; it is not
@@ -392,13 +587,20 @@ impl List
     }
 
     /// The thread of `record` is gone: cut its teardown's name of it, or wait
-    /// until the teardown that is ending has cut it.
+    /// until the teardown that is ending has cut it. Returns the teardown when
+    /// the record held it, which is the caller's to hand over.
+    ///
+    /// The wait is for the free of one page. A step of the reaper's is never
+    /// waited for: when the reaper has the teardown of the record, it is told that
+    /// the record is gone and keeps it ([`Self::give_back`]).
     ///
     /// # Safety
     /// The thread runs on no CPU and never does again.
-    pub unsafe fn forget(&self, record: &OwedDelete)
+    #[must_use = "a teardown whose thread is gone is handed over"]
+    pub unsafe fn forget(&self, record: &OwedDelete) -> Option<Rest>
     {
-        while !self.with(|_| {
+        let mut left = None;
+        while !self.with(|ends| {
             let node = record.node.load(Ordering::Relaxed);
             if node == ENDING
             {
@@ -414,13 +616,30 @@ impl List
                     "a dead thread still holds a teardown"
                 );
                 state.owner = core::ptr::null();
+                let holder = state.holder;
                 record.node.store(core::ptr::null_mut(), Ordering::Relaxed);
+                if node == record.own()
+                {
+                    if holder == Holder::Reaper
+                    {
+                        ends.lent = core::ptr::null();
+                    }
+                    else
+                    {
+                        // SAFETY: on the list, since the thread does not hold it
+                        // (above).
+                        unsafe { Self::unlink(ends, node, Holder::Deleter) };
+                        // SAFETY: the lock is held.
+                        left = unsafe { record.swap(None) };
+                    }
+                }
             }
             true
         })
         {
             core::hint::spin_loop();
         }
+        left
     }
 }
 
@@ -449,6 +668,8 @@ impl Ending
 #[cfg(test)]
 mod tests
 {
+    use core::sync::atomic::{AtomicBool, AtomicU32};
+
     use super::*;
 
     const NEVER: fn() -> bool = || false;
@@ -456,6 +677,47 @@ mod tests
     fn at(node: &Node) -> NonNull<Node>
     {
         NonNull::from(node)
+    }
+
+    fn hosted(node: &Node) -> Taken
+    {
+        Taken::Hosted(at(node))
+    }
+
+    /// The words of a teardown that stands at `object`.
+    fn rest_of(object: kernel_teardown::Object) -> Rest
+    {
+        Rest {
+            place: Place::first(object, kernel_teardown::Kind::Plain).unwrap(),
+            stack: CascadeStack::new(),
+        }
+    }
+
+    /// [`rest_of`] an object that is only compared.
+    fn rest(object: &Node) -> Rest
+    {
+        rest_of(kernel_teardown::Object(at(object).cast()))
+    }
+
+    /// [`List::offer_rest`], of a record that is the calling test's, which
+    /// forgets it or takes the words back before it goes.
+    fn offer(
+        list: &List,
+        rest: Rest,
+        record: &OwedDelete,
+        handle: u64,
+        entry: Entry,
+    ) -> Result<bool, Rest>
+    {
+        // SAFETY: as above.
+        unsafe { list.offer_rest(rest, record, handle, entry) }
+    }
+
+    /// [`List::give_back`], by a test that plays the reaper, of what it took last.
+    fn give_back(list: &List, rest: Rest) -> Option<Rest>
+    {
+        // SAFETY: as above.
+        unsafe { list.give_back(rest) }
     }
 
     // Guards: a teardown that a stopped delete leaves is lost, taken by both, or
@@ -484,19 +746,22 @@ mod tests
             // SAFETY: the record is this test's.
             let mine = unsafe { list.reclaim(&records[back], NEVER) };
             assert_eq!(mine, Reclaimed::Held(at(&nodes[back])));
-            let rest: Vec<_> = core::iter::from_fn(|| list.take()).collect();
-            let others: Vec<_> = (0..nodes.len())
-                .filter(|&i| i != back)
-                .map(|i| at(&nodes[i]))
-                .collect();
-            assert_eq!(rest, others, "the others keep their order");
-            for (i, taken) in (0..nodes.len()).filter(|&i| i != back).zip(rest)
+            let others: Vec<_> = (0..nodes.len()).filter(|&i| i != back).collect();
+            for &i in &others
+            {
+                assert_eq!(
+                    list.take(),
+                    Some(hosted(&nodes[i])),
+                    "the others keep their order"
+                );
+            }
+            for i in others
             {
                 // SAFETY: taken above.
-                unsafe { list.put_back(taken) };
+                unsafe { list.put_back(at(&nodes[i])) };
                 // SAFETY: as above.
                 let mine = unsafe { list.reclaim(&records[i], NEVER) };
-                assert_eq!(mine, Reclaimed::Held(taken));
+                assert_eq!(mine, Reclaimed::Held(at(&nodes[i])));
             }
             assert_eq!(list.take(), None);
         }
@@ -521,8 +786,8 @@ mod tests
         // Offered again, it keeps its record.
         // SAFETY: as above.
         assert!(unsafe { list.offer(at(&first), Some((&record, 7))) }.owned);
-        assert_eq!(list.take(), Some(at(&second)));
-        assert_eq!(list.take(), Some(at(&first)));
+        assert_eq!(list.take(), Some(hosted(&second)));
+        assert_eq!(list.take(), Some(hosted(&first)));
     }
 
     // Guards: a delete that comes back while the reaper is in a step takes the
@@ -537,7 +802,7 @@ mod tests
         let record = OwedDelete::new();
         // SAFETY: live, held by this test; the record is its own.
         let _ = unsafe { list.offer(at(&node), Some((&record, 7))) };
-        assert_eq!(list.take(), Some(at(&node)));
+        assert_eq!(list.take(), Some(hosted(&node)));
         let mut asked = 0;
         let stopped = || {
             asked += 1;
@@ -555,7 +820,7 @@ mod tests
 
         // SAFETY: as above.
         let _ = unsafe { list.offer(at(&node), Some((&record, 7))) };
-        assert_eq!(list.take(), Some(at(&node)));
+        assert_eq!(list.take(), Some(hosted(&node)));
         let mut asked = 0;
         let stopped = || {
             asked += 1;
@@ -566,7 +831,7 @@ mod tests
         assert_eq!(left, Reclaimed::Stopped);
         // SAFETY: taken above.
         unsafe { list.put_back(at(&node)) };
-        assert_eq!(list.take(), Some(at(&node)), "it is back on the list");
+        assert_eq!(list.take(), Some(hosted(&node)), "it is back on the list");
 
         // Handed over in the moment its thread is stopped, it has a holder.
         let mut asked = 0;
@@ -595,7 +860,7 @@ mod tests
         let ended = Box::new(Node::new());
         // SAFETY: live, held by this test; the record is its own.
         let _ = unsafe { list.offer(at(&ended), Some((&*record, 7))) };
-        assert_eq!(list.take(), Some(at(&ended)));
+        assert_eq!(list.take(), Some(hosted(&ended)));
         // SAFETY: taken above.
         let mut ending = Some(unsafe { list.end(at(&ended)) });
         drop(ended);
@@ -617,55 +882,372 @@ mod tests
         // SAFETY: as above.
         let _ = unsafe { list.offer(at(&left), Some((&*record, 9))) };
         // SAFETY: no thread of this record runs again.
-        unsafe { list.forget(&record) };
+        assert_eq!(unsafe { list.forget(&record) }, None);
         drop(record);
-        assert_eq!(list.take(), Some(at(&left)));
+        assert_eq!(list.take(), Some(hosted(&left)));
         // SAFETY: taken above.
         let ending = unsafe { list.end(at(&left)) };
         assert!(ending.0.is_null(), "it names no record");
         ending.settle(&list);
     }
 
+    // Guards: the words of a teardown that a stopped delete leaves are lost, taken by
+    // both, or left in a record that seems to name none; and a delete made between
+    // two entries of another writes over them.
+    #[test]
+    fn words_offered_are_taken_once_by_the_reaper_or_by_their_delete()
+    {
+        let list = List::new();
+        let (first, second, page) = (Node::new(), Node::new(), Node::new());
+        let (record, other) = (OwedDelete::new(), OwedDelete::new());
+        for by_reaper in [false, true]
+        {
+            assert_eq!(
+                offer(&list, rest(&first), &record, 7, Entry::First),
+                Ok(true)
+            );
+            // SAFETY: live, held by this test; the record is its own.
+            assert!(!unsafe { list.offer(at(&page), Some((&other, 7))) }.first);
+            let refused = offer(&list, rest(&second), &record, 9, Entry::First);
+            assert_eq!(refused, Err(rest(&second)), "the record is taken");
+            if by_reaper
+            {
+                // The reaper's steps, between which the list turns.
+                for _ in 0..2
+                {
+                    assert_eq!(list.take(), Some(Taken::Rest(rest(&first))));
+                    assert_eq!(give_back(&list, rest(&first)), None);
+                    assert_eq!(list.take(), Some(hosted(&page)));
+                    // SAFETY: taken above.
+                    unsafe { list.put_back(at(&page)) };
+                }
+            }
+            // SAFETY: the record is this test's.
+            let mine = unsafe { list.reclaim(&record, NEVER) };
+            assert_eq!(mine, Reclaimed::Rest(rest(&first)));
+            // The same delete stops again.
+            assert_eq!(
+                offer(&list, rest(&first), &record, 7, Entry::Later),
+                Ok(false)
+            );
+            // SAFETY: as above.
+            let mine = unsafe { list.reclaim(&record, NEVER) };
+            assert_eq!(mine, Reclaimed::Rest(rest(&first)));
+            record.settle();
+            // SAFETY: as above.
+            let mine = unsafe { list.reclaim(&other, NEVER) };
+            assert_eq!(mine, Reclaimed::Held(at(&page)));
+            other.settle();
+            assert_eq!(list.take(), None);
+        }
+    }
+
+    // Guards: a delete that comes back during a step of the reaper's takes words that
+    // are not there, or waits for ever: for words given back, for a teardown that
+    // ended in that step, and in a thread that is stopped meanwhile.
+    #[test]
+    fn a_delete_waits_for_words_the_reaper_has()
+    {
+        let list = List::new();
+        let object = Node::new();
+        let record = OwedDelete::new();
+        assert_eq!(
+            offer(&list, rest(&object), &record, 7, Entry::First),
+            Ok(true)
+        );
+        assert_eq!(list.take(), Some(Taken::Rest(rest(&object))));
+        let mut asked = 0;
+        let stopped = || {
+            asked += 1;
+            if asked == 3
+            {
+                assert_eq!(give_back(&list, rest(&object)), None);
+            }
+            false
+        };
+        // SAFETY: the record is this test's.
+        let mine = unsafe { list.reclaim(&record, stopped) };
+        assert_eq!(mine, Reclaimed::Rest(rest(&object)));
+        assert_eq!(list.take(), None, "it is on no list as well");
+
+        assert_eq!(
+            offer(&list, rest(&object), &record, 7, Entry::Later),
+            Ok(true)
+        );
+        assert_eq!(list.take(), Some(Taken::Rest(rest(&object))));
+        let mut asked = 0;
+        let stopped = || {
+            asked += 1;
+            asked == 2
+        };
+        // SAFETY: as above.
+        let left = unsafe { list.reclaim(&record, stopped) };
+        assert_eq!(left, Reclaimed::Stopped);
+        assert_eq!(give_back(&list, rest(&object)), None);
+        assert_eq!(
+            list.take(),
+            Some(Taken::Rest(rest(&object))),
+            "it is on the list"
+        );
+
+        let mut asked = 0;
+        let stopped = || {
+            asked += 1;
+            if asked == 3
+            {
+                // SAFETY: the reaper's part, played here, took it.
+                unsafe { list.finish() };
+            }
+            false
+        };
+        // SAFETY: as above.
+        let over = unsafe { list.reclaim(&record, stopped) };
+        assert_eq!(over, Reclaimed::Over);
+        assert_eq!(record.handle.load(Ordering::Relaxed), 0, "free again");
+        assert_eq!(
+            offer(&list, rest(&object), &record, 9, Entry::First),
+            Ok(true)
+        );
+        // SAFETY: as above.
+        let mine = unsafe { list.reclaim(&record, NEVER) };
+        assert_eq!(mine, Reclaimed::Rest(rest(&object)), "nobody else waits");
+    }
+
+    // Guards: the end of a thread that waits for a step of the reaper's, which can
+    // be the stop of a thread that waits for this one (it would hang here); the
+    // words lost with the TCB, or torn down by both; and a step that writes the
+    // record of a thread whose TCB is freed.
+    #[test]
+    fn a_thread_that_ends_during_a_step_leaves_the_words_to_the_reaper()
+    {
+        let list = List::new();
+        let object = Node::new();
+        let own = || {
+            let record = Box::new(OwedDelete::new());
+            let offered = offer(&list, rest(&object), &record, 7, Entry::First);
+            assert_eq!(offered, Ok(true));
+            record
+        };
+        // On the list, they are the ending thread's to hand over.
+        let record = own();
+        // SAFETY: no thread of this record runs again.
+        assert_eq!(unsafe { list.forget(&record) }, Some(rest(&object)));
+        drop(record);
+        assert_eq!(list.take(), None);
+
+        // Inside a step that leaves something, and inside the last one.
+        let record = own();
+        assert_eq!(list.take(), Some(Taken::Rest(rest(&object))));
+        // SAFETY: as above.
+        assert_eq!(unsafe { list.forget(&record) }, None);
+        drop(record);
+        assert_eq!(give_back(&list, rest(&object)), Some(rest(&object)));
+        assert_eq!(list.take(), None);
+        let record = own();
+        assert_eq!(list.take(), Some(Taken::Rest(rest(&object))));
+        // SAFETY: as above.
+        assert_eq!(unsafe { list.forget(&record) }, None);
+        drop(record);
+        // SAFETY: taken above.
+        unsafe { list.finish() };
+
+        // After the step.
+        let record = own();
+        assert_eq!(list.take(), Some(Taken::Rest(rest(&object))));
+        assert_eq!(give_back(&list, rest(&object)), None);
+        // SAFETY: as above.
+        assert_eq!(unsafe { list.forget(&record) }, Some(rest(&object)));
+        drop(record);
+        assert_eq!(list.take(), None);
+    }
+
+    /// A teardown of a few steps, whose state lies in its page (`node`) or in
+    /// words that name it.
+    #[repr(C)]
+    struct Model
+    {
+        node: Node,
+        running: AtomicBool,
+        steps: AtomicU32,
+    }
+
+    const STEPS: u32 = 6;
+
+    struct Shared
+    {
+        list: List,
+        ended: AtomicU32,
+        over: AtomicBool,
+    }
+
+    /// One step of the model, which nobody else makes meanwhile. Returns whether
+    /// it was the last.
+    fn alone(model: NonNull<Model>) -> bool
+    {
+        // SAFETY: a live model, which the caller has.
+        let model = unsafe { model.as_ref() };
+        assert!(!model.running.swap(true, Ordering::Acquire), "two run it");
+        let ended = model.steps.fetch_add(1, Ordering::Relaxed) + 1 == STEPS;
+        model.running.store(false, Ordering::Release);
+        ended
+    }
+
+    fn step(node: NonNull<Node>, shared: &Shared) -> bool
+    {
+        // A node starts its model.
+        let ended = alone(node.cast::<Model>());
+        if ended
+        {
+            // SAFETY: the caller has the node.
+            let ending = unsafe { shared.list.end(node) };
+            // SAFETY: the last reference to the model, boxed by the test.
+            drop(unsafe { Box::from_raw(node.as_ptr().cast::<Model>()) });
+            ending.settle(&shared.list);
+            shared.ended.fetch_add(1, Ordering::Relaxed);
+        }
+        ended
+    }
+
+    fn step_rest(rest: &Rest, shared: &Shared) -> bool
+    {
+        let model = rest.place.object().0.cast::<Model>();
+        let ended = alone(model);
+        if ended
+        {
+            // SAFETY: the last reference to the model, boxed by the test.
+            drop(unsafe { Box::from_raw(model.as_ptr()) });
+            shared.ended.fetch_add(1, Ordering::Relaxed);
+        }
+        ended
+    }
+
+    /// The reaper's part, until nobody offers anything any more.
+    fn reap(shared: &Shared)
+    {
+        loop
+        {
+            // Read first: what was offered before it is still taken.
+            let over = shared.over.load(Ordering::Acquire);
+            match shared.list.take()
+            {
+                Some(Taken::Hosted(node)) =>
+                {
+                    if !step(node, shared)
+                    {
+                        // SAFETY: taken above.
+                        unsafe { shared.list.put_back(node) };
+                    }
+                }
+                Some(Taken::Rest(rest)) =>
+                {
+                    if step_rest(&rest, shared)
+                    {
+                        // SAFETY: taken above.
+                        unsafe { shared.list.finish() };
+                    }
+                    else if let Some(rest) = give_back(&shared.list, rest)
+                    {
+                        while !step_rest(&rest, shared)
+                        {}
+                    }
+                }
+                None if over => break,
+                None => std::thread::yield_now(),
+            }
+        }
+    }
+
+    /// The part of a thread that deletes `model`, whose state lies in its page:
+    /// it dies after `entries` entries, or finishes its call.
+    fn delete_page(model: NonNull<Model>, entries: u32, shared: &Shared)
+    {
+        let record = Box::new(OwedDelete::new());
+        let mut held = Some(model.cast::<Node>());
+        for _ in 0..entries
+        {
+            let Some(node) = held.take()
+            else
+            {
+                break;
+            };
+            if step(node, shared)
+            {
+                break;
+            }
+            // SAFETY: held; the record is this thread's.
+            let _ = unsafe { shared.list.offer(node, Some((&record, 7))) };
+            // SAFETY: the record is this thread's.
+            held = match unsafe { shared.list.reclaim(&record, NEVER) }
+            {
+                Reclaimed::Held(node) => Some(node),
+                Reclaimed::Over => None,
+                Reclaimed::Rest(_) | Reclaimed::Stopped =>
+                {
+                    unreachable!("nobody stops it, and its state is in its page")
+                }
+            };
+        }
+        if let Some(node) = held
+        {
+            // SAFETY: held; the record is this thread's.
+            let _ = unsafe { shared.list.offer(node, Some((&record, 7))) };
+        }
+        // SAFETY: nothing of this record's thread runs again.
+        assert_eq!(unsafe { shared.list.forget(&record) }, None);
+    }
+
+    /// [`delete_page`], of a teardown whose state is words.
+    fn delete_words(model: NonNull<Model>, entries: u32, shared: &Shared)
+    {
+        let record = Box::new(OwedDelete::new());
+        let mut held = Some(rest_of(kernel_teardown::Object(model.cast())));
+        let mut entry = Entry::First;
+        for _ in 0..entries
+        {
+            let Some(rest) = held.take()
+            else
+            {
+                break;
+            };
+            if step_rest(&rest, shared)
+            {
+                break;
+            }
+            let offered = offer(&shared.list, rest, &record, 7, entry);
+            assert!(offered.is_ok(), "its own record");
+            entry = Entry::Later;
+            // SAFETY: the record is this thread's.
+            held = match unsafe { shared.list.reclaim(&record, NEVER) }
+            {
+                Reclaimed::Rest(rest) => Some(rest),
+                Reclaimed::Over => None,
+                Reclaimed::Held(_) | Reclaimed::Stopped =>
+                {
+                    unreachable!("nobody stops it, and its state is in its record")
+                }
+            };
+        }
+        if let Some(rest) = held
+        {
+            let offered = offer(&shared.list, rest, &record, 7, entry);
+            assert!(offered.is_ok(), "its own record");
+        }
+        // SAFETY: nothing of this record's thread runs again.
+        if let Some(rest) = unsafe { shared.list.forget(&record) }
+        {
+            while !step_rest(&rest, shared)
+            {}
+        }
+    }
+
     // Guards: any order of a delete's entries, the reaper's steps and the
     // thread's death that runs a step twice at once, loses the teardown, or
     // frees what the other side still names. Two threads take on many teardowns
-    // of a few steps each; a step checks that it is alone.
+    // of a few steps each, whose state lies in the object and in the record by
+    // turns; a step checks that it is alone.
     #[test]
     fn a_delete_and_the_reaper_never_run_one_teardown_at_once()
     {
-        use core::sync::atomic::{AtomicBool, AtomicU32};
-        const STEPS: u32 = 6;
-        #[repr(C)]
-        struct Model
-        {
-            node: Node,
-            running: AtomicBool,
-            steps: AtomicU32,
-        }
-        struct Shared
-        {
-            list: List,
-            ended: AtomicU32,
-            over: AtomicBool,
-        }
-        fn step(node: NonNull<Node>, shared: &Shared) -> bool
-        {
-            // SAFETY: a node starts a live model, which the caller has.
-            let model = unsafe { node.cast::<Model>().as_ref() };
-            assert!(!model.running.swap(true, Ordering::Acquire), "two run it");
-            let ended = model.steps.fetch_add(1, Ordering::Relaxed) + 1 == STEPS;
-            model.running.store(false, Ordering::Release);
-            if ended
-            {
-                // SAFETY: the caller has the node.
-                let ending = unsafe { shared.list.end(node) };
-                // SAFETY: the last reference to the model, boxed below.
-                drop(unsafe { Box::from_raw(node.as_ptr().cast::<Model>()) });
-                ending.settle(&shared.list);
-                shared.ended.fetch_add(1, Ordering::Relaxed);
-            }
-            ended
-        }
         let rounds = if cfg!(miri) { 40 } else { 4000 };
         let shared = Shared {
             list: List::new(),
@@ -673,64 +1255,23 @@ mod tests
             over: AtomicBool::new(false),
         };
         std::thread::scope(|threads| {
-            threads.spawn(|| {
-                loop
-                {
-                    // Read first: what was offered before it is still taken.
-                    let over = shared.over.load(Ordering::Acquire);
-                    match shared.list.take()
-                    {
-                        Some(node) =>
-                        {
-                            if !step(node, &shared)
-                            {
-                                // SAFETY: taken above.
-                                unsafe { shared.list.put_back(node) };
-                            }
-                        }
-                        None if over => break,
-                        None => std::thread::yield_now(),
-                    }
-                }
-            });
+            threads.spawn(|| reap(&shared));
             for round in 0..rounds
             {
-                let record = Box::new(OwedDelete::new());
-                let model = Box::new(Model {
+                let model = NonNull::from(Box::leak(Box::new(Model {
                     node: Node::new(),
                     running: AtomicBool::new(false),
                     steps: AtomicU32::new(0),
-                });
-                let mut held = Some(NonNull::from(Box::leak(model)).cast::<Node>());
-                // The thread dies after so many entries, or finishes its call.
-                for _ in 0..round % 8
+                })));
+                let delete = if round % 16 < 8
                 {
-                    let Some(node) = held.take()
-                    else
-                    {
-                        break;
-                    };
-                    if step(node, &shared)
-                    {
-                        break;
-                    }
-                    // SAFETY: held; the record is this thread's.
-                    let _ = unsafe { shared.list.offer(node, Some((&record, 7))) };
-                    // SAFETY: the record is this thread's.
-                    held = match unsafe { shared.list.reclaim(&record, NEVER) }
-                    {
-                        Reclaimed::Held(node) => Some(node),
-                        Reclaimed::Over => None,
-                        Reclaimed::Stopped => unreachable!("nobody stops it"),
-                    };
+                    delete_page
                 }
-                if let Some(node) = held
+                else
                 {
-                    // SAFETY: held; the record is this thread's.
-                    let _ = unsafe { shared.list.offer(node, Some((&record, 7))) };
-                }
-                // SAFETY: nothing of this record's thread runs again.
-                unsafe { shared.list.forget(&record) };
+                    delete_words
+                };
+                delete(model, round % 8, &shared);
             }
             shared.over.store(true, Ordering::Release);
         });

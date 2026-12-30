@@ -2557,7 +2557,9 @@ mod tests
     fn a_hold_shorter_than_the_patience_delays_the_read_alone()
     {
         let disk = disk_image(&[(0xE5, 34, 99, 0)]);
-        for from in 0..40
+        // The first look for the driver's signal takes a second, and the read
+        // of each block 1 ms after it.
+        for from in (0..40).chain(1_000..1_040)
         {
             let driver = Driver::new(&disk, from..from + 3_000, blk_errors::REGION_PENDING);
             let gpt = driver

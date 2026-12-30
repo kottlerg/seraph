@@ -406,11 +406,12 @@ bound of that `RESUME` is treated as in § Failure after the wake.
 ### What a client sees
 
 - **A kept driver's client** sees nothing but a delay: its call waits until the driver serves again.
-  swapd is one, so a process that touches a page on disk during the device phase waits, and the page
-  is read after the wake, and no page is written to disk meanwhile. vfsd bounds its own calls to a
-  `block` driver (`BLK_ANSWER_TIMEOUT_MS`, 60 s), and `virtio-blk` answers them throughout the
-  phase, so the bound tells a failed driver from a held one: a partition is registered and retired
-  as ever, and a read of a partition table is answered that the disk serves no transfer yet.
+  swapd is one, so from the `SUSPEND` of the swap disk's driver to its `RESUME` no page is written
+  to disk, and a process that touches a page on disk waits until the page is read after that
+  `RESUME`. vfsd bounds its own calls to a `block` driver (`BLK_ANSWER_TIMEOUT_MS`, 60 s), and
+  `virtio-blk` answers them throughout the phase, so the bound tells a failed driver from a held
+  one: a partition is registered and retired as ever, and a read of a partition table is answered
+  that the disk serves no transfer yet.
 - **A mount of a held disk that was not read yet** is the one exception. vfsd trusts a `block`
   driver less than itself, and a driver can say without end that it is held, so vfsd waits 5 s
   (`REGION_WAIT`), sets the disk aside unread and goes on. A `MOUNT` or a `GET_SWAP_PARTITION` that

@@ -772,9 +772,9 @@ the lines each of the three writes with a synchronous call
 ([services/logd/README.md](../../logd/README.md)), and swapd's writes chunks out at `CRITICAL` and
 restores them ([services/swapd/README.md](../../swapd/README.md)).
 
-A service on the path of a wake from a system sleep is a reserve service too: from the start of the
-device phase until the swap disk's driver has resumed, no page can come back from disk or leave for
-it, so the machine must come back whatever its memory
+A service on the path of a wake from a system sleep is a reserve service too: from the `SUSPEND` of
+the swap disk's driver to its `RESUME`, no page can come back from disk or leave for it, so the
+machine must come back whatever its memory
 ([memmgr Memory Pool § Disk tier](../../memmgr/docs/memory-pool.md#disk-tier), **A system sleep**).
 That is why the sixth recipe, pwrmgr's, sets the key and an actuator's must. pwrmgr's pages are
 never evicted without it, since svcmgr creates it pinned, but outside the reserve memmgr refuses its

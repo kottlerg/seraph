@@ -43,7 +43,7 @@ firmware-tables/
 |---|---|
 | `bytes` | A `u8`, and a little- or big-endian `u16`, `u32` and `u64`, read only where it lies wholly inside the buffer, else zero |
 | `acpi` | The RSDP's XSDT address, an SDT header's length, signature and OEM table ID, the XSDT's entries, the MCFG's allocation entries as `EcamLocation` windows, and the MADT's interrupt-controller structures as their type, offset and length (ACPI 6.5 § 5.2) |
-| `fadt` | The fixed register blocks, a hardware-reduced platform's sleep control and status registers, `RESET_REG` and its value, `SCI_INT`, `CENTURY`, and the addresses of the DSDT and the FACS (ACPI 6.5 § 5.2.9) |
+| `fadt` | The fixed register blocks, a hardware-reduced platform's sleep control and status registers, `RESET_REG` and its value, `SCI_INT`, the RTC's alarm date and century register indices and whether its alarm wakes the machine, and the addresses of the DSDT and the FACS (ACPI 6.5 § 5.2.9) |
 | `dmar` | The DMAR's remapping structures: each DRHD unit and RMRR region, with the byte range of its device scopes (Intel VT-d 4.1 chapter 8) |
 | `spcr` | The console UART's interface type, base address and interrupt |
 | `fdt` | A blob's header, the structure block's tokens as an iterator of events (`Fdt::events`, `Fdt::events_at`), a property's value and its offset in the blob, the strings block, the `compatible` list match, and a `reg` property's first pair (Devicetree Specification 0.4 chapter 5) |

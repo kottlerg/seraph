@@ -17,8 +17,8 @@ No service asks for a sleep today. Two parts of the path exist:
   `NotSupported` where the machine would go to sleep and starts the CPUs again, until its resume
   path exists ([#1934](https://github.com/kottlerg/seraph/issues/1934)). ktest is its one caller.
 - devmgr's device phase, § Before the sleep and § After the wake. devmgr takes it on request, and
-  nothing but svctest requests it; the kept drivers refuse their `SUSPEND` until each has hooks of
-  its own, so every phase ends in an abort.
+  nothing but svctest requests it; the `tpm` and `rtc` drivers suspend and resume, and the `block`
+  driver refuses its `SUSPEND` until it has hooks of its own, so every phase ends in an abort.
 
 Design intent; not yet implemented: every other statement about a sleep in this document. The launch
 of a machine that can sleep exists, `cargo xtask run --suspend` ([build-system.md](build-system.md)
@@ -28,9 +28,8 @@ that owns it. § Evidence records what QEMU does, as measured with a throwaway E
 enters the sleep state itself.
 
 The work left is v0.1.9's: the kernel's resume on x86-64
-([#1934](https://github.com/kottlerg/seraph/issues/1934)), devmgr and the drivers
-([#1935](https://github.com/kottlerg/seraph/issues/1935) to
-[#1939](https://github.com/kottlerg/seraph/issues/1939)), the disk tier
+([#1934](https://github.com/kottlerg/seraph/issues/1934)), the `block` driver
+([#1938](https://github.com/kottlerg/seraph/issues/1938)), the disk tier
 ([#1940](https://github.com/kottlerg/seraph/issues/1940)), acpid and pwrmgr
 ([#1941](https://github.com/kottlerg/seraph/issues/1941) and
 [#2605](https://github.com/kottlerg/seraph/issues/2605)), the test cases
@@ -434,11 +433,14 @@ source is armed when its line is enabled at the interrupt controller, and enable
 sleeps, as the machine enters SUSP. ACPI's wake-capable mark on an interrupt descriptor is the
 firmware's statement that its suspend state honours it, and a line without the mark counts as no
 wake source, the RTC's included. A device no firmware table describes, as the RTC of QEMU's `virt`,
-comes from the machine's platform description table ([driver-binding.md](driver-binding.md)
-§ Platform Description Tables), whose interrupt entry gains the same mark. A machine that describes
-its devices by a device tree alone states it with the `wakeup-source` property; Seraph takes no
-device but the PCI host bridge from a device tree today, so its wake sources come with its devices,
-whenever those are read, and by the same rule.
+comes from the machine's platform description table ([driver-binding.md](driver-binding.md) §
+Platform Description Tables), whose interrupt entry carries the same mark. On fixed hardware the
+RTC's alarm reaches the wake logic without its line, so the mark is the FADT's: its flags say
+whether the machine has the fixed hardware (`HW_REDUCED_ACPI` clear) and whether the alarm is its
+fixed RTC event (`FIX_RTC` clear), which by the specification wakes the machine from S3. A machine
+that describes its devices by a device tree alone states it with the `wakeup-source` property;
+Seraph takes no device but the PCI host bridge from a device tree today, so its wake sources come
+with its devices, whenever those are read, and by the same rule.
 
 **When the firmware offers less.** acpid and the RTC's driver each answer with what they armed.
 pwrmgr refuses a request that asks for a delay when no alarm was set, and a request without one

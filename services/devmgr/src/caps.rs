@@ -7,8 +7,8 @@
 //!
 //! Receives raw firmware-access caps and an MMIO aperture list from init,
 //! plus a full-rights derivation of the root Interrupt range cap. Parsing
-//! (MCFG / DTB → ECAM, FADT → `PM1a`) happens later in the `devmgr-firmware`
-//! crate; this module owns only the IPC handshake.
+//! (MCFG / DTB → ECAM, FADT → `PM1a`) happens later in the `firmware-tables` and
+//! `devmgr-firmware` crates; this module owns only the IPC handshake.
 
 use firmware::resource::SpanTable;
 use std::os::seraph::StartupInfo;

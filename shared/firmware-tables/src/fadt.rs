@@ -5,7 +5,8 @@
 
 //! The FADT (ACPI 6.5 § 5.2.9): the fixed register blocks, the sleep control
 //! and status registers of a hardware-reduced platform, `RESET_REG`, the
-//! SCI, `CENTURY`, and the addresses of the DSDT and the FACS.
+//! SCI, the RTC's register indices and whether its alarm wakes the machine,
+//! and the addresses of the DSDT and the FACS.
 //!
 //! Operates on a caller-mapped byte slice of the table. No alloc. Every
 //! consumer of a register reads it here, so the sleep register the kernel
@@ -24,9 +25,10 @@ const FADT_OFF_PM1A_CNT_BLK: usize = 64;
 const FADT_OFF_PM1B_CNT_BLK: usize = 68;
 /// The bytes of a PM1 control register (ACPI 6.5 § 4.8.3.2.1).
 const PM1_CNT_WIDTH: u16 = 2;
-/// FADT `CENTURY` (ACPI 6.x section 5.2.9): the CMOS RAM index of the RTC's
-/// century-of-year register, a byte; 0 means the RTC has none.
-const FADT_OFF_CENTURY: usize = 108;
+/// FADT `DAY_ALRM`, `MON_ALRM` and `CENTURY` (ACPI 6.x section 5.2.9): the CMOS
+/// RAM indices of the RTC's alarm day, alarm month and century registers, a byte
+/// each; 0 means the RTC has none.
+const FADT_OFF_RTC: usize = 106;
 /// FADT `DSDT` (ACPI 6.x section 5.2.9): the DSDT's 32-bit physical address.
 const FADT_OFF_DSDT: usize = 40;
 /// FADT `X_DSDT`: the DSDT's 64-bit physical address, which a non-zero value
@@ -50,6 +52,9 @@ const FADT_OFF_PM1_CNT_LEN: usize = 89;
 const FADT_OFF_GPE0_BLK_LEN: usize = 92;
 /// FADT `Flags`: a 32-bit field.
 const FADT_OFF_FLAGS: usize = 112;
+/// FADT `Flags` bit `FIX_RTC`: the RTC's wake status is not in the fixed
+/// registers.
+const FADT_FLAG_FIX_RTC: u32 = 1 << 6;
 /// FADT `Flags` bit `RESET_REG_SUP`: `RESET_REG` is supported.
 const FADT_FLAG_RESET_REG_SUP: u32 = 1 << 10;
 /// FADT `RESET_REG`: a 12-byte Generic Address Structure (space ID, bit
@@ -97,25 +102,49 @@ pub enum Space
     Io,
 }
 
-// ── FADT → CENTURY ─────────────────────────────────────────────────────
+// ── FADT → RTC ─────────────────────────────────────────────────────────
 
-/// Read the FADT's `CENTURY` field: the CMOS RAM index of the RTC's
-/// century register.
+/// Read the FADT's `DAY_ALRM`, `MON_ALRM` and `CENTURY` fields: the CMOS RAM
+/// indices of the RTC's alarm day, alarm month and century registers, each 0
+/// when the RTC has none.
 ///
 /// Returns `None` if the signature isn't `FACP`, the table (bounded by its
-/// reported length and the slice) does not reach the field, or the field is
-/// zero, which the specification reserves for an RTC with no century
-/// register.
+/// reported length and the slice) does not reach past the fields, or each is
+/// zero.
 #[must_use]
-pub fn fadt_century_index(fadt_bytes: &[u8]) -> Option<u8>
+pub fn fadt_rtc_registers(fadt_bytes: &[u8]) -> Option<[u8; 3]>
 {
     if sdt_signature(fadt_bytes) != *b"FACP"
     {
         return None;
     }
     let total_len = (sdt_length(fadt_bytes)? as usize).min(fadt_bytes.len());
-    let index = *fadt_bytes.get(..total_len)?.get(FADT_OFF_CENTURY)?;
-    if index == 0 { None } else { Some(index) }
+    let (&indices, _) = fadt_bytes
+        .get(..total_len)?
+        .get(FADT_OFF_RTC..)?
+        .split_first_chunk()?;
+    (indices != [0; 3]).then_some(indices)
+}
+
+/// Whether the alarm of the CMOS RTC wakes the machine through the fixed RTC
+/// event (ACPI 6.5 § 4.8.2.4): the platform implements the fixed hardware
+/// (`HW_REDUCED_ACPI` clear), and the RTC's wake status is in its registers
+/// (`FIX_RTC` clear).
+///
+/// `false` too if the signature isn't `FACP`, or the table (bounded by its
+/// reported length and the slice) does not reach `Flags`.
+#[must_use]
+pub fn fadt_rtc_wakes(fadt_bytes: &[u8]) -> bool
+{
+    if sdt_signature(fadt_bytes) != *b"FACP"
+    {
+        return false;
+    }
+    let total_len =
+        sdt_length(fadt_bytes).map_or(0, |length| (length as usize).min(fadt_bytes.len()));
+    total_len >= FADT_OFF_FLAGS + 4
+        && read_u32(fadt_bytes, FADT_OFF_FLAGS) & (FADT_FLAG_FIX_RTC | FADT_FLAG_HW_REDUCED_ACPI)
+            == 0
 }
 
 // ── FADT → DSDT ────────────────────────────────────────────────────────
@@ -499,36 +528,68 @@ mod tests
         b
     }
 
-    /// A FADT whose `CENTURY` byte is `century`, `len` bytes long.
-    fn fadt_with_century(len: u32, century: u8) -> Vec<u8>
+    /// A FADT whose RTC register bytes are `indices`, `len` bytes long.
+    fn fadt_with_rtc(len: u32, indices: [u8; 3]) -> Vec<u8>
     {
         let mut b = fadt(len, 0x604);
-        if b.len() > FADT_OFF_CENTURY
+        for (at, index) in (FADT_OFF_RTC..).zip(indices)
         {
-            b[FADT_OFF_CENTURY] = century;
+            if let Some(byte) = b.get_mut(at)
+            {
+                *byte = index;
+            }
         }
         b
     }
 
     #[test]
-    fn fadt_yields_its_century_register_index()
+    fn fadt_yields_its_rtc_register_indices()
     {
-        assert_eq!(
-            fadt_century_index(&fadt_with_century(244, 0x32)),
-            Some(0x32)
-        );
+        for indices in [[0x0D, 0x7E, 0x32], [0, 0, 0x32], [0x0D, 0, 0]]
+        {
+            assert_eq!(
+                fadt_rtc_registers(&fadt_with_rtc(244, indices)),
+                Some(indices)
+            );
+        }
     }
 
     #[test]
-    fn fadt_with_no_century_register_or_too_short_yields_none()
+    fn fadt_with_no_rtc_register_or_too_short_yields_none()
     {
-        // Zero is the specification's "no century register".
-        assert_eq!(fadt_century_index(&fadt_with_century(244, 0)), None);
-        // An ACPI 1.0-sized table ending before offset 108.
-        assert_eq!(fadt_century_index(&fadt_with_century(108, 0x32)), None);
-        let mut other = fadt_with_century(244, 0x32);
+        // Zero is the specification's "no such register".
+        assert_eq!(fadt_rtc_registers(&fadt_with_rtc(244, [0; 3])), None);
+        // A table ending inside the fields.
+        assert_eq!(
+            fadt_rtc_registers(&fadt_with_rtc(108, [0x0D, 0x7E, 0x32])),
+            None
+        );
+        let mut other = fadt_with_rtc(244, [0, 0, 0x32]);
         other[0..4].copy_from_slice(b"APIC");
-        assert_eq!(fadt_century_index(&other), None);
+        assert_eq!(fadt_rtc_registers(&other), None);
+    }
+
+    // Defect caught: an alarm reported as a wake source on a platform whose
+    // wake logic does not see it, or on a table that does not say.
+    #[test]
+    fn an_rtc_alarm_wakes_only_through_the_fixed_event()
+    {
+        let with_flags = |len, flags: u32| {
+            let mut b = fadt(len, 0x604);
+            if b.len() >= FADT_OFF_FLAGS + 4
+            {
+                b[FADT_OFF_FLAGS..FADT_OFF_FLAGS + 4].copy_from_slice(&flags.to_le_bytes());
+            }
+            b
+        };
+        // Every other flag set changes nothing.
+        assert!(fadt_rtc_wakes(&with_flags(244, !((1 << 6) | (1 << 20)))));
+        assert!(!fadt_rtc_wakes(&with_flags(244, 1 << 6)));
+        assert!(!fadt_rtc_wakes(&with_flags(244, 1 << 20)));
+        assert!(!fadt_rtc_wakes(&with_flags(115, 0)));
+        let mut other = with_flags(244, 0);
+        other[0..4].copy_from_slice(b"APIC");
+        assert!(!fadt_rtc_wakes(&other));
     }
 
     /// A FADT `len` bytes long whose 32-bit `DSDT` field is `dsdt` and whose
@@ -957,7 +1018,7 @@ mod tests
     fn the_q35_seed_decodes_to_its_fields()
     {
         let q35 = seed("fadt-q35");
-        assert_eq!(fadt_century_index(&q35), Some(0x32));
+        assert_eq!(fadt_rtc_registers(&q35), Some([0, 0, 0x32]));
         assert_eq!(fadt_dsdt_phys(&q35), Some(0x7FFE_0040));
         assert_eq!(fadt_facs_phys(&q35), Some(0x7FFE_0000));
         assert_eq!(fadt_sci_int(&q35), Some(9));
@@ -1014,7 +1075,7 @@ mod tests
     fn the_hardware_reduced_seed_decodes_to_its_fields()
     {
         let reduced = seed("fadt-hardware-reduced");
-        assert_eq!(fadt_century_index(&reduced), None);
+        assert_eq!(fadt_rtc_registers(&reduced), None);
         assert_eq!(fadt_dsdt_phys(&reduced), Some(0x8000_1000));
         assert_eq!(fadt_facs_phys(&reduced), None);
         assert_eq!(fadt_sci_int(&reduced), None);

@@ -107,10 +107,10 @@ const _: () = assert!(MAX_HOLDER_WATCHES < MAX_CLASS_WATCHERS);
 /// whose identity indexes devmgr's `DeviceCatalog` ([`device_badge`]); a
 /// badge that indexes no entry, or an entry that carries no startup info (the serial driver's,
 /// the goldfish RTC driver's, a CMOS RTC driver's when the FADT names no
-/// century register, and that of a PCI function whose driver declares no
+/// register of it, and that of a PCI function whose driver declares no
 /// `VirtIO` status reset, and so is given no `VirtIO` register layout),
 /// gets `INVALID_REQUEST`. A CMOS RTC driver's entry
-/// otherwise carries [`super::device_info_kind::RTC_CENTURY`]. The
+/// otherwise carries [`super::device_info_kind::RTC_REGISTERS`]. The
 /// catalog only grows (the entry of a driver that failed to spawn or was
 /// withdrawn stays), so a badge is never recycled and its `u64` width
 /// bounds no catalog size. No right is checked. Devmgr stores the

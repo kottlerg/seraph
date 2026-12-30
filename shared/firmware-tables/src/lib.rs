@@ -145,7 +145,10 @@ mod tests
     {
         let seeds = fuzz_inputs(&["seeds"]);
         let any = |accepts: &dyn Fn(&[u8]) -> bool| seeds.iter().any(|s| accepts(s));
-        assert!(any(&|s| fadt::fadt_century_index(s).is_some()), "CENTURY");
+        assert!(
+            any(&|s| fadt::fadt_rtc_registers(s).is_some()),
+            "the RTC's registers"
+        );
         assert!(any(&|s| fadt::fadt_dsdt_phys(s).is_some()), "the DSDT");
         assert!(any(&|s| fadt::fadt_facs_phys(s).is_some()), "the FACS");
         assert!(any(&|s| fadt::fadt_sci_int(s).is_some()), "SCI_INT");

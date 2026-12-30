@@ -15,7 +15,8 @@
 //! `TPM2_Startup` when no firmware did; a TPM that fails that probe ends the
 //! driver before it reports ready, and the system runs on without it. Then it
 //! reports ready and serves [`hwrng_protocol::READ`] with
-//! `TPM2_GetRandom`. It polls: the declaration asks for no interrupt.
+//! `TPM2_GetRandom`. It polls: the declaration asks for no interrupt. Before a
+//! system sleep it has the TPM save its state ([`Sleep`]).
 //!
 //! The driver holds the TPM's registers and nothing more: no kernel
 //! authority. The design is in `services/drivers/docs/tpm.md`.
@@ -24,7 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use driver_binding::resources::{self, PlatformDelivery, Resource};
-use driver_power::{Control, Gate, Refuses};
+use driver_power::{Control, Failed, Gate, Power};
 use hwrng_protocol::{MAX_READ_BYTES, errors as hwrng_errors};
 use ipc::IpcMessage;
 use ipc::gate::gate;
@@ -73,6 +74,11 @@ const PROBE_WAIT: Duration = Duration::from_secs(5);
 /// TPM answers with what it produced, or `NOT_READY`, before the caller
 /// stops waiting.
 const READ_WAIT: Duration = Duration::from_millis(1_500);
+
+/// The bound on having the TPM save its state for a sleep: with the time a
+/// `SUSPEND` may wait for a read in flight (`driver_power::DRAIN_BOUND`),
+/// below the 15 s devmgr gives the answer.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
 
 /// The pause between polls of a register a command waits on. A TPM answers a
 /// `TPM2_GetRandom` in milliseconds.
@@ -384,6 +390,52 @@ impl Reader
     }
 }
 
+/// What the driver does to the TPM in a system sleep.
+struct Sleep;
+
+impl Power<Reader> for Sleep
+{
+    /// Have the TPM save its state. A TPM that does not refuses the sleep:
+    /// it would come back with its PCRs lost, and with them every key sealed
+    /// to their values.
+    fn suspend(&mut self, device: &mut Reader, _wake_delay: Option<u64>) -> Result<bool, Failed>
+    {
+        match device.session.suspend(&mut Deadline::new(SHUTDOWN_WAIT))
+        {
+            Ok(()) => Ok(false),
+            Err(fault) =>
+            {
+                std::os::seraph::log!(
+                    error: "sleep refused: TPM2_Shutdown(STATE) failed, {fault}"
+                );
+                Err(Failed)
+            }
+        }
+    }
+
+    fn resume(&mut self, device: &mut Reader) -> Result<(), Failed>
+    {
+        match device.session.resume(&mut Deadline::new(PROBE_WAIT))
+        {
+            Ok(true) =>
+            {
+                std::os::seraph::log!("resumed, started with its saved state");
+                Ok(())
+            }
+            Ok(false) =>
+            {
+                std::os::seraph::log!("resumed");
+                Ok(())
+            }
+            Err(fault) =>
+            {
+                std::os::seraph::log!(error: "resume failed, {fault}");
+                Err(Failed)
+            }
+        }
+    }
+}
+
 /// Serve the class. A read passes `reader`'s gate, so none reaches the TPM
 /// while the system sleeps.
 fn service_loop(service_ep: u64, ipc_buf: *mut u64, reader: &Gate<Reader>) -> !
@@ -457,7 +509,7 @@ fn main() -> !
         answered: false,
         failing: false,
     }));
-    let control = Control::new(Arc::clone(&reader), Refuses);
+    let control = Control::new(Arc::clone(&reader), Sleep);
     if let Err(e) = driver_power::start(device.endpoints.control, control)
     {
         std::os::seraph::log!(error: "power thread not started, {e}");

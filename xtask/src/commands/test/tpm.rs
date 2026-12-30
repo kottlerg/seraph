@@ -11,13 +11,19 @@
 //! by a `swtpm` emulator started on a fresh state directory, so every boot
 //! meets a TPM no one has used. A TPM launch leaves out the `virtio-rng-pci`
 //! device, so the TPM driver is the `hwrng` class's only member. Each boot
-//! passes on three lines: the TPM driver's report of the interface it found,
-//! its first `READ` answered with bytes from the TPM, and entropyd's first
-//! accepted contribution, which can then only have come from the TPM.
+//! passes on five lines: the TPM driver's report of the interface it found,
+//! its first `READ` answered with bytes from the TPM, entropyd's first
+//! accepted contribution, which can then only have come from the TPM, the TPM
+//! driver's report that it resumed, which it makes only after a TPM that took
+//! `TPM2_Shutdown(STATE)`, and the fixture's read of it after that.
 //!
-//! A pure runner like the `vmgenid` case: requires a populated `x86_64` sysroot
-//! with the default boot set and a repacked `disk.img`, and `swtpm` on the
-//! host.
+//! The `device-sleep` fixture's recipe (`svctest`'s `device-sleep` role), which
+//! takes the device phase of a sleep and aborts it, is staged for the boots; it
+//! is always removed and the images repacked in the layout they had
+//! afterwards.
+//!
+//! A pure runner: requires a populated `x86_64` sysroot with the default boot
+//! set, and `swtpm` on the host.
 
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -46,6 +52,20 @@ const CONTRIBUTION_MARKER: &str = "entropy contribution accepted:";
 
 /// The ordinal entropyd's line names.
 const ORDINAL_MARKER: &str = "from hwrng ordinal 0";
+
+/// The TPM driver's line once a `RESUME` finds it running after a `SUSPEND`
+/// that had it save its state (`services/drivers/tpm`).
+const RESUME_MARKER: &str = "[tpm] resumed";
+
+/// The fixture's line once the driver answered its `READ` after the abort, with
+/// the bytes it asked for. Kept in sync with
+/// `services/svctest/src/phases/devmgr_sleep.rs`.
+const FIXTURE_MARKER: &str = "hwrng read=16";
+
+/// The fixture's recipe, as `cargo xtask build` installs it under
+/// `system/config/svcmgr/tests/`, staged into `system/config/svcmgr/services/`
+/// for the boots.
+const RECIPE: &str = "device-sleep.svc";
 
 /// Wall-clock budget per boot.
 const TIMEOUT: Duration = Duration::from_mins(3);
@@ -184,6 +204,33 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
     let _host = crate::host_lock::admit_boot(ctx, &args.host, args.cpus, 1)?;
     let qemu_binary = require_tool(Arch::X86_64.qemu_binary())?;
 
+    let services = ctx.sysroot.join("system/config/svcmgr");
+    let staged = services.join("services").join(RECIPE);
+    let source = services.join("tests").join(RECIPE);
+    // Read before staging, so a failed staging repack cannot change the
+    // layout the restore writes.
+    let layout = crate::disk::current_layout(ctx)?;
+    std::fs::copy(&source, &staged)
+        .with_context(|| format!("staging {} as {}", source.display(), staged.display()))?;
+    let booted = crate::disk::create_disk_image(ctx, Arch::X86_64, layout)
+        .and_then(|()| boots(ctx, args, &swtpm, &qemu_binary));
+    // Restore first, and surface its failure ahead of the boots': a recipe left
+    // staged would run in every later boot.
+    std::fs::remove_file(&staged)
+        .with_context(|| format!("removing {}", staged.display()))
+        .and_then(|()| crate::disk::create_disk_image(ctx, Arch::X86_64, layout))
+        .context("restoring the disk images without the fixture")?;
+    booted?;
+    step(
+        "tpm test: PASS (tpm-tis and tpm-crb: READ answered, contribution accepted, state saved \
+         and driver resumed)",
+    );
+    Ok(())
+}
+
+/// The boot on each interface.
+fn boots(ctx: &Context, args: &CaseArgs, swtpm: &Path, qemu_binary: &Path) -> Result<()>
+{
     let work_dir = ctx.target_dir.join("xtask").join("tpm");
     std::fs::create_dir_all(&work_dir)
         .with_context(|| format!("creating {}", work_dir.display()))?;
@@ -196,17 +243,19 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
         let state = work_dir.join(format!("{device}-state"));
         let socket = sockets.socket(&format!("{device}.sock"))?;
         step(&format!(
-            "tpm test: {device} boot, waiting for the driver's READ and entropyd"
+            "tpm test: {device} boot, waiting for the driver's READ, entropyd and the sleep"
         ));
         // Dropped in reverse order: QEMU first, then the emulator it holds.
-        let emulator = start_swtpm(&swtpm, &state, &socket)?;
-        let mut guest = launch(&qemu_binary, ctx, args, interface, &socket)?;
+        let emulator = start_swtpm(swtpm, &state, &socket)?;
+        let mut guest = launch(qemu_binary, ctx, args, interface, &socket)?;
         let seen = guest.wait_for_markers(
             &[
                 interface_marker(interface),
                 READ_MARKER,
                 CONTRIBUTION_MARKER,
                 ORDINAL_MARKER,
+                RESUME_MARKER,
+                FIXTURE_MARKER,
             ],
             TIMEOUT,
         );
@@ -214,7 +263,5 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
         drop(emulator);
         seen.with_context(|| format!("{device} boot"))?;
     }
-
-    step("tpm test: PASS (tpm-tis and tpm-crb: READ answered, contribution accepted)");
     Ok(())
 }

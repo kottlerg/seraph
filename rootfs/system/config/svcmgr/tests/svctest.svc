@@ -119,7 +119,7 @@
 # devmgr.sleep is the SEND on devmgr's registry with the right to a system
 # sleep's device phase alone, through which the devmgr_sleep_refused phase
 # opens one that a driver refuses and ends it. It rides after
-# sessiond.shutdown, and no other recipe seeds it.
+# sessiond.shutdown, and device-sleep.svc alone seeds it beside this recipe.
 # stop_authority = yes delivers svcmgr's stop-kind SEND in the slot
 # after that, through which the svcmgr_stop_service phase stops and lists
 # services and lists the stop sources. pmu_authority = yes delivers svcmgr's

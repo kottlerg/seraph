@@ -313,6 +313,7 @@ version = "0.1.8"
 dependencies = [
  "ipc",
  "recv-pool",
+ "syscall",
 ]
 
 [[package]]

@@ -162,6 +162,8 @@ struct Irq
 struct Driver
 {
     regs: u64,
+    /// The `Mmio` cap mapped at `regs`.
+    bar_cap: u64,
     dma_ep: u64,
     /// The one page the DMA probe, the forged-message probe and the DMA stream
     /// map for the device, its cap and its address, taken at the start, so no
@@ -615,7 +617,8 @@ impl Driver
                 | Op::StreamCount
                 | Op::StreamStop
                 | Op::SendCopy
-                | Op::InterruptCopy => false,
+                | Op::InterruptCopy
+                | Op::RegistersCopy => false,
             }
     }
 
@@ -949,6 +952,7 @@ fn main() -> !
     };
     let driver = Driver {
         regs,
+        bar_cap,
         dma_ep: eps.dma,
         page,
         irq: Cell::new(irq.and_then(bind_interrupt)),
@@ -1066,8 +1070,8 @@ fn receive(creator: u64, ipc_buf: *mut u64) -> Option<(u64, u64, Option<ListedIr
     (eps.dma != 0 && eps.service != 0).then_some((cap, pages, irq, eps))
 }
 
-/// The reply to `DMA_SEND_COPY` and to `INTERRUPT_COPY`: a copy of `cap` with
-/// `rights`, or `INVALID_REQUEST` when the kernel derives none.
+/// The reply to `DMA_SEND_COPY`, `INTERRUPT_COPY` and `REGISTERS_COPY`: a copy
+/// of `cap` with `rights`, or `INVALID_REQUEST` when the kernel derives none.
 fn copy_reply(cap: u64, rights: u64) -> IpcMessage
 {
     match syscall::cap_derive(cap, rights)
@@ -1198,6 +1202,7 @@ fn op_reply(driver: &Driver, op: Op, ipc_buf: *mut u64) -> IpcMessage
             driver.irq.get().map_or(0, |irq| irq.cap),
             syscall::RIGHTS_ALL,
         ),
+        Op::RegistersCopy => copy_reply(driver.bar_cap, syscall::RIGHTS_ALL),
         Op::Probe => probe_reply(driver, ipc_buf),
     }
 }

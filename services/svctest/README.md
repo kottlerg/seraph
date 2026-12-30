@@ -1561,42 +1561,41 @@ takes a `crashme` child's forwarded page fault, declining it with the child held
 (`HOLD_FAULTED`), and the faults of two `registry-*` children, whose attach lists their live
 registered threads and none that exited or was joined, and whose spawned thread's crash badge names
 it; on the first of those it acts as a dumper, whose hold refuses a second dump and a debugger until
-its thread is gone, and as a debugger, finding
-the child with `LIST_PROCESSES` and having procmgr restore a registered thread it rebound, by
-`DETACH_PROCESS` and then by an attach's watch thread exiting; takes the fault of a thread that a
-`crash-foreign-registrar` child of svctest registered and that runs in another process, declines it
-with the registrar held for the dump, and sees the registrar run on; acts as the debugger of a
-`debugger-tag` child, whose thread registering with a gone debugger's binding is bound back to the
-crash endpoint and whose declaration, with svctest attached and watched, unbinds svctest's bindings
-and leaves no watch to bind it back; has procmgr unbind a debugger's binding from a thread of its
-own whose registration it refuses, svctest having declared itself undebuggable; then gives the
-endpoint back and sees a second child declined by procmgr; and, for the `oom_policy` phase, an
-`oom-touch` child whose write crashd holds while memory is critical). The devmgr on-demand-bind
-phase registers a `WATCH_CLASS` watch on `caps[10]`, then sends `BIND_DRIVERS` on `caps[3]` over
-`/system/tests/drivers/`, which no drivers-directory pass at boot reads, so devmgr binds the
-[`test-fault`](../drivers/test-fault/README.md) driver to the QEMU `pci-testdev` functions that
-`--test-devices` attaches, one instance each. The phase asks `caps[10]` for the fixtures: the two
-serving instances hold instance ordinals 0 and 1, and ordinal 2 answers `NO_DEVICE`; the request
-gate of the fixture at ordinal 1 refuses an unknown label, a fault message, and a word or a cap its
-labels do not take; `QUERY_DEVICE_LOCATION` locates ordinals 0 and 1 at the `pci-testdev` functions
-`0000:00:15.0` and `0000:00:16.0` and answers `NO_DEVICE` at ordinal 2; and logd's history
-(`caps[6]`) holds devmgr's line for the death of the instance devmgr binds between them, which exits
-before its next bootstrap request, so devmgr abandoned that bind and went on binding, and the line
-of the instance that never reports ready for a call devmgr was woken by and could no longer receive,
-after which the settle still ended at its bound; `FAULT_EXIT`
-on ordinal 0 makes the next `QUERY_DEVICE` and the next `QUERY_DEVICE_LOCATION` on it answer
-`WITHDRAWN`; `FAULT_WORKER` on ordinal 1, whose worker thread then faults, returns a call queued on
-it and makes the next query on it answer `WITHDRAWN`; the free pool then returns to its size before
-the bind, so the instance that never reports ready and the instance that fails its bootstrap's
-terminal round were destroyed; a second `BIND_DRIVERS` over the directory binds nothing; and a
-third, over an endpoint on which the phase passes the directory's requests on but refuses devmgr's
-first walk to the fixture's file `IoError`, walks to the file again. The watch, registered at
-ordinal count 0, is signalled when the bind serves the fixtures and again at each withdrawal. With
-that watch held, the phase takes its holder's share, `MAX_HOLDER_WATCHES` (2): the next registration
-is refused `WATCHERS_FULL`, and once it deletes one watch a new registration is admitted. It does
-the same on `caps[7]`, and with that share full a watch on `caps[11]`, a class SEND of the `serial`
-class seeded apart, is admitted. The DMA confinement phase waits on a `WATCH_CLASS` watch on
-`caps[9]`, for as long as the system makes progress, until devmgr serves the
+its thread is gone, and as a debugger, finding the child with `LIST_PROCESSES` and having procmgr
+restore a registered thread it rebound, by `DETACH_PROCESS` and then by an attach's watch thread
+exiting; takes the fault of a thread that a `crash-foreign-registrar` child of svctest registered
+and that runs in another process, declines it with the registrar held for the dump, and sees the
+registrar run on; acts as the debugger of a `debugger-tag` child, whose thread registering with a
+gone debugger's binding is bound back to the crash endpoint and whose declaration, with svctest
+attached and watched, unbinds svctest's bindings and leaves no watch to bind it back; has procmgr
+unbind a debugger's binding from a thread of its own whose registration it refuses, svctest having
+declared itself undebuggable; then gives the endpoint back and sees a second child declined by
+procmgr; and, for the `oom_policy` phase, an `oom-touch` child whose write crashd holds while memory
+is critical). The devmgr on-demand-bind phase registers a `WATCH_CLASS` watch on `caps[10]`, then
+sends `BIND_DRIVERS` on `caps[3]` over `/system/tests/drivers/`, which no drivers-directory pass at
+boot reads, so devmgr binds the [`test-fault`](../drivers/test-fault/README.md) driver to the QEMU
+`pci-testdev` functions that `--test-devices` attaches, one instance each. The phase asks `caps[10]`
+for the fixtures: the two serving instances hold instance ordinals 0 and 1, and ordinal 2 answers
+`NO_DEVICE`; the request gate of the fixture at ordinal 1 refuses an unknown label, a fault message,
+and a word or a cap its labels do not take; `QUERY_DEVICE_LOCATION` locates ordinals 0 and 1 at the
+`pci-testdev` functions `0000:00:15.0` and `0000:00:16.0` and answers `NO_DEVICE` at ordinal 2; and
+logd's history (`caps[6]`) holds devmgr's line for the death of the instance devmgr binds between
+them, which exits before its next bootstrap request, so devmgr abandoned that bind and went on
+binding, and the line of the instance that never reports ready for a call devmgr was woken by and
+could no longer receive, after which the settle still ended at its bound; `FAULT_EXIT` on ordinal 0
+makes the next `QUERY_DEVICE` and the next `QUERY_DEVICE_LOCATION` on it answer `WITHDRAWN`;
+`FAULT_WORKER` on ordinal 1, whose worker thread then faults, returns a call queued on it and makes
+the next query on it answer `WITHDRAWN`; the free pool then returns to its size before the bind, so
+the instance that never reports ready and the instance that fails its bootstrap's terminal round
+were destroyed; a second `BIND_DRIVERS` over the directory binds nothing; and a third, over an
+endpoint on which the phase passes the directory's requests on but refuses devmgr's first walk to
+the fixture's file `IoError`, walks to the file again. The watch, registered at ordinal count 0, is
+signalled when the bind serves the fixtures and again at each withdrawal. With that watch held, the
+phase takes its holder's share, `MAX_HOLDER_WATCHES` (2): the next registration is refused
+`WATCHERS_FULL`, and once it deletes one watch a new registration is admitted. It does the same on
+`caps[7]`, and with that share full a watch on `caps[11]`, a class SEND of the `serial` class seeded
+apart, is admitted. The DMA confinement phase waits on a `WATCH_CLASS` watch on `caps[9]`, for as
+long as the system makes progress, until devmgr serves the
 [`test-dma`](../drivers/test-dma/README.md) fixture, which devmgr binds to QEMU's `edu` device
 (attached by `--test-devices` on both architectures) by its declaration at `SET_DRIVERS_DIR`, and
 asserts it is served; it then asks the driver to probe: a copy through a mapped page must arrive,
@@ -1651,48 +1650,50 @@ answers nothing and does not die, and asks for the DMA probe: devmgr must destro
 answer bound (`iommu_labels::IOMMU_ANSWER_TIMEOUT_MS`, 30 s), restart it, and serve the probe's
 mapping on the new instance, under another badge, with the MSI still delivered. Without an IOMMU
 confining the device both are skipped. The MSI release phase takes a copy of the fixture's
-`Interrupt` cap (`INTERRUPT_COPY`) and sends `FIXTURE_EXIT`, after which the fixture leaves its
-interrupt raised and exits; the phase polls `caps[9]` until devmgr answers `WITHDRAWN`, then waits
-until the copy it holds is revoked, and asserts `system_ram == kernel_reserved + pool_total`. devmgr
-releases the device, which frees the message-signaled target it minted for it, on its control thread
-right after the class answers `WITHDRAWN`, and no request svctest makes observes the release end, so
-the `ram_accounted_identity` phase that ends the run asserts the identity again after it. The
-release phase runs last of the phases that use the fixture, since no fixture serves the class again
-in that boot. The `fs_block_faults` phase spawns a fatfs of its own from `/system/services/fs/fatfs`
-through procmgr, delivers it a block endpoint a thread of its own serves from a RAM FAT16 volume,
-and tears it down with `DESTROY_PROCESS`. Its first case checks from the block server's log of
-writes that a 4 KiB `FS_WRITE_MEMORY` over consecutive clusters is one `BLK_WRITE_REGION` of its
-sectors, and that a run write the server drops fails the write and leaves the run's cached sectors
-as they were. Later cases drop the data write, the FAT link or the directory-entry write of an
-`FS_WRITE` that takes a cluster and read the volume's FAT: the cluster must be free again, unless
-the entry reached the device (the write then succeeds) or cannot be read back (the cluster stays
-claimed). An `FS_WRITE` far past a file's end must be answered `EXTENDED` until one request can fill
-the gap, and a block reply that carries a capability must fail the write that got it. A later case
-mounts a second driver on a volume the first one wrote and fails the read of a directory's sector:
-`NS_LOOKUP` and `NS_READDIR` must answer `IoError`, and `FS_REMOVE`, `FS_RENAME` and an `FS_CREATE`
-that opens an existing file `IO_ERROR`, never an absent name, the end of the listing, or a new
-entry. Its last cases end their driver themselves, each observed through an event queue bound to the
-driver's main thread: the block server revokes every capability derived from its endpoint, two more
-drivers, each on a volume of its own, take `FS_UNMOUNT`, and a fourth loses its service endpoint as
-vfsd ends a driver it cannot use and must exit at its next receive; a fifth's mount, on a device
-that refuses its region registrations at its region bound (`REGION_LIMIT`), in the reply or, for
-another driver, by signal, fails with `LIMIT`, and one whose device dies before it has mapped the
-driver's region ends that wait and fails with `IO_ERROR`, the driver exiting. Another,
-spawned with a node handle to its budget node (`CREATE_NODE_HANDLE`), as every driver of the
-phase is, has its max set below its usage, so memmgr refuses the driver's own memory: its first
-`FS_SESSION`, whose session index cannot have its first page, must be refused `TOO_MANY_OPEN` (a
-bound of the driver, however the index would be funded) with the driver still serving, and the same
-request must succeed once the max is lifted. A last case, on a partition whose length is no multiple
-of a cache page's sectors, reads a file on the volume's last clusters through `FS_READ_MEMORY` and
-inline and writes its last sector: from the block server's log of reads, each fill of the page
-holding those sectors reads up to the partition's end, past which the server refuses a request. The
-`fs_pressure_release` phase before it starts a fatfs the same way, reads a file twice, drives
-memmgr's level to `Low` and back as `memmgr_pressure` does, and checks from the block server's log
-of reads that the driver gave back every idle cache page but the few it keeps, with its children's
-charge falling to match and memmgr's pool total unchanged, and from the usage of the session's node
-that it gave back the page the session kept for its next read. The `fs_run_fill` phase after it
-starts fatfs the same way four times on one volume: from the block server's log of reads, a
-sequential `FS_READ_MEMORY` scan of a file fills runs of more than a page and at most
+`Interrupt` cap (`INTERRUPT_COPY`) and of its registers' `Mmio` cap (`REGISTERS_COPY`), derives over
+600 more from each, more than two calls of `SYS_CAP_REVOKE` end, and sends `FIXTURE_EXIT`, after
+which the fixture leaves its interrupt raised and exits; the phase polls `caps[9]` until devmgr
+answers `WITHDRAWN`, then waits until no copy is left, and for a new line of devmgr's in logd's
+history that says what became of the fixture's memory, and asserts `system_ram == kernel_reserved +
+pool_total`. devmgr releases the device, which frees the message-signaled target it minted for it,
+on its control thread after the last copy's end, and no request svctest makes observes the release
+end, so the `ram_accounted_identity` phase that ends the run asserts the identity again after it.
+The release phase runs last of the phases that use the fixture, since no fixture serves the class
+again in that boot. The `fs_block_faults` phase spawns a fatfs of its own from
+`/system/services/fs/fatfs` through procmgr, delivers it a block endpoint a thread of its own serves
+from a RAM FAT16 volume, and tears it down with `DESTROY_PROCESS`. Its first case checks from the
+block server's log of writes that a 4 KiB `FS_WRITE_MEMORY` over consecutive clusters is one
+`BLK_WRITE_REGION` of its sectors, and that a run write the server drops fails the write and leaves
+the run's cached sectors as they were. Later cases drop the data write, the FAT link or the
+directory-entry write of an `FS_WRITE` that takes a cluster and read the volume's FAT: the cluster
+must be free again, unless the entry reached the device (the write then succeeds) or cannot be read
+back (the cluster stays claimed). An `FS_WRITE` far past a file's end must be answered `EXTENDED`
+until one request can fill the gap, and a block reply that carries a capability must fail the write
+that got it. A later case mounts a second driver on a volume the first one wrote and fails the read
+of a directory's sector: `NS_LOOKUP` and `NS_READDIR` must answer `IoError`, and `FS_REMOVE`,
+`FS_RENAME` and an `FS_CREATE` that opens an existing file `IO_ERROR`, never an absent name, the end
+of the listing, or a new entry. Its last cases end their driver themselves, each observed through an
+event queue bound to the driver's main thread: the block server revokes every capability derived
+from its endpoint, two more drivers, each on a volume of its own, take `FS_UNMOUNT`, and a fourth
+loses its service endpoint as vfsd ends a driver it cannot use and must exit at its next receive; a
+fifth's mount, on a device that refuses its region registrations at its region bound
+(`REGION_LIMIT`), in the reply or, for another driver, by signal, fails with `LIMIT`, and one whose
+device dies before it has mapped the driver's region ends that wait and fails with `IO_ERROR`, the
+driver exiting. Another, spawned with a node handle to its budget node (`CREATE_NODE_HANDLE`), as
+every driver of the phase is, has its max set below its usage, so memmgr refuses the driver's own
+memory: its first `FS_SESSION`, whose session index cannot have its first page, must be refused
+`TOO_MANY_OPEN` (a bound of the driver, however the index would be funded) with the driver still
+serving, and the same request must succeed once the max is lifted. A last case, on a partition whose
+length is no multiple of a cache page's sectors, reads a file on the volume's last clusters through
+`FS_READ_MEMORY` and inline and writes its last sector: from the block server's log of reads, each
+fill of the page holding those sectors reads up to the partition's end, past which the server
+refuses a request. The `fs_pressure_release` phase before it starts a fatfs the same way, reads a
+file twice, drives memmgr's level to `Low` and back as `memmgr_pressure` does, and checks from the
+block server's log of reads that the driver gave back every idle cache page but the few it keeps,
+with its children's charge falling to match and memmgr's pool total unchanged, and from the usage of
+the session's node that it gave back the page the session kept for its next read. The `fs_run_fill`
+phase after it starts fatfs the same way four times on one volume: from the block server's log of
+reads, a sequential `FS_READ_MEMORY` scan of a file fills runs of more than a page and at most
 `fat_parse::RUN_PAGES` pages, and a read off the sequence fills one page; a scan whose first run
 read the device fails is served by its page's own fill (a run of one page through the run buffer's
 region), and later misses of the scan fill runs again; then an open whose chain cursor stands deep
@@ -1720,31 +1721,30 @@ alone and are not found once it is unmounted. The `vfsd_driver_death` phase hold
 `/data/owners/svctest/large.bin` open and kills the data mount's fs driver (found by its name
 `fatfs:/data/owners`) through a debug attach `RESTART_BURST` times; the first time a worker thread
 ends the driver with exit code 43 and its main thread then exits with 44 (`phases/thread_exits.rs`),
-and vfsd's line about the death must carry the reason of code 43, the
-process's, which procmgr's relay gives. Each time vfsd restarts the driver, a new
-`fatfs:/data/owners` is listed, the file reads again by its path and is never not found, and the
-open file is stale. A session of the `operator` profile, opened before the first kill, finds `files`
-through its view's root after the first restart, a directory on which `system` does not resolve, so
-its view service walked to the owner's storage again through the session's vfsd root. One more kill
-finds the restart budget spent: vfsd tears the mount down, `/data/owners` is its empty synthetic
-directory again, with `/data/owners/svctest` not found and no decoy spelling resolving, and a fresh
-`MOUNT` at `/data/owners` succeeds on the same disk. They mount `/data/owners` again and set
-svctest's cwd to it before they end. The `vfsd_namespace_stray_caps` phase after them mounts the
-data partition over `/system/config/svcmgr/tests` in place of `/data/owners`, sends requests
-carrying caps through vfsd's synthetic `/system/config`, and mounts `/data/owners` again and sets
-the cwd to it before it ends. The `vfsd_undelivered_lookup_caps` phase spawns a child whose `CSpace`
-cannot take a cap, which makes more fall-through lookups on the system root than vfsd's `CSpace` has
-free slots, each reply failing its transfer, and then requires vfsd to answer svctest's own
-fall-through lookup with a node cap. When a storage statement is staged (`mkdisk --split-data`,
-which names the data partition on the disk at the second disk's slot for `/data/owners`), the data
-role at any other path resolves on the boot disk, which carries none: the unmount phases make
-neither the refused mounts nor the mount over `/system/config/svcmgr/tests`, the
-`vfsd_namespace_stray_caps` phase is skipped, and the mounted-partition phase expects `NO_MOUNT`
-where it otherwise expects `TABLE_FULL`. The procmgr app phases, `procmgr_app_read`
-(`READ_APP_FILE`) and `procmgr_app_create` (`CREATE_FROM_APP` and `QUERY_IDENTITY`), take the apps
-of the fixtures test set from `/system/tests/apps` (`svctest_fixtures::apps`;
-[xtask/README.md](../../xtask/README.md) § Apps and sets), each named by its row in the set, whose
-program is `program-modes` in its `app` mode
+and vfsd's line about the death must carry the reason of code 43, the process's, which procmgr's
+relay gives. Each time vfsd restarts the driver, a new `fatfs:/data/owners` is listed, the file
+reads again by its path and is never not found, and the open file is stale. A session of the
+`operator` profile, opened before the first kill, finds `files` through its view's root after the
+first restart, a directory on which `system` does not resolve, so its view service walked to the
+owner's storage again through the session's vfsd root. One more kill finds the restart budget spent:
+vfsd tears the mount down, `/data/owners` is its empty synthetic directory again, with
+`/data/owners/svctest` not found and no decoy spelling resolving, and a fresh `MOUNT` at
+`/data/owners` succeeds on the same disk. They mount `/data/owners` again and set svctest's cwd to
+it before they end. The `vfsd_namespace_stray_caps` phase after them mounts the data partition over
+`/system/config/svcmgr/tests` in place of `/data/owners`, sends requests carrying caps through
+vfsd's synthetic `/system/config`, and mounts `/data/owners` again and sets the cwd to it before it
+ends. The `vfsd_undelivered_lookup_caps` phase spawns a child whose `CSpace` cannot take a cap,
+which makes more fall-through lookups on the system root than vfsd's `CSpace` has free slots, each
+reply failing its transfer, and then requires vfsd to answer svctest's own fall-through lookup with
+a node cap. When a storage statement is staged (`mkdisk --split-data`, which names the data
+partition on the disk at the second disk's slot for `/data/owners`), the data role at any other path
+resolves on the boot disk, which carries none: the unmount phases make neither the refused mounts
+nor the mount over `/system/config/svcmgr/tests`, the `vfsd_namespace_stray_caps` phase is skipped,
+and the mounted-partition phase expects `NO_MOUNT` where it otherwise expects `TABLE_FULL`. The
+procmgr app phases, `procmgr_app_read` (`READ_APP_FILE`) and `procmgr_app_create` (`CREATE_FROM_APP`
+and `QUERY_IDENTITY`), take the apps of the fixtures test set from `/system/tests/apps`
+(`svctest_fixtures::apps`; [xtask/README.md](../../xtask/README.md) § Apps and sets), each named by
+its row in the set, whose program is `program-modes` in its `app` mode
 ([services/fixtures/program-modes/README.md](../fixtures/program-modes/README.md) § app): the
 identity, interpreter, script, hidden, second, agents and prefixed apps, and the refusal fixtures
 (`svctest_fixtures::apps::APP_FIXTURES`). Each phase creates or reads every refusal fixture and

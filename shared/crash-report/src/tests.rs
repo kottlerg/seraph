@@ -508,10 +508,10 @@ fn copies_that_lack_the_same_line_or_disagree_fail_the_check()
     );
 }
 
-// Defect caught: a torn line whose value the check demands, or one counted
-// twice, or beside its own line, so that it covers a line that is absent.
+// Defect caught: a block whose torn lines a reader saw refused for the values it
+// cannot read; and more lines absent, or more required fields, than were torn.
 #[test]
-fn a_torn_line_counts_as_the_line_of_its_key_and_no_other()
+fn as_many_lines_may_be_absent_as_were_taken_as_torn()
 {
     let log = complete_main_log(Fault::Exception { code: 1, aux: 0 });
     for key in [
@@ -521,55 +521,55 @@ fn a_torn_line_counts_as_the_line_of_its_key_and_no_other()
         let line = format!(" {key}=");
         let mut block = parse(&only(&log, |l| !l.contains(&line))).remove(0);
         assert_eq!(block.check(), Err(Defect::Incomplete), "{key}");
-        assert!(block.absent_keys().iter().any(|absent| absent == key));
-        // A key the block has read, and the same key twice.
-        block.take_torn("aux");
-        assert_eq!(block.check(), Err(Defect::Incomplete), "{key}");
-        block.take_torn(key);
-        block.take_torn(key);
+        block.take_torn(1);
         assert_eq!(block.check(), Ok(()), "{key}");
-        assert_eq!(block.get(key), None);
+        assert_eq!((block.get(key), block.may_lack()), (None, 1));
 
         let two = only(&log, |l| !l.contains(&line) && !l.contains(" code="));
         let mut block = parse(&two).remove(0);
-        block.take_torn(key);
-        block.take_torn(key);
+        block.take_torn(1);
         assert_eq!(block.check(), Err(Defect::Incomplete), "{key}");
     }
+    // A field the emitter left out is not one the torn line held.
+    let short = only(&log, |l| {
+        !l.contains(" reg.rsp=") && !l.contains(" reg.rdx=")
+    });
+    let lines = short.matches("CRASH id=").count();
+    let count = log.split_once("lines=").unwrap().1.trim();
+    let short = short.replace(&format!("lines={count}"), &format!("lines={}", lines + 1));
+    let mut block = parse(&short).remove(0);
+    block.take_torn(1);
+    assert_eq!(block.check(), Err(Defect::Missing("reg.rsp".into())));
 }
 
-// Defect caught: a key `emit` writes that `field_keys` does not hold, whose
-// torn line would never be known.
+// Defect caught: a line that may be damaged read against a whole one, or past
+// the lines the block lacks.
 #[test]
-fn field_keys_holds_every_key_a_report_emits()
+fn a_doubtful_line_is_read_only_where_the_block_lacks_one()
 {
-    for fault in [
-        Fault::Exception { code: 1, aux: 0 },
-        Fault::Vm {
-            access: Access::Read,
-            addr: 0,
-            pager_reason: Some(1),
-        },
-    ]
-    {
-        let block = parse(&complete_main_log(fault)).remove(0);
-        for (key, _) in block.fields()
-        {
-            assert!(field_keys(Some(Arch::X86_64)).contains(key), "{key}");
-            assert!(field_keys(None).contains(key), "{key}");
-        }
-    }
-    let mut unidentified = main_vm_report(&[], &[], &[]);
-    unidentified.thread = Thread::Unidentified;
-    unidentified.fault = Fault::Exception { code: 1, aux: 0 };
-    for (key, _) in parse(&logged(&unidentified))[0].fields()
-    {
-        assert!(field_keys(None).contains(key), "{key}");
-    }
+    let log = complete_main_log(Fault::Exception { code: 1, aux: 0 });
+    let id = "CRASH id=0123456789abcdef";
+    let mut whole = parse(&log).remove(0);
+    let ip = String::from(whole.get("ip").unwrap());
+    assert!(whole.read_absent(&format!("{id} ip={ip}")));
+    assert!(!whole.read_absent(&format!("{id} ip=0x0000000000000001")));
+    assert!(!whole.read_absent(&format!("{id} frame.31=0x0000000000000001")));
+    assert!(!whole.read_absent("CRASH id=0000000000000001 frame.31=0x0000000000000001"));
+    assert_eq!(whole, parse(&log).remove(0));
+
+    let mut lacking = parse(&only(&log, |l| !l.contains(" frame.0="))).remove(0);
+    // Its key damaged: the count holds, and the field it was is not required.
+    assert!(lacking.read_absent(&format!("{id} frame.30={ip}")));
+    assert_eq!(lacking.check(), Ok(()));
+
+    let mut open = parse(&only(&log, |l| !l.contains("CRASH-END"))).remove(0);
+    let end = log.lines().find(|l| l.contains("CRASH-END")).unwrap();
+    assert!(open.read_absent(end));
+    assert_eq!(open.check(), Ok(()));
 }
 
 // Defect caught: a key whose value the emitter writes in another form than the
-// one `has_value_form` gives it, so a reader takes a whole line as torn, or a
+// one `is_field` gives it, so a reader takes a whole line as torn, or a
 // damaged value of a key, which the check then refuses, as whole.
 #[test]
 fn every_value_a_report_emits_has_the_form_of_its_key_and_a_damaged_one_has_not()
@@ -595,12 +595,12 @@ fn every_value_a_report_emits_has_the_form_of_its_key_and_a_damaged_one_has_not(
             let block = parse(&logged(&report)).remove(0);
             for (key, value) in block.fields()
             {
-                assert!(has_value_form(key, value), "{key}={value}");
+                assert!(is_field(key, value), "{key}={value}");
                 if value.starts_with("0x")
                 {
                     for damaged in [&format!("l{value}"), &value[..value.len() - 1], "0", ""]
                     {
-                        assert!(!has_value_form(key, damaged), "{key}={damaged}");
+                        assert!(!is_field(key, damaged), "{key}={damaged}");
                     }
                 }
             }
@@ -608,10 +608,14 @@ fn every_value_a_report_emits_has_the_form_of_its_key_and_a_damaged_one_has_not(
     }
     for damaged in ["", "4l2", "+42", "18446744073709551616"]
     {
-        assert!(!has_value_form("badge", damaged), "{damaged}");
+        assert!(!is_field("badge", damaged), "{damaged}");
     }
-    assert!(!has_value_form("kind", "v[  12.5"));
-    assert!(!has_value_form("code", "90c"));
+    for key in ["", "reg.", "reg.r1", "frame.32", "frame.01", "ipp"]
+    {
+        assert!(!is_field(key, "0x0000000000000000"), "{key}");
+    }
+    assert!(!is_field("kind", "v[  12.5"));
+    assert!(!is_field("code", "90c"));
 }
 
 #[test]

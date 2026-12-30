@@ -48,7 +48,7 @@ const STALL_REPORT_OPENING: &str = "WARN   [kernel] klog: reader stalled, record
 
 /// The log lines the stall report can fall on: one for its own line, and one
 /// more for each userspace line that ends while the kernel writes it.
-pub(crate) const STALL_REPORT_LINES: usize = 4;
+const STALL_REPORT_LINES: usize = 4;
 
 /// The text of the record the kernel appends when a read attaches a reader a
 /// stall detached, up to the record number it names
@@ -546,14 +546,14 @@ pub(crate) fn split_level_tag(text: &str) -> Option<(&'static str, &str)>
 
 /// The text of a console line, after its stamp and its level and `[name] `
 /// tags; `None` for a line of any other shape.
-pub(crate) fn console_text(line: &str) -> Option<&str>
+fn console_text(line: &str) -> Option<&str>
 {
     console_line(line).map(|(_, text)| text)
 }
 
 /// The sender's name and the text of a console line; `None` for a line of
 /// any other shape.
-fn console_line(line: &str) -> Option<(&str, &str)>
+pub(crate) fn console_line(line: &str) -> Option<(&str, &str)>
 {
     let rest = strip_stamp(line)?;
     let name_and_text = strip_level_tag(rest)?.strip_prefix('[')?;

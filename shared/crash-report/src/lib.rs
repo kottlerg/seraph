@@ -73,50 +73,12 @@ else
     RISCV64_REGISTERS.len()
 };
 
-/// The field keys other than the registers' and the frames', in the order
-/// [`Report::emit`] writes them.
-const PLAIN_KEYS: [&str; 15] = [
-    "badge",
-    "arch",
-    "thread",
-    "status",
-    "kind",
-    "access",
-    "addr",
-    "pager_reason",
-    "exception",
-    "aux",
-    "ip",
-    "load_bias",
-    "text",
-    "code",
-    "walk",
-];
-
-/// Every key a field line can carry: the registers those of `arch`, or of
-/// every architecture without one.
+/// Whether `key` is a field's and `value` has the form the format gives it: a
+/// decimal, a name, a range, bytes or, for every other key, a hexadecimal word,
+/// each as [`Report::emit`] writes it. A name of the right form may be one the
+/// reader does not know.
 #[must_use]
-pub fn field_keys(arch: Option<Arch>) -> Vec<String>
-{
-    let registers = [Arch::X86_64, Arch::Riscv64]
-        .into_iter()
-        .filter(|&a| arch.is_none_or(|own| own == a))
-        .flat_map(Arch::register_names)
-        .map(|&name| Key::Reg(name).to_string());
-    PLAIN_KEYS
-        .iter()
-        .map(|&name| Key::Plain(name).to_string())
-        .chain(registers)
-        .chain((0..MAX_FRAMES).map(|n| Key::Frame(n).to_string()))
-        .collect()
-}
-
-/// Whether `value` has the form the format gives the field `key`: a decimal, a
-/// name, a range, bytes or, for every other key, a hexadecimal word, each as
-/// [`Report::emit`] writes it. A name of the right form may be one the reader
-/// does not know.
-#[must_use]
-pub fn has_value_form(key: &str, value: &str) -> bool
+pub fn is_field(key: &str, value: &str) -> bool
 {
     let hexadecimal = |text: &str| text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     let word = |text: &str| {
@@ -137,8 +99,24 @@ pub fn has_value_form(key: &str, value: &str) -> bool
             .split_once('-')
             .is_some_and(|(start, end)| word(start) && word(end)),
         "code" => !value.is_empty() && value.len().is_multiple_of(2) && hexadecimal(value),
-        _ => word(value),
+        _ => is_word_key(key) && word(value),
     }
+}
+
+/// Whether `key` is the key of a field whose value is a hexadecimal word.
+fn is_word_key(key: &str) -> bool
+{
+    if let Some(name) = key.strip_prefix("reg.")
+    {
+        return [Arch::X86_64, Arch::Riscv64]
+            .iter()
+            .any(|arch| arch.register_names().contains(&name));
+    }
+    if let Some(index) = key.strip_prefix("frame.")
+    {
+        return (0..MAX_FRAMES).any(|n| n.to_string() == index);
+    }
+    matches!(key, "addr" | "pager_reason" | "aux" | "ip" | "load_bias")
 }
 
 /// The architecture of the faulting process, which names its registers.

@@ -1209,8 +1209,9 @@ instance that took it has ended ([crashd Block Format §
 Delivery](../services/crashd/docs/block-format.md#delivery)), which svctest's `logd_reserve`,
 `logd_restart` and `logd_crash_block` phases make happen. Copies of a block read as one. A line the
 kernel's own output tears inside a stall span of its log reader is read when it still ends in a
-whole marker or value, and counts as there otherwise, its value not read; a line that is absent, or
-torn elsewhere, fails the check.
+marker or value. Otherwise it counts as there, its value not read: a block may lack as many lines as
+are torn in such a span between its markers. A line that is absent beyond those, or torn elsewhere,
+fails the check.
 - `--crash-reports reports` reads an svctest boot of a set that stages crashd, whose `crashd_faults`
   phase runs the `crashme` fixture
   ([services/fixtures/crashme/README.md](../services/fixtures/crashme/README.md)): the log must also

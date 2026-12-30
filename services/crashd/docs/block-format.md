@@ -115,13 +115,15 @@ A block lacks a line, and so reads incomplete, in these cases alone:
 A line can also be on the console and torn: while the kernel's log reader is detached after a stall,
 the kernel writes its own lines to the UART directly, and one can land inside a field line
 ([docs/console-model.md](../../../docs/console-model.md)). Such a line was written. `cargo xtask run
---crash-reports` reads the marker or the value a line torn inside such a stall still ends in whole,
-as far as the value's form shows, and only where no whole copy gives it. It takes any other such
-line as the field line whose key its bytes show, one line for each, and requires no value of it; the
-bytes of a key torn itself can be another key's too, so in a block sent more than once they count
-only when the block lacks every field they may be ([xtask](../../../xtask/README.md)). A line that
-is absent, or torn anywhere else, leaves the block incomplete, and so does a begin or end marker
-torn within its own bytes.
+--crash-reports` reads the marker or the value a line torn inside such a stall still ends in, as far
+as the value's form shows, and only where no whole line gives it. A torn line it cannot read counts
+as a line of the block, and none of its value is required. Its bytes do not say which line it was,
+so the check goes by the count: a block may lack as many lines as there are torn lines in such a
+stall between its markers ([xtask](../../../xtask/README.md)). So a line that is absent can pass for
+a torn one where another line, of any sender, is torn inside the same block and stall. A line absent
+beyond that count, or torn anywhere else, leaves the block incomplete, and so does a begin or end
+marker torn within its own bytes. A line damaged into the form of another field's is read as that
+field.
 
 ---
 

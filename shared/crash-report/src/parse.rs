@@ -18,7 +18,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::{Arch, BEGIN_TAG, END_TAG, FIELD_TAG, MAX_FRAMES, field_keys};
+use crate::{Arch, BEGIN_TAG, END_TAG, FIELD_TAG, MAX_FRAMES};
 
 /// One block read back from a log.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,8 +30,11 @@ pub struct Block
     pub version: u32,
     fields: Vec<(String, String)>,
     end: Option<usize>,
-    /// The keys whose lines a reader saw torn ([`Block::take_torn`]).
-    torn: Vec<String>,
+    /// The field lines a reader took as torn ([`Block::take_torn`]).
+    torn: usize,
+    /// The field lines read from bytes that may be damaged
+    /// ([`Block::read_absent`]).
+    doubtful: usize,
     /// What two copies of the block disagree on, the first found: a field's
     /// key, or `version` or `lines` of the markers.
     differs: Option<String>,
@@ -111,67 +114,54 @@ impl Block
     {
         self.end?
             .checked_sub(self.fields.len())?
-            .checked_sub(self.torn.len())
+            .checked_sub(self.torn)
     }
 
-    /// Take the field line of `key`, which the block has not read, as torn:
-    /// it was written, and its value cannot be read. It counts as a line of the
-    /// block and [`Block::check`] requires no value of it; [`Block::get`]
-    /// returns none. The caller has seen the line.
-    pub fn take_torn(&mut self, key: &str)
+    /// Take `lines` more field lines as torn: written, and not to be read. They
+    /// count as lines of the block, and [`Block::check`] lets as many of the
+    /// fields it requires be absent. The caller has seen the torn lines.
+    pub const fn take_torn(&mut self, lines: usize)
     {
-        if self.is_absent(key)
-        {
-            self.torn.push(key.to_string());
-        }
+        self.torn = self.torn.saturating_add(lines);
     }
 
-    /// Read the field or end marker `line` carries if it is this block's and the
-    /// block has not read one of its key, or an end marker. For a line whose
-    /// value may be damaged, which so stands against no other line's.
-    pub fn read_absent(&mut self, line: &str)
+    /// How many of the fields the block should hold it may lack: one for each
+    /// line taken as torn, and one for each read from bytes that may be damaged,
+    /// whose key may have been another.
+    #[must_use]
+    pub const fn may_lack(&self) -> usize
+    {
+        self.torn.saturating_add(self.doubtful)
+    }
+
+    /// Read `line`, whose bytes may be damaged, where the block lacks it: an end
+    /// marker when it has none, a field when it has none of the key and lacks a
+    /// line. Such a line stands against no other. Whether what the block holds
+    /// is now what the line says.
+    pub fn read_absent(&mut self, line: &str) -> bool
     {
         match record_of(line)
         {
-            Some(Record::Field { id, key, value }) if id == self.id && self.is_absent(key) =>
+            Some(Record::Field { id, key, value }) if id == self.id =>
             {
-                self.fields.push((key.to_string(), value.to_string()));
+                if let Some(read) = self.get(key)
+                {
+                    return read == value;
+                }
+                let lacks = self.unread().is_some_and(|lines| lines > 0);
+                if lacks
+                {
+                    self.fields.push((key.to_string(), value.to_string()));
+                    self.doubtful = self.doubtful.saturating_add(1);
+                }
+                lacks
             }
             Some(Record::End { id, count }) if id == self.id =>
             {
-                self.end.get_or_insert(count);
+                *self.end.get_or_insert(count) == count
             }
-            _ => (),
+            _ => false,
         }
-    }
-
-    /// Every key of the format, the registers those of the block's `arch`, or of
-    /// every architecture when it names none the reader knows.
-    #[must_use]
-    pub fn keys(&self) -> Vec<String>
-    {
-        field_keys(self.get("arch").and_then(Arch::from_name))
-    }
-
-    /// Those of [`Block::keys`] that the block has neither read nor taken as
-    /// torn.
-    #[must_use]
-    pub fn absent_keys(&self) -> Vec<String>
-    {
-        self.keys()
-            .into_iter()
-            .filter(|key| self.is_absent(key))
-            .collect()
-    }
-
-    fn is_absent(&self, key: &str) -> bool
-    {
-        self.get(key).is_none() && !self.is_torn(key)
-    }
-
-    fn is_torn(&self, key: &str) -> bool
-    {
-        self.torn.iter().any(|torn| torn == key)
     }
 
     /// Note that two lines of the block differ in `what`.
@@ -203,10 +193,10 @@ impl Block
     ///
     /// A value this reader does not know of a field that names one of a set
     /// is not a defect, since a value a later writer adds does not bump the
-    /// format's version (block-format.md § Lines), and neither is a line taken
-    /// as torn ([`Block::take_torn`]), which is read as such a value. It
-    /// requires what the
-    /// block-format document says: an `arch` or `thread` value no register
+    /// format's version (block-format.md § Lines), and neither is a field absent for a
+    /// line taken as torn ([`Block::take_torn`]) or read under a damaged key
+    /// ([`Block::read_absent`]), which is read as such a value. It requires what
+    /// the block-format document says: an `arch` or `thread` value no register
     /// lines, a `status` value only the fault message's fields, as for
     /// `unattached`, and a `kind` value neither kind's fields; an `access`,
     /// `exception`, or `walk` value is only required to be present.
@@ -223,69 +213,95 @@ impl Block
         {
             return Err(Defect::Incomplete);
         }
-        self.require_dec("badge")?;
-        let arch = Arch::from_name(self.require("arch")?);
-        let thread = self.require("thread")?;
-        let status = self.require("status")?;
-        match self.require("kind")?
+        let mut fields = Required {
+            block: self,
+            may_lack: self.may_lack(),
+        };
+        fields.require_dec("badge")?;
+        let arch = Arch::from_name(fields.require("arch")?);
+        let thread = fields.require("thread")?;
+        let status = fields.require("status")?;
+        match fields.require("kind")?
         {
             "vm" =>
             {
-                self.require("access")?;
-                self.require_hex("addr")?;
+                fields.require("access")?;
+                fields.require_hex("addr")?;
             }
             "exception" =>
             {
-                self.require("exception")?;
-                self.require_hex("aux")?;
+                fields.require("exception")?;
+                fields.require_hex("aux")?;
             }
             _ => (),
         }
-        self.require_hex("ip")?;
+        fields.require_hex("ip")?;
         if status == "complete"
         {
-            self.require_hex("load_bias")?;
-            let text = self.require("text")?;
-            text.split_once('-')
-                .and_then(|(a, b)| Some((parse_hex(a)?, parse_hex(b)?)))
-                .or_else(|| self.is_torn("text").then_some((0, 0)))
-                .ok_or_else(|| Defect::Malformed("text".to_string()))?;
+            fields.require_hex("load_bias")?;
+            fields.require_form("text", |text| {
+                text.split_once('-')
+                    .is_some_and(|(a, b)| parse_hex(a).is_some() && parse_hex(b).is_some())
+            })?;
             if matches!(thread, "main" | "spawned")
             {
                 for name in arch.map_or(&[][..], Arch::register_names)
                 {
-                    self.require_hex(&alloc::format!("reg.{name}"))?;
+                    fields.require_hex(&alloc::format!("reg.{name}"))?;
                 }
-                self.require("walk")?;
-                self.require_hex("frame.0")?;
+                fields.require("walk")?;
+                fields.require_hex("frame.0")?;
             }
         }
         Ok(())
     }
+}
 
+/// The fields [`Block::check`] requires, as it goes through them.
+struct Required<'a>
+{
+    block: &'a Block,
+    /// How many more of them may be absent.
+    may_lack: usize,
+}
+
+impl<'a> Required<'a>
+{
     /// The value of the required field `key`; the empty text, a value the
-    /// reader does not know, for a line taken as torn.
-    fn require(&self, key: &str) -> Result<&str, Defect>
+    /// reader does not know, for one that may be absent.
+    fn require(&mut self, key: &str) -> Result<&'a str, Defect>
     {
-        self.get(key)
-            .or_else(|| self.is_torn(key).then_some(""))
-            .ok_or_else(|| Defect::Missing(key.to_string()))
+        if let Some(value) = self.block.get(key)
+        {
+            return Ok(value);
+        }
+        self.may_lack = self
+            .may_lack
+            .checked_sub(1)
+            .ok_or_else(|| Defect::Missing(key.to_string()))?;
+        Ok("")
     }
 
-    fn require_hex(&self, key: &str) -> Result<(), Defect>
+    /// Require `key`, its value, unless it may be absent, of the form `has_form`
+    /// knows.
+    fn require_form(&mut self, key: &str, has_form: impl Fn(&str) -> bool) -> Result<(), Defect>
     {
-        let value = self.require(key)?;
-        (self.is_torn(key) || parse_hex(value).is_some())
+        self.require(key)?;
+        self.block
+            .get(key)
+            .is_none_or(has_form)
             .then_some(())
             .ok_or_else(|| Defect::Malformed(key.to_string()))
     }
 
-    fn require_dec(&self, key: &str) -> Result<(), Defect>
+    fn require_hex(&mut self, key: &str) -> Result<(), Defect>
     {
-        let value = self.require(key)?;
-        (self.is_torn(key) || value.parse::<u64>().is_ok())
-            .then_some(())
-            .ok_or_else(|| Defect::Malformed(key.to_string()))
+        self.require_form(key, |value| parse_hex(value).is_some())
+    }
+
+    fn require_dec(&mut self, key: &str) -> Result<(), Defect>
+    {
+        self.require_form(key, |value| value.parse::<u64>().is_ok())
     }
 }
 
@@ -316,7 +332,8 @@ pub fn parse(log: &str) -> Vec<Block>
                 version,
                 fields: Vec::new(),
                 end: None,
-                torn: Vec::new(),
+                torn: 0,
+                doubtful: 0,
                 differs: None,
             }),
             (Record::Begin { version, .. }, Some(block)) =>

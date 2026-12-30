@@ -223,12 +223,40 @@ impl<'a> Deadline<'a>
     /// [`Deadline::refused`].
     pub fn call(&self, cap: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Result<IpcMessage, i64>
     {
-        self.again(
-            expired_call,
+        let mut answer = if self.enter()
+        {
             // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-            |_| unsafe { ipc::ipc_call_within(cap, msg, ipc_buf, Some(self.left())) },
-        )
-        .unwrap_or(Err(EXPIRED))
+            unsafe { ipc::ipc_call_within(cap, msg, ipc_buf, Some(self.left())) }
+        }
+        else
+        {
+            Err(EXPIRED)
+        };
+        if expired_call(&answer)
+        {
+            self.call_again(cap, msg, ipc_buf, &mut answer);
+        }
+        answer
+    }
+
+    /// The further calls of [`Deadline::call`], whose first ended unanswered.
+    /// Apart from it, and into `answer`, so that an answered call hands its
+    /// message over once: each copy of one is some hundred instructions, which
+    /// every lookup that reaches a driver would pay.
+    #[cold]
+    fn call_again(
+        &self,
+        cap: u64,
+        msg: &IpcMessage,
+        ipc_buf: *mut u64,
+        answer: &mut Result<IpcMessage, i64>,
+    )
+    {
+        while expired_call(answer) && self.goes_on()
+        {
+            // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
+            *answer = unsafe { ipc::ipc_call_within(cap, msg, ipc_buf, Some(self.left())) };
+        }
     }
 
     /// [`Deadline::call`] for a request that is made once: it carries a cap, or

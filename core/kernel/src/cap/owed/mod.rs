@@ -220,10 +220,12 @@ impl<'a> Owed<'a>
     /// of capabilities on one endpoint ([`DrainRun`]), and the release of each
     /// reference of a sent capability, a device capability's among them, whose
     /// work no client can size. After it, with `release`: the wakes of the receivers
-    /// whose receives a cut ended, as many as the endpoint's holders made wait,
-    /// which a reference still owes that has [`Receives::used`] set, and the
-    /// release of what the caller made itself, which it can have made as long as it
-    /// likes.
+    /// whose receives a cut ended, which a reference still owes that has
+    /// [`Receives::used`] set, and of which there are as many as the endpoint's
+    /// holders made wait, and the release of what the caller made itself, which it
+    /// can have made as long as it likes. `release` bounds both: a delete goes on
+    /// with them in steps, and every other path makes one batch of wakes and leaves
+    /// the rest to the reaper ([`Self::release`]).
     ///
     /// [`Receives::used`]: super::freed_ref::Receives::used
     #[inline]
@@ -257,16 +259,18 @@ impl<'a> Owed<'a>
         self.settle(act, release);
     }
 
-    /// [`Self::release_with`] of [`release_freed`](super::object::release_freed).
+    /// [`Self::release_with`] of [`release_freed`](super::object::release_freed),
+    /// with the wakes of one batch of receivers for the whole of the batch.
     ///
     /// # Safety
     /// As for it.
     #[cfg(not(test))]
     pub unsafe fn release(self)
     {
+        let mut wakes = crate::ipc::DRAIN_BATCH_WAITERS;
         let release = |freed| {
             // SAFETY: contract; each reference is released once.
-            unsafe { super::object::release_freed(freed) }
+            unsafe { super::object::release_freed(freed, &mut wakes) }
         };
         // SAFETY: as above.
         unsafe { self.release_with(release) };
@@ -290,8 +294,8 @@ unsafe fn kernel_acts<'a>() -> impl FnMut(Act<'a>)
         }
         Act::Release(freed) =>
         {
-            // SAFETY: contract.
-            unsafe { super::object::release_freed(freed) }
+            // SAFETY: contract; it owes no wake.
+            unsafe { super::object::release_freed(freed, &mut 0) }
         }
         Act::Settled(count) => drop(count),
     }

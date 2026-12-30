@@ -255,12 +255,12 @@ whether the capability had been sent, so a freed capability that owes nothing co
 bits, and the endpoint is not read. What it owes is paid once `DERIVATION_LOCK` is dropped and
 before the reference is released, which keeps the endpoint to the drain's end: the end of the
 receives by the two parts of the interrupt drain (below), of which a revoke on another CPU waits for
-the first, and then the release of every waiter, by the delete a batch a step
-([capability-internals.md](capability-internals.md#unfinished-deletes) § Unfinished Deletes), or by
-the reaper, to which `release_freed` gives the endpoint (`end_receives`). A dying CSpace's release
-of its slots owes the second alone, for the last capability. An interrupt window precedes each
-drain, so a syscall that runs many masks interrupts for one batch of one drain at a time. One free
-takes the count to zero, and it is the one that has every waiter released:
+the first and the reaper can finish the second, and then the release of every waiter, by the delete
+a batch a step ([capability-internals.md](capability-internals.md#unfinished-deletes) § Unfinished
+Deletes), or by the reaper, to which `release_freed` gives the endpoint (`end_receives`). A dying
+CSpace's release of its slots owes the second alone, for the last capability. An interrupt window
+precedes each drain, so a syscall that runs many masks interrupts for one batch of one drain at a
+time. One free takes the count to zero, and it is the one that has every waiter released:
 
 - a delete of a capability of the `CSpace`'s own releases them itself (below), and gives its CPU up
   between two batches when a thread is to run there;
@@ -307,13 +307,17 @@ endpoint is left, as a receive that begins then fails:
    a receiver from a slot to the queue's tail with the round it finds, and one that did so before
    the cut visited its slot has an older round, since the round rises only after the last visit. The
    cut takes a time that grows with the CPUs and not with the receivers.
-2. The **wake** (`wake_ended`, `RecvQueue::next_ended`) takes the receivers at the queue's head
-   whose round is older than the one it read when it began, however many the endpoint's holders have
-   waiting. The first receiver of that round or a later one ends it: a receiver that receives again
+2. The **wake** (`wake_ended`, `RecvQueue::take_ended`) takes the receivers at the queue's head
+   whose round is older than the one it read when it began, a batch at a time, and tells whether it
+   left one. The first receiver of that round or a later one ends it: a receiver that receives again
    meanwhile joins behind it and is not ended twice, and receivers that keep joining do not prolong
-   it. A delete makes it one batch a step (`wake_ended_batch`), with that round kept from one to the
-   next. When the reaper goes on with a wake that a delete left for good, it begins again with the
-   round of then, which wakes what is left.
+   it. Who makes the batches after the first depends on the call, since the endpoint's holders
+   choose how many wait. A delete makes one a step, with that round kept from one to the next. A
+   revoke, a move, a transfer and a call that sends the capability wake one batch, for all the
+   endpoints whose receives they ended in one entry together, and give each endpoint that has more
+   to the reaper (`wake_or_leave`; [capability-internals.md](capability-internals.md#reaper) §
+   Reaper). The reaper begins with the round of the moment it takes the endpoint, so it wakes the
+   receivers of every cut made before the hand-over.
 
 Between the two the ended receivers are the front of the queue. A call that comes then takes the
 newest queued receiver, unless that one's receive has ended too, so it finds one that may take it,
@@ -1523,12 +1527,12 @@ specified in [scheduling-internals.md § Wake Protocol
 Invariants](scheduling-internals.md#wake-protocol-invariants). The wake-one primitives invoke
 `enqueue_and_wake` after releasing their source IPC lock; `waitset_notify` and `waitset_add`'s
 ready-at-add wake release `ws.lock` but wake while the notifying or registering source's lock is
-still held. The multi-waiter drains — the endpoint drains (`release_waiters` and
-`interrupt_receives`) and the Notification, EventQueue, and WaitSet destroy wakes
-(`interrupt_waiters_batch`) — hold the source lock for one batch of `DRAIN_BATCH_WAITERS` (16)
-waiters at a time, and the CPU takes its pending interrupts between batches: in an interrupt window
-within an endpoint drain, and between two steps of a teardown. All are per rule 5
-of [scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy).
+still held. The multi-waiter drains — the endpoint drains (`release_waiters` and `wake_ended`) and
+the Notification, EventQueue, and WaitSet destroy wakes (`interrupt_waiters_batch`) — hold the
+source lock for one batch of `DRAIN_BATCH_WAITERS` (16) waiters at a time, and the CPU takes its
+pending interrupts between batches: in an interrupt window within an endpoint drain, and between two
+steps of a teardown. All are per rule 5 of [scheduling-internals.md § Lock
+Hierarchy](scheduling-internals.md#lock-hierarchy).
 
 ### Lock-Free Notification Fast Path
 

@@ -458,12 +458,15 @@ unspecified, and the returned count register's cap count is the authority.
 
 **Receive capabilities:** A message that carries a capability with the Receive right on an endpoint
 that a receive was made through ends the receives waiting on that endpoint, with `Interrupted`,
-before the call sends, in the caller's thread, so the server that takes the message ends none. Every
-other check of the call comes first, that the called endpoint has a receiver included, so a refused
-call has ended no receive, but for one: when the last Receive capability of the called endpoint goes
-while the call ends the receives, the call returns `NoReceiver` with the receives ended. A receive
-made through the capability after that, by another thread of the caller and before the server takes
-the message, leaves the message's capabilities with the caller: the message is delivered with none
+before the call sends, in the caller's thread, so the server that takes the message ends none. The
+call itself wakes at most 16 of the threads that waited on the endpoints' queues, for all the
+capabilities together, and the kernel's reaper wakes the others, soon after: a thread whose receive
+the call ended can return from it after the call has. Every other check of the call comes first,
+that the called endpoint has a receiver included, so a refused call has ended no receive, but for
+one: when the last Receive capability of the called endpoint goes while the call ends the receives,
+the call returns `NoReceiver` with the receives ended. A receive made through the capability after
+that, by another thread of the caller and before the server takes the message, leaves the message's
+capabilities with the caller: the message is delivered with none
 ([ipc-design.md](../../../docs/ipc-design.md) § Endpoints).
 
 **Data words:** A message of at most `MSG_REGS_DATA_MAX` (6) data words travels in the
@@ -1156,9 +1159,12 @@ call sees it half done, and it leaves a concurrent `SYS_CAP_REVOKE` on an ancest
 (see [capability-internals.md](capability-internals.md) § Move).
 
 Moving a capability with the Receive right on an endpoint that a receive was made through ends the
-receives waiting on that endpoint, as `SYS_CAP_DELETE` describes, before the call returns. The right
-is not lost, so they return `Interrupted`. Its transfer in a message ends them too: a `SYS_IPC_CALL`
-in the caller's thread, before it sends, and a `SYS_IPC_REPLY` before it returns.
+receives waiting on that endpoint, whichever capability they were made through, before the call
+returns: none of them takes a call after it. The right is not lost, so they return `Interrupted`,
+but not all by the time this call returns: it wakes at most 16 of the threads that waited on the
+endpoint's queue, and the kernel's reaper wakes the others, soon after. Its transfer in a message
+ends the receives too: a `SYS_IPC_CALL` in the caller's thread, before it sends, and a
+`SYS_IPC_REPLY` before it returns, with the same bound.
 
 **Arguments:**
 
@@ -1395,9 +1401,13 @@ and split as before. A delete or a move of it leaves what is still below it aliv
 wants the subtree gone repeats the revoke until it returns 0 before it deletes the target.
 
 Revoking a capability with the Receive right on an endpoint that a receive was made through ends the
-receives waiting on that endpoint, as `SYS_CAP_DELETE` describes, before the call returns. When the
-call returns 0, that holds of every descendant, whichever call or thread ended it: no receive made
-through one takes a call. A thread whose receive another CPU ended can return just after.
+receives waiting on that endpoint, whichever capability they were made through, before the call
+returns: with `Interrupted`, or, when no capability with the right is left, with `NoReceiver`. When
+the call returns 0, that holds of every descendant, whichever call or thread ended it: no receive
+made through one takes a call. The threads can return from those receives after the call has: each
+call wakes at most 16 of those that waited on the endpoints' queues, for all endpoints together, and
+the kernel's reaper wakes the others, soon after, also when the call returns `Interrupted` and is
+not made again.
 
 **Errors:** `InvalidCapability` (also: the target was deleted, moved or revoked through an ancestor
 between two calls); `InvalidState` (a corrupted derivation link was found — the revoke is incomplete

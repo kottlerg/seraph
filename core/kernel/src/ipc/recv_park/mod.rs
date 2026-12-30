@@ -1035,15 +1035,53 @@ impl RecvQueue
     /// As for [`Self::pop`].
     pub unsafe fn next_ended(&mut self, before: u32) -> *mut ThreadControlBlock
     {
-        // SAFETY: the lock is held (contract).
-        let head = unsafe { self.waiting.head() };
-        // SAFETY: a queued receiver is a live TCB, and the lock is held.
-        if head.is_null() || !round_before(unsafe { (*head).recv_round }, before)
+        // SAFETY: forwarded caller contract.
+        if !unsafe { self.has_ended(before) }
         {
             return core::ptr::null_mut();
         }
         // SAFETY: forwarded caller contract.
         unsafe { self.pop_any() }
+    }
+
+    /// Pass receivers that [`Self::next_ended`] returns to `wake`, `room` at most,
+    /// and lower `room` by their number; returns whether one is left, which is
+    /// known and not guessed when `room` runs out with the last of them.
+    ///
+    /// # Safety
+    /// As for [`Self::pop`].
+    pub unsafe fn take_ended(
+        &mut self,
+        before: u32,
+        room: &mut u32,
+        mut wake: impl FnMut(*mut ThreadControlBlock),
+    ) -> bool
+    {
+        while let Some(left) = room.checked_sub(1)
+        {
+            // SAFETY: forwarded caller contract.
+            let receiver = unsafe { self.next_ended(before) };
+            if receiver.is_null()
+            {
+                return false;
+            }
+            *room = left;
+            wake(receiver);
+        }
+        // SAFETY: the lock is held (contract).
+        unsafe { self.has_ended(before) }
+    }
+
+    /// Whether [`Self::next_ended`] would return a receiver.
+    ///
+    /// # Safety
+    /// As for [`Self::pop`].
+    unsafe fn has_ended(&self, before: u32) -> bool
+    {
+        // SAFETY: the lock is held (contract).
+        let head = unsafe { self.waiting.head() };
+        // SAFETY: a queued receiver is a live TCB, and the lock is held.
+        !head.is_null() && round_before(unsafe { (*head).recv_round }, before)
     }
 
     /// Whether a slot of the first `cpus` CPUs' tables holds a receiver
@@ -1525,6 +1563,20 @@ mod tests
             self.index_of(got)
         }
 
+        /// The receivers of `q` a batch wakes that has `room` left, and whether it
+        /// leaves one.
+        fn wake(&mut self, q: usize, room: &mut u32) -> (Vec<usize>, bool)
+        {
+            let mut woken = Vec::new();
+            // SAFETY: the test's thread stands for the lock holder.
+            let left =
+                unsafe { self.queues[q].take_ended(self.rounds[q], room, |tcb| woken.push(tcb)) };
+            (
+                woken.into_iter().filter_map(|t| self.index_of(t)).collect(),
+                left,
+            )
+        }
+
         /// The receivers of `q` that calls take, in turn.
         fn pop_all(&mut self, q: usize) -> Vec<usize>
         {
@@ -1997,6 +2049,51 @@ mod tests
             f.park(0, 3, 0);
             f.park(0, 0, 0);
             assert_eq!(f.pop_all(0), [0], "{start}");
+        }
+    }
+
+    // Guards: a batch of wakes for each endpoint whose receives one entry of a
+    // syscall ended, where the entry has one; a receiver nobody wakes, since the
+    // batch that ran out with others left says there is none; and an endpoint given
+    // to the reaper for no receiver, with the reference whose release frees it, when
+    // the batch runs out with the last one or finds only receives that go on.
+    #[test]
+    fn a_batch_of_wakes_is_one_for_every_endpoint_and_tells_which_have_more()
+    {
+        for (room, woken, left) in [
+            (0, [vec![], vec![], vec![]], [true, true, false]),
+            (2, [vec![0, 1], vec![], vec![]], [true, true, false]),
+            (3, [vec![0, 1, 2], vec![], vec![]], [false, true, false]),
+            (4, [vec![0, 1, 2], vec![3], vec![]], [false, true, false]),
+            (5, [vec![0, 1, 2], vec![3, 4], vec![]], [false; 3]),
+            (9, [vec![0, 1, 2], vec![3, 4], vec![]], [false; 3]),
+        ]
+        {
+            let mut f = Fixture::new(7, 3, 1, 0);
+            for (t, q) in [0, 0, 0, 1, 1].into_iter().enumerate()
+            {
+                // SAFETY: a live fixture TCB on no queue.
+                unsafe { f.queues[q].push(f.tcbs[t], f.rounds[q]) };
+            }
+            let visits = f.visits();
+            for q in 0..3
+            {
+                assert_eq!(f.cut(q, &mut Cut::new(), &visits), None);
+            }
+            // These began after the cut and go on.
+            for (t, q) in [(5, 0), (6, 2)]
+            {
+                // SAFETY: as above.
+                unsafe { f.queues[q].push(f.tcbs[t], f.rounds[q]) };
+            }
+            let mut unused = room;
+            for q in 0..3
+            {
+                let batch = f.wake(q, &mut unused);
+                assert_eq!(batch, (woken[q].clone(), left[q]), "room {room}, queue {q}");
+            }
+            let total: usize = woken.iter().map(Vec::len).sum();
+            assert_eq!(unused as usize, room as usize - total, "room {room}");
         }
     }
 

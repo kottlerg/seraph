@@ -15,6 +15,10 @@
 //! that deletes what a client sent it is not to pay for. A thread bound to the
 //! object it frees cannot free it at all, and gives it to the reaper too.
 //!
+//! An endpoint comes here with a reference, too, when a revoke, a move or a call
+//! ended more receives on it than it wakes threads for itself: the reaper wakes the
+//! others ([`wake_freed`](crate::ipc::endpoint::wake_freed)).
+//!
 //! A teardown whose own thread gave its CPU up in the middle of it is on another
 //! list ([`hosted`](super::hosted)), which the reaper serves a step at a time
 //! until that thread goes on with it.

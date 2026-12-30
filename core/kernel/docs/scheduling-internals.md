@@ -209,7 +209,7 @@ skipping levels, risks deadlock.
    claimant). A timed notification or event-queue wait arms its sleep-list entry inside the
    source-lock critical section that commits its park (`arm_timed_park`), before any waker can claim
    it. The multi-waiter drains — the endpoint's send/recv drain (`release_waiters`), its interrupt
-   drain (`interrupt_receives`) and the Notification, EventQueue, and WaitSet destroy wakes
+   drain (`wake_ended`) and the Notification, EventQueue, and WaitSet destroy wakes
    (`interrupt_waiters_batch`) — instead HOLD the source lock across each waiter's pop, claim and
    `enqueue_and_wake` (sound precisely because the order is canonical, and `wake_in_flight = 1` per
    waiter blocks a racing `dealloc(waiter)` unlink from freeing a TCB mid-wake), for one batch of
@@ -483,7 +483,7 @@ skipping levels, risks deadlock.
     the slot. The claimant's window is two stores with interrupts masked, holding no lock and
     calling nothing, so the spin is bounded by a constant and no lock the spinner holds is one the
     claimant needs. A holder of the endpoint's `ep.lock` that scans the tables (a call that found no
-    receiver on its own CPU, `release_waiters`, `interrupt_receives`) spins on a tentative record,
+    receiver on its own CPU, `release_waiters`, `cut_receives`) spins on a tentative record,
     which its receiver has published and not yet settled. The receiver, on its own CPU with
     interrupts masked, makes a few loads (the endpoint's `send_nonempty` and `receivers`, its
     capability's slot header) and one store to settle it; it holds no lock, takes none and calls

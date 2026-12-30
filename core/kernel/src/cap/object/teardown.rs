@@ -714,8 +714,9 @@ impl Objects for CascadeStack
         // SAFETY: the header starts an EndpointObject, live by the teardown's
         // reference.
         let state = unsafe { (*header_of(endpoint).as_ptr().cast::<EndpointObject>()).state };
+        let mut room = crate::ipc::DRAIN_BATCH_WAITERS;
         // SAFETY: as above; no lock is held.
-        More(unsafe { crate::ipc::endpoint::wake_ended_batch(state, at) }).into()
+        More(unsafe { crate::ipc::endpoint::wake_ended(state, at, &mut room) }).into()
     }
 
     fn release_waiters(&mut self, source: Object, at: &mut u64) -> Step

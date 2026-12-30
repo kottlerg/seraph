@@ -922,12 +922,12 @@ service executes as built, since procmgr verified it.
   unfinished revoke beside each, so a client whose processes end one after another can take half of
   it while procmgr's releases wait for a CPU, and an object left to it then takes twice as long. A
   client that keeps leaving large objects can take that thread's share of a contended CPU, and
-  delays the reclaim of what other processes left behind its own: their memory, and the `NoReceiver`
-  of callers on an endpoint. Its backlog is bounded by the memory it paid for, which stays debited
-  until the reaper has freed it, so it runs out of its own memory and takes none of another's. A
-  holder of real-time priority on every CPU, which no client has by default, can hold the reaper
-  back for as long as it runs
-  ([scheduling-internals.md](../core/kernel/docs/scheduling-internals.md) § Reaper Thread).
+  delays the reclaim of what other processes left behind its own: their memory, the `NoReceiver` of
+  callers on an endpoint, and the return of receivers whose receives a revoke, a move or a call
+  ended. Its backlog is bounded by the memory it paid for, which stays debited until the reaper has
+  freed it, so it runs out of its own memory and takes none of another's. A holder of real-time
+  priority on every CPU, which no client has by default, can hold the reaper back for as long as it
+  runs ([scheduling-internals.md](../core/kernel/docs/scheduling-internals.md) § Reaper Thread).
 - A server that deletes the last capability to an `Mmio` or `IoPort` object a client sent it
   withdraws the mappings and bindings the client made through it, in its own thread, because the
   delete and the revoke of such a capability promise that they are gone. An object holds at most

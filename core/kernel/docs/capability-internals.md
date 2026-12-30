@@ -776,11 +776,20 @@ what a delete or a merge gives back is back when the call returns.
 waits on it. A delete of a capability of the `CSpace`'s own does so itself, a batch a step. Every
 other free ends only the receives that came through the capability, and gives an endpoint that still
 has a waiter to the reaper together with the slot's reference, which keeps it live; the reaper
-releases the waiters, then the reference ([ipc-internals.md](ipc-internals.md) § Wait Queues). A
-delete that leaves its wakes to the reaper gives it the endpoint with the reference too, and the
-reaper finds from the endpoint which of the two is owed (`kind_of`): the release of every waiter
-when no Receive capability is left, the wakes of the ended receivers otherwise. An endpoint at a
-reference count of zero has no waiter left and is torn down in place.
+releases the waiters, then the reference ([ipc-internals.md](ipc-internals.md) § Wait Queues). An
+endpoint at a reference count of zero has no waiter left and is torn down in place.
+
+While a Receive capability is left, a free that ended receives owes the wakes of those that waited.
+A delete makes them a batch a step, and leaves them to the reaper only when it is given up for good.
+Every other free, and a call that sends such a capability, wakes `DRAIN_BATCH_WAITERS` (16)
+receivers at most, for all the endpoints whose receives one entry of the syscall ended, so its
+length does not grow with the receivers or with the endpoints. The receivers that waited in CPU
+slots come on top, at most `RECV_PARK_SLOTS` (4) a CPU, since the cut wakes them. An endpoint with
+more goes to the reaper with the reference the thread holds on it: the freed slot's, or the call's
+pin. The hand-over allocates nothing and cannot fail, and the next entry of a revoke has none of
+these wakes left to make, so the receivers are woken when that entry never comes. The reaper finds
+from the endpoint which of the two is owed (`kind_of`): the release of every waiter when no Receive
+capability is left, the wakes of the ended receivers otherwise.
 
 Two references on one endpoint can be given up so, one after the other, while the endpoint is on the
 queue. Its link says that it is there, the last object's naming itself, and is written under the
@@ -1940,11 +1949,14 @@ reference in it. `settle` does, in this order:
    maker chose ([§ Reaper](#reaper)). A revoke's, a move's and a device capability's references are
    all released so, whatever their origin.
 2. The end of the count.
-3. The wakes of the receivers whose receives ended, as many as the endpoint's holders made wait, and
-   then the release of the references left: those to such endpoints, and those a delete took from
-   the `CSpace`'s own capabilities, whose objects its caller made as large as it chose. This is the
-   only part at which a delete can stop and leave the rest to a later entry or to the reaper ([§
-   Unfinished Deletes](#unfinished-deletes)): what an answer waits for is over in its first entry.
+3. The wakes of the receivers whose receives ended, and then the release of the references left:
+   those to such endpoints, and those a delete took from the `CSpace`'s own capabilities, whose
+   objects its caller made as large as it chose. The endpoint's holders choose how many receivers
+   wait, so `settle` wakes one batch of them, for all its endpoints together, and gives each
+   endpoint that has more to the reaper with the slot's reference ([§ Reaper](#reaper)). A delete
+   makes all the wakes itself, in steps. This is the only part at which it can stop and leave the
+   rest to a later entry or to the reaper ([§ Unfinished Deletes](#unfinished-deletes)): what an
+   answer waits for is over in its first entry.
 
 **The count.** `Releases` counts the batches under way in two counts in turn. One that begins counts
 in the count of the present phase, and the phase advances only when the other count is zero, so two
@@ -1962,8 +1974,8 @@ wait is at most the rest of one batch's counted part on each other CPU.
   above it reaches it. The receives made through the old slot have ended.
 - A syscall that holds the object pinned, a map or a bind under way among them, lets it go when it
   ends, and the mappings and bindings go then.
-- A thread whose receive another CPU ended can still be being woken. It returns `Interrupted` or
-  `NoReceiver`, and no call is given to it.
+- A thread whose receive was ended can still wait for its wake, by another CPU or by the reaper. It
+  returns `Interrupted` or `NoReceiver`, and no call is given to it.
 - A delete of the destination's capability by a guessed handle, before the move that puts it there
   has returned: the mover's reference can be the object's last, and goes with the move.
 

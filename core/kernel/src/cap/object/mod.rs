@@ -2881,7 +2881,8 @@ fn log_self_teardown(tcb: *mut crate::sched::thread::ThreadControlBlock, what: &
 
 /// Release the reference a freed capability slot held on its object, after what
 /// its endpoint is still owed: the wakes of the receivers whose receives a cut
-/// ended ([`wake_freed`](crate::ipc::endpoint::wake_freed)), and then, when it was
+/// ended, `wakes` at most, which is lowered by their number, and the rest by the
+/// reaper ([`wake_freed`](crate::ipc::endpoint::wake_freed)), and then, when it was
 /// the last Receive capability, the release of every other waiter, which the
 /// reaper makes ([`end_receives`](crate::ipc::endpoint::end_receives)). The object
 /// is torn down if that was its last reference, as [`LastRef::teardown`] does,
@@ -2905,16 +2906,17 @@ fn log_self_teardown(tcb: *mut crate::sched::thread::ThreadControlBlock, what: &
 ///   IPC source, per-TCB `sched_lock`, per-CPU scheduler, or sleep-list lock
 ///   held among them.
 #[cfg(not(test))]
-pub unsafe fn release_freed(freed: FreedRef)
+pub unsafe fn release_freed(freed: FreedRef, wakes: &mut u32)
 {
     // The reference held until the release below is the freed slot's own, so
     // the endpoint outlives the wakes whatever another CPU does with a moved
     // capability.
     let owed = freed.receives();
-    if owed.used
+    // SAFETY: the slot's reference is still held, and no lock is (contract).
+    if owed.used && unsafe { crate::ipc::endpoint::wake_freed(freed, wakes) }
     {
-        // SAFETY: the slot's reference is still held, and no lock is (contract).
-        unsafe { crate::ipc::endpoint::wake_freed(freed) };
+        // The reaper has the reference.
+        return;
     }
     // SAFETY: as above.
     if owed.last && unsafe { crate::ipc::endpoint::end_receives(freed) }
@@ -2956,7 +2958,7 @@ pub unsafe fn undo_create(obj: NonNull<KernelObjectHeader>)
 ///
 /// As for the kernel variant.
 #[cfg(test)]
-pub unsafe fn release_freed(freed: FreedRef)
+pub unsafe fn release_freed(freed: FreedRef, _wakes: &mut u32)
 {
     // SAFETY: a leaked test header.
     unsafe { freed.object().as_ref().dec_ref() };

@@ -61,10 +61,13 @@ responsibilities are:
   framebuffer driver the `boot-framebuffer` key, `cmos-rtc` `_HID` or `_CID`
   `PNP0B00`, `PNP0B01` or `PNP0B02`, `tpm` `_HID` `MSFT0101`,
   and `goldfish-rtc` the platform key `google,goldfish-rtc`. devmgr attaches
-  the FADT's `CENTURY` index to the record carrying `PNP0B00`, `PNP0B01`, or
-  `PNP0B02` as device info (`ipc::device_info_kind::RTC_CENTURY`, a one-byte
-  payload), which `cmos-rtc` reads with `QUERY_DEVICE_INFO`; with none it
-  takes the century 20. The IOMMU driver, matched against the IOMMU family
+  the FADT's `DAY_ALRM`, `MON_ALRM` and `CENTURY` indices to the record
+  carrying `PNP0B00`, `PNP0B01`, or `PNP0B02` as device info
+  (`ipc::device_info_kind::RTC_REGISTERS`, a three-byte payload), which
+  `cmos-rtc` reads with `QUERY_DEVICE_INFO` and judges. devmgr marks that
+  record's line as one that wakes the machine when the FADT's flags say that the RTC's alarm does
+  ([docs/power-management.md](../../../docs/power-management.md#wake-sources)
+  § Wake Sources). The IOMMU driver, matched against the IOMMU family
   record (below), takes the same resource list, with one unit round opening
   each unit's resources.
   A DMA-capable driver programs its device only with the device addresses
@@ -240,7 +243,7 @@ responsibilities are:
   register layout (any that declares no VirtIO status reset), name catalog
   entries that carry no startup info;
   a platform record's badge names an entry too, the framebuffer's carrying its
-  geometry and the CMOS RTC's its century index. Once a driver's bootstrap is
+  geometry and the CMOS RTC's its register indices. Once a driver's bootstrap is
   served,
   devmgr binds two death observers on the driver to its driver death queues
   (§ Relationship to drivers): a counted death set (`shared/death-set`)
@@ -675,10 +678,10 @@ responsibilities are:
   34 to 36) take the device phase of
   [docs/power-management.md](../../../docs/power-management.md#devices) § Devices one step at a
   time, on the control thread. They are gated on `SLEEP_AUTHORITY`, which only the seed-only
-  `devmgr.sleep` cap carries, seeded by svctest alone. From the first step to the last answer devmgr
-  runs no bind pass, restart or hotplug job, leaving each posted for the phase's end, answers
-  `ACPI_HOTPLUG` and, while no IOMMU unit may be called, the request for the SCI with `BUSY`, and it
-  keeps the poller off the slots from the save of the configuration space on.
+  `devmgr.sleep` cap carries, seeded by svctest's recipes alone. From the first step to the last
+  answer devmgr runs no bind pass, restart or hotplug job, leaving each posted for the phase's end,
+  answers `ACPI_HOTPLUG` and, while no IOMMU unit may be called, the request for the SCI with
+  `BUSY`, and it keeps the poller off the slots from the save of the configuration space on.
 - **Handle hotplug** — devmgr finds the PCI Express hotplug slots in the boot scan and manages
   each under a native-control grant (its host bridge's `_OSC`, or the platform description
   table's `pcie_native_hotplug`). A poller thread reads each managed slot's Slot Status every

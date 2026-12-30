@@ -20,8 +20,8 @@ No path suspends the system today. Three parts of one exist:
 - The stop of an application processor and its start again
   ([cpu-stop.md](../core/kernel/docs/cpu-stop.md)), which no sleep uses yet.
 - devmgr's device phase, § Before the sleep and § After the wake. devmgr takes it on request, and
-  nothing but svctest requests it; the kept drivers refuse their `SUSPEND` until each has hooks of
-  its own, so every phase ends in an abort.
+  nothing but svctest requests it; the `tpm` and `rtc` drivers suspend and resume, and the `block`
+  driver refuses its `SUSPEND` until it has hooks of its own, so every phase ends in an abort.
 
 Design intent; not yet implemented: every other statement about a sleep in this document. The launch
 of a machine that can sleep exists, `cargo xtask run --suspend` ([build-system.md](build-system.md)
@@ -420,11 +420,14 @@ source is armed when its line is enabled at the interrupt controller, and enable
 sleeps, as the machine enters SUSP. ACPI's wake-capable mark on an interrupt descriptor is the
 firmware's statement that its suspend state honours it, and a line without the mark counts as no
 wake source, the RTC's included. A device no firmware table describes, as the RTC of QEMU's `virt`,
-comes from the machine's platform description table ([driver-binding.md](driver-binding.md)
-§ Platform Description Tables), whose interrupt entry gains the same mark. A machine that describes
-its devices by a device tree alone states it with the `wakeup-source` property; Seraph takes no
-device but the PCI host bridge from a device tree today, so its wake sources come with its devices,
-whenever those are read, and by the same rule.
+comes from the machine's platform description table ([driver-binding.md](driver-binding.md) §
+Platform Description Tables), whose interrupt entry carries the same mark. On fixed hardware the
+RTC's alarm reaches the wake logic without its line, so the mark is the FADT's: its flags say
+whether the machine has the fixed hardware (`HW_REDUCED_ACPI` clear) and whether the alarm is its
+fixed RTC event (`FIX_RTC` clear), which by the specification wakes the machine from S3. A machine
+that describes its devices by a device tree alone states it with the `wakeup-source` property;
+Seraph takes no device but the PCI host bridge from a device tree today, so its wake sources come
+with its devices, whenever those are read, and by the same rule.
 
 **When the firmware offers less.** acpid and the RTC's driver each answer with what they armed.
 pwrmgr refuses a request that asks for a delay when no alarm was set, and a request without one

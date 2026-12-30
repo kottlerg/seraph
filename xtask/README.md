@@ -1434,17 +1434,19 @@ snapshot-detection design.
 
 #### The `tpm` case
 
-Check the TPM 2.0 driver, x86_64 only: QEMU's TPM devices sit in the PC Client TPM range, which
-the riscv64 `virt` machine does not decode
-([docs/testing.md](../docs/testing.md#tpm-tpm-case) § TPM). Boots the current sysroot headless
-twice, once with QEMU's `tpm-tis` device (the FIFO interface) and once with `tpm-crb` (the CRB
-interface), each backed by an `swtpm` emulator the case starts on a fresh state directory
-under `target/xtask/tpm/`, so each boot meets a TPM no firmware or earlier boot has used. A TPM
-launch leaves `virtio-rng-pci` out, so the TPM driver is the `hwrng` class's only member, and
-OVMF's own RDRAND-backed `EFI_RNG_PROTOCOL` answers the bootloader's draw. Each boot passes on the
-TPM driver's line naming the interface it found, its `first READ answered` line, and
-entropyd's `entropy contribution accepted:` line naming `hwrng ordinal 0`, which can then only
-be the TPM's.
+Check the TPM 2.0 driver, x86_64 only: QEMU's TPM devices sit in the PC Client TPM range, which the
+riscv64 `virt` machine does not decode ([docs/testing.md](../docs/testing.md#tpm-tpm-case) § TPM).
+Boots the current sysroot headless twice, once with QEMU's `tpm-tis` device (the FIFO interface) and
+once with `tpm-crb` (the CRB interface), each backed by an `swtpm` emulator the case starts on a
+fresh state directory under `target/xtask/tpm/`, so each boot meets a TPM no firmware or earlier
+boot has used. A TPM launch leaves `virtio-rng-pci` out, so the TPM driver is the `hwrng` class's
+only member, and OVMF's own RDRAND-backed `EFI_RNG_PROTOCOL` answers the bootloader's draw. Each
+boot passes on the TPM driver's line naming the interface it found, its `first READ answered` line,
+entropyd's `entropy contribution accepted:` line naming `hwrng ordinal 0`, which can then only be
+the TPM's, and two lines of the device phase of a sleep that is aborted: the TPM driver's `resumed`,
+and the `hwrng read=16` of the fixture that asks for the phase. The case stages that fixture's
+recipe, `rootfs/system/config/svcmgr/tests/device-sleep.svc`, repacks the disk, and restores both at
+its end.
 
 The host needs `swtpm` (the `swtpm` package; the case names the install command of each common
 distribution when it is missing):

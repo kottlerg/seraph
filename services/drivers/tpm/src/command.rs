@@ -3,10 +3,10 @@
 
 // services/drivers/tpm/src/command.rs
 
-//! TPM 2.0 command marshalling: the two commands the driver issues,
-//! `TPM2_GetRandom` and `TPM2_Startup(TPM_SU_CLEAR)`, and the response
+//! TPM 2.0 command marshalling: the commands the driver issues,
+//! `TPM2_GetRandom`, `TPM2_Startup` and `TPM2_Shutdown`, and the response
 //! header and `TPM2_GetRandom` response parameters they return (TPM 2.0
-//! Library, Part 3, § 9.3 and § 16.1). Every field is big-endian.
+//! Library, Part 3, § 9.3, § 9.4 and § 16.1). Every field is big-endian.
 
 /// Bytes of a command or response header: the tag (`u16`), the size of the
 /// whole command or response (`u32`), and the command or response code
@@ -32,11 +32,18 @@ const TPM_ST_RSP_COMMAND: u16 = 0x00C4;
 /// `TPM_CC_Startup`.
 const TPM_CC_STARTUP: u32 = 0x0000_0144;
 
+/// `TPM_CC_Shutdown`.
+const TPM_CC_SHUTDOWN: u32 = 0x0000_0145;
+
 /// `TPM_CC_GetRandom`.
 const TPM_CC_GET_RANDOM: u32 = 0x0000_017B;
 
 /// `TPM_SU_CLEAR`: the startup type of a TPM reset.
 const TPM_SU_CLEAR: u16 = 0x0000;
+
+/// `TPM_SU_STATE`: the type of a shutdown that saves the TPM's state, and of
+/// the startup that restores it.
+const TPM_SU_STATE: u16 = 0x0001;
 
 /// The response codes the driver acts on (TPM 2.0 Library, Part 2, § 6.6).
 pub mod rc
@@ -97,6 +104,22 @@ pub fn get_random(bytes_requested: u16) -> [u8; COMMAND_LEN]
 pub fn startup_clear() -> [u8; COMMAND_LEN]
 {
     command(TPM_CC_STARTUP, TPM_SU_CLEAR)
+}
+
+/// `TPM2_Startup(TPM_SU_STATE)`: the start-up that restores the state
+/// [`shutdown_state`] saved, after a sleep whose wake firmware sent none.
+#[must_use]
+pub fn startup_state() -> [u8; COMMAND_LEN]
+{
+    command(TPM_CC_STARTUP, TPM_SU_STATE)
+}
+
+/// `TPM2_Shutdown(TPM_SU_STATE)`: save the PCRs and the rest of the TPM's
+/// state across a loss of its power.
+#[must_use]
+pub fn shutdown_state() -> [u8; COMMAND_LEN]
+{
+    command(TPM_CC_SHUTDOWN, TPM_SU_STATE)
 }
 
 /// The size a response header gives for the whole response, `None` for a
@@ -174,6 +197,19 @@ mod tests
         assert_eq!(
             startup_clear(),
             [0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x44, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn shutdown_and_the_startup_after_it_carry_su_state()
+    {
+        assert_eq!(
+            shutdown_state(),
+            [0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x45, 0x00, 0x01]
+        );
+        assert_eq!(
+            startup_state(),
+            [0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x44, 0x00, 0x01]
         );
     }
 

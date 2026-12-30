@@ -281,7 +281,8 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
   - `devmgr.acpi` — the same SEND with `ACPI_AUTHORITY` added, gating the labels acpid calls;
     seed-only, and acpid's recipe is the only one seeding it.
   - `devmgr.sleep` — a SEND with `SLEEP_AUTHORITY` alone, gating the steps of a system sleep's
-    device phase; seed-only, and svctest is the only recipe seeding it.
+    device phase; seed-only, and svctest's recipe and that of its `device-sleep` role are the only
+    ones seeding it.
   - `devmgr.class.<stem>` — one class per class file of `/system/config/devmgr/classes/`, its badge
     given by devmgr on `MINT_CLASS_SEND`, each seed a class SEND svcmgr derives from the endowed
     source, published seed-only ([svcmgr service definitions § Device class

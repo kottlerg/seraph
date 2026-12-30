@@ -517,6 +517,7 @@ rootfs/system/config/svcmgr/
 │   ├── timed.svc             # timed publishing timed.test; co-staged with svctest
 │   ├── acpid.svc             # acpid publishing acpid.deny, acpid.power.test; co-staged
 │   ├── debug-echo.svc        # debug-port fixture; staged by `debug-port` case
+│   ├── device-sleep.svc      # svctest's `device-sleep` role; staged by `tpm` case
 │   ├── hotplug-check.svc     # hotplug fixture; staged by `hotplug` case
 │   ├── hotplug-check-disk.svc # hotplug fixture's disk mode; staged by `hotplug` case
 │   ├── pstore-writer.svc     # pstore-writer fixture; staged by `pstore-logd` case
@@ -2132,16 +2133,21 @@ of the local and release host runs (Coverage tiers below).
 
 ### TPM (`tpm` case)
 
-The TPM 2.0 driver ([services/drivers/docs/tpm.md](../services/drivers/docs/tpm.md)) binds only
-on a machine whose firmware reports a TPM, and the reference boot set has none: the CI runners
-have no TPM emulator, and a TPM in every boot would make `swtpm` a requirement of every launch.
-`cargo xtask test tpm` (x86_64; QEMU's TPM devices sit in the PC Client TPM range, which the
-riscv64 `virt` machine does not decode) boots the default boot set twice, each time with a TPM 2.0
-backed by an `swtpm` emulator the command starts on a fresh state directory:
+The TPM 2.0 driver ([services/drivers/docs/tpm.md](../services/drivers/docs/tpm.md)) binds only on a
+machine whose firmware reports a TPM, and the reference boot set has none: the CI runners have no
+TPM emulator, and a TPM in every boot would make `swtpm` a requirement of every launch.
+`cargo xtask test tpm` (x86_64; QEMU's TPM devices sit in the PC Client TPM range, which the riscv64
+`virt` machine does not decode) boots the default boot set twice, each time with a TPM 2.0 backed by
+an `swtpm` emulator the command starts on a fresh state directory, with the `device-sleep` recipe
+staged. Its fixture, a role of svctest, waits for the `hwrng` driver, takes the device phase of a
+system sleep up to the block driver's refusal, and aborts it
+([power-management.md](power-management.md#devices) § Devices):
 
 1. Boot with QEMU's `tpm-tis` device, the FIFO interface, and wait for the TPM driver's
    `FIFO interface found` line, its `first READ answered` line, and entropyd's
-   `entropy contribution accepted:` line naming `hwrng ordinal 0`.
+   `entropy contribution accepted:` line naming `hwrng ordinal 0`, the TPM driver's `resumed` line,
+   which it logs only when the TPM took `TPM2_Shutdown(STATE)` before, and the fixture's
+   `hwrng read=16` line, a read the TPM answered after the abort.
 2. Boot again with `tpm-crb`, the CRB interface, and wait for the same lines with
    `CRB interface found` in place of the first.
 
@@ -2886,7 +2892,7 @@ the cells of every surface a non-inert line of its own diff is on.
 | PCI Express hotplug | the fixture and the host test that drive it (`services/fixtures/hotplug-check/` and `xtask/src/commands/test/hotplug.rs`), and the launchers' hotplug ports (`hotplug_port_args`, `HOTPLUG_PORT_DEVICE`, `HOTPLUG_PORT_ID`, `HOTPLUG_DISK_PORT_DEVICE`, `HOTPLUG_DISK_PORT_ID`, `X86_NATIVE_HOTPLUG_GLOBAL`, `HotplugControl`, `HotplugPort`, `PortDisk`, `PORT_DISK_ID`, `PORT_DISK_NODE`, `PORT_DISK_LOCATION`, `port_disk_properties`, `port_disk_block_size`, `boot_disk_behind_port`, and `EDU_DMA_MASK`) and QMP's `blockdev-add`, `device_add` and `device_del` (`blockdev_add_raw`, `blockdev_add_raw_message`, `device_add`, `device_add_message`, `Property`, `device_del`, `device_del_message`, `device_del_request`, and `device_deleted`); and acpid's side of the firmware's ACPI PCI hotplug, which only the hotplug cell's firmware boot drives: its hotplug module (`services/acpid/src/hotplug.rs`), whose `HotplugSlots`, `HotplugJob`, and `HotplugNote` the server and the host hold, and the slots start-up hands to the evaluation thread (`hotplug_slots`); the hotplug thread and the evaluation thread's handling of a hotplug `Notify` and of a hotplug job's end (`HotplugServer`, `start_hotplug`, `route_hotplug_notes`, `ask_hotplug`, `end_hotplug_job`, `run_hotplug_methods`, and `Work::Hotplug`); the host's keeping of a hotplug `Notify` (`take_hotplug_notes`, and by definition alone: `notify` in `services/acpid/src/platform.rs`); and the `ACPI_HOTPLUG` call (`acpi_hotplug`) | hotplug |
 | framebuffer, and the GOP framebuffer's path to it | `services/drivers/framebuffer/`, `core/boot/src/framebuffer.rs`, and `core/kernel/src/framebuffer.rs`, and the glyph chain every framebuffer renderer resolves through, `shared/text/` and `shared/font/`; the bootloader's GOP query and boot console (`query_gop` and `init_framebuffer`), the boot-protocol and init-protocol framebuffer records (`FramebufferInfo` and `InitFramebufferInfo`), and the kernel's console rebase and direct-map placement of the framebuffer (`rebase_framebuffer` and `framebuffer_above`), whose present-framebuffer paths only a boot with a GOP takes; and the launchers' display attachment (`QemuDisplay` and `display_args`) | framebuffer |
 | serial, the RTC drivers, the IOMMU drivers, and the other test-only drivers | `services/drivers/serial/`, `services/drivers/cmos/`, `services/drivers/goldfish-rtc/`, `services/drivers/iommu/`, and `services/drivers/test-fault/` | none: the canonical cells boot their devices (Driver coverage above), and the no-iommu cell runs no IOMMU driver |
-| TPM 2.0, and the bootloader's seed of its registers | `services/drivers/tpm/`, its class protocol crate (`shared/hwrng-protocol/`), which the virtio-rng row lists too, the host test that drives it (`xtask/src/commands/test/tpm.rs`), and the launchers' TPM attachment (`Tpm`, `TpmInterface`, and `tpm_args`); and the bootloader's `TPM2` table seed, which only a boot with a TPM takes (`tpm2_register_window`, `tpm_register_window`, `TPM2_OFF_CONTROL_AREA`, `TPM2_OFF_START_METHOD`, `TPM2_MIN_LEN`, `TPM2_START_FIFO`, and `TPM2_START_CRB`) | tpm |
+| TPM 2.0, and the bootloader's seed of its registers | `services/drivers/tpm/`, its class protocol crate (`shared/hwrng-protocol/`), which the virtio-rng row lists too, the host test that drives it and the recipe of its fixture (`xtask/src/commands/test/tpm.rs` and `rootfs/system/config/svcmgr/tests/device-sleep.svc`), and the launchers' TPM attachment (`Tpm`, `TpmInterface`, and `tpm_args`); and the bootloader's `TPM2` table seed, which only a boot with a TPM takes (`tpm2_register_window`, `tpm_register_window`, `TPM2_OFF_CONTROL_AREA`, `TPM2_OFF_START_METHOD`, `TPM2_MIN_LEN`, `TPM2_START_FIFO`, and `TPM2_START_CRB`) | tpm |
 | The boot-entropy path of `virtio-rng-pci` | the bootloader's draw (`step5c_fetch_boot_entropy`, `BootEntropy`, and `take_rng_seed`) | none: the canonical cells boot it (Driver coverage above) |
 | The CPU's CET shadow stacks, the kernel's x86_64 shadow-stack path | `core/kernel/src/arch/x86_64/shadow_stack.rs`, the host test that drives it and its gdbstub client (`xtask/src/commands/test/cet.rs` and `xtask/src/qemu_gdb.rs`), and the launchers' pin of the guest CPU's `cet-ss` property (`X86ShadowStack`); every use of the module (`shadow_stack`) and of the Thread slot's shadow-stack page (`shadow_page`, `shadow_offset`, and `set_shadow_stack_pages`); the per-CPU and boot shadow-stack pages (`shadow_on_boot_cpu`, `make_shadow_pages`, `idle_shadow_pages`, `cpu_shadow_pages`, and `idle_saved_state`); the direct-map encoding and its retry (`mm::stack_guard`'s `shadow_entry`, `new_shadow_stack_page`, and `kernel_write_fault_is_spurious`); the code that runs on the supervisor shadow stack at every entry from user mode, or decides whether shadow stacks are on (`seraph_enter_from_user`, `__x86_indirect_thunk_r11`, `rewrites_returns`, and `RETURN_REWRITING`); and the paths shadow stacks check or switch (by definition alone: the x86_64 `switch`, `syscall_entry`, and `page_fault_handler`, and `mm::stack_guard`'s `hole` and `close`) | cet |
 | The hart's Zicfiss shadow stacks, the kernel's riscv64 shadow-stack path | `core/kernel/src/arch/riscv64/shadow_stack.rs`, the host test that drives it (`xtask/src/commands/test/zicfiss.rs`), and the launchers' `zicfiss` property (`RiscvZicfiss`) | none: the canonical riscv64 cells boot it, the `zicfiss` case among them |
@@ -2934,7 +2940,7 @@ git diff --stat "$B" <head> -- services/devmgr/ shared/firmware-tables/ \
     shared/ipc/src/device_info_kind.rs shared/ipc/src/vfsd_labels.rs shared/ipc/src/vfsd_errors.rs \
     shared/ipc/src/fs_labels.rs shared/ipc/src/fs_errors.rs shared/ipc/src/blk_labels.rs \
     shared/ipc/src/blk_errors.rs shared/ipc/src/test_dma_labels.rs services/drivers/tpm/ \
-    xtask/src/commands/test/tpm.rs
+    xtask/src/commands/test/tpm.rs rootfs/system/config/svcmgr/tests/device-sleep.svc
 D='sys_irq_(register|ack|msg_alloc|route|remap)|(un)?route_device_irq|irq_line_count'
 D="$D|dispatch_device_irq|set_remap|remap_entry|remap_handles"
 D="$D|irq_dispatch|common_irq_trampoline|device_irq_stubs|ioapics_into|select_ioapics"

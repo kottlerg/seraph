@@ -4,12 +4,19 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+# Host-testable logic (bins are test = false).
+[lib]
+name = "goldfish_rtc"
+path = "src/lib.rs"
+
 [[bin]]
 name = "goldfish-rtc"
 path = "src/main.rs"
 test = false
 
-[dependencies]
+# The binary alone uses these, and it builds for the Seraph targets only, so the
+# host-tested library does not pull them into a host build.
+[target.'cfg(target_os = "seraph")'.dependencies]
 # The binary's declaration note (`driver_declaration!`).
 driver-binding = { path = "../../../shared/driver-binding" }
 # The gate of the service loop, and the answers to devmgr's SUSPEND and

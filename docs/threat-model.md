@@ -1833,9 +1833,8 @@ path exists (`core/kernel/src/syscall/sleep.rs`). [power-management.md](power-ma
 authoritative for this boundary; this section summarizes what it defends. The work left is Issues
 [#1933](https://github.com/kottlerg/seraph/issues/1933) and
 [#1934](https://github.com/kottlerg/seraph/issues/1934) (the resume paths),
-[#1937](https://github.com/kottlerg/seraph/issues/1937) (the IOMMU),
-[#1938](https://github.com/kottlerg/seraph/issues/1938) and
-[#1939](https://github.com/kottlerg/seraph/issues/1939) (the drivers devmgr keeps) and
+[#1938](https://github.com/kottlerg/seraph/issues/1938) (the `block` driver, the one driver devmgr
+keeps that does not suspend yet) and
 [#1941](https://github.com/kottlerg/seraph/issues/1941) (the request).
 
 **Attacker.** A process that holds the authority to sleep, or that asks for a sleep without it; and

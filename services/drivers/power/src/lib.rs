@@ -9,6 +9,8 @@
 //! (`ipc::driver_power_labels`) through the driver's own [`Power`], on a
 //! thread of its own (`start`).
 
+pub mod alarm;
+
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -108,10 +110,16 @@ pub struct Failed;
 /// a request.
 pub trait Power<T>
 {
+    /// Take what the control thread alone can hold, such as a binding of the
+    /// device's I/O ports to it: called there once, before the first request
+    /// is taken. A driver that could not refuses its `SUSPEND`s.
+    fn begin(&mut self) {}
+
     /// Leave the device quiet and every interrupt line acknowledged, and
     /// acknowledge none from then on. `wake_delay` is the delay in milliseconds
-    /// after which the machine is to wake; whether the driver set an alarm for
-    /// it whose line can wake the machine.
+    /// after which the machine is to wake; returns whether the driver set an
+    /// alarm for it. Whether the alarm's line can wake the machine is devmgr's
+    /// to know.
     ///
     /// # Errors
     /// The device is not quiet; it serves on once the gate opens.
@@ -287,6 +295,7 @@ where
             let ipc_buf = std::os::seraph::current_ipc_buf();
             let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
             let mut reply = ipc::serve::Reply::new();
+            control.power.begin();
             loop
             {
                 // SAFETY: ipc_buf is this thread's IPC buffer page, which the

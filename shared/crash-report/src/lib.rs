@@ -58,8 +58,8 @@ pub const MAX_FRAMES: usize = 32;
 /// report carries (`badge`, `arch`, `thread`, `status`), the most a fault
 /// carries (`vm`'s four), `ip`, the image's two, one register line per
 /// word of the larger register file, `code`, `walk` and [`MAX_FRAMES`]
-/// frames. logd keeps this many entries of a crash report's slot whatever its
-/// per-slot bound, so a block is read whole from its history
+/// frames. logd's per-slot bound is this many entries or more, so a block is
+/// read whole from its history
 /// (services/logd/docs/ipc-interface.md § History).
 pub const MAX_LINES: usize = 2 + 4 + 4 + 1 + 2 + MAX_REGISTERS + 1 + 1 + MAX_FRAMES;
 

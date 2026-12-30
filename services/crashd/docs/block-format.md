@@ -21,12 +21,12 @@ wherever it starts on a log line, whatever its level and prefix.
 The console text proves no origin: any process may log a line shaped as a block's, under its own
 prefix, and its text may carry any bracket after that prefix. What proves a block was written by a
 holder of the debug authority through procmgr is the slot logd keeps it in, flagged `crash_report`
-in a `QUERY_SLOTS` row, which only the crash report's `SEND` writes. logd keeps a crash report's
-slot at least `crash_report::MAX_LINES` entries long, the longest block, so its history holds whole
-the lines crashd sends within the report's bound ([logd IPC
-interface](../../logd/docs/ipc-interface.md#history) § History); the lines that follow the decline
-go on crashd's own log cap, under `[crashd]`, outside the flagged slot (§ Delivery). Three kinds
-of line make a block, each carrying the block's `id`, sixteen lowercase hexadecimal digits:
+in a `QUERY_SLOTS` row, which only the crash report's `SEND` writes. The lines that follow the
+decline go on crashd's own log cap, under `[crashd]`, outside the flagged slot (§ Delivery). logd
+keeps at least `crash_report::MAX_LINES` entries of any slot, the longest block, so its history
+holds whole a block in either ([logd IPC interface](../../logd/docs/ipc-interface.md#history) §
+History). Three kinds of line make a block, each carrying the block's `id`, sixteen lowercase
+hexadecimal digits:
 
 ```
 CRASH-BEGIN id=<id> version=<version>
@@ -114,11 +114,14 @@ A block lacks a line, and so reads incomplete, in these cases alone:
 
 A line can also be on the console and torn: while the kernel's log reader is detached after a stall,
 the kernel writes its own lines to the UART directly, and one can land inside a field line
-([docs/console-model.md](../../../docs/console-model.md)). Such a line was written, and its value
-cannot be read. `cargo xtask run --crash-reports` takes it as a line of its block and requires no
-value of it, one for each torn line the console shows inside such a stall
-([xtask](../../../xtask/README.md)); a line that is absent, or torn anywhere else, leaves the block
-incomplete, and a begin or end marker must be whole.
+([docs/console-model.md](../../../docs/console-model.md)). Such a line was written. `cargo xtask run
+--crash-reports` reads the marker or the value a line torn inside such a stall still ends in whole,
+and where a whole copy gives another value takes the copy's. It takes any other such line as the
+field line whose key its bytes show, one line for each, and requires no value of it; the bytes of a
+key torn itself can be another key's too, so in a block sent more than once they count only when the
+block lacks every field they may be ([xtask](../../../xtask/README.md)). A line that is absent, or
+torn anywhere else, leaves the block incomplete, and so does a begin or end marker torn within its
+own bytes.
 
 ---
 

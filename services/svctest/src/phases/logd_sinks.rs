@@ -122,7 +122,7 @@ use ipc::stream_labels::{
 };
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use logd_codec::sink::SINK_STALL_MS;
-use logd_slot_table::{HISTORY_BYTES_MAX, HISTORY_BYTES_MIN, HOLD_WINDOW, PER_SLOT_HISTORY_MIN};
+use logd_slot_table::{HOLD_WINDOW, PER_SLOT_HISTORY_MAX};
 use syscall_abi::FAULT_CLASS_EXCEPTION;
 
 use crate::bootstrap::Caps;
@@ -172,7 +172,7 @@ const RUNNING_BURST: usize = 8;
 /// stopped framebuffer sink writes them whatever logd's bounds, and counts at
 /// least one dropped, since the entry the sink's writer has taken is not
 /// counted; and more than the sink's backlog on a new driver.
-const FLOOD_LINES: usize = PER_SLOT_HISTORY_MIN * (HISTORY_BYTES_MAX / HISTORY_BYTES_MIN) + 2;
+const FLOOD_LINES: usize = PER_SLOT_HISTORY_MAX + 2;
 
 /// The log client's bound on a log call.
 const LOG_CALL_BOUND: Duration = Duration::from_millis(log::LOG_CALL_TIMEOUT_MS as u64);

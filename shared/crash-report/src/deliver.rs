@@ -33,9 +33,10 @@ pub trait Log
 #[derive(Clone, Copy, Debug)]
 pub struct Bounds
 {
-    /// While the instance that took the block's first lines serves.
+    /// While the instance that took the block's first lines serves: from the
+    /// answer that says so.
     pub owed_ms: u64,
-    /// While it is not known to, and once the whole block is sent again.
+    /// While no answer says so, and once the whole block is sent again.
     pub again_ms: u64,
 }
 
@@ -77,16 +78,14 @@ pub fn deliver(
     log: &mut impl Log,
 ) -> Undelivered
 {
-    let mut until = bounds.again_ms;
     let mut again = false;
-    while log.elapsed_ms() < until
+    while log.elapsed_ms() < bounds.again_ms
     {
         let Some(of) = mark
         else
         {
             again = true;
-            until = bounds.again_ms;
-            mark = log.mark(until);
+            mark = log.mark(bounds.again_ms);
             if mark.is_some()
             {
                 lines.restart();
@@ -97,11 +96,14 @@ pub fn deliver(
             }
             continue;
         };
-        match log.serves(of, until)
+        // Asked again each turn, and to the longer bound: an instance that
+        // served a turn ago may have ended since, and the next one may answer
+        // only after the shorter bound.
+        let until = match log.serves(of, bounds.again_ms)
         {
-            Some(true) if !again => until = until.min(bounds.owed_ms),
-            Some(true) =>
-            {}
+            Some(true) if again => bounds.again_ms,
+            Some(true) if log.elapsed_ms() >= bounds.owed_ms => break,
+            Some(true) => bounds.owed_ms,
             Some(false) =>
             {
                 mark = None;
@@ -112,7 +114,7 @@ pub fn deliver(
                 log.pause();
                 continue;
             }
-        }
+        };
         if lines.send_until_refused(|line| log.take(line, until))
             && log.written(until)
             && log.serves(of, until) == Some(true)
@@ -346,6 +348,26 @@ mod tests
         {
             let mut lines = block();
             let mut log = Instances::new(10, &[(at, 100), (at + 250, 100)]);
+            assert!(deliver(&mut lines, Some(1), BOUNDS, &mut log).is_none());
+            assert!(reads_whole(&log.console), "death at {at}: {}", log.console);
+        }
+    }
+
+    // Defect caught: the shorter bound kept once the instance answered, so a
+    // block whose instance ended after that is given up before the next one,
+    // which serves past that bound, has it.
+    #[test]
+    fn an_instance_that_ends_after_it_answered_leaves_the_longer_bound()
+    {
+        // At 100 ms the instance is known to serve, and writes.
+        for at in [10, 100]
+        {
+            let mut lines = block();
+            let mut log = Instances::new(10, &[(at, 6000)]);
+            assert!(lines.send_until_refused(|line| {
+                log.held.push(line.into());
+                true
+            }));
             assert!(deliver(&mut lines, Some(1), BOUNDS, &mut log).is_none());
             assert!(reads_whole(&log.console), "death at {at}: {}", log.console);
         }

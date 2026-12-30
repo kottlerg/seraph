@@ -23,22 +23,24 @@
 //!   ([`Decoy`]) runs from before the kill until the next instance holds the
 //!   block: that a process of that name was there all along must not pass for
 //!   the same logd.
-//! - **The report of another process, logd replaced while crashd waits for it
-//!   to be written** (the `logd_crash_block` phase). logd's serial writer
-//!   thread is suspended while it has nothing to write ([`hold_writer`]), so
-//!   the sink holds a flush and is not stalled, and crashd waits on it. A child
-//!   then faults. Once logd's history holds the child's whole block, the phase
-//!   ends logd with no report of crashd's: it binds the exception class of
-//!   logd's main thread to an endpoint of its own, as a debugger does, sends
-//!   the thread to an unmapped address, and declines the fault itself, so
-//!   svcmgr restarts logd while crashd is at the child's report.
+//! - **The report of another process, logd replaced while crashd is at it**
+//!   (the `logd_crash_block` phase). logd's serial writer thread is suspended
+//!   while it has nothing to write ([`hold_writer`]), so the sink is not
+//!   stalled and holds its senders, and nothing of what logd takes is written. A
+//!   child then faults. logd takes the head of the child's block, up to the hold
+//!   window, and refuses the rest, so crashd waits with that head in no log but
+//!   logd's memory. Once logd's history shows it, the phase ends logd with no
+//!   report of crashd's: it binds the exception class of logd's main thread to an
+//!   endpoint of its own, as a debugger does, sends the thread to an unmapped
+//!   address, and declines the fault itself, so svcmgr restarts logd while
+//!   crashd is at the child's report.
 //!
 //! Each wait on the restart ends as [`Progress`] says. crashd waits on a logd
 //! that serves for at most `OWED_BOUND` after the decline
-//! (`services/crashd/src/main.rs`), and gives the block up for unwritten then.
-//! A phase that has not seen the block within [`BLOCK_WITHIN`] of the fault
-//! therefore lets the writer run and begins again with another child, so a slow
-//! host does not turn that bound into a failure.
+//! (`services/crashd/src/main.rs`), and gives the block up then. A phase that
+//! has not seen the block's head within [`HEAD_WITHIN`] of the fault therefore
+//! lets the writer run and begins again with another child, so a slow host does
+//! not turn that bound into a failure.
 
 use std::time::{Duration, Instant};
 
@@ -68,10 +70,11 @@ const FAULTING_ROLE: &str = "crash-block-fault";
 /// The role of the child named `logd`: run until it is destroyed.
 const DECOY_ROLE: &str = "crash-block-decoy";
 
-/// How long after the child's fault its block may come into logd's history for
-/// the phase to use it: half of crashd's bound on a logd that serves, 5 s after
-/// the decline, which leaves the rest for the kill. A test wait bound.
-const BLOCK_WITHIN: Duration = Duration::from_millis(2500);
+/// How long after the child's fault the head of its block may come into logd's
+/// history for the phase to use it: half of crashd's bound on a logd that
+/// serves, 5 s after the decline, which leaves the rest for the kill. A test
+/// wait bound.
+const HEAD_WITHIN: Duration = Duration::from_millis(2500);
 
 /// How long a flush must stay pending behind a suspended thread for that thread
 /// to be the serial writer, idle when it was suspended: past the stall bound,
@@ -138,6 +141,21 @@ fn block_of(progress: &mut Progress, badge: u64) -> Option<crash_report::Block>
     crash_report::parse(&log.join("\n"))
         .into_iter()
         .find(|block| block.get("badge") == Some(badge.as_str()) && block.check() == Ok(()))
+}
+
+/// Whether the logd serving now took the line of a block that names the process
+/// `badge`, one of the block's first, by its history, read for `progress`.
+fn head_taken(progress: &mut Progress, badge: u64) -> bool
+{
+    let named = format!(" badge={badge}");
+    let mut taken = false;
+    progress.read(|entry| {
+        taken |= entry.origin == ORIGIN_LIVE
+            && core::str::from_utf8(entry.bytes).is_ok_and(|text| {
+                text.contains(crash_report::FIELD_TAG) && text.trim_end().ends_with(&named)
+            });
+    });
+    taken
 }
 
 /// Wait until the logd that serves has taken the whole block about `badge`
@@ -276,9 +294,9 @@ pub(super) fn logd_crash_block_phase(caps: &Caps)
         let faulted = Instant::now();
         budget::start(child, FAULTING_ROLE);
         let mut taken = false;
-        while !taken && faulted.elapsed() < BLOCK_WITHIN
+        while !taken && faulted.elapsed() < HEAD_WITHIN
         {
-            taken = block_of(&mut progress, badge).is_some();
+            taken = head_taken(&mut progress, badge);
             std::thread::sleep(Duration::from_millis(1));
         }
         if taken
@@ -290,8 +308,8 @@ pub(super) fn logd_crash_block_phase(caps: &Caps)
         if let Some(why) = progress.ended()
         {
             panic!(
-                "{phase}: logd took no whole crash report within {BLOCK_WITHIN:?} of the fault: \
-                 {why}"
+                "{phase}: logd took no line of the crash report within {HEAD_WITHIN:?} of the \
+                 fault: {why}"
             );
         }
     };
@@ -307,8 +325,8 @@ pub(super) fn logd_crash_block_phase(caps: &Caps)
     end_faulted(child);
     super::logd_restart::await_restart(caps.logd_query, authority, logd, phase);
     std::os::seraph::log!(
-        "{phase}: logd died {} ms after a fault it held the report of, and its next instance \
-         took the report whole",
+        "{phase}: logd died {} ms after a fault, with the report's head unwritten, and its next \
+         instance took the report whole",
         within.as_millis()
     );
 }

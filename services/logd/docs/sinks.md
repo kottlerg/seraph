@@ -201,17 +201,17 @@ each in its format, and writes it to its output.
 - A `hold` sink is stalled while it is unserved (no driver resolved), or while its writer's current
   write is older than `SINK_STALL_MS`; a stalled sink counts toward no window, so a stopped driver
   holds no sender.
-- Past the history's byte bound ([ipc-interface.md](ipc-interface.md) § History), the history
-  evicts an entry a `hold` sink shows and has not written only when no other is left. The per-slot
-  bound drops a slot's own oldest entry no `hold` sink shows and has not written, else its oldest,
-  so a sender's lines below every `hold` sink's level, which no window paces, do not push out its
-  own lines a sink has still to write; the kernel's slot and logd's own, which no window paces at
-  all, keep the entries a `hold` sink shows and has not written. A crash report's slot keeps at
-  least `crash_report::MAX_LINES` entries, so the crash block in it is held whole
+- Past the history's byte bound ([ipc-interface.md](ipc-interface.md) § History), the history evicts
+  an entry a `hold` sink shows and has not written only when no other is left. The per-slot bound
+  drops a slot's own oldest entry no `hold` sink shows and has not written, else its oldest, so a
+  sender's lines below every `hold` sink's level, which no window paces, do not push out its own
+  lines a sink has still to write; the kernel's slot and logd's own, which no window paces at all,
+  keep the entries a `hold` sink shows and has not written. The per-slot bound is at least
+  `crash_report::MAX_LINES` entries, so a crash block is held whole in any slot
   ([ipc-interface.md](ipc-interface.md) § History). A full set of retired slots drops one with its
   entries, those a `hold` sink still owes counted as dropped; it takes a slot with none owed first,
-  among the slots of the owner that holds the most of them
-  ([ipc-interface.md](ipc-interface.md) § Retired slots).
+  among the slots of the owner that holds the most of them ([ipc-interface.md](ipc-interface.md) §
+  Retired slots).
 - A `skip` sink holds no sender and keeps no entry: what the history evicts before it is read is
   counted as dropped.
 - A crash-report block reaches the history of a logd instance whole and in order, except a line that

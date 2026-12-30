@@ -126,13 +126,20 @@ impl Block
         }
     }
 
-    /// Every key of the format that the block has neither read nor taken as
-    /// torn, the registers those of its `arch`, or of every architecture when
-    /// it names none the reader knows.
+    /// Every key of the format, the registers those of the block's `arch`, or of
+    /// every architecture when it names none the reader knows.
+    #[must_use]
+    pub fn keys(&self) -> Vec<String>
+    {
+        field_keys(self.get("arch").and_then(Arch::from_name))
+    }
+
+    /// Those of [`Block::keys`] that the block has neither read nor taken as
+    /// torn.
     #[must_use]
     pub fn absent_keys(&self) -> Vec<String>
     {
-        field_keys(self.get("arch").and_then(Arch::from_name))
+        self.keys()
             .into_iter()
             .filter(|key| self.is_absent(key))
             .collect()

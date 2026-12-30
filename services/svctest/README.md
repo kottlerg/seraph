@@ -894,13 +894,13 @@ longer lists the killed logd, so nothing of the report reaches serial from the i
 it, and logd's flush answers that the log is written because the sink is stalled; and a child
 process named `logd` runs from before the kill until the report is found, so a process of that name
 does not pass for the instance that ended. The `logd_crash_block` phase, after it, has a child fault
-while logd's serial writer thread is suspended with nothing to write, so logd takes the child's
-report and answers crashd's flush pending. Once the history holds the report, the phase ends logd
-with no report of crashd's own: it has bound the exception class of logd's main thread to an
-endpoint of svctest's, points the thread at an unmapped address, and declines its fault itself.
-svcmgr allows three restarts of logd within its restart window, and `logd_reserve`, `logd_restart`
-and `logd_crash_block` use them. Without crashd on the image `logd_restart` kills logd alone and
-`logd_crash_block` logs its skip.
+while logd's serial writer thread is suspended with nothing to write, so logd takes the head of the
+child's report, up to its hold window, writes none of it and refuses the rest. Once the history
+shows that head, the phase ends logd with no report of crashd's own: it has bound the exception
+class of logd's main thread to an endpoint of svctest's, points the thread at an unmapped address,
+and declines its fault itself. svcmgr allows three restarts of logd within its restart window, and
+`logd_reserve`, `logd_restart` and `logd_crash_block` use them. Without crashd on the image
+`logd_restart` kills logd alone and `logd_crash_block` logs its skip.
 
 Every logd query svctest makes through `caps[6]`, and every stream send of the
 `logd-name-probe-child` and `logd-reclaim-child`, is bounded by `LOGD_CALL_BOUND` (5 s): a query
@@ -1245,7 +1245,7 @@ reads the log again, waiting for the boot sessions of the services layer's
 profiles, for the three lines of `other-hidden`'s refused start, and for `required`'s and
 `app-server`'s image grants taken, and fails unless sessiond started the boot session of `required`
 before that of `dependent`, which requires it though its file is read after. logd retains a sender's
-newest entries only, `logd_slot_table::PER_SLOT_HISTORY_MIN` (32) at the floor of its per-slot
+newest entries only, `logd_slot_table::PER_SLOT_HISTORY_MIN` (82) at the floor of its per-slot
 bound, the bound of the 512 MiB CI cells ([logd](../logd/README.md)), and nothing orders the first
 read before the boot profiles' lines, one for each started and three for `other-hidden`. The phase
 therefore reads the history oldest first, and fails on every boot, with the count and the bound,

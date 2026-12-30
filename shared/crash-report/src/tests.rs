@@ -50,7 +50,7 @@ fn main_vm_report<'a>(regs: &'a [u64], code: &'a [u8], frames: &'a [u64]) -> Rep
 }
 
 // Defect caught: a block longer than `MAX_LINES`, whose head logd would drop
-// from a crash report's slot, so the slot's history no longer holds the block;
+// from the slot it is in, so the slot's history no longer holds the block;
 // a field or a register added to the block without `MAX_LINES` growing.
 #[test]
 fn the_longest_block_is_max_lines_long_and_no_block_is_longer()

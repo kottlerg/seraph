@@ -161,7 +161,11 @@ The boot CPU is the last to stop and the first to start in a sleep. `SYS_SYSTEM_
 whichever CPU its caller runs on, and the boot CPU makes the sleep from its idle loop, where an
 application processor would commit its stop (`system_sleep::attempt`):
 
-1. It stops each application processor (§ The stop), then its own timer and hardlockup detector.
+1. It stops each application processor (§ The stop). Each stop is an operation of its own, and
+   between two of them a debug kernel's test entry (§ The test entry), called on a processor not yet
+   stopped, can start one that is. The boot CPU therefore looks at the online set after the last
+   stop, and gives the sleep up with `Interrupted` when a processor is in it. With none in it no
+   thread is left that could start one. Then it stops its own timer and hardlockup detector.
 2. It takes every interrupt that is pending, then checks that no bound line owes an acknowledgement
    and that no bound line is routed to another CPU
    ([docs/power-management.md](../../../docs/power-management.md) § An event that arrives before the

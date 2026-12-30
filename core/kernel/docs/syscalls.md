@@ -3934,7 +3934,8 @@ The checks are made in this order, and the first that fails gives the error:
    placed on another only when the boot CPU cannot take it (§ `SYS_IRQ_ROUTE`).
 6. No other sleep is under way, and the result of the last one was read by its caller, else
    `InvalidState`.
-7. Every other CPU stops ([cpu-stop.md](cpu-stop.md) § The stop), else `Interrupted`.
+7. Every other CPU stops ([cpu-stop.md](cpu-stop.md) § The stop), and none is started again before
+   the last has stopped, else `Interrupted`.
 8. With the other CPUs stopped and no interrupt left to take, both conditions of the lines in one
    hold of the routing lock: check 5 again, and no binding of a line owes an acknowledgement, else
    `Interrupted`. A binding owes one from its creation and from each delivery until its

@@ -1206,9 +1206,10 @@ impl AddressSpace
     /// Unmap each of the `page_count` pages from `virt_base` that still maps
     /// the matching page of the physical span from `phys_base`, leaving any
     /// page the user has since unmapped or remapped to other memory in place,
-    /// then invalidate the span's TLB entries on every CPU that runs this
-    /// address space, whether or not a page was unmapped. Returns the number of
-    /// pages unmapped.
+    /// after which no CPU uses such a page through the span: each piece that
+    /// unmapped one, or that found another edit's invalidation still to come, is
+    /// invalidated on every CPU that runs this address space. Returns the number
+    /// of pages unmapped.
     ///
     /// Withdraws a `SYS_MMIO_MAP` mapping when its `Mmio` object is freed
     /// (`MmioObject::withdraw_mappings`). Intermediate page tables stay. The

@@ -511,7 +511,8 @@ held from one piece to the next.
   tables when their last child goes, and a large leaf whose window lies wholly in the span is
   cleared whole, its demotion-stack frame freed to the pool (§ Large Leaves). Without it every table
   stays: a large leaf is demoted to its leaf table first, which the clear leaves linked. A piece
-  of an unmap that cleared no leaf and freed no table invalidates nothing.
+  of an unmap that cleared no leaf and freed no table invalidates nothing, unless another edit of
+  the space has its invalidation still to come (§ Edits of an Address Space).
 - **Promotion.** `SYS_MEM_MAP` and `SYS_MEM_PROTECT` promote the 2 MiB windows a piece completed
   once the piece has ended, with no lock held, in `pt_lock` holds of at most `PROMOTE_BATCH` windows
   each, and take a window between two holds (§ Large Leaves).
@@ -878,14 +879,15 @@ When a mapping is modified in an address space that has active threads on other 
 entries on those CPUs may need invalidation. The leaf PTE is edited under the per-address-space
 `pt_lock`, which is then **released before** any cross-CPU work: holding it across the IPI ack-wait
 would serialize every concurrent map/unmap on the address space behind cross-CPU latency. A span
-unmap and a promotion hold it across the shootdown (§ Edits of an Address Space, which states why,
-what each edit owes and when it settles). A piece that writes its leaves one by one (§ Interrupt
-Windows of the Mapping Syscalls) makes the remote shootdowns its Replace rewrites owe as one, at the
-piece's end. The withdrawal of an `SYS_MMIO_MAP` mapping when its Mmio object is freed
-(`unmap_region_if_phys`) clears each 2 MiB piece's leaves under one `pt_lock` hold, skipping a page
-remapped to other memory, and invalidates the piece after releasing it, also when it cleared no
-leaf; it frees no page table and the device frames are never reallocated, so no reuse waits on it
-(see [capability-internals.md](capability-internals.md) § Mmio Mappings).
+unmap that freed a table, and a promotion, hold it across the shootdown (§ Edits of an Address
+Space, which states why, what each edit owes and when it settles). A piece that writes its leaves
+one by one (§ Interrupt Windows of the Mapping Syscalls) makes the remote shootdowns its Replace
+rewrites owe as one, at the piece's end. The withdrawal of an `SYS_MMIO_MAP` mapping when its Mmio
+object is freed (`unmap_region_if_phys`) clears each 2 MiB piece's leaves under one `pt_lock` hold,
+skipping a page remapped to other memory, and invalidates the piece after releasing it, when it
+cleared no leaf only while another edit of the space has its invalidation still to come; it frees no
+page table and the device frames are never reallocated, so no reuse waits on it (see
+[capability-internals.md](capability-internals.md) § Mmio Mappings).
 
 The shootdown itself is lock-free — there is no global shootdown lock and no IPI
 payload. Each CPU owns a request slot. The initiator publishes `(root, virt, pages, tag)`

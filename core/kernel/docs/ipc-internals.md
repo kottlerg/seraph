@@ -317,7 +317,10 @@ endpoint is left, as a receive that begins then fails:
    endpoints whose receives they ended in one entry together, and give each endpoint that has more
    to the reaper (`wake_or_leave`; [capability-internals.md](capability-internals.md#reaper) §
    Reaper). The reaper begins with the round of the moment it takes the endpoint, so it wakes the
-   receivers of every cut made before the hand-over.
+   receivers of every cut made before the hand-over. The rounds are compared modulo 2^32, so a
+   queued receiver may not trail by half of that however long the reaper is kept from running: once
+   the first in the queue trails by 65,536 (`FAR_ROUNDS`), each cut has one receiver woken even when
+   the batch is used up.
 
 Between the two the ended receivers are the front of the queue. A call that comes then takes the
 newest queued receiver, unless that one's receive has ended too, so it finds one that may take it,

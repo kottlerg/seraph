@@ -287,6 +287,10 @@ so the event stops at the first one that was linked in its round. The count may 
 raises it has taken a full hold of threads off the front, or has met there threads that are about to
 leave, so a thread stays linked for no more rounds than there are threads before it. That is far
 below half the range of the count, within which the difference of two rounds tells which is older.
+The end of a receive capability's receives can leave its threads to the reaper instead, and it takes
+one off the front itself only once that one is 65,536 rounds old
+([ipc-internals.md](ipc-internals.md) § Wait Queues, Interrupt drain), which adds as many rounds to
+the bound.
 
 **The slots come before the rounds.** A receiver is not linked where it came when an eviction moves
 it from a CPU's slot to the end of the receive queue: it then has the count of the move. So an event

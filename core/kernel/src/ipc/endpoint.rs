@@ -1919,7 +1919,8 @@ unsafe fn cut_receives(ep: *mut EndpointState)
 /// Wake receivers whose receives a cut ended ([`cut_receives`]) and that no other
 /// thread has woken, `room` at most, which is lowered by their number, in one hold
 /// of `ep.lock`; returns whether one is left. `room` is
-/// [`super::DRAIN_BATCH_WAITERS`] at most.
+/// [`super::DRAIN_BATCH_WAITERS`] at most, and at 0 one is woken still when it has
+/// waited through very many cuts ([`RecvQueue::take_ended`]).
 ///
 /// `at` is 0 at the first call of a walk and only this function's between two; it
 /// is 0 again once none is left. It holds which cuts had been made when the walk

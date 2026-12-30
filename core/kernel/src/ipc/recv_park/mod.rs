@@ -1048,6 +1048,13 @@ impl RecvQueue
     /// and lower `room` by their number; returns whether one is left, which is
     /// known and not guessed when `room` runs out with the last of them.
     ///
+    /// With no `room` at all it passes one still, when the first of them was queued
+    /// [`FAR_ROUNDS`] or more before `before`. Every cut is followed by a call of
+    /// this, so however long the thread that is to wake the rest is kept waiting, a
+    /// receiver's round trails the endpoint's by no more than that, the receivers
+    /// queued before it, and the cuts whose calls are still to come: far less than
+    /// the half of the count within which [`round_before`] is right.
+    ///
     /// # Safety
     /// As for [`Self::pop`].
     pub unsafe fn take_ended(
@@ -1057,6 +1064,11 @@ impl RecvQueue
         mut wake: impl FnMut(*mut ThreadControlBlock),
     ) -> bool
     {
+        // SAFETY: the lock is held (contract).
+        if *room == 0 && unsafe { self.trails_far(before) }
+        {
+            *room = 1;
+        }
         while let Some(left) = room.checked_sub(1)
         {
             // SAFETY: forwarded caller contract.
@@ -1082,6 +1094,24 @@ impl RecvQueue
         let head = unsafe { self.waiting.head() };
         // SAFETY: a queued receiver is a live TCB, and the lock is held.
         !head.is_null() && round_before(unsafe { (*head).recv_round }, before)
+    }
+
+    /// Whether [`Self::next_ended`] would return a receiver queued [`FAR_ROUNDS`]
+    /// or more before `before`.
+    ///
+    /// # Safety
+    /// As for [`Self::pop`].
+    unsafe fn trails_far(&self, before: u32) -> bool
+    {
+        // SAFETY: forwarded caller contract.
+        if !unsafe { self.has_ended(before) }
+        {
+            return false;
+        }
+        // SAFETY: the lock is held (contract).
+        let head = unsafe { self.waiting.head() };
+        // SAFETY: with a receiver ended the queue has a head, a live TCB.
+        before.wrapping_sub(unsafe { (*head).recv_round }) >= FAR_ROUNDS
     }
 
     /// Whether a slot of the first `cpus` CPUs' tables holds a receiver
@@ -1232,10 +1262,14 @@ fn claim_in(slot: &RecvParkSlot, queue: *const RecvQueue) -> *mut ThreadControlB
     }
 }
 
+/// The rounds after which a cut takes an ended receiver off the queue even when its
+/// syscall has woken as many as it may ([`RecvQueue::take_ended`]): enough that a
+/// reaper which runs at all wakes them first, and far below 2^31.
+const FAR_ROUNDS: u32 = 1 << 16;
+
 /// Whether round `a` came before round `b`, the two less than half the count
-/// apart: a receiver stays queued through no more raises than there are threads
-/// that wake ended receivers at work, since each takes every receiver of a round
-/// before the one it read.
+/// apart, as [`RecvQueue::take_ended`] keeps a queued receiver's round and the
+/// endpoint's.
 const fn round_before(a: u32, b: u32) -> bool
 {
     let ahead = b.wrapping_sub(a);
@@ -2094,6 +2128,34 @@ mod tests
             }
             let total: usize = woken.iter().map(Vec::len).sum();
             assert_eq!(unused as usize, room as usize - total, "room {room}");
+        }
+    }
+
+    // Guards: an ended receiver that a call takes, since so many cuts were made
+    // while its wake waited for the reaper that its round is no longer older than
+    // the endpoint's.
+    #[test]
+    fn a_cut_without_room_still_takes_a_receiver_that_trails_far()
+    {
+        for start in [0, u32::MAX - 1]
+        {
+            let mut f = Fixture::new(3, 1, 1, 0);
+            for t in 0..2
+            {
+                // SAFETY: a live fixture TCB on no queue.
+                unsafe { f.queues[0].push(f.tcbs[t], start) };
+            }
+            f.rounds[0] = start.wrapping_add(super::FAR_ROUNDS - 1);
+            assert_eq!(f.wake(0, &mut 0), (vec![], true), "{start}");
+            let visits = f.visits();
+            assert_eq!(f.cut(0, &mut Cut::new(), &visits), None);
+            // SAFETY: as above.
+            unsafe { f.queues[0].push(f.tcbs[2], f.rounds[0]) };
+            let mut room = 0;
+            assert_eq!(f.wake(0, &mut room), (vec![0], true), "{start}");
+            assert_eq!(room, 0, "{start}");
+            assert_eq!(f.wake(0, &mut room), (vec![1], false), "{start}");
+            assert_eq!(f.wake(0, &mut room), (vec![], false), "{start}");
         }
     }
 

@@ -542,16 +542,18 @@ the front, from the back, and from both ends at once, and env carries `SERAPH_TE
 
 A wait whose work is many steps of other processes lasts for as long as the system makes progress
 ([`progress.rs`](src/phases/progress.rs)): a wait for a service, a driver or a session to start,
-restart or end, for a level of memory that oomd's stops change, for the memory an ended session or
-process gives back, or for a line another component logs. So a slow host fails one only when it
-keeps the whole system silent for the bound below. svctest logs nothing while it waits, so a new
-entry in the history, read through `caps[6]`, is a step; while no logd serves, a change of the logd
-processes listed is, and for the stream of `devmgr_iommu_restart` and the files of `devmgr_sleep` a
-round that ends. Memory that an ended session or process gives back is not logged as it comes, so in
-a wait for it a move of the awaited count is a step too. The wait fails once none has come for 30 s,
-or once 300 s have passed whatever the history shows, which ends a wait beside a component that logs
-without end. Work that may log nothing for longer has a longer silence: 60 s for oomd's stops and
-the boot servers' starts, for logdisk's writes and restart, and for a round of `devmgr_sleep`'s
+restart or end, for a level of memory that oomd's stops change, or for a line another component
+logs. So a slow host fails one only when it keeps the whole system silent for the bound below.
+svctest logs nothing while it waits, so a new entry in the history, read through `caps[6]`, is a
+step; while no logd serves, a change of the logd processes listed is, and for the stream of
+`devmgr_iommu_restart` and the files of `devmgr_sleep` a round that ends. Memory given back is not
+logged as it comes, so where [`vfsd_sessions.rs`](src/phases/vfsd_sessions.rs) waits for an ended
+session's and [`charge_node.rs`](src/phases/charge_node.rs) for a dead process's, a move of the
+awaited count toward its goal is a step too; the other phases' waits for memory given back count no
+such step, and several of them have a fixed bound instead. The wait fails once none has come for 30
+s, or once 300 s have passed whatever the history shows, which ends a wait beside a component that
+logs without end. Work that may log nothing for longer has a longer silence: 60 s for oomd's stops
+and the boot servers' starts, for logdisk's writes and restart, and for a round of `devmgr_sleep`'s
 files, and 90 s for devmgr's retries of a driver's create. A wait that is one call to a service,
 such as that of `timed_rtc_restart` for the restarted timed, ends only at the 300 s when the service
 stays down. In the critical window of `logd_reserve` svctest reads no progress: the wait ends on

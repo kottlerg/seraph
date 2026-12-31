@@ -25,7 +25,7 @@
 use std::cell::Cell;
 use std::time::Duration;
 
-use held_disk::{Next, Phase, Sending, expired};
+use held_disk::{Next, Phase, Sending, expired, held_off};
 use ipc::IpcMessage;
 use namespace_protocol::NsError;
 use syscall_abi::SyscallError;
@@ -185,7 +185,12 @@ impl<'a> Deadline<'a>
     /// Ask what holds the driver, an open phase waited out.
     fn wait_out(&self) -> Next
     {
-        let next = expired(self, self.began.get(), self.bound);
+        self.counts_from(expired(self, self.began.get(), self.bound))
+    }
+
+    /// Take what the rule decided.
+    fn counts_from(&self, next: Next) -> Next
+    {
         match next
         {
             Next::GiveUp =>
@@ -203,6 +208,14 @@ impl<'a> Deadline<'a>
     pub fn goes_on(&self) -> bool
     {
         !self.refused() && matches!(self.wait_out(), Next::Again { .. })
+    }
+
+    /// Whether to make a request again that was answered `Held`
+    /// (`held_disk::held_off`).
+    fn held_off(&self) -> bool
+    {
+        let next = held_off(self, self.began.get(), self.bound);
+        matches!(self.counts_from(next), Next::Again { .. })
     }
 
     /// Wait an open phase out before a request that cannot be made twice.
@@ -314,8 +327,9 @@ impl<'a> Deadline<'a>
 
     /// Make the walk `attempt` again after an `IoError`, which one its bound
     /// ended gives, and after a `Held`, which vfsd's own namespace answers for a
-    /// phase. One that a driver answers with an error of its own is given up at
-    /// once with no phase since it began, and after one more walk with one.
+    /// phase and which is asked again within the bound. One that a driver answers
+    /// with an error of its own is given up at once with no phase since it began,
+    /// and after one more walk with one.
     ///
     /// # Errors
     ///
@@ -332,7 +346,15 @@ impl<'a> Deadline<'a>
             {
                 Err(e @ (NsError::IoError | NsError::Held)) =>
                 {
-                    if !self.goes_on()
+                    let again = if e == NsError::Held
+                    {
+                        self.held_off()
+                    }
+                    else
+                    {
+                        self.goes_on()
+                    };
+                    if !again
                     {
                         return Err(if self.refused() { NsError::Held } else { e });
                     }

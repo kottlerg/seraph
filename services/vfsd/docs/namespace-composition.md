@@ -720,10 +720,11 @@ later.
   its own need of it. When the phase has ended, the request is sent again, with its whole bound.
 - With no phase in the wait, the driver is given up at its bound, as it is when devmgr does not
   answer a question within 5 s. A phase that ended no more than 100 ms after the wait began counts
-  as over before it, since vfsd counts the end back from each answer and it moves by a few
-  milliseconds.
+  as over before it, unless devmgr answered in the wait that it was open, since vfsd counts the end
+  back from each answer and it moves by a few milliseconds.
 - A walk of a path ends with `IoError` both when its bound passes and when the driver answers that,
-  so vfsd asks devmgr after either, and makes the walk again when a phase was open during it.
+  so vfsd asks devmgr after either, and makes the walk again when a phase was open during it. A walk
+  that vfsd's own namespace answers `Held` is made again until the bound ends.
 
 A driver that is stuck is therefore given up once its bound has passed since the last phase that
 overlapped the wait, and devmgr has answered. Neither a filesystem driver nor a disk can stretch

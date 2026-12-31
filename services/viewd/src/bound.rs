@@ -107,7 +107,7 @@ impl Bound
         ipc_buf: *mut u64,
     ) -> Result<IpcMessage, i64>
     {
-        self.call_until(cap, msg, ipc_buf, |_| true)
+        self.call_until(cap, msg, ipc_buf, |_| false)
     }
 
     /// [`Self::call`] for an `NS_LOOKUP`, made again too when a phase makes its
@@ -123,31 +123,39 @@ impl Bound
     ) -> Result<IpcMessage, i64>
     {
         self.call_until(cap, msg, ipc_buf, |reply| {
-            reply.label != NsError::Held.as_label()
+            reply.label == NsError::Held.as_label()
         })
     }
 
-    /// Call `cap` with `msg` until a reply `answers`, or the request is given up.
+    /// Call `cap` with `msg` until a reply is not `held`, or the request is given
+    /// up.
     fn call_until(
         &self,
         cap: u64,
         msg: &IpcMessage,
         ipc_buf: *mut u64,
-        answers: impl Fn(&IpcMessage) -> bool,
+        held: impl Fn(&IpcMessage) -> bool,
     ) -> Result<IpcMessage, i64>
     {
         loop
         {
             // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
             let reply = unsafe { ipc::ipc_call_within(cap, msg, ipc_buf, Some(self.left())) };
-            let answered = match &reply
+            let again = match &reply
             {
-                Ok(reply) => answers(reply),
-                Err(e) => *e != SyscallError::WouldBlock as i64,
+                Ok(reply) => held(reply) && self.0.held_off(),
+                Err(e) => *e == SyscallError::WouldBlock as i64 && self.goes_on(),
             };
-            if answered || !self.goes_on()
+            if !again
             {
                 return reply;
+            }
+            if let Ok(refusal) = &reply
+            {
+                for &cap in refusal.caps()
+                {
+                    let _ = syscall::cap_delete(cap);
+                }
             }
         }
     }

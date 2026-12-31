@@ -141,6 +141,8 @@ impl Phases for held_disk::Sleeps
 /// (`WouldBlock`) in whose time a device phase was open, an open one waited out
 /// first (`held_disk::expired`). A call may so be carried out twice, the first
 /// time with its answer lost: `attempt` makes each sending complete by itself.
+/// An answer that is `held`, which gives back what it carries, is asked for again
+/// until `deadline` passes (`held_disk::held_off`).
 ///
 /// # Errors
 /// `attempt`'s; `WouldBlock` once the server is given up.
@@ -148,6 +150,7 @@ pub fn call_through_phases<T>(
     phases: &impl Phases,
     deadline: Deadline,
     per_call_ms: u32,
+    held: impl Fn(&T) -> bool,
     mut attempt: impl FnMut(u32) -> Result<T, i64>,
 ) -> Result<T, i64>
 {
@@ -156,13 +159,15 @@ pub fn call_through_phases<T>(
     {
         let call = deadline.call(phases.now(), per_call_ms, phases.ended());
         let answer = call.timeout_ms.map_or(Err(UNANSWERED), &mut attempt);
-        if !matches!(answer, Err(UNANSWERED))
-            || !matches!(
-                held_disk::expired(phases, call.began, call.bound),
-                Next::Again { .. }
-            )
+        let next = match &answer
         {
-            return answer;
+            Ok(reply) if held(reply) => held_disk::held_off(phases, call.began, call.bound),
+            Err(UNANSWERED) => held_disk::expired(phases, call.began, call.bound),
+            _ => return answer,
+        };
+        if !matches!(next, Next::Again { .. })
+        {
+            return answer.and(Err(UNANSWERED));
         }
     }
 }
@@ -645,9 +650,13 @@ mod tests
         let ms = Duration::from_millis;
         let deadline = Deadline::after(0, APP_REQUEST_DEADLINE_MS);
         let call = |world: &OnePhase, after| {
-            call_through_phases(world, deadline, 10_000, |timeout| {
-                world.call(timeout, after)
-            })
+            call_through_phases(
+                world,
+                deadline,
+                10_000,
+                |()| false,
+                |timeout| world.call(timeout, after),
+            )
         };
         // Held from its first second to its 78th, longer than the deadline.
         let world = OnePhase::new(1, 78);
@@ -680,16 +689,60 @@ mod tests
         let calls = Cell::new(0);
         let refused = SyscallError::InvalidCapability as i64;
         let made = |deadline| {
-            call_through_phases(&world, deadline, 10_000, |_| {
-                calls.set(calls.get() + 1);
-                Err::<(), i64>(refused)
-            })
+            call_through_phases(
+                &world,
+                deadline,
+                10_000,
+                |()| false,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    Err::<(), i64>(refused)
+                },
+            )
         };
         assert_eq!(made(Deadline::after(0, 30_000)), Err(refused));
         assert_eq!(calls.get(), 1);
         world.now.set(Duration::from_secs(6));
         assert_eq!(made(Deadline::PASSED), Err(SyscallError::WouldBlock as i64));
         assert_eq!(calls.get(), 1);
+    }
+
+    // Defect caught: a lookup its server answered `Held` failed because the phase
+    // ended before the question to devmgr or just after the call, though the
+    // server asked for it again; or a server that always answers so holding the
+    // request past its deadline.
+    #[test]
+    fn an_answer_that_is_held_is_asked_for_again_within_the_deadline()
+    {
+        let ms = Duration::from_millis;
+        let end = Duration::from_secs(5);
+        let made = |world: &OnePhase, admits: Option<Duration>| {
+            let deadline = Deadline::after(
+                u64::try_from(world.now.get().as_nanos()).unwrap(),
+                APP_REQUEST_DEADLINE_MS,
+            );
+            call_through_phases(
+                world,
+                deadline,
+                10_000,
+                |held| *held,
+                |_| {
+                    world.now.set(world.now.get() + ms(1));
+                    Ok(admits.is_none_or(|admits| world.now.get() < admits))
+                },
+            )
+        };
+        for before in [0, 1, 50, 99, 3_000]
+        {
+            let world = OnePhase::new(1, 5);
+            world.now.set(end.checked_sub(ms(before)).unwrap());
+            assert_eq!(made(&world, Some(end)), Ok(false), "{before}");
+            assert!(world.now.get() < end + ms(300), "{before}");
+        }
+        let world = OnePhase::new(1_000, 1_001);
+        assert_eq!(made(&world, None), Err(SyscallError::WouldBlock as i64));
+        assert!(world.now.get() >= ms(APP_REQUEST_DEADLINE_MS - 200));
+        assert!(world.now.get() < ms(APP_REQUEST_DEADLINE_MS) + ms(200));
     }
 
     // Defect caught: a server that answers each call just within its own

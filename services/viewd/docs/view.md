@@ -323,8 +323,9 @@ sees). Each bound of the view service on a server of files (`CALL_TIMEOUT_MS`, t
 the view service asks devmgr on the SEND sessiond gives it as `viewd.phase`, waits an open phase
 out, and makes the request again with the whole bound from the phase's end
 ([shared/held-disk](../../../shared/held-disk/README.md)). It gives the server up when no phase
-overlapped the wait. Only what may be done twice goes through a bound: a lookup, a creation that a
-lookup follows, a read (`src/bound.rs`).
+overlapped the wait. A lookup answered `Held` is sent again after the phase, or, with none open any
+more, every 100 ms until the bound ends. Only what may be done twice goes through a bound: a lookup,
+a creation that a lookup follows, a read (`src/bound.rs`).
 
 No thread is kept free of these waits: nothing that ends a phase needs a view, so what a view
 answers from memory may wait with the rest. A request that is not admitted meanwhile is answered

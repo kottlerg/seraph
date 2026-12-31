@@ -39,22 +39,26 @@ The server has its whole bound from the later of the request's start and the end
 - Otherwise the server is given up. So it is when devmgr does not answer within `ANSWER_TIMEOUT_MS`
   (5 s).
 
-A phase that ended no more than `POLL` after the wait began counts as over before it: the client
-counts the end back from each answer, and it moves by a few milliseconds.
+A phase that ended no more than `POLL` after the wait began counts as over before it, unless the
+client was told in the wait that it was open: the client counts the end back from each answer, and
+it moves by a few milliseconds.
 
 `expired` carries the rule out for one wait, on what the client gives it (`Waiter`): its clock, its
 question to devmgr, its pause, and whether the thread may wait a phase out at all. `Asking` lets the
-threads of one client share a question. `send` makes a request until it is answered or given up, and
-tells each attempt whether an earlier one may have been carried out with its answer lost; what a
-second sending means is the client's to say.
+threads of one client share a question. A request answered `Held`, of which nothing was done, goes
+through `held_off` instead: with no phase open any more it is sent again after `POLL`, until its
+bound ends. `send` makes a request until it is answered or given up, and tells each attempt whether
+an earlier one may have been carried out with its answer lost; what a second sending means is the
+client's to say.
 
 `Sleeps` is a client's question on its `PHASE_QUERY` SEND, asked once for all the threads that wait
 at a time; `is_open` says from the last answer, no older than `FRESH` (500 ms), whether one of them
 waits a phase out now. `Wait` is the wait of a request that no other waits behind: `left` is the
-time left, `goes_on` waits an open phase out and counts the bound again, and `run` makes the
-request's calls under the time left and makes them again after a failure that a phase overlapped.
-Only what may be done twice goes through `run`. A client given no SEND passes 0, and its servers
-are given up at their bounds.
+time left, `goes_on` waits an open phase out and counts the bound again, `held_off` does it after a
+`Held`, and `run` makes the request's calls under the time left and makes them again after a failure
+that a phase overlapped. Only what may be done twice goes through `run`, and nothing inside calls
+the same `Wait`, which would leave `run` no phase to make the calls again for. A client given no
+SEND passes 0, and its servers are given up at their bounds.
 
 ---
 

@@ -827,16 +827,21 @@ pub unsafe fn client_call(
 ) -> Result<IpcMessage, i64>
 {
     debug_assert_eq!(msg.caps(), []);
-    client_call_with(deadline, |timeout| {
-        // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
-        unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, timeout) }
-    })
+    client_call_with(
+        deadline,
+        |_| false,
+        |timeout| {
+            // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
+            unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, timeout) }
+        },
+    )
 }
 
 /// [`client_call`] for an `NS_LOOKUP`, made again too when its server answers
 /// `Held`, as vfsd does to keep a thread free while a device phase is open. The
-/// answer is the server's word and costs it one question to devmgr: with no
-/// phase the call fails as an unanswered one does.
+/// answer is the server's word, so with no phase open the call is made again,
+/// one question to devmgr and a pause apart, only until `deadline` passes, and
+/// then fails as an unanswered one does.
 ///
 /// # Safety
 /// As for [`client_call`].
@@ -848,22 +853,29 @@ pub unsafe fn client_lookup(
 ) -> Result<IpcMessage, i64>
 {
     debug_assert_eq!(msg.caps(), []);
-    client_call_with(deadline, |timeout| {
-        // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
-        let reply = unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, timeout) }?;
-        if reply.label == NsError::Held.as_label()
-        {
-            crate::release_caps(reply.caps());
-            return Err(SyscallError::WouldBlock as i64);
-        }
-        Ok(reply)
-    })
+    client_call_with(
+        deadline,
+        |reply| {
+            let held = reply.label == NsError::Held.as_label();
+            if held
+            {
+                crate::release_caps(reply.caps());
+            }
+            held
+        },
+        |timeout| {
+            // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
+            unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, timeout) }
+        },
+    )
 }
 
 /// [`client_call`], each sending made by `attempt`, which is given its timeout
-/// in milliseconds and mints the caps it sends.
+/// in milliseconds and mints the caps it sends, and one answered as `held` says
+/// made again.
 fn client_call_with(
     deadline: Deadline,
+    held: impl Fn(&IpcMessage) -> bool,
     attempt: impl FnMut(u32) -> Result<IpcMessage, i64>,
 ) -> Result<IpcMessage, i64>
 {
@@ -871,6 +883,7 @@ fn client_call_with(
         crate::sleeps::known(),
         deadline,
         FILE_CAP_CALL_TIMEOUT_MS,
+        held,
         attempt,
     )
 }
@@ -1084,23 +1097,27 @@ fn request_session(
 ) -> Result<(u64, u64), u64>
 {
     let mut charged = true;
-    let reply = client_call_with(deadline, |timeout| {
-        let Some(charge) = node_call_cap(node, memmgr_labels::NODE_CHARGE_HANDLE, ipc_buf)
-        else
-        {
-            charged = false;
-            return Err(SyscallError::OutOfMemory as i64);
-        };
-        let msg = IpcMessage::builder(ipc::fs_labels::FS_SESSION)
-            .cap(charge)
-            .build();
-        // SAFETY: `ipc_buf` is the calling thread's registered IPC buffer.
-        let reply = unsafe { ipc::ipc_call_timeout(node_cap, &msg, ipc_buf, timeout) };
-        // A handle the kernel did not move (a refused call) is still ours; a
-        // moved one's slot is stale, and the delete is refused.
-        let _ = syscall::cap_delete(charge);
-        reply
-    });
+    let reply = client_call_with(
+        deadline,
+        |_| false,
+        |timeout| {
+            let Some(charge) = node_call_cap(node, memmgr_labels::NODE_CHARGE_HANDLE, ipc_buf)
+            else
+            {
+                charged = false;
+                return Err(SyscallError::OutOfMemory as i64);
+            };
+            let msg = IpcMessage::builder(ipc::fs_labels::FS_SESSION)
+                .cap(charge)
+                .build();
+            // SAFETY: `ipc_buf` is the calling thread's registered IPC buffer.
+            let reply = unsafe { ipc::ipc_call_timeout(node_cap, &msg, ipc_buf, timeout) };
+            // A handle the kernel did not move (a refused call) is still ours; a
+            // moved one's slot is stale, and the delete is refused.
+            let _ = syscall::cap_delete(charge);
+            reply
+        },
+    );
     if !charged
     {
         return Err(procmgr_errors::OUT_OF_MEMORY);
@@ -1128,17 +1145,21 @@ fn vfs_open(
     deadline: Deadline,
 ) -> Result<u64, u64>
 {
-    let reply = client_call_with(deadline, |timeout| {
-        let sent = syscall::cap_derive(session_cap, syscall::RIGHTS_ALL)?;
-        let msg = IpcMessage::builder(ipc::fs_labels::FS_OPEN)
-            .cap(sent)
-            .build();
-        // SAFETY: ipc_buf is the registered IPC buffer page.
-        let reply = unsafe { ipc::ipc_call_timeout(node_cap, &msg, ipc_buf, timeout) };
-        // One the kernel did not move is still procmgr's.
-        let _ = syscall::cap_delete(sent);
-        reply
-    });
+    let reply = client_call_with(
+        deadline,
+        |_| false,
+        |timeout| {
+            let sent = syscall::cap_derive(session_cap, syscall::RIGHTS_ALL)?;
+            let msg = IpcMessage::builder(ipc::fs_labels::FS_OPEN)
+                .cap(sent)
+                .build();
+            // SAFETY: ipc_buf is the registered IPC buffer page.
+            let reply = unsafe { ipc::ipc_call_timeout(node_cap, &msg, ipc_buf, timeout) };
+            // One the kernel did not move is still procmgr's.
+            let _ = syscall::cap_delete(sent);
+            reply
+        },
+    );
     let _ = syscall::cap_delete(session_cap);
     let _ = syscall::cap_delete(node_cap);
     let reply = reply.map_err(|_| procmgr_errors::IO_ERROR)?;

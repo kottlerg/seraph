@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use ipc::devmgr_labels::DevicePhase;
 
-use crate::{Asking, Next, POLL, Phase, Turn, Waiter, expired};
+use crate::{Asking, Next, POLL, Phase, Turn, Waiter, expired, held_off};
 
 /// Ask devmgr on the SEND given, which carries `PHASE_QUERY`: its answer, `None`
 /// when there was none within [`crate::ANSWER_TIMEOUT_MS`] or it was a refusal.
@@ -224,7 +224,21 @@ impl<'s> Wait<'s>
     #[must_use]
     pub fn goes_on(&self) -> bool
     {
-        match expired(self.sleeps, self.began.get(), self.bound)
+        self.counts_from(expired(self.sleeps, self.began.get(), self.bound))
+    }
+
+    /// Whether to make a request again that its server answered `Held`
+    /// ([`held_off`]).
+    #[must_use]
+    pub fn held_off(&self) -> bool
+    {
+        self.counts_from(held_off(self.sleeps, self.began.get(), self.bound))
+    }
+
+    /// Count the bound from where `next` says; whether the request is made again.
+    fn counts_from(&self, next: Next) -> bool
+    {
+        match next
         {
             Next::Again { began } =>
             {
@@ -313,5 +327,23 @@ mod tests
         assert!(left > Duration::ZERO && left <= Duration::from_millis(300));
         assert_eq!(past(|_| Some(DevicePhase::Never)), (false, Duration::ZERO));
         assert_eq!(past(|_| None), (false, Duration::ZERO));
+    }
+
+    // Defect caught: a request its server answered `Held` given up at once when no
+    // phase is open any more, or its bound counted afresh by each such answer.
+    #[test]
+    fn a_wait_held_off_keeps_what_remains_of_its_bound()
+    {
+        const BOUND: Duration = Duration::from_millis(400);
+        let sleeps = Sleeps::with(1, |_| Some(DevicePhase::Never), Instant::now());
+        let wait = Wait::start(&sleeps, BOUND);
+        let mut again = 0;
+        while wait.held_off()
+        {
+            again += 1;
+            assert!(wait.left() <= BOUND.saturating_sub(POLL * again));
+        }
+        assert!((1..=4).contains(&again), "{again}");
+        assert_eq!(wait.left(), Duration::ZERO);
     }
 }

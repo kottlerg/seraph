@@ -339,8 +339,9 @@ bounds these requests per client and per process tree as well
   and the deadline counted from the phase's end (`process_table::app_read::call_through_phases`,
   [shared/held-disk](../../../shared/held-disk/README.md)). The calls only read, and a session or an
   open whose reply the driver could not deliver is ended by the driver, so each may be made twice. A
-  lookup that vfsd answers `Held` is made again the same way. The device phase says nothing of an
-  account's server, so the bounds of a capture stand.
+  lookup that vfsd answers `Held` is made again after the phase too, and, when devmgr answers that
+  none is open, every 100 ms until its bound ends. The device phase says nothing of an account's
+  server, so the bounds of a capture stand.
 
   procmgr calls devmgr nowhere else, and this call cannot keep a phase open. It is made only once a
   bound has passed, one question for all of procmgr's threads, for 5 s at most

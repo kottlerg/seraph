@@ -7,7 +7,7 @@
 //!
 //! Sends `log_labels::HANDOVER_PULL` repeatedly on a SEND cap to
 //! init-logd's handover endpoint until init-logd replies with the `DONE`
-//! status, ingesting the (slot table, history ring) payload along the
+//! status, ingesting the (slot table, history) payload along the
 //! way into logd's [`SlotTable`], then releases init-logd with
 //! `log_labels::HANDOVER_RELEASE`. A release init-logd defers (a name
 //! changed after its slot was sent, or its history holds an entry the drain
@@ -65,16 +65,16 @@ pub unsafe fn transfer(handover_send_cap: u64, ipc_buf: *mut u64, table: &mut Sl
 unsafe fn pull_all(handover_send_cap: u64, ipc_buf: *mut u64, table: &mut SlotTable) -> bool
 {
     // Bound on chunks per drain. A first drain sends 1 header + up to
-    // init-logd's MAX_SENDERS (32) slots + its history ring's entries + up
-    // to NAME_COUNTERS (256) counts + 1 overflow counter + 1 DONE. The ring
+    // init-logd's MAX_SENDERS (64) slots + its history's entries + up to
+    // NAME_COUNTERS (256) counts + 1 overflow counter + 1 DONE. The history
     // packs entries by length, so it holds at most one entry per
-    // `history::RECORD_HEADER_BYTES + 1` bytes of its 16 KiB, about 780 (a
-    // text line is at least 1 byte, a record at least 2), so a drain sends
-    // about 1070; slots resent after a rename and entries pushed during the
-    // drain add to that only while senders keep renaming or logging. 2048
+    // `history::ENTRY_HEADER_BYTES + 1` bytes of its 32 KiB, 1489 (a text
+    // line is at least 1 byte, a record at least 2), so a drain sends at most
+    // 1812; slots resent after a rename and entries pushed during the drain
+    // add to that only while senders keep renaming or logging. 4096
     // leaves headroom for both, and also ends a malformed reply stream that
     // never sends DONE.
-    const MAX_ITERS: usize = 2048;
+    const MAX_ITERS: usize = 4096;
 
     for iter in 0..MAX_ITERS
     {

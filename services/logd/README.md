@@ -256,7 +256,7 @@ logd/
 ├── README.md
 ├── codec/                      # logd-codec, its own component shared
 │                               # with init-logd: handover wire contract,
-│                               # init-logd's history ring, the resync
+│                               # init-logd's history, the resync
 │                               # decisions, the reclaim line, query
 │                               # paging, record
 │                               # rendering, the shared line and name

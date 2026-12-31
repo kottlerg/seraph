@@ -724,8 +724,9 @@ pub unsafe fn stop_this_cpu();
 /// Make this CPU's next timer interrupt come at clock `due` instead of at the next
 /// tick; at once when the clock has passed it.
 pub unsafe fn stop_tick(due: u64);
-/// Start the tick again, a period from now; returns the clock it is due at.
-pub unsafe fn restart_tick() -> u64;
+/// Start the tick again, a period from now; returns the clock now and the one the
+/// tick is due at.
+pub unsafe fn restart_tick() -> (u64, u64);
 /// The clock from which this CPU's timer interrupt next has work of the
 /// architecture's own, `u64::MAX` for never.
 pub fn own_work_due() -> u64;

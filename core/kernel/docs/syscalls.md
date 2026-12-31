@@ -3831,28 +3831,28 @@ pub enum SystemInfoType
 
     /// One word of the late-tick record of the CPU the call runs on, the word
     /// arg1 names, read through the calling thread's cursor on that CPU. The
-    /// record holds each tick of that CPU's timer that came a whole tick
-    /// period or more past its deadline: the deadline in microseconds on the
-    /// ElapsedUs clock, the tick's lateness in microseconds, and the part of
-    /// the lateness that was the host's (a hold of the vCPU, or firmware time
-    /// on bare metal), which includes no time the kernel ran with interrupts
-    /// masked beyond the handler of an NMI or SSE event taken in the idle halt
-    /// (scheduler.md § Late Ticks). LATE_TICKS_NEXT (0)
-    /// moves the cursor to the next record and returns its deadline, never 0,
-    /// or 0 when no record follows; records the ring overwrote before the
-    /// cursor reached them are skipped and counted. LATE_TICKS_SPAN (1)
-    /// returns the record NEXT last returned as (late_us << 32) | host_us,
-    /// each saturating at i32::MAX, so the word is never negative, host_us at
-    /// most late_us; InvalidState when NEXT returned none or the ring has
-    /// overwritten it since.
-    /// LATE_TICKS_LOST (2) returns the records skipped since the cursor was
-    /// set on this CPU. A thread's first call on a CPU, whatever the word,
-    /// and a call after its cursor was set on another CPU set the cursor at
-    /// that CPU's next record and return InvalidState, so a thread reads only
-    /// the records written after its first call there, never a record since
-    /// boot. Answers for no other CPU. A diagnostic, readable by any process
-    /// with no capability, with which a test pinned to a CPU tells a host hold
-    /// of that vCPU from a delay the guest caused.
+    /// record holds each tick of that CPU's timer that came a whole tick period
+    /// or more past its deadline, or whose place a dispatch on an idle CPU took
+    /// that late: the deadline in microseconds on the ElapsedUs clock, the
+    /// tick's lateness in microseconds, and the part of the lateness that was
+    /// the host's (a hold of the vCPU, or firmware time on bare metal), which
+    /// includes no time the kernel ran with interrupts masked beyond the
+    /// handler of an NMI or SSE event taken in the idle halt (scheduler.md §
+    /// Late Ticks). LATE_TICKS_NEXT (0) moves the cursor to the next record and
+    /// returns its deadline, never 0, or 0 when no record follows; records the
+    /// ring overwrote before the cursor reached them are skipped and counted.
+    /// LATE_TICKS_SPAN (1) returns the record NEXT last returned as (late_us <<
+    /// 32) | host_us, each saturating at i32::MAX, so the word is never
+    /// negative, host_us at most late_us; InvalidState when NEXT returned none
+    /// or the ring has overwritten it since. LATE_TICKS_LOST (2) returns the
+    /// records skipped since the cursor was set on this CPU. A thread's first
+    /// call on a CPU, whatever the word, and a call after its cursor was set on
+    /// another CPU set the cursor at that CPU's next record and return
+    /// InvalidState, so a thread reads only the records written after its first
+    /// call there, never a record since boot. Answers for no other CPU. A
+    /// diagnostic, readable by any process with no capability, with which a
+    /// test pinned to a CPU tells a host hold of that vCPU from a delay the
+    /// guest caused.
     LateTicks           = 22,
 
     /// Stop the application processor arg2 names, or start it again, as the

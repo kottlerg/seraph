@@ -109,8 +109,8 @@ pub unsafe fn restart(sched: &PerCpuScheduler)
     if sched.tick_stopped()
     {
         // SAFETY: a stopped tick is one of a running timer; interrupts are disabled.
-        let due = unsafe { timer::restart_tick() };
-        late_tick::set_due(due);
+        let (now, next) = unsafe { timer::restart_tick() };
+        late_tick::restart(now, next);
         sched.clear_tick_stopped();
     }
 }

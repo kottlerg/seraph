@@ -9,7 +9,9 @@
 //! Ticks).
 //!
 //! Each tick compares its entry time with the deadline the previous tick armed,
-//! or the one an idle CPU armed since in its place ([`set_due`]).
+//! or the one an idle CPU armed since in its place ([`set_due`]). A dispatch that
+//! starts a stopped tick again past such a deadline records it as the tick would
+//! have ([`restart`]), in kernel mode.
 //! A tick a period or more late is classified by what it interrupted:
 //!
 //! - **User mode**, at a PC other than the one this CPU's last return to user
@@ -34,8 +36,8 @@
 //! which leaves the stamp in place (core/kernel/docs/scheduler.md § Late
 //! Ticks). The record is
 //! a ring of [`LATE_TICK_RING`] entries in the CPU's `CpuDiag`, written by
-//! the CPU's own tick and read by `SYS_SYSTEM_INFO(LateTicks)` on the same CPU
-//! ([`query`]), both with interrupts masked, so neither interleaves with the
+//! the CPU's own tick and [`restart`] and read by `SYS_SYSTEM_INFO(LateTicks)` on
+//! the same CPU ([`query`]), all with interrupts masked, so neither interleaves with the
 //! other. Each thread reads through its own cursor ([`LateTickCursor`]),
 //! which a call on another CPU resets, so it reads only records written after
 //! its first call on the CPU.
@@ -442,14 +444,15 @@ pub fn on_tick(entry: u64, next_due: u64, period: u64, user_pc: Option<u64>) -> 
     state.armed.store(next_due, Relaxed);
     let stamp = state.halt_stamp.load(Relaxed);
     state.halt_stamp.store(0, Relaxed);
-    if due != 0 && entry >= due.saturating_add(period)
+    if overdue(entry, due, period)
     {
         record(state, entry, due, period, stamp, user_pc);
     }
     TickTimes { entry, due, period }
 }
 
-/// Classify a late tick and write its record (`on_tick`'s slow path).
+/// Classify a late tick and write its record (the slow path of [`on_tick`] and
+/// [`restart`]).
 #[cfg(not(test))]
 #[cold]
 #[inline(never)]
@@ -546,11 +549,38 @@ pub fn end_halt()
 
 /// Record that this CPU's timer is armed for `due` instead of the deadline
 /// [`on_tick`] recorded, so its next tick is measured against that. Called with
-/// interrupts masked, beside the write of the timer (`sched::idle_tick`).
+/// interrupts masked, beside the write of the timer that stops the tick
+/// (`sched::idle_tick`).
 #[cfg(not(test))]
 pub fn set_due(due: u64)
 {
     super::this_cpu_diag().late_ticks.armed.store(due, Relaxed);
+}
+
+/// Record that this CPU's tick started again at clock `now` and is due next at
+/// `next`, a period on. Another interrupt can bring the CPU here with the
+/// stopped tick's deadline already past, and the write of the timer took that
+/// deadline away: when it is a period or more past, the restart records it as the
+/// tick would have, in kernel mode. Called as [`set_due`] is.
+#[cfg(not(test))]
+pub fn restart(now: u64, next: u64)
+{
+    let state = &super::this_cpu_diag().late_ticks;
+    let due = state.armed.load(Relaxed);
+    state.armed.store(next, Relaxed);
+    let period = next.saturating_sub(now);
+    if overdue(now, due, period)
+    {
+        record(state, now, due, period, 0, None);
+    }
+}
+
+/// Whether a tick at clock `entry` that was due at `due`, 0 when none was, comes a
+/// whole `period` or more late.
+#[inline]
+const fn overdue(entry: u64, due: u64, period: u64) -> bool
+{
+    due != 0 && entry >= due.saturating_add(period)
 }
 
 /// Forget the deadline and the halt this CPU's next tick is measured against:
@@ -667,6 +697,17 @@ mod tests
             classify(15_000, 10_000, PERIOD, Interrupted::Kernel),
             Some((5000, 0))
         );
+    }
+
+    // Defect guarded: a restart that records a deadline still to come, or one a
+    // CPU without a tick never had, and one that drops a deadline long past.
+    #[test]
+    fn a_deadline_is_overdue_from_a_period_past_it()
+    {
+        assert!(!overdue(5_000, 0, 1_000));
+        assert!(!overdue(5_000, 9_000, 1_000));
+        assert!(!overdue(5_999, 5_000, 1_000));
+        assert!(overdue(6_000, 5_000, 1_000));
     }
 
     // Defect guarded: a tick taken between two waits of one idle halt, where the

@@ -226,16 +226,18 @@ pub unsafe fn stop_tick(due: u64)
 }
 
 /// Start this hart's tick again after [`stop_tick`], a period from now, and return
-/// the clock at which it is due. A timer interrupt still pending is dropped.
+/// the clock now and the one at which the tick is due. A timer interrupt still
+/// pending is dropped.
 ///
 /// # Safety
 /// As [`stop_tick`].
 #[cfg(not(test))]
-pub unsafe fn restart_tick() -> u64
+pub unsafe fn restart_tick() -> (u64, u64)
 {
-    let next = clock_now().wrapping_add(TIMER_PERIOD_TICKS.load(Ordering::Relaxed));
+    let now = clock_now();
+    let next = now.wrapping_add(TIMER_PERIOD_TICKS.load(Ordering::Relaxed));
     write_stimecmp(CLOCK.counter_at(next));
-    next
+    (now, next)
 }
 
 /// The clock from which this hart's timer interrupt next has work of the

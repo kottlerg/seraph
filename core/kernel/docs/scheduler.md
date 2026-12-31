@@ -1686,17 +1686,20 @@ reported ([scheduling-internals.md](scheduling-internals.md) § Softlockup Watch
 Each CPU's timer interrupt, on entry and before `timer_tick`, reads the monotonic clock once,
 compares it with the deadline the previous tick armed, and arms the next
 (`sched::late_tick::on_tick`). The deadline is the previous tick's entry plus a period, or the time
-an idle CPU stopped or restarted its tick for since (§ The Stopped Tick). It is a value of
-that clock and not of the counter: the TSC deadline or `stimecmp` holds the counter value it
-converts to, and x86-64's local APIC timer, which counts down on its own, holds none
+an idle CPU stopped or restarted its tick for since (§ The Stopped Tick). It is a value of that
+clock and not of the counter: the TSC deadline or `stimecmp` holds the counter value it converts
+to, and x86-64's local APIC timer, which counts down on its own, holds none
 ([arch-interface.md](arch-interface.md) § `timer`). A tick that entered a whole tick period or more
-past its deadline is recorded in a ring of 32 records in the CPU's `CpuDiag`
-(`LATE_TICK_RING`): the deadline in microseconds on the `ElapsedUs` clock, the tick's lateness,
-and the host part of it, the part the kernel can prove the guest did not cause. The rest of the
-lateness is the guest's. The lateness and the host part are in microseconds, each saturating at
-`i32::MAX` (`late_tick::SPAN_MAX`, about 35.8 minutes), so that `LATE_TICKS_SPAN`'s word, which
-the syscall's primary register returns, never reads as a negative error code. What the tick
-interrupted decides the host part (`sched::late_tick::classify`):
+past its deadline is recorded in a ring of 32 records in the CPU's `CpuDiag` (`LATE_TICK_RING`):
+the deadline in microseconds on the `ElapsedUs` clock, the tick's lateness, and the host part of
+it, the part the kernel can prove the guest did not cause. The rest of the lateness is the guest's.
+The lateness and the host part are in microseconds, each saturating at `i32::MAX`
+(`late_tick::SPAN_MAX`, about 35.8 minutes), so that `LATE_TICKS_SPAN`'s word, which the syscall's
+primary register returns, never reads as a negative error code. On an idle CPU another interrupt
+can come first, with the stopped tick's deadline past already, and bring a thread whose dispatch
+restarts the tick: the restart then writes the record in the tick's place (`late_tick::restart`),
+all of its lateness the guest's. What the tick interrupted decides the host part
+(`sched::late_tick::classify`):
 
 - **User mode, at a PC other than the one this CPU's last return to user mode resumed at:** all
   of it. Every return to user mode stores the low 32 bits of the PC it resumes at in the CPU's
@@ -1742,12 +1745,12 @@ timers at their exact deadlines, so no such hold arises. A masked span that recu
 lateness at every instance no hold coincides with.
 
 A thread reads its own CPU's ring through `SYS_SYSTEM_INFO(LateTicks)` and a cursor in its TCB
-(`LateTickCursor`), which the thread's first call on a CPU, and a call after its cursor was set
-on another CPU, set at that CPU's next record ([syscalls.md](syscalls.md) § `SYS_SYSTEM_INFO`).
-The tick is the ring's only writer and the call its only reader, both on the CPU with interrupts
-masked. The fast path, a tick on time, is one clock read shared with the timer's re-arm (x86-64
-periodic mode, which re-arms in hardware, reads the TSC for the record alone), two loads and two
-stores; the classification and the write are out of line
+(`LateTickCursor`), which the thread's first call on a CPU, and a call after its cursor was set on
+another CPU, set at that CPU's next record ([syscalls.md](syscalls.md) § `SYS_SYSTEM_INFO`). The
+tick and the restart are the ring's only writers and the call its only reader, all on the CPU with
+interrupts masked. The fast path, a tick on time, is one clock read shared with the timer's re-arm
+(x86-64 periodic mode, which re-arms in hardware, reads the TSC for the record alone), two loads
+and two stores; the classification and the write are out of line
 ([hot-path-account.md](hot-path-account.md)).
 
 ### Wake Preemption

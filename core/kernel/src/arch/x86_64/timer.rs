@@ -719,15 +719,16 @@ pub unsafe fn stop_tick(due: u64)
 }
 
 /// Start this CPU's tick again after [`stop_tick`], a period from now, and return
-/// the clock at which it is due. A timer interrupt the local APIC has accepted
-/// already is still taken, as a tick that comes early.
+/// the clock now and the one at which the tick is due. A timer interrupt the local
+/// APIC has accepted already is still taken, as a tick that comes early.
 ///
 /// # Safety
 /// As [`stop_tick`].
 #[cfg(not(test))]
-pub unsafe fn restart_tick() -> u64
+pub unsafe fn restart_tick() -> (u64, u64)
 {
-    let next = clock_now().wrapping_add(PERIOD_TSC_TICKS.load(Ordering::Relaxed));
+    let now = clock_now();
+    let next = now.wrapping_add(PERIOD_TSC_TICKS.load(Ordering::Relaxed));
     if TSC_DEADLINE_MODE.load(Ordering::Relaxed)
     {
         // SAFETY: as in stop_tick.
@@ -744,7 +745,7 @@ pub unsafe fn restart_tick() -> u64
             );
         }
     }
-    next
+    (now, next)
 }
 
 /// The clock from which this CPU's timer interrupt next has work of the

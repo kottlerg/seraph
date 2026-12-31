@@ -104,6 +104,7 @@ pub mod thread_list_pages;
 pub mod thread_memory;
 pub mod thread_placement;
 pub mod thread_upcall;
+pub mod timed_sleep_each_cpu;
 pub mod tlb_coherency;
 pub mod tlb_widen_retry;
 pub mod user_mode_controls;
@@ -485,6 +486,10 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "integration::idle_past_watchdog_threshold",
         idle_past_watchdog_threshold::run(ctx)
+    );
+    run_integration_test!(
+        "integration::timed_sleep_each_cpu",
+        timed_sleep_each_cpu::run(ctx)
     );
     run_integration_test!(
         "integration::cpu_stop_refusals",

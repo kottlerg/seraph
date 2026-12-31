@@ -228,7 +228,7 @@ pub fn handle_tick(user_pc: Option<u64>)
     // Rearm before calling schedule() so the next tick is not missed; the
     // stimecmp write also clears the pending STIP condition.
     #[cfg(not(test))]
-    {
+    let times = {
         // An IPI sent through the firmware would be lost (its interrupt is not
         // enabled): a debug boot fails at the next tick instead.
         debug_assert!(
@@ -238,14 +238,14 @@ pub fn handle_tick(user_pc: Option<u64>)
         let now = clock_now();
         let next = now.wrapping_add(period);
         write_stimecmp(CLOCK.counter_at(next));
-        crate::sched::late_tick::on_tick(now, next, period, user_pc);
-    }
+        crate::sched::late_tick::on_tick(now, next, period, user_pc)
+    };
     #[cfg(test)]
     let _ = (period, user_pc);
     // SAFETY: called from interrupt handler on a valid kernel stack.
     #[cfg(not(test))]
     unsafe {
-        crate::sched::timer_tick();
+        crate::sched::timer_tick(times);
     }
 }
 

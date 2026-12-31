@@ -385,15 +385,31 @@ impl Default for LateTickCursor
     }
 }
 
+/// When a tick entered and when it was due, both values of the clock
+/// (`timer::clock_now`), and the timer's period in that clock's units: what
+/// [`on_tick`] hands `sched::timer_tick`.
+#[derive(Clone, Copy)]
+pub struct TickTimes
+{
+    /// The clock at the tick's entry.
+    pub entry: u64,
+    /// The deadline the timer was armed for; 0 when none was, on a CPU's first
+    /// tick after its timer started.
+    pub due: u64,
+    /// The tick period.
+    pub period: u64,
+}
+
 /// The tick's part of the record: called by each architecture's timer
 /// interrupt on entry with interrupts masked, `entry` the clock at entry,
 /// `next_due` the deadline it arms for the next tick, `period` the tick
 /// period in clock units, and `user_pc` the interrupted PC when the tick
 /// interrupted user mode. Arms the next deadline and ends any idle halt's stamp;
-/// a tick a period or more late takes the out-of-line [`record`].
+/// a tick a period or more late takes the out-of-line [`record`]. Returns the
+/// tick's times, for `sched::timer_tick`.
 #[cfg(not(test))]
 #[inline]
-pub fn on_tick(entry: u64, next_due: u64, period: u64, user_pc: Option<u64>)
+pub fn on_tick(entry: u64, next_due: u64, period: u64, user_pc: Option<u64>) -> TickTimes
 {
     let state = &super::this_cpu_diag().late_ticks;
     let due = state.armed.load(Relaxed);
@@ -404,6 +420,7 @@ pub fn on_tick(entry: u64, next_due: u64, period: u64, user_pc: Option<u64>)
     {
         record(state, entry, due, period, stamp, user_pc);
     }
+    TickTimes { entry, due, period }
 }
 
 /// Classify a late tick and write its record (`on_tick`'s slow path).

@@ -413,13 +413,19 @@ pub const TICK_PERIOD_US: u64 = 1_000;
 // Mechanism, cost, and limitations are specified in
 // core/kernel/docs/scheduling-internals.md § Softlockup Watchdog.
 
-/// All-idle softlockup threshold: the detector fires when, for this long, no
-/// CPU has dispatched a non-idle thread and no sweep of the CPUs has seen the
-/// system idle ([`all_idle_tick`]). Converted to BSP ticks at `ticks_per_second()`
-/// ([`ticks_for_ms`]), so it holds at any tick rate. A tuning threshold; it
-/// bounds no capacity.
-#[cfg(not(test))]
+/// All-idle softlockup threshold: the least time for which no CPU has dispatched
+/// a non-idle thread and the system has not been idle before the detector fires
+/// ([`all_idle_tick`]). The detector compares it, with [`LONGEST_IDLE_MS`] added
+/// ([`ALL_IDLE_STALL_MS`]), with stamps of [`WATCHDOG_TICK_COUNTER`]. A tuning
+/// threshold; it bounds no capacity.
 const WATCHDOG_THRESHOLD_SECONDS: u64 = 3;
+
+/// The age, in milliseconds of [`WATCHDOG_TICK_COUNTER`], at which a dispatch
+/// stamp and the last idle sweep count as a stall: the threshold and one
+/// [`LONGEST_IDLE_MS`]. The counter moves only at the BSP's timer interrupts, so
+/// a stamp can be that much older than the dispatch it records, and work can
+/// have become ready that much after the sweep that last saw the system idle.
+const ALL_IDLE_STALL_MS: u64 = WATCHDOG_THRESHOLD_SECONDS * 1000 + LONGEST_IDLE_MS;
 
 /// Base pointer for the `[AtomicU64; cpu_count]` per-CPU last-non-idle-tick
 /// array allocated in [`init_per_cpu_storage`]. Slot `cpu` records the global
@@ -449,7 +455,67 @@ fn last_non_idle_tick(cpu: usize) -> Option<&'static core::sync::atomic::AtomicU
     Some(unsafe { &*slot })
 }
 
+/// The watchdog's clock, in ticks: at each of the BSP's timer interrupts it advances
+/// by the time the timer was armed for since the one before ([`watched_ticks`]),
+/// one tick while the BSP takes every tick. Time the host held an interrupt back is
+/// not counted, so the all-idle detector and the scans' cadence stretch when the
+/// host starves the guest.
 static WATCHDOG_TICK_COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The clock (`timer::clock_now`) when the BSP's previous timer interrupt entered,
+/// 0 before the first one that ran the watchdog. Written and read only by the
+/// BSP's `watchdog_tick_and_check`: Relaxed.
+#[cfg(not(test))]
+static WATCHDOG_LAST_ENTRY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The value of [`WATCHDOG_TICK_COUNTER`] from which the next owed-wake pass and
+/// AP-silence scan are due ([`scan_due`]). Accessed as [`WATCHDOG_LAST_ENTRY`] is.
+#[cfg(not(test))]
+static DETECTOR_SCAN_DUE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// How far [`WATCHDOG_TICK_COUNTER`] advances at a timer interrupt of the BSP with
+/// the given `times`, the one before having entered when the clock read `last`: one
+/// when the timer was armed for a period from there, which is every tick of a BSP
+/// that ticks each period, and [`periods_armed`] otherwise.
+#[inline]
+fn watched_ticks(last: u64, times: late_tick::TickTimes) -> u64
+{
+    if times.due.wrapping_sub(last) == times.period
+    {
+        return 1;
+    }
+    periods_armed(last, times)
+}
+
+/// The whole periods, to the nearest, from `last` to the earlier of the interrupt's
+/// deadline and its entry, so an interrupt that came late adds what the timer was
+/// armed for and not its lateness. At least one; and one when there is no span to
+/// measure: before the first interrupt (`last` 0), or with no deadline armed.
+#[cold]
+fn periods_armed(last: u64, times: late_tick::TickTimes) -> u64
+{
+    if last == 0 || times.due == 0
+    {
+        return 1;
+    }
+    let span = times.due.min(times.entry).saturating_sub(last);
+    // A period is never zero: each `timer::init` stores at least one.
+    span.saturating_add(times.period / 2)
+        .checked_div(times.period)
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Whether a scan due from `due` is to run at `now`, both values of
+/// [`WATCHDOG_TICK_COUNTER`]: the value the next is due from, `interval` on, or
+/// `None` while this one is not due, when `interval` is not worked out. A due time,
+/// since the counter moves by more than one tick at a time and can pass any one
+/// value.
+#[inline]
+fn scan_due(now: u64, due: u64, interval: impl FnOnce() -> u64) -> Option<u64>
+{
+    (now >= due).then(|| now.saturating_add(interval()))
+}
 
 /// BSP tick (of [`WATCHDOG_TICK_COUNTER`]) at which the all-idle detector
 /// last ended a sweep that found every CPU idle ([`all_idle_tick`]); 0
@@ -564,12 +630,25 @@ fn dump_line(args: core::fmt::Arguments<'_>, serial_only: bool)
 }
 
 /// Cadence of the owed-wake and AP-silence detector scans, in milliseconds,
-/// converted to BSP ticks at `ticks_per_second()` ([`ticks_for_ms`]). A tuning
+/// converted to ticks at `ticks_per_second()` ([`ticks_for_ms`]). A tuning
 /// threshold; it bounds no capacity.
-#[cfg(not(test))]
 const DETECTOR_SCAN_INTERVAL_MS: u64 = 500;
 
-/// `ms` milliseconds in BSP timer ticks at the timer's `ticks_per_second()`,
+/// The longest the detectors allow between two timer interrupts of a CPU that is
+/// not wedged, idle or not, in milliseconds: the scans' cadence, so an idle BSP
+/// still makes each scan when it is due. The detectors hold no exemption for an idle
+/// CPU, since a CPU can wedge in its idle halt
+/// (core/kernel/docs/scheduling-internals.md § Softlockup Watchdog).
+const LONGEST_IDLE_MS: u64 = DETECTOR_SCAN_INTERVAL_MS;
+
+// A healthy CPU's heartbeat is at most LONGEST_IDLE_MS old, which must stay far
+// inside the grace the heartbeat and hardlockup checks measure it against.
+const _: () = assert!(
+    LONGEST_IDLE_MS * 8 <= WEDGE_GRACE_SECONDS * 1000,
+    "the longest idle interval must be a small part of the heartbeat grace"
+);
+
+/// `ms` milliseconds in timer ticks at the timer's `ticks_per_second()`,
 /// never 0: before the timer is calibrated the rate reads 0, and a zero
 /// interval or threshold would fire (or divide) on every tick.
 #[cfg(not(test))]
@@ -587,8 +666,15 @@ fn ticks_for_ms(ms: u64) -> u64
 ///
 /// Sizing rationale: core/kernel/docs/scheduling-internals.md § Softlockup
 /// Watchdog.
-#[cfg(not(test))]
 const WEDGE_GRACE_SECONDS: u64 = 8;
+
+/// Whether a timer heartbeat stamped at tick `stamp` is stalled at tick `now`:
+/// more than `stall` ticks old ([`heartbeat_stall_ticks`]). A stamp of 0 is a CPU
+/// that has not ticked yet, or that stopped, and is never stalled.
+fn heartbeat_stalled(stamp: u64, now: u64, stall: u64) -> bool
+{
+    stamp != 0 && now > stamp.saturating_add(stall)
+}
 
 /// Staleness threshold for the cross-CPU heartbeat checks, in timer ticks.
 ///
@@ -1427,19 +1513,23 @@ unsafe fn cpu_has_no_work(cpu: usize) -> bool
     sched.has_no_work() || sched.stop_requested()
 }
 
-/// BSP-only: tick the global counter and run the wedge detectors — the
-/// owed-wake registry scan, a pass begun on a coarse cadence and taken one
-/// batch per tick, the AP-heartbeat silence check on that cadence, and one
-/// window of the all-idle softlockup check every tick. The first
-/// detector to trip claims the global dump latch (`watchdog_claim_dump`).
+/// BSP-only: advance the watchdog's counter ([`watched_ticks`]) for a timer
+/// interrupt with the given `times`, and run the wedge detectors — the owed-wake
+/// registry scan, a pass begun on a coarse cadence ([`scan_due`]) and taken one
+/// batch per timer interrupt, the AP-heartbeat silence check on that cadence, and
+/// one window of the all-idle softlockup check at every timer interrupt. The
+/// first detector to trip claims the global dump latch (`watchdog_claim_dump`).
 #[cfg(not(test))]
-fn watchdog_tick_and_check()
+fn watchdog_tick_and_check(times: late_tick::TickTimes)
 {
     let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
+    let last = WATCHDOG_LAST_ENTRY.load(core::sync::atomic::Ordering::Relaxed);
+    WATCHDOG_LAST_ENTRY.store(times.entry, core::sync::atomic::Ordering::Relaxed);
+    let step = watched_ticks(last, times);
     // The counter wraps, as `fetch_add` does.
     let now = WATCHDOG_TICK_COUNTER
-        .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-        .wrapping_add(1);
+        .fetch_add(step, core::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(step);
 
     // Only fire once per stall to avoid log flood.
     if WATCHDOG_FIRED.load(core::sync::atomic::Ordering::Relaxed)
@@ -1449,13 +1539,18 @@ fn watchdog_tick_and_check()
 
     // Coarse-cadence detectors first; each claims the shared latch itself. An
     // owed-wake pass begins on the cadence and goes on one batch per tick.
-    let cadence = now.is_multiple_of(ticks_for_ms(DETECTOR_SCAN_INTERVAL_MS));
-    if cadence
+    let next_scan = scan_due(
+        now,
+        DETECTOR_SCAN_DUE.load(core::sync::atomic::Ordering::Relaxed),
+        || ticks_for_ms(DETECTOR_SCAN_INTERVAL_MS),
+    );
+    if let Some(next) = next_scan
     {
+        DETECTOR_SCAN_DUE.store(next, core::sync::atomic::Ordering::Relaxed);
         owed_wake_begin();
     }
     owed_wake_scan();
-    if cadence
+    if next_scan.is_some()
     {
         ap_silence_check(cpu_count);
     }
@@ -1466,7 +1561,7 @@ fn watchdog_tick_and_check()
 
     // The all-idle detector: each tick reads one window of its sweep, and the
     // idle sample is recorded before the decision (see `all_idle_tick`).
-    let threshold = ticks_for_ms(WATCHDOG_THRESHOLD_SECONDS.saturating_mul(1000));
+    let threshold = ticks_for_ms(ALL_IDLE_STALL_MS);
     let mut last_idle = WATCHDOG_LAST_IDLE_TICK.load(core::sync::atomic::Ordering::Relaxed);
     let mut sweep = AllIdleSweep {
         cursor: WATCHDOG_SWEEP_CURSOR.load(core::sync::atomic::Ordering::Relaxed),
@@ -1739,8 +1834,7 @@ fn ap_silence_check(cpu_count: usize)
         let hb = diag
             .tick_heartbeat
             .load(core::sync::atomic::Ordering::Relaxed);
-        if hb != 0
-            && now_tick > hb.saturating_add(stall)
+        if heartbeat_stalled(hb, now_tick, stall)
             && let Some(turn) = watchdog_claim_report()
         {
             // The silent CPU's own frame first, before this CPU prints.
@@ -1779,7 +1873,7 @@ fn bsp_stall_check(own_heartbeat: u64)
     let hb0 = cpu_diag(0).map_or(0, |d| {
         d.tick_heartbeat.load(core::sync::atomic::Ordering::Relaxed)
     });
-    if hb0 == 0 || own_heartbeat <= hb0.saturating_add(heartbeat_stall_ticks(tps))
+    if !heartbeat_stalled(hb0, own_heartbeat, heartbeat_stall_ticks(tps))
     {
         return;
     }
@@ -11100,12 +11194,13 @@ unsafe fn current_marked_to_leave(
 /// `SOLE_REF` return-work bit there makes the next return to user mode of any
 /// CPU such a tick reaches make a pass (core/kernel/docs/capability-internals.md
 /// § Sole-Reference Observers). This function is called from the timer
-/// interrupt handler on each CPU independently.
+/// interrupt handler on each CPU independently, with the interrupt's `times`
+/// ([`late_tick::on_tick`]).
 ///
 /// # Safety
 /// Must be called from interrupt context on the local CPU only.
 #[cfg(not(test))]
-pub unsafe fn timer_tick()
+pub unsafe fn timer_tick(times: late_tick::TickTimes)
 {
     // BSP boot transient: bail before touching scheduler state.
     // See core/kernel/docs/scheduling-internals.md § BSP Boot Transient.
@@ -11123,7 +11218,7 @@ pub unsafe fn timer_tick()
 
     // Cross-CPU liveness heartbeat (one Relaxed store), plus the BSP
     // cross-check on APs. See [`CpuDiag::tick_heartbeat`].
-    let heartbeat = crate::arch::current::timer::current_tick();
+    let heartbeat = crate::arch::current::timer::tick_at(times.entry);
     this_cpu_diag()
         .tick_heartbeat
         .store(heartbeat, core::sync::atomic::Ordering::Relaxed);
@@ -11186,7 +11281,7 @@ pub unsafe fn timer_tick()
         // Release scheduler lock first — the watchdog takes scheduler locks.
         // SAFETY: Paired with lock_raw above.
         unsafe { sched.lock.unlock_raw(saved) };
-        watchdog_tick_and_check();
+        watchdog_tick_and_check(times);
         // Re-acquire for the timeslice logic below.
         // SAFETY: lock was released above; re-acquiring for timeslice checks.
         saved = unsafe { sched.lock.lock_raw() };
@@ -12082,6 +12177,169 @@ mod dump_resume_tests
         assert_eq!(dump_contended_since(since, end), None);
         // A batch read in between starts the time over.
         assert_eq!(dump_contended_since(DUMP_NOT_CONTENDED, end), Some(end));
+    }
+}
+
+#[cfg(test)]
+mod watchdog_time_tests
+{
+    use super::{
+        ALL_IDLE_STALL_MS, AllIdleSweep, DETECTOR_SCAN_INTERVAL_MS, LONGEST_IDLE_MS,
+        WATCHDOG_THRESHOLD_SECONDS, WEDGE_GRACE_SECONDS, all_idle_tick, hardlockup,
+        heartbeat_stalled, late_tick::TickTimes, scan_due, watched_ticks,
+    };
+
+    /// The heartbeat checks' grace in ticks of the 1 ms period, on a boot of fewer
+    /// than 256 CPUs.
+    const GRACE: u64 = WEDGE_GRACE_SECONDS * 1000;
+
+    // The defect caught: a counter that takes the host's hold of an interrupt for
+    // time the guest ran, so a starved guest reads as stalled; or one that counts
+    // interrupts, so an idle BSP's clock all but stops.
+    #[test]
+    fn the_counter_advances_by_the_time_the_timer_was_armed_for()
+    {
+        // A clock of 1000 a period; the interrupt before entered at 100_300.
+        const PERIOD: u64 = 1_000;
+        const LAST: u64 = 100_300;
+        let step = |last, due, entry| {
+            watched_ticks(
+                last,
+                TickTimes {
+                    entry,
+                    due,
+                    period: PERIOD,
+                },
+            )
+        };
+        // Every period, on time and held back by the host.
+        assert_eq!(step(LAST, LAST + PERIOD, LAST + PERIOD + 40), 1);
+        assert_eq!(step(LAST, LAST + PERIOD, LAST + 900 * PERIOD), 1);
+        // One longest idle interval, to a deadline on a tick's edge, on time and
+        // held back.
+        assert_eq!(step(LAST, 600_000, 600_020), 500);
+        assert_eq!(step(LAST, 600_000, 5_000_000), 500);
+        // An idle cut short, the tick started again 240 periods on.
+        assert_eq!(
+            step(LAST, LAST + 241 * PERIOD, LAST + 241 * PERIOD + 9),
+            241
+        );
+        // An interrupt that entered before its deadline.
+        assert_eq!(step(LAST, 600_000, LAST + 250 * PERIOD), 250);
+        assert_eq!(step(LAST, 600_000, LAST + 1), 1);
+        // Neither rounded up nor down as a rule.
+        assert_eq!(step(LAST, LAST + 2_400, LAST + 2_500), 2);
+        assert_eq!(step(LAST, LAST + 2_600, LAST + 2_700), 3);
+        // No span to measure: the first interrupt, and the first of a timer that
+        // was stopped, however long ago the one before it was.
+        assert_eq!(step(0, 4_000_000, 4_000_010), 1);
+        assert_eq!(step(LAST, 0, 90_000_000), 1);
+    }
+
+    /// The counter values at which the scans run, over `steps` of the counter.
+    fn scans(steps: impl IntoIterator<Item = u64>) -> Vec<u64>
+    {
+        let (mut now, mut due) = (0, 0);
+        let mut at = Vec::new();
+        for step in steps
+        {
+            now += step;
+            if let Some(next) = scan_due(now, due, || DETECTOR_SCAN_INTERVAL_MS)
+            {
+                due = next;
+                at.push(now);
+            }
+        }
+        at
+    }
+
+    // The defect caught: a cadence that tests the counter for a multiple of the
+    // interval, which a counter that moves in steps passes over, so the owed-wake
+    // and AP-silence scans stop on an idle BSP.
+    #[test]
+    fn the_scans_keep_their_cadence_whatever_the_counters_steps()
+    {
+        assert_eq!(scans([1; 1_200]), [1, 501, 1_001]);
+        assert_eq!(scans([7, 500, 500, 500]), [7, 507, 1_007, 1_507]);
+        // Ticks, an idle interval, ticks again.
+        let mixed = [1; 3].into_iter().chain([500]).chain([1; 600]);
+        assert_eq!(scans(mixed), [1, 503, 1_003]);
+    }
+
+    // The defect caught: a heartbeat or a hardlockup test that takes a CPU which
+    // ticks once per longest idle interval for a wedged one, or that no longer
+    // finds one that is.
+    #[test]
+    fn a_heartbeat_one_longest_idle_old_is_healthy_and_one_past_the_grace_is_not()
+    {
+        let stamp = 10_000;
+        let healthy = stamp + LONGEST_IDLE_MS;
+        let stall = hardlockup::stall_ticks(GRACE);
+        assert!(!heartbeat_stalled(stamp, healthy, GRACE));
+        assert!(!heartbeat_stalled(stamp, stamp + GRACE, GRACE));
+        assert!(heartbeat_stalled(stamp, stamp + GRACE + 1, GRACE));
+        assert!(!heartbeat_stalled(0, u64::MAX, GRACE));
+        // A CPU that wakes from the longest idle into a masked stretch: healthy,
+        // even when the stretch lasts the heartbeat checks' whole grace.
+        let fires = |now| hardlockup::fires(true, true, stamp, now, stall);
+        assert!(!fires(healthy));
+        assert!(!fires(healthy + GRACE));
+        assert!(fires(stamp + stall + 1));
+    }
+
+    /// The time at which the all-idle detector reports a stall on a machine of four
+    /// CPUs whose BSP scans every `step` ms, the counter starting at `step`. Work
+    /// waits from `busy_from`; threads are dispatched up to `dispatched` and none
+    /// after it, each stamped with the counter's value at the scan before it.
+    fn stall_at(step: u64, busy_from: u64, dispatched: u64) -> Option<u64>
+    {
+        let mut sweep = AllIdleSweep::START;
+        let mut last_idle = 0;
+        (1..=40_000 / step).map(|scan| scan * step).find(|&now| {
+            let latest = if now < dispatched
+            {
+                now - 1
+            }
+            else
+            {
+                dispatched
+            };
+            all_idle_tick(
+                now,
+                ALL_IDLE_STALL_MS,
+                &mut sweep,
+                &mut last_idle,
+                4,
+                |cpu| now < busy_from || cpu != 1,
+                |_| Some(latest - latest % step),
+            )
+        })
+    }
+
+    // The defect caught: a long idle span, seen by a BSP that scans once per longest
+    // idle interval, reported as a stall at the first scan that finds work; or work
+    // reported before it has waited the threshold, since the scan before it, or the
+    // stamp of the last dispatch, is up to one interval older than the event.
+    #[test]
+    fn work_is_a_stall_once_it_waited_the_threshold_at_either_scan_rate()
+    {
+        let threshold = WATCHDOG_THRESHOLD_SECONDS * 1000;
+        for step in [1, 10, LONGEST_IDLE_MS]
+        {
+            for offset in [0, 1, step / 2, step - 1]
+            {
+                let from = 20_000 + offset;
+                let bound = from + threshold..=from + ALL_IDLE_STALL_MS + step;
+                // Work that no CPU ever takes, after 20 s of idleness.
+                let at = stall_at(step, from, step).expect("no stall");
+                assert!(bound.contains(&at), "step={step} work from={from}: {at}");
+                // Work from the start, the last dispatch late.
+                let at = stall_at(step, 0, from).expect("no stall");
+                assert!(bound.contains(&at), "step={step} last={from}: {at}");
+            }
+            // An idle machine.
+            assert_eq!(stall_at(step, u64::MAX, step), None, "step={step}");
+        }
     }
 }
 

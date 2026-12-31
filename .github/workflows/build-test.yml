@@ -260,6 +260,7 @@ jobs:
           selection=$selection,integration::rt_push_waiting
           selection=$selection,integration::rt_wake_placement,integration::rt_wake_preempt
           selection=$selection,integration::async_wake_placement
+          selection=$selection,integration::idle_tick_stops
           cargo xtask build --arch x86_64 --skip-lints --ktest-only "$selection"
 
       - name: Ship the idle-wait ktest image

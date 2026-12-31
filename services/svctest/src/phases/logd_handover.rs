@@ -33,9 +33,9 @@ use crate::bootstrap::Caps;
 use crate::runner::Phase;
 
 /// The least history entries logd takes over in a complete handover. A boot
-/// logs more lines than that before logd starts, and init-logd's 16 KiB of
-/// history holds more than that of the lines a boot writes, the flood's
-/// 512-byte ones beside them.
+/// logs more lines than that before logd starts, and init-logd's 32 KiB of
+/// history holds more than that of the lines a boot writes, beside a flood
+/// that drops only its own.
 const ENTRIES_MIN: u64 = 32;
 
 /// The least console bytes one of the flood's messages of control characters

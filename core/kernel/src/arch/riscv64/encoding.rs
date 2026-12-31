@@ -57,6 +57,16 @@ pub(super) fn ticks_to_us(ticks: u64, freq: u64) -> u64
         .saturating_add((ticks % freq).saturating_mul(1_000_000) / freq)
 }
 
+/// The ticks of a `freq` Hz counter that make up `us` microseconds, rounded up:
+/// the least count that [`ticks_to_us`] converts to `us` or more. Saturates at
+/// `u64::MAX`. The remainder's product cannot overflow, for the reason given there.
+pub(super) fn us_to_ticks(us: u64, freq: u64) -> u64
+{
+    (us / 1_000_000)
+        .saturating_mul(freq)
+        .saturating_add((us % 1_000_000).saturating_mul(freq).div_ceil(1_000_000))
+}
+
 /// Return `true` if `insn` (a RISC-V instruction encoding from `stval` on an
 /// illegal-instruction trap) is an F, D, or V instruction — i.e. the trap was
 /// caused by FS=Off or VS=Off and is a candidate for the first-use trap.
@@ -483,6 +493,30 @@ mod tests
     {
         assert_eq!(ticks_to_us(12_345, 10_000_000), 1_234);
         assert_eq!(ticks_to_us(10_000_000, 10_000_000), 1_000_000);
+    }
+
+    // Defect guarded: a deadline converted to a count that still reads as the
+    // microsecond before it.
+    #[test]
+    fn us_to_ticks_is_the_least_count_of_its_microsecond()
+    {
+        for freq in [
+            1_000_000u64,
+            1_193_182,
+            10_000_000,
+            24_000_000,
+            u64::from(u32::MAX),
+        ]
+        {
+            for us in [1u64, 999_999, 1_000_000, 1_000_001, 1 << 40]
+            {
+                let ticks = us_to_ticks(us, freq);
+                assert!(ticks_to_us(ticks, freq) >= us, "us={us} freq={freq}");
+                assert!(ticks_to_us(ticks - 1, freq) < us, "us={us} freq={freq}");
+            }
+        }
+        assert_eq!(us_to_ticks(0, 10_000_000), 0);
+        assert_eq!(us_to_ticks(u64::MAX, u64::from(u32::MAX)), u64::MAX);
     }
 
     #[test]

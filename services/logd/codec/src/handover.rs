@@ -616,7 +616,7 @@ impl<const N: usize> NameResend<N>
 
     /// The status to answer `HANDOVER_RELEASE` with, `unsent_entries` being
     /// the history entries the drain has still to send
-    /// (`HistoryRing::unread`): [`RELEASE_PENDING`] while a slot or an entry
+    /// (`BootHistory::unsent`): [`RELEASE_PENDING`] while a slot or an entry
     /// is still to be sent and fewer than [`MAX_RELEASE_DEFERRALS`] releases
     /// were deferred, else [`RELEASE_ACK`]. An acknowledgement with entries
     /// unsent is the bound's: those lines were written to the console and
@@ -1495,27 +1495,26 @@ mod tests
     #[test]
     fn release_is_deferred_while_a_history_entry_is_unsent()
     {
-        use crate::history::{ENTRY_MAX_BYTES, HistoryCursor, HistoryRing};
+        use crate::history::{BootHistory, ENTRY_MAX_BYTES};
         use ipc::stream_labels::LEVEL_INFO;
 
-        let mut ring = HistoryRing::<1024>::new();
-        let mut cursor = HistoryCursor::new();
+        let mut history = BootHistory::<1024, 2>::new();
         let mut out = [0u8; ENTRY_MAX_BYTES];
         let mut resend = NameResend::<4>::new();
         resend.start();
-        ring.push(7, 1, LEVEL_INFO, b"sent by the drain");
-        while ring.read_next(&mut cursor, &mut out).is_some()
+        history.push(7, 1, LEVEL_INFO, b"sent by the drain");
+        while history.take_next(&mut out).is_some()
         {}
         // The drain has caught up and answered `DONE`; a sender's line lands
         // before real-logd's release.
-        ring.push(7, 2, LEVEL_INFO, b"taken after DONE");
-        assert_eq!(resend.release_status(ring.unread(&cursor)), RELEASE_PENDING);
+        history.push(7, 2, LEVEL_INFO, b"taken after DONE");
+        assert_eq!(resend.release_status(history.unsent()), RELEASE_PENDING);
         // The further drain sends it, and the next release is acknowledged.
-        let entry = ring
-            .read_next(&mut cursor, &mut out)
+        let entry = history
+            .take_next(&mut out)
             .expect("the entry taken after DONE");
         assert_eq!(out.get(..entry.len), Some(&b"taken after DONE"[..]));
-        assert_eq!(resend.release_status(ring.unread(&cursor)), RELEASE_ACK);
+        assert_eq!(resend.release_status(history.unsent()), RELEASE_ACK);
     }
 
     #[test]

@@ -748,7 +748,8 @@ VMGENID) drives QEMU's save/restore recipe host-side:
    (releasing the raw disk image's write lock).
 3. Boot again with a different GUID and `-incoming exec:cat <state>`; assert
    the kernel's `entropy: VM generation change detected` marker — printed by the
-   first timer tick's poll of the same live GUID to see it (the per-draw reseed compare is
+   first timer interrupt's poll of the same live GUID to see it, at most 500 ms after the resume on
+   an idle guest (the per-draw reseed compare is
    separate; see [core/kernel/docs/entropy.md](../core/kernel/docs/entropy.md)).
 4. Inject the terminal `help` sequence over QMP and assert the shell's output:
    the resumed guest still draws randomness and schedules normally after the
@@ -891,10 +892,11 @@ boots run the wait, and each requires the kernel's line naming it:
   `stress::idle_wake_race`, `stress::load_balance_handoff_steal`,
   `integration::idle_pull_starved_ready`, `integration::idle_past_watchdog_threshold`,
   `integration::rt_push_waiting`, `integration::rt_wake_placement`,
-  `integration::rt_wake_preempt` and `integration::async_wake_placement`. The x86_64 debug
-  build job builds it (`build --ktest-only <selection> --skip-lints`) when the cell is owed and
-  ships it as `tree-x86_64-idlewait`. A whole x86_64 ktest on the wait takes over three times its
-  halting boot's host time under TCG, which the cell's budget does not hold.
+  `integration::rt_wake_preempt`, `integration::async_wake_placement` and
+  `integration::idle_tick_stops`. The x86_64 debug build job builds it
+  (`build --ktest-only <selection> --skip-lints`) when the cell is owed and ships it as
+  `tree-x86_64-idlewait`. A whole x86_64 ktest on the wait takes over three times its halting
+  boot's host time under TCG, which the cell's budget does not hold.
 
 Every other ktest boot, the x86_64 cell's own and both release cells', runs the halting idle, so
 CI boots both idle paths on both architectures. Locally:
@@ -2381,7 +2383,7 @@ registry runs it on (its `md-test-cells` rule).
 | userspace-boundary | Local and release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, usertest staged as Gating stages it, or the launch of the cell that runs the changed code, each at riscv64 16 harts and at x86_64 16 and 128 vCPUs on the architectures its cell boots (the TPM cell's on x86_64 alone) | none | the CPU-count surface in the code the userspace images run (Userspace boundary boots below) |
 | memory | Local and release host runs | x86_64 or riscv64; debug | the current sysroot at 4 CPUs and 1024 MiB | none | the memory surface (Memory surface below) |
 | large-memory | Release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, at 4 CPUs and 8192 MiB | none | svctest's phases past the RAM sizes at which a RAM-proportional cost overtakes a fixed margin, and RAM-sized byte counts past 2^32 (Large-memory cell below) |
-| one-cpu | Release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, then usertest staged as Gating stages it, each at 1 CPU (`--cpus 1`) | none | a wait of a thread at an RT level that ends only while another CPU runs the threads below its level (One-CPU cell below) |
+| one-cpu | Release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, then usertest staged as Gating stages it, each at 1 CPU (`--cpus 1`) | none | a wait of a thread at an RT level that ends only while another CPU runs the threads below its level, and a flood of init-logd's history before logd takes it over (One-CPU cell below) |
 | 4kn | Local and release host runs | x86_64, riscv64; debug | svctest from a 4Kn disk (`mkdisk --block-size 4096`) | none | 4096-byte logical blocks (Disk variations below) |
 | second-disk | Local and release host runs | x86_64, riscv64; debug | svctest with `/data/owners` and swap on a second disk (`mkdisk --split-data`, `--second-disk`) | none | the data and swap partitions on their own disk, named by the storage statement |
 | shared-line | Local and release host runs | x86_64, riscv64; debug | as second-disk, both disks on one `INTx` line (`--second-disk-shared-line`), requiring virtio-blk's first wired delivery; on riscv64 a second boot at two NUMA nodes (`--cpus 4 --numa-nodes 2 --mem 1024`) | none | two virtio-blk devices served on one interrupt line, and its delivery; on riscv64 a wired line of an APLIC domain past the first, and svctest's `memmgr_numa_refill` phase (Disk variations below) |
@@ -3284,13 +3286,17 @@ stages it; the release host runs boot each once, and no pull request owes it. Th
 strict priority, so a thread at an RT level (21 to 30) that waits by yielding, never blocking, keeps
 its CPU from every level below its own, the whole fair class included ([Scheduler § Scheduling
 Classes](../core/kernel/docs/scheduler.md#scheduling-classes)); at more than one CPU another CPU
-runs those threads and the wait ends, so only a boot at one CPU finds such a wait. No changed line
-identifies one, so no surface could owe the cell to a pull request without a judgement call; the
-release host runs boot it whatever the release's pull requests touched. Its budgets, 1020 s for
-svctest and 120 s for usertest, are each the larger of three times the slower of two riscv64 boots
-on the reference host (svctest 339 s and 331 s, usertest 19 s and 16 s) and that boot plus 100 s,
-rounded up to a minute, the rule the disk variations' budget follows; a change to those boots' times
-re-derives them. The x86_64 boots, under KVM, take 158 s and 3 s.
+runs those threads and the wait ends, so only a boot at one CPU finds such a wait. The svctest boot
+also has the [initflood](../services/fixtures/service-modes/README.md#initflood) fixture log more
+than init-logd's history holds before logd takes it over. At the 4 CPUs of CI's svctest cells logd
+takes over before the flood fills the history, so those cells cannot show that it keeps every other
+sender's lines; the host tests of `logd-codec` hold that rule. No changed line identifies such a
+wait, and that rule needs no boot, so no surface could owe the cell to a pull request without a
+judgement call; the release host runs boot it whatever the release's pull requests touched. Its
+budgets, 1020 s for svctest and 120 s for usertest, are each the larger of three times the slower of
+two riscv64 boots on the reference host (svctest 339 s and 331 s, usertest 19 s and 16 s) and that
+boot plus 100 s, rounded up to a minute, the rule the disk variations' budget follows; a change to
+those boots' times re-derives them. The x86_64 boots, under KVM, take 158 s and 3 s.
 
 ```sh
 # One-CPU cell, per architecture (clean between architectures):

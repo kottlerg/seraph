@@ -111,7 +111,7 @@ Each feature is classified per architecture as one of:
 - **8254 PIT** — required only where CPUID leaf 0x15 does not give the TSC rate (it enumerates
   no crystal frequency: AMD, older Intel, and QEMU's emulated CPUs). There the kernel measures the
   TSC over one 8254 window at boot; where an exact rate is enumerated it never touches the 8254.
-  The local-APIC timer, which the periodic-fallback tick path uses, is measured against the TSC
+  The local-APIC timer, which the fallback tick path uses, is measured against the TSC
   whatever the TSC rate's source
   ([core/kernel/src/arch/x86_64/timer_rate.rs](../core/kernel/src/arch/x86_64/timer_rate.rs)).
 - **Local APIC and an I/O APIC** — interrupt delivery and routing.
@@ -151,8 +151,8 @@ Each feature is classified per architecture as one of:
   kernel runs unprotected and otherwise unchanged
   ([core/kernel/docs/return-address-integrity.md](../core/kernel/docs/return-address-integrity.md)
   § x86-64 Mechanism).
-- **TSC-deadline timer mode** — drives the preemption tick when present; the periodic APIC
-  timer is the fallback.
+- **TSC-deadline timer mode** — drives the preemption tick when present; the APIC timer is the
+  fallback, periodic on a CPU that runs a thread and one-shot on an idle one.
 - **MONITOR/MWAIT** — the idle loop's wait, with the C1 hint, the state `HLT` enters, when
   CPUID.01H:ECX.MONITOR reports it: a wake of a thread onto an idle CPU then stores to that CPU's
   idle wake word instead of sending an IPI. Without it the idle loop halts in `HLT` and every

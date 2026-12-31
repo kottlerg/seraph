@@ -495,7 +495,17 @@ impl Cursor
     /// a new record.
     pub fn stalled(&self, newest: u64, now_us: u64, stall_us: u64) -> bool
     {
-        self.attached && newest > self.seen() && now_us.saturating_sub(self.since_us) > stall_us
+        self.stall_due(newest, stall_us)
+            .is_some_and(|due| now_us >= due)
+    }
+
+    /// The first microsecond at which the reader has stalled ([`Self::stalled`]) if
+    /// it reads nothing before then; `None` with no reader attached or no record
+    /// unread.
+    pub fn stall_due(&self, newest: u64, stall_us: u64) -> Option<u64>
+    {
+        (self.attached && newest > self.seen())
+            .then(|| self.since_us.saturating_add(stall_us).saturating_add(1))
     }
 }
 
@@ -776,6 +786,8 @@ mod tests
         c.on_append(6, 1_500_000);
         assert!(!c.stalled(6, 2_500_000, 1_000_000), "within the bound");
         assert!(c.stalled(6, 2_500_001, 1_000_000));
+        assert_eq!(c.stall_due(6, 1_000_000), Some(2_500_001));
+        assert_eq!(c.stall_due(5, 1_000_000), None, "nothing unread");
     }
 
     // Defect guarded: the bound measured from the reader's last read, so the

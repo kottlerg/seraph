@@ -133,7 +133,7 @@
 //! timer interrupt about every [`CHECK_PERIOD_MS`] ms ([`check_stuck_entries`], from
 //! `timer::timer_isr`). A count of the CPU's level lines in its [`VectorRow`], kept by
 //! [`route`] and [`unroute`] under `irq`'s routing lock, skips the check on a CPU with
-//! none, and a countdown in the same row spaces the checks ([`countdown_step`]). The
+//! none, and a due time in the same row spaces the checks ([`check_step`]). The
 //! check enters the CPU's delivery gate (`irq::within_own_gate`), so a route release
 //! waits it out as it does a delivery, and within the gate a slot naming a line means
 //! the line's entry is this CPU's route of it, or masked. For each slot naming a line
@@ -174,8 +174,13 @@
 //! a gate, and neither a delivery nor the check takes the routing lock, so the orders
 //! form no cycle.
 //!
-//! The check depends on a periodic tick on every CPU that owns a level line (`timer`
-//! module doc § Timer ISR): a CPU whose tick stopped would leave its lines unchecked.
+//! The check depends on a timer interrupt of every CPU that owns a level line at least
+//! once a period: a CPU that took none would leave its lines unchecked. The checks are
+//! spaced by the clock, not by a count of interrupts, so the period holds whatever the
+//! interval between them, and an idle CPU whose tick stops arms its timer for the next one
+//! ([`check_due`], `sched::idle_tick`). A line routed to a CPU whose tick is stopped
+//! already does not move that CPU's timer: its first check comes at the CPU's next timer
+//! interrupt, within the longest idle interval (`sched::LONGEST_IDLE_MS`, 500 ms).
 //!
 //! # Modification notes
 //! - Every GSI is routed by `interrupts::route_device_irq` (from `SYS_IRQ_ROUTE`, through
@@ -193,7 +198,7 @@
     reason = "u64→usize APIC MMIO address arithmetic; bounded by APIC layout"
 )]
 
-use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use crate::irq::{Slot, SlotEntry};
 
@@ -247,8 +252,9 @@ pub const BROADCAST_APIC_ID: u32 = 0xFF;
 /// vector is taken again only once the search comes round to it, not by the next route
 /// while other vectors are free (`interrupts::unroute_device_irq`). The row also holds the
 /// stuck-entry check's state (module doc § Stuck entries): the count of level-triggered
-/// lines routed to the CPU, and the ticks left until the CPU's next check. The zeroed row
-/// is all free, its search starting at the first vector, with no level line.
+/// lines routed to the CPU, and the clock at which the CPU's next check is due. The zeroed
+/// row is all free, its search starting at the first vector, with no level line and its
+/// first check due at once.
 #[repr(C)]
 struct VectorRow
 {
@@ -259,15 +265,15 @@ struct VectorRow
     /// `irq`'s routing lock, read by the CPU's own check, `Relaxed`. At most
     /// [`DEVICE_VECTOR_COUNT`].
     level_lines: AtomicU16,
-    /// Timer ticks until the CPU's next check; read and written only by the CPU's own
-    /// timer interrupt, `Relaxed`.
-    check_countdown: AtomicU16,
+    /// The clock (`timer::clock_now`) from which the CPU's next check is due; read and
+    /// written only by the CPU's own timer interrupt, `Relaxed`.
+    check_due: AtomicU64,
 }
 
 // docs/limits.md states the slab's per-CPU cost from this size: 217 slot entries of
-// 8 bytes, the 4-byte cursor, and the two 2-byte check words, which fill the cursor's
-// padding to the entries' 8-byte alignment.
-const _: () = assert!(core::mem::size_of::<VectorRow>() == 1744);
+// 8 bytes, the 4-byte cursor and the 2-byte line count, padded to 8 bytes, and the 8-byte
+// due time.
+const _: () = assert!(core::mem::size_of::<VectorRow>() == 1752);
 
 /// The device-vector slab: one [`VectorRow`] per CPU.
 const VECTOR_ROW_SLAB: crate::sched::PerCpuSlab =
@@ -526,24 +532,24 @@ const fn pin_eoi(version: u8, current: u32) -> PinEoi
 /// About how often each CPU with level lines checks them (module doc § Stuck entries).
 const CHECK_PERIOD_MS: u64 = 100;
 
-/// The timer ticks between two checks at `ticks_per_second` timer interrupts a second:
-/// [`CHECK_PERIOD_MS`] of them, at least one, and at most what the row's countdown
-/// holds.
-fn check_period_ticks(ticks_per_second: u64) -> u16
+/// The clock counts between two checks, [`CHECK_PERIOD_MS`] of them, at
+/// `ticks_per_second` ticks of `tick_period` clock counts a second; at least one tick.
+const fn check_period(ticks_per_second: u64, tick_period: u64) -> u64
 {
     let ticks = ticks_per_second.saturating_mul(CHECK_PERIOD_MS) / 1000;
-    u16::try_from(ticks.max(1)).unwrap_or(u16::MAX)
+    tick_period.saturating_mul(if ticks == 0 { 1 } else { ticks })
 }
 
-/// One timer tick of a CPU's countdown `left`: whether the check is due, and the
-/// countdown after the tick, which a due check re-arms to `period` ticks.
-const fn countdown_step(left: u16, period: u16) -> (bool, u16)
+/// A CPU's timer interrupt at clock `now`, its next check due from `due`: when the
+/// check after this one is due, `period` clock counts on, or `None` while this one is
+/// not due.
+const fn check_step(now: u64, due: u64, period: u64) -> Option<u64>
 {
-    match left.checked_sub(1)
+    if now < due
     {
-        Some(left) => (false, left),
-        None => (true, period.saturating_sub(1)),
+        return None;
     }
+    Some(now.saturating_add(period))
 }
 
 /// A route change that moves a CPU's level-line count ([`level_lines_after`]).
@@ -1266,11 +1272,11 @@ pub fn release_lost(gsi: u32)
 }
 
 /// Check the level-triggered lines routed to the executing CPU for a stuck entry, when
-/// its countdown has run out (module doc § Stuck entries). Called from
-/// `timer::timer_isr` on every tick, with interrupts disabled; a CPU with no level line
-/// pays one load.
+/// the check is due at clock `now`, the timer interrupt's (module doc § Stuck entries).
+/// Called from `timer::timer_isr` on every tick, with interrupts disabled, `tick_period`
+/// being the tick's period in clock counts; a CPU with no level line pays one load.
 #[cfg(not(test))]
-pub fn check_stuck_entries()
+pub fn check_stuck_entries(now: u64, tick_period: u64)
 {
     let cpu = super::cpu::current_cpu() as usize;
     let Some(row) = vector_row(cpu)
@@ -1282,13 +1288,13 @@ pub fn check_stuck_entries()
     {
         return;
     }
-    let period = check_period_ticks(super::timer::ticks_per_second());
-    let (due, left) = countdown_step(row.check_countdown.load(Ordering::Relaxed), period);
-    row.check_countdown.store(left, Ordering::Relaxed);
-    if !due
+    let period = check_period(super::timer::ticks_per_second(), tick_period);
+    let Some(next) = check_step(now, row.check_due.load(Ordering::Relaxed), period)
+    else
     {
         return;
-    }
+    };
+    row.check_due.store(next, Ordering::Relaxed);
     for (index, slot) in row.slots.iter().enumerate()
     {
         // One slot per gate entry, so the WARN below runs outside the gate (module doc
@@ -1309,6 +1315,18 @@ pub fn check_stuck_entries()
             );
         }
     }
+}
+
+/// The clock from which the executing CPU's next stuck-entry check is due, `u64::MAX` on
+/// a CPU with no level line: what a CPU that stops its tick arms its timer for
+/// (`sched::idle_tick`). Called after the timer interrupt's own check, with interrupts
+/// disabled.
+#[cfg(not(test))]
+pub fn check_due() -> u64
+{
+    vector_row(super::cpu::current_cpu() as usize)
+        .filter(|row| row.level_lines.load(Ordering::Relaxed) != 0)
+        .map_or(u64::MAX, |row| row.check_due.load(Ordering::Relaxed))
 }
 
 /// Judge line `gsi`, routed to the executing CPU on `vector`, and EOI its pin when it
@@ -1679,32 +1697,36 @@ mod tests
     }
 
     #[test]
-    fn a_cpu_checks_once_a_period_starting_at_its_first_tick()
+    fn a_cpu_checks_once_a_period_whatever_the_interval_of_its_timer_interrupts()
     {
-        // Defect caught: a countdown that never re-arms (a check on every tick) or
-        // never runs out (no check at all).
-        let mut left = 0;
-        let mut due_at = Vec::new();
-        for tick in 0..250
-        {
-            let (due, next) = countdown_step(left, 100);
-            left = next;
-            if due
+        // Defect caught: a due time that never moves on (a check on every interrupt) or
+        // is never reached (no check at all), and a pacing by a count of interrupts,
+        // which a CPU that takes few of them stretches past the period.
+        let checks = |interrupts: &[u64]| {
+            let mut due = 0;
+            let mut checked_at = Vec::new();
+            for &now in interrupts
             {
-                due_at.push(tick);
+                if let Some(next) = check_step(now, due, 100)
+                {
+                    due = next;
+                    checked_at.push(now);
+                }
             }
-        }
-        assert_eq!(due_at, [0, 100, 200]);
+            checked_at
+        };
+        let every: Vec<u64> = (1000..1250).collect();
+        assert_eq!(checks(&every), [1000, 1100, 1200]);
+        assert_eq!(checks(&[1000, 1090, 1100, 1350]), [1000, 1100, 1350]);
     }
 
     #[test]
-    fn the_check_period_is_a_tenth_of_a_second_of_ticks_within_the_countdown()
+    fn the_check_period_is_a_tenth_of_a_second_of_the_clock()
     {
-        // Defect caught: a zero period (a check on every tick through a countdown
-        // that wraps) or one that truncates past the countdown's width.
-        assert_eq!(check_period_ticks(1000), 100);
-        assert_eq!(check_period_ticks(0), 1);
-        assert_eq!(check_period_ticks(u64::MAX), u16::MAX);
+        // Defect caught: a zero period (a check on every tick) or one that wraps.
+        assert_eq!(check_period(1000, 3_000_000), 300_000_000);
+        assert_eq!(check_period(0, 3_000_000), 3_000_000);
+        assert_eq!(check_period(u64::MAX, 3_000_000), u64::MAX);
     }
 
     #[test]

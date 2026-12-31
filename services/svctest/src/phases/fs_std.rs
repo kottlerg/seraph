@@ -1465,12 +1465,11 @@ const CAPPED_WRITES: usize = 2;
 
 /// The capabilities the fake fs of [`std_frame_write_held_phase`] derives below
 /// the page the first chunk lent: more than four `SYS_CAP_REVOKE`s end (256
-/// each).
+/// each), so one leaves most of them.
 const HELD_DERIVES: u64 = 1200;
 
-/// The writes of two chunks the `held-write-child` makes: more chunks than the
-/// revokes that end [`HELD_DERIVES`] capabilities.
-const HELD_WRITES: usize = 4;
+/// The writes of two chunks the `held-write-child` makes.
+const HELD_WRITES: usize = 2;
 
 /// What the fake fs of [`fake_write_fs_serve`] saw of its child's writes.
 #[derive(Default)]
@@ -1478,9 +1477,6 @@ struct FakeWriteReport
 {
     /// Caps each `FS_WRITE_MEMORY` carried, in order.
     write_caps: Vec<usize>,
-    /// Whether the derivation the first write lent, which the fake kept, was
-    /// gone by the second write.
-    first_revoked: Option<bool>,
     /// `FS_CLOSE`s the open received.
     closes: usize,
     /// Whether each `FS_WRITE_MEMORY`'s page held that write's bytes
@@ -1493,7 +1489,8 @@ struct FakeWriteReport
     /// `FS_TRUNCATE`s the opens received.
     truncates: usize,
     /// How many of the capabilities [`hold_lent_page`] kept still resolved as
-    /// each later `FS_WRITE_MEMORY` came, in order.
+    /// each later `FS_WRITE_MEMORY` came, in order, and last once the child had
+    /// exited.
     held_left: Vec<usize>,
 }
 
@@ -1541,12 +1538,11 @@ fn lent_page_holds(cap: u64, fill: u8) -> bool
 }
 
 /// A `File` keeps its write frame across writes, lends each write a fresh
-/// derivation revoked once the reply settles it, and abandons the frame when
-/// a call ends after the driver received it, since the driver may still copy
-/// from it. The phase serves a fake fs root to a `write-child`, which writes
-/// `/a` four times through the frame path. The fake keeps the first write's
-/// derivation and finds it revoked at the second; it leaves the third
-/// unanswered and receives again, which releases the caller with
+/// derivation, and abandons the frame when a call ends after the driver
+/// received it, since the driver may still copy from it. The phase serves a
+/// fake fs root to a `write-child`, which writes `/a` four times through the
+/// frame path. The fake leaves the third write unanswered and receives again,
+/// which releases the caller with
 /// `Interrupted` (core/kernel/docs/ipc-internals.md,
 /// `release_unreplied_caller`), after the driver received it; the
 /// child checks its write-frame memmgr calls after each step
@@ -1566,12 +1562,7 @@ fn lent_page_holds(cap: u64, fill: u8) -> bool
 pub fn std_frame_write_interrupted_phase(_: &Caps)
 {
     let (status, report) = run_write_child(WRITE_CHILD_ROLE, |ep| {
-        let mut kept = 0;
-        let report = fake_write_fs_serve(ep, |msg, report| {
-            fake_write_memory(ep, msg, report, &mut kept)
-        });
-        let _ = syscall::cap_delete(kept);
-        report
+        fake_write_fs_serve(ep, |msg, report| fake_write_memory(ep, msg, report))
     });
 
     assert!(
@@ -1588,11 +1579,6 @@ pub fn std_frame_write_interrupted_phase(_: &Caps)
         report.write_caps,
         [1, 1, 1, 1, 1],
         "each FS_WRITE_MEMORY must carry one derivation of the frame"
-    );
-    assert_eq!(
-        report.first_revoked,
-        Some(true),
-        "the derivation a write lent must be revoked once its reply settles it"
     );
     assert_eq!(
         report.contents,
@@ -1649,14 +1635,17 @@ fn run_write_child(
 }
 
 /// A driver that keeps more below a `File`'s write frame than one
-/// `SYS_CAP_REVOKE` ends does not choose how long a write takes, and the `File`
-/// goes on. The fake fs derives [`HELD_DERIVES`] capabilities below the page the
-/// first chunk of the `held-write-child` lends, then answers as if it had given
-/// the page back (services/fs/docs/fs-driver-protocol.md § Label 12 forbids
-/// both). When the second chunk comes, most of them must still be there: the
-/// first ended with one call. When the last comes, none must be: each chunk's
-/// call goes on where the one before stopped. The child checks that its writes
-/// all succeed on one frame ([`held_write_child_main`]).
+/// `SYS_CAP_REVOKE` ends chooses neither how long a write takes nor how long the
+/// `File`'s drop does, and the `File` goes on. The fake fs derives
+/// [`HELD_DERIVES`] capabilities below the page the first chunk of the
+/// `held-write-child` lends, then answers as if it had given the page back
+/// (services/fs/docs/fs-driver-protocol.md § Label 12 forbids both). They must
+/// all be there at each later chunk: a write makes no revoke, since one that
+/// had not ended would let any derive in the system take the page the next chunk
+/// lends (core/kernel/docs/capability-internals.md § Unfinished Revokes). Once
+/// the child has dropped the `File` and exited, some must be gone and most left:
+/// the drop made one call. The child checks that its writes all succeed on one
+/// frame ([`held_write_child_main`]).
 pub fn std_frame_write_held_phase(_: &Caps)
 {
     assert!(
@@ -1668,9 +1657,10 @@ pub fn std_frame_write_held_phase(_: &Caps)
     );
     let (status, report) = run_write_child(HELD_WRITE_CHILD_ROLE, |ep| {
         let mut held = Vec::new();
-        let report = fake_write_fs_serve(ep, |msg, report| {
+        let mut report = fake_write_fs_serve(ep, |msg, report| {
             Some(hold_lent_page(ep, msg, report, &mut held))
         });
+        report.held_left.push(still_held(&held));
         for cap in held
         {
             let _ = syscall::cap_delete(cap);
@@ -1688,19 +1678,29 @@ pub fn std_frame_write_held_phase(_: &Caps)
         [1; HELD_WRITES * 2],
         "each chunk must lend its page"
     );
-    let half = usize::try_from(HELD_DERIVES / 2).unwrap_or(usize::MAX);
-    assert!(
-        report.held_left.first().is_some_and(|&left| left > half),
-        "a chunk must end what its driver kept with one revoke call, not to the last: {:?} left \
-         of {HELD_DERIVES}",
-        report.held_left
-    );
+    // The page itself and what was derived from it.
+    let all = usize::try_from(HELD_DERIVES + 1).unwrap_or(usize::MAX);
+    let (after_drop, at_chunks) = report
+        .held_left
+        .split_last()
+        .expect("std_frame_write_held: nothing was counted");
     assert_eq!(
-        report.held_left.last(),
-        Some(&0),
-        "the later chunks' revokes must end what the first left: {:?}",
-        report.held_left
+        at_chunks,
+        [all; HELD_WRITES * 2 - 1],
+        "no write may revoke what its driver kept"
     );
+    assert!(
+        (all / 2..all).contains(after_drop),
+        "the drop must make one revoke call, and not to the last: {after_drop} left of {all}"
+    );
+}
+
+/// How many of `held` still resolve.
+fn still_held(held: &[u64]) -> usize
+{
+    held.iter()
+        .filter(|&&cap| syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).is_ok())
+        .count()
 }
 
 /// The fake fs's `FS_WRITE_MEMORY` in [`std_frame_write_held_phase`]. The first
@@ -1725,11 +1725,7 @@ fn hold_lent_page(
     };
     if !first
     {
-        let left = held
-            .iter()
-            .filter(|&&cap| syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).is_ok())
-            .count();
-        report.held_left.push(left);
+        report.held_left.push(still_held(held));
         return taken.cap(page).build();
     }
     held.push(page);
@@ -1889,16 +1885,14 @@ fn write_child_main() -> !
 }
 
 /// The fake fs's `FS_WRITE_MEMORY` on `/a`'s open, the `index`-th from 0:
-/// record the caps it carried, keep the first write's derivation in `kept` and,
-/// at the second, record whether it is gone. Returns the reply, whose one cap
-/// is a zero-rights copy of `ep` in the place of the page, or none for the
-/// write at [`PAGELESS_WRITE`]; `None` for the write at [`STALLED_WRITE`],
-/// which is left unanswered.
+/// record the caps it carried and what the page holds, and delete them. Returns
+/// the reply, whose one cap is a zero-rights copy of `ep` in the place of the
+/// page, or none for the write at [`PAGELESS_WRITE`]; `None` for the write at
+/// [`STALLED_WRITE`], which is left unanswered.
 fn fake_write_memory(
     ep: u64,
     msg: &ipc::IpcMessage,
     report: &mut FakeWriteReport,
-    kept: &mut u64,
 ) -> Option<ipc::IpcMessage>
 {
     let index = report.write_caps.len();
@@ -1908,23 +1902,9 @@ fn fake_write_memory(
             .first()
             .is_some_and(|&cap| lent_page_holds(cap, write_fill(index))),
     );
-    for (i, &cap) in msg.caps().iter().enumerate()
+    for &cap in msg.caps()
     {
-        if index == 0 && i == 0
-        {
-            *kept = cap;
-        }
-        else
-        {
-            let _ = syscall::cap_delete(cap);
-        }
-    }
-    if index == 1
-    {
-        report.first_revoked =
-            Some(syscall::cap_info(*kept, syscall::CAP_INFO_TAG_RIGHTS).is_err());
-        let _ = syscall::cap_delete(*kept);
-        *kept = 0;
+        let _ = syscall::cap_delete(cap);
     }
     (index != STALLED_WRITE).then(|| {
         let taken = ipc::IpcMessage::builder(ipc::fs_errors::SUCCESS).word(0, msg.word(1));

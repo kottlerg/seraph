@@ -725,10 +725,9 @@ A `std::fs::File` write larger than the inline `FS_WRITE` threshold (504 bytes) 
 § Label 12) from a write frame: a page from memmgr, charged to the process's node, mapped writable
 in the process's own address space. A `File` takes its frame at its first such write and keeps it
 across later writes, so a write after the first makes no memmgr call. Each chunk of a write is
-copied into the frame and lent to the driver through a fresh `MAP`-only derivation, which is
-deleted once the driver's reply settles the chunk. When the driver received it, one `SYS_CAP_REVOKE`
-ends what the driver kept of it. The frame is unmapped, its cap deleted and its run returned to
-memmgr when the `File` drops.
+copied into the frame and lent to the driver through a fresh `MAP`-only derivation, whose handle is
+deleted once the driver's reply settles the chunk. When the `File` drops, the frame is unmapped, one
+`SYS_CAP_REVOKE` ends what the driver kept of it, its cap is deleted and its run returned to memmgr.
 
 One write holds the frame at a time. A write of the same `File` on another thread that finds it
 held takes a frame of its own, and returns it when it ends if the first is back by then. A chunk
@@ -739,15 +738,18 @@ the next write takes a fresh one. Only the process's budget node bounds the fram
 driver that receives each call and never replies costs the writer one page per write until memmgr
 refuses the next frame's charge, and that write fails.
 
-A driver that replies but has derived more from the frame than one revoke ends (256 capabilities),
-which § Label 12 forbids, does not choose how long the writer spends on their end: each later
-chunk's revoke ends as many again, and the `File` goes on with the frame. Until they are gone, their
-holders can read the frame, which holds nothing but the bytes of this `File`'s writes, all lent to
-that driver anyway. When the `File` drops first, memmgr grants the page to nobody and leaves it
-charged to the process's node until its holders have dropped it
-([memory-pool.md](../../services/memmgr/docs/memory-pool.md#reclamation) § Reclamation). So such a
-driver costs the writer one page for each `File` it writes through, and one more for each write of
-the `File` that is under way on another thread meanwhile.
+A driver that replies but keeps capabilities to the frame, or a mapping of it, which § Label 12
+forbids, does not choose how long the writer spends on their end. A write makes no revoke, and the
+`File` goes on with the frame: what the driver kept can read the frame and not write it, and the
+frame holds nothing but the bytes of this `File`'s writes, which go to that driver anyway. A revoke
+between two chunks would withdraw no mapping, and one that had not ended would let any derive in the
+system take the page the next chunk lends
+([capability-internals.md](../../core/kernel/docs/capability-internals.md#unfinished-revokes) §
+Unfinished Revokes). The drop's one revoke ends at most 256 capabilities. When the driver kept more,
+or a mapping, memmgr grants the page to nobody and leaves it charged to the process's node until its
+holders have dropped it ([memory-pool.md](../../services/memmgr/docs/memory-pool.md#reclamation) §
+Reclamation). So such a driver costs the writer one page for each `File` it writes through, and one
+more for each write of the `File` that is under way on another thread meanwhile.
 
 A write that fails otherwise leaves the frame idle and the `File`'s. The cost is one page for each
 open `File` that has written through the frame path.

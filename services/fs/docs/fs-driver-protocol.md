@@ -977,8 +977,8 @@ gate deletes what it refuses. The driver MUST NOT keep a mapping of the
 source page, or any capability to it, past its reply: once the reply
 arrives the caller may write the page again and lend it for its next
 write, or return it to memmgr's pool, which another process can then be
-granted. `std::fs::File` revokes what a driver kept, with one
-`SYS_CAP_REVOKE` a request
+granted. `std::fs::File` lends the same page for each of its writes, and
+revokes what a driver kept of it with one `SYS_CAP_REVOKE` when it drops
 ([ruststd README](../../../runtime/ruststd/README.md#file-write-frames) § File
 write frames).
 

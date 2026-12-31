@@ -29,8 +29,8 @@
 //!   mapped MAP_WRITABLE in the caller's address space, taken at its first
 //!   memory-cap write and kept across writes. Each chunk is copied into it and
 //!   lent to the driver as a DMA source through a fresh `MAP`-only derivation,
-//!   which is revoked once the reply settles the chunk. The page's run goes
-//!   back to memmgr when the `File` drops (see `release_write_frame`). A
+//!   whose handle is deleted once the reply settles the chunk. The page's run
+//!   goes back to memmgr when the `File` drops (see `release_write_frame`). A
 //!   chunk the driver may still be copying from when its call ends
 //!   ([`ChunkError::Call`]) leaves the frame mapped and charged to the process
 //!   until it exits, and the next write takes a fresh frame.
@@ -1184,16 +1184,19 @@ fn acquire_write_frame(aspace: u64, memmgr_ep: u64) -> io::Result<WriteFrame>
     Ok(WriteFrame { cap, region_id, range })
 }
 
-/// Tear a write frame down and return its run to memmgr: unmap it, delete the
-/// cap, and release the run by its region id. A driver that kept a mapping of
-/// the frame, or more capabilities to it than the chunks' revokes ended, breaks
+/// Tear a write frame down and return its run to memmgr: unmap it, revoke what
+/// the driver kept of it with one call, delete the cap, and release the run by
+/// its region id. One call, since the driver chooses how many capabilities it
+/// keeps and this thread can have others to serve; the delete ends the revoke
+/// whether it had more to do or not. A driver that kept a mapping of the frame,
+/// or more capabilities to it than the call ended, breaks
 /// services/fs/docs/fs-driver-protocol.md § Label 12: memmgr then grants the
 /// page to nobody and leaves it charged to this process's node until the driver
 /// has dropped them (services/memmgr/docs/memory-pool.md § Reclamation). A
 /// frame whose unmap fails stays mapped, reserved, and accounted to this
-/// process until it exits. Called when the `File` that holds
-/// the frame drops, and for a frame a concurrent write of the same `File` found
-/// the slot already refilled for.
+/// process until it exits. Called when the `File` that holds the frame drops,
+/// and for a frame a concurrent write of the same `File` found the slot already
+/// refilled for.
 fn release_write_frame(frame: WriteFrame, aspace: u64)
 {
     // SAFETY: the frame owns its reserved page, which holds no Rust object;
@@ -1204,6 +1207,7 @@ fn release_write_frame(frame: WriteFrame, aspace: u64)
         return;
     }
     crate::sys::reserve::unreserve_pages(frame.range);
+    let _ = syscall::cap_revoke(frame.cap);
     let _ = syscall::cap_delete(frame.cap);
     release_frame_run(frame.region_id);
 }
@@ -1379,21 +1383,12 @@ fn write_frame_chunk(
     // the slot the move emptied succeeds as well.
     let lent_kept = syscall::cap_info(lent, syscall_abi::CAP_INFO_TAG_RIGHTS).is_ok();
     let _ = syscall::cap_delete(lent);
-    // The frame outlives this chunk, so what the driver received and kept in
-    // breach of § Label 12 is withdrawn once the reply settles the chunk: the
-    // next chunk lends a fresh derivation. One call, since the driver chooses
-    // how many capabilities there are and this thread can have others to serve.
-    // The next chunks' calls end what this one leaves. Until then its holders
-    // can read the frame, which holds only bytes of this `File`'s writes, and
-    // cannot write it. The answer decides nothing: `Interrupted` does not say
-    // that something is left, since the call also answers so while slots others
-    // buried wait to be freed. A reply that settled nothing
-    // (`ChunkError::Call`) abandons the frame, and its derivation is left.
-    let lent_away = !lent_kept && reply.is_ok();
-    if lent_away
-    {
-        let _ = syscall::cap_revoke(frame.cap);
-    }
+    // What the driver kept in breach of § Label 12 is left until the frame's
+    // release. It reads the frame and cannot write it, and the frame holds only
+    // bytes of this `File`'s writes, which go to that driver. No revoke here: it
+    // would withdraw no mapping the driver kept, and one that had not ended
+    // would let any derive in the system take the next chunk's derivation out of
+    // the tree (core/kernel/docs/capability-internals.md § Unfinished Revokes).
     // `Interrupted` and `WouldBlock` (the thread's call deadline passed) are
     // the errors a call can return after the driver received the message;
     // every other one ends the call before the driver received it: a refusal

@@ -943,13 +943,12 @@ service executes as built, since procmgr verified it.
   itself waits for as many requests as the debugger's copies make. In one place a thread that serves
   clients still repeats the call to its end
   ([#2749](https://github.com/kottlerg/seraph/issues/2749)): vfsd's, when a filesystem driver did
-  not answer a request that carried a capability. A program that writes a file makes one call for
-  each page it lends the filesystem driver, and where the driver derived more than that call ends,
-  the calls of its later writes end the rest. When the program closes the file first, the page stays
-  charged to it until the driver has dropped it ([ruststd
-  README](../runtime/ruststd/README.md#file-write-frames) § File write frames). What waits for the
-  end is what the client had: its memory and its place in the service's tables. Where it was a
-  driver, it is its device too, which devmgr neither gives to a driver nor resets before, and with
+  not answer a request that carried a capability. A program that wrote a file makes one call when it
+  closes it, for the page it lent the filesystem driver. Where the driver kept more than that call
+  ends, or a mapping, the page stays charged to the program until the driver has dropped it
+  ([ruststd README](../runtime/ruststd/README.md#file-write-frames) § File write frames). What waits
+  for the end is what the client had: its memory and its place in the service's tables. Where it was
+  a driver, it is its device too, which devmgr neither gives to a driver nor resets before, and with
   it, for at most 10 s each, a system sleep and the eject of that device's card, which devmgr then
   refuses ([devmgr's responsibilities.md](../services/devmgr/docs/responsibilities.md#withdrawal) §
   Withdrawal). A client that asks for a driver of the class meanwhile, and would find none, is

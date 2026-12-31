@@ -8,7 +8,9 @@
 //! The RISC-V time-compare mechanism works by scheduling a deadline: the
 //! supervisor timer interrupt is pending exactly while `time` CSR ≥
 //! `stimecmp`, so writing a future deadline both re-arms the timer and
-//! clears the pending condition — no firmware round-trip per tick.
+//! clears the pending condition — no firmware round-trip per tick. A hart that
+//! runs a thread takes a tick each period; an idle one stops its tick
+//! ([`stop_tick`]) until its timer has work (`sched::idle_tick`).
 //!
 //! The timebase frequency is discovered by the bootloader (ACPI RHCT or the
 //! DTB `/cpus` `timebase-frequency` property) and carried in
@@ -26,7 +28,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::encoding::{ticks_for_period, ticks_to_us};
+use super::encoding::{ticks_for_period, ticks_to_us, us_to_ticks};
 use super::interrupts;
 #[cfg(not(test))]
 use crate::clock::{self, MonotonicClock};
@@ -211,6 +213,39 @@ pub unsafe fn stop_this_cpu()
     write_stimecmp(u64::MAX);
 }
 
+/// Make this hart's next timer interrupt come at clock `due` instead of at the
+/// next tick, which its idle tick asks for (`sched::idle_tick`). A value the clock
+/// has passed raises the interrupt at once.
+///
+/// # Safety
+/// S-mode on a hart whose timer runs, with interrupts disabled.
+#[cfg(not(test))]
+pub unsafe fn stop_tick(due: u64)
+{
+    write_stimecmp(CLOCK.counter_at(due));
+}
+
+/// Start this hart's tick again after [`stop_tick`], a period from now, and return
+/// the clock at which it is due. A timer interrupt still pending is dropped.
+///
+/// # Safety
+/// As [`stop_tick`].
+#[cfg(not(test))]
+pub unsafe fn restart_tick() -> u64
+{
+    let next = clock_now().wrapping_add(TIMER_PERIOD_TICKS.load(Ordering::Relaxed));
+    write_stimecmp(CLOCK.counter_at(next));
+    next
+}
+
+/// The clock from which this hart's timer interrupt next has work of the
+/// architecture's own: never, on riscv64 (`u64::MAX`).
+#[cfg(not(test))]
+pub fn own_work_due() -> u64
+{
+    u64::MAX
+}
+
 /// Handle a supervisor timer interrupt.
 ///
 /// Called from `trap_dispatch` on scause = 5 (supervisor timer interrupt),
@@ -312,6 +347,25 @@ pub fn tick_at(_clock: u64) -> u64
     0
 }
 
+/// The first clock value in tick `tick`: [`tick_at`]'s inverse, rounded up, so a
+/// timer armed for it interrupts in that tick and not at the end of the one before.
+#[cfg(not(test))]
+pub fn clock_at_tick(tick: u64) -> u64
+{
+    clock_at_us(clock::us_of_tick(
+        tick,
+        TICKS_PER_SEC.load(Ordering::Relaxed),
+    ))
+}
+
+/// The first clock value `us` microseconds after `init()`: [`us_at`]'s inverse,
+/// rounded up.
+#[cfg(not(test))]
+pub fn clock_at_us(us: u64) -> u64
+{
+    counts_of(us, TIMEBASE_FREQ_HZ.load(Ordering::Relaxed))
+}
+
 /// Return the configured number of ticks per second.
 pub fn ticks_per_second() -> u64
 {
@@ -351,6 +405,14 @@ pub fn us_at(clock: u64) -> Option<u64>
 pub fn us_of(ticks: u64, rate: u64) -> Option<u64>
 {
     (rate != 0).then(|| ticks_to_us(ticks, rate))
+}
+
+/// The least number of timebase ticks that [`us_of`] converts to `us` microseconds
+/// at `rate` ticks a second.
+#[inline]
+pub fn counts_of(us: u64, rate: u64) -> u64
+{
+    us_to_ticks(us, rate)
 }
 
 /// The rate the clock's host tests run at, in [`us_of`]'s unit: a 10 MHz

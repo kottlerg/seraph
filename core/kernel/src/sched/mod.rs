@@ -24,6 +24,7 @@ pub mod fpu_switch;
 pub(crate) mod hardlockup;
 pub mod hold;
 mod idle_cpus;
+mod idle_tick;
 pub mod idle_wake;
 pub mod late_tick;
 #[cfg(not(test))]
@@ -1752,6 +1753,22 @@ fn owed_wake_begin()
     unsafe { OWED_WAKE_PASS_ACTIVE = true };
     // SAFETY: CPU0-static idiom as above.
     unsafe { OWED_WAKE_PASS_COUNT = 0 };
+}
+
+/// Whether CPU `cpu`, this one, is part way through work that the watchdog spreads
+/// over the BSP's ticks: an owed-wake pass, or a sweep of the all-idle detector. The
+/// BSP keeps its tick until it is through (`idle_tick`), so a pass or a sweep takes no
+/// longer on an idle machine. After a report the detectors do nothing more.
+#[cfg(not(test))]
+fn watchdog_mid_scan(cpu: usize) -> bool
+{
+    use core::sync::atomic::Ordering::Relaxed;
+    cpu == 0
+        && !WATCHDOG_FIRED.load(Relaxed)
+        && (WATCHDOG_SWEEP_CURSOR.load(Relaxed) != AllIdleSweep::START.cursor
+            // SAFETY: CPU0-static idiom — single writer/reader (the owed-wake
+            // functions and this one, on the BSP, with interrupts disabled).
+            || unsafe { OWED_WAKE_PASS_ACTIVE })
 }
 
 /// End an owed-wake pass that found `suspects`: report the first that meets
@@ -4282,6 +4299,8 @@ pub(crate) unsafe fn quiesce_for_stop(cpu: usize)
     late_tick::forget_due();
     // SAFETY: this CPU's per-CPU pointer is installed (its idle thread runs).
     let sched = unsafe { crate::percpu::current_scheduler() };
+    // The timer starts again with its tick.
+    sched.clear_tick_stopped();
     if sched.leaves_idle_set()
     {
         idle_cpu_set().leave(cpu);
@@ -10499,6 +10518,14 @@ unsafe fn schedule_dispatch<const PASS: bool>(
     else
     {
         watchdog_mark_non_idle(cpu);
+        // The CPU leaves its idle thread: a stopped tick starts again before the
+        // thread runs, whose slice, run limit and duties are the tick's.
+        #[cfg(not(test))]
+        if outgoing_may_wait
+        {
+            // SAFETY: this CPU's scheduler, with interrupts disabled.
+            unsafe { idle_tick::restart(sched) };
+        }
     }
 
     // Update the kernel trap stack pointer so the next ring-3 → ring-0
@@ -11306,6 +11333,9 @@ pub unsafe fn timer_tick(times: late_tick::TickTimes)
         // queues it (try_push_to_idle).
         // SAFETY: Paired with lock_raw above.
         unsafe { sched.lock.unlock_raw(saved) };
+        // SAFETY: this CPU's timer_tick, interrupts disabled, no lock held, with
+        // the idle thread current.
+        unsafe { idle_tick::settle(sched, cpu, times) };
         return;
     }
     let reschedule = ticked == fair::Ticked::Expired;

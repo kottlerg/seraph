@@ -101,8 +101,10 @@ that ends a timed wait on another CPU takes the one list lock its `sleep_cpu` na
 by the events that end the waits of that CPU's sleepers. Each list records its earliest key
 (`SleepList::earliest`, written under its lock after every change), which its CPU's tick reads
 without the lock, skipping the pop while it is ahead of the current tick. Deadlines stay on the one
-global clock (`current_tick`), and every CPU ticks at the same rate, so a deadline is resolved by
-the ticks of its list's CPU at the resolution of a single list. The pop costs one heap operation per
+global clock (`current_tick`), every running tick has the same rate, and a CPU whose tick is stopped
+arms its timer for the tick its list's earliest key falls in ([scheduler.md](scheduler.md) § The
+Stopped Tick), so a deadline is resolved by the timer interrupts of its list's CPU at the resolution
+of a single list. The pop costs one heap operation per
 expired entry, not a scan of every entry.
 
 **Invariants the sleep list MUST hold:**
@@ -216,7 +218,7 @@ documents cite this subsection.
 | Term | CPU | Bound |
 |---|---|---|
 | The thread's own path from its deadline to its listing, when the listing comes later: a syscall takes its deadline before it reaches the object and lists the entry when it has begun the wait (`arm_timed_park`, behind its ticket on the object's lock) | The thread's | Its path from the deadline to the add, the lock's holders ahead of its ticket among it ([scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy)); none when the entry is listed before the deadline |
-| The rounding of the later of the deadline and the listing to the CPU's next tick | `c` | One tick |
+| The rounding of the later of the deadline and the listing to the CPU's next tick | `c` | One tick; less when `c`'s tick is stopped, its timer being armed for the start of the deadline's tick ([scheduler.md § The Stopped Tick](scheduler.md#the-stopped-tick)) |
 | The CPU's interval with interrupts masked, which holds its tick off, and the tick's work before the pop (`timer_tick`: the watchdog dump's one registry batch, the kernel log reader's signal) | `c` | That interval ([scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy) and the length of the syscall the CPU is in), and the fixed work of one tick |
 | The holders of the list's lock ahead of the pop: a thread's add, the remove of an event that ends a wait, the watchdog's sleep-list dump | `c` | One hold per CPU waiting before it: a heap operation, or the dump's walk of at most its limit of entries |
 | The full batches of due entries ahead: a tick pops at most `SLEEP_WAKE_BATCH` (64) entries, earliest deadline first, and leaves the rest listed | `c` | One tick for each full 64 due entries keyed at or before the deadline, bounded only by how many are due |

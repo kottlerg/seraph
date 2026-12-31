@@ -411,6 +411,20 @@ pub fn signal_owed() -> bool
     SIGNAL.load(Ordering::Relaxed) != 0
 }
 
+/// The microsecond at which the reader stalls if it reads nothing before then
+/// (`ring::Cursor::stall_due`), or `None`: what a CPU that stops its tick arms its
+/// timer for, so the stall is found when it is due with every CPU idle
+/// (`sched::idle_tick`). Loads alone.
+#[cfg(not(test))]
+pub fn stall_due_us() -> Option<u64>
+{
+    if !ATTACHED.load(Ordering::Relaxed)
+    {
+        return None;
+    }
+    load_cursor().stall_due(RING.newest_seq(), KLOG_STALL_MS.saturating_mul(1000))
+}
+
 /// The timer tick's check, on every CPU: end the attach of a reader that has
 /// stalled (`ring::Cursor::stalled`), checked first without the lock and again
 /// under it, and report the stall in the same hold. Loads alone while no

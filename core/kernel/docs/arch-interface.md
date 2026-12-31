@@ -665,10 +665,14 @@ Phase 5's interrupt initialisation.
 
 ## `timer` — `arch::current::timer`
 
-Periodic preemption timer: each timer interrupt runs `sched::timer_tick`, which decrements the
+Preemption timer: each timer interrupt runs `sched::timer_tick`, which decrements the
 running thread's `slice_remaining` to enforce time slices; the tick counter below timestamps
-sleep and IPC deadlines. On x86-64 the interrupt first runs the I/O APIC's stuck-entry check of
-the CPU's level-triggered lines (`ioapic::check_stuck_entries`), which depends on that tick.
+sleep and IPC deadlines. The interrupt is periodic on a CPU that runs a thread. An idle CPU stops
+that tick and has the timer interrupt at the first time it has work (`sched::idle_tick`,
+[scheduler.md](scheduler.md) § The Stopped Tick), through `stop_tick`, `restart_tick` and
+`own_work_due`. On x86-64 the interrupt first runs the I/O APIC's stuck-entry check of
+the CPU's level-triggered lines (`ioapic::check_stuck_entries`), whose due time is that
+architecture's `own_work_due`; riscv64 has none.
 
 Before `timer_tick`, the interrupt reads the clock once and hands the late-tick record its entry
 time, the deadline it arms for the next tick, the period, and the interrupted PC when it
@@ -702,7 +706,8 @@ keep every value in one domain:
   CPU arms) may read the counter itself.
 
 The tick mechanism is arch-internal: x86-64 uses TSC-deadline mode where CPUID advertises
-it and falls back to the periodic local-APIC timer; riscv64 arms the Sstc `stimecmp` CSR
+it and falls back to the local-APIC timer, periodic while the tick runs and one-shot while it is
+stopped; riscv64 arms the Sstc `stimecmp` CSR
 using the bootloader-discovered timebase (`init` refuses to boot without Sstc or a
 discovered timebase, per
 [platform-requirements.md](../../../docs/platform-requirements.md)).
@@ -716,6 +721,15 @@ pub unsafe fn init_ap(period_us: u64);
 /// again (cpu-stop.md § The stop). Call with interrupts disabled.
 pub unsafe fn stop_this_cpu();
 
+/// Make this CPU's next timer interrupt come at clock `due` instead of at the next
+/// tick; at once when the clock has passed it.
+pub unsafe fn stop_tick(due: u64);
+/// Start the tick again, a period from now; returns the clock it is due at.
+pub unsafe fn restart_tick() -> u64;
+/// The clock from which this CPU's timer interrupt next has work of the
+/// architecture's own, `u64::MAX` for never.
+pub fn own_work_due() -> u64;
+
 /// Monotonic system-wide tick counter (units of timer periods), derived from the
 /// monotonic clock (over the x86-64 TSC or the RISC-V `time` CSR), and its rate.
 pub fn current_tick() -> u64;
@@ -725,6 +739,10 @@ pub fn ticks_per_second() -> u64;
 /// a hot-path stamp reads the clock alone and a reader converts it.
 pub fn clock_now() -> u64;
 pub fn tick_at(clock: u64) -> u64;
+/// The inverses, rounded up: the first clock value in tick `tick`, and the first
+/// `us` microseconds after timer init.
+pub fn clock_at_tick(tick: u64) -> u64;
+pub fn clock_at_us(us: u64) -> u64;
 
 /// On the wake from a system sleep, before anything reads the clock: make it
 /// continue from `held`, which `clock_now` returned just before the sleep.

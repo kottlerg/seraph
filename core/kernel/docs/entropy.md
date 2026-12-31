@@ -300,7 +300,9 @@ execution history forks.
 - **Observability**: every CPU's timer tick polls the same GUID, a read and a
   compare with no write while it stands, and the CPU that first sees a change
   claims it and prints `entropy: VM generation change detected`, once per
-  change (`vmgenid::poll_log`). The reseed
+  change (`vmgenid::poll_log`). On a machine whose every CPU idles that is up to
+  500 ms after the resume, the longest interval between two timer interrupts of
+  an idle CPU ([scheduler.md](scheduler.md) § The Stopped Tick). The reseed
   guarantee never depends on this poll.
 - **riscv64 residual**: QEMU's riscv64 `virt` machine has no VMGENID, so
   detection stays disarmed there and the reseed **time budget** is the bound: a

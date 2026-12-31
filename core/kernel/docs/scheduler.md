@@ -187,6 +187,9 @@ pub struct PerCpuScheduler
     /// that changes.
     in_idle_set: AtomicBool,
 
+    /// Whether this CPU's tick is stopped (§ The Stopped Tick).
+    tick_stopped: AtomicBool,
+
     /// Where the idle push starts its scan of the idle-CPU set (§ Load Balancing,
     /// "Scan windows").
     idle_push_cursor: AtomicUsize,
@@ -1528,10 +1531,11 @@ memory locality, and stay unbuilt until two-node hardware measures them
 
 ### Timer-Driven Preemption
 
-The preemption timer (started on the BSP in
-[Phase 5](initialization.md#phase-5-architecture-hardware-initialisation) and on each AP
-during its [Phase 8](initialization.md#phase-8-scheduler-and-smp-bringup) startup) fires at
-the configured periodic interval on each CPU. The tick handler, `timer_tick`, runs:
+The preemption timer (started on the BSP in [Phase
+5](initialization.md#phase-5-architecture-hardware-initialisation) and on each AP during its [Phase
+8](initialization.md#phase-8-scheduler-and-smp-bringup) startup) fires at the configured periodic
+interval on each CPU that runs a thread. An idle CPU stops this tick, and its timer then fires when
+it has work there (§ The Stopped Tick). The tick handler, `timer_tick`, runs:
 
 ```
 timer_tick():
@@ -1552,7 +1556,8 @@ timer_tick():
         watchdog_tick_and_check()
     run_limit::tick(current)                  // count toward the run limit (§ Run Limit)
     match fair::tick(current):                // the turn, then the slice; the fair clock
-        Idle: return                          // zero slice: the idle thread
+        Idle:                                 // zero slice: the idle thread
+            idle_tick::settle(); return       // stop the tick, or let it go on (§ The Stopped Tick)
         RunsOn:                               // a due or a passed thread may have requested its
             reschedule = false                // displacement, for the return (§ Wake Preemption)
         Expired:                              // slice_remaining = quantum_ticks(current_level)
@@ -1571,10 +1576,10 @@ timer_tick():
                         : Requeue::Preempted) // keep its turn and slice where it is linked
 ```
 
-Each CPU's tick services its own sleep list (`sleep_check_wakeups`), waking the timed-out
-sleepers that parked on that CPU (see
-[thread-lifecycle-and-sleep.md § Sleep List Invariants](thread-lifecycle-and-sleep.md#sleep-list-invariants)).
-Only CPU 0's tick runs the softlockup watchdog (`watchdog_tick_and_check`).
+Each CPU's tick services its own sleep list (`sleep_check_wakeups`), waking the timed-out sleepers
+that parked on that CPU (see [thread-lifecycle-and-sleep.md § Sleep List
+Invariants](thread-lifecycle-and-sleep.md#sleep-list-invariants)). Only CPU 0's tick runs the
+softlockup watchdog (`watchdog_tick_and_check`).
 
 On slice expiry the current thread goes back to the tail of its run queue (its RT level's, or
 the fair queue), and `dequeue_highest` picks the next thread; an expiry inside a
@@ -1625,13 +1630,65 @@ made the mark or left the fired nodes; an idle CPU's loop drains without the tic
 ([capability-internals.md](capability-internals.md#sole-reference-observers) § Sole-Reference
 Observers; [scheduling-internals.md](scheduling-internals.md#return-work) § Return Work).
 
+### The Stopped Tick
+
+An idle CPU stops its periodic tick (`sched::idle_tick`). Its next timer interrupt then comes when
+its timer has work, not a period later.
+
+**The stop.** The idle CPU's own tick stops the tick, so an idle shorter than a tick writes no timer
+register. The interrupt arms the next tick on entry, as on any CPU. Where `timer_tick` would return
+for the idle thread, `idle_tick::settle` arms the timer again for the first of these times:
+
+| Due time | Set by |
+|---|---|
+| The longest idle interval from this tick, `LONGEST_IDLE_MS` (500 ms) | What the watchdog allows between two timer interrupts of a CPU: the cadence of its scans, `DETECTOR_SCAN_INTERVAL_MS` ([scheduling-internals.md](scheduling-internals.md) § Softlockup Watchdog, **Time without a tick**) |
+| The first clock value of the tick the earliest deadline of the CPU's sleep list falls in | `SleepList::earliest`. A thread lists itself only on the CPU it runs on, so no other CPU adds an earlier one |
+| The next stuck-entry check, on an x86-64 CPU that owns a level-triggered line | `ioapic::check_due`, `CHECK_PERIOD_MS` (100 ms) after the last check |
+| The time the kernel log's reader stalls, while a record is unread | `klog::stall_due_us` ([kernel-log.md](kernel-log.md) § Readers) |
+
+The tick goes on when the first of them comes no later than the next tick, which holds for sleepers
+a full batch left due. It also goes on while a thread is queued on the CPU, while a stop is asked of
+it, and, on the BSP, while the watchdog is part way through an owed-wake pass or an all-idle sweep,
+which move on one step per tick. A thread queued after that check is followed by its waker's store
+or IPI, which ends the idle (§ Idle Thread).
+
+**The restart.** The dispatch that takes the CPU off its idle thread starts the tick again, a period
+from then, before the thread runs (`idle_tick::restart`, from `schedule_dispatch`), so every thread
+but the idle thread has its tick: its slice, its run limit and the duties of § Timer-Driven
+Preemption. A switch from any other thread does not read the mark. A switch from the idle thread
+reads it, and only when the tick is stopped reads the clock and writes the timer.
+
+The mark is `PerCpuScheduler::tick_stopped`, which only its own CPU reads or writes. Each write of
+the timer is made with a write of the deadline the next tick is measured against (§ Late Ticks),
+with interrupts masked. A CPU that stops ([cpu-stop.md](cpu-stop.md)) turns its timer off and clears
+both.
+
+**The local APIC timer without the TSC deadline.** A CPU without TSC-deadline mode has its tick from
+the local APIC timer's periodic mode, which re-arms in hardware. It stops its tick as every other
+CPU does: the stop puts the timer in one-shot mode with the count to the due time, and the restart
+puts it back in periodic mode, so a CPU that runs a thread writes no timer register at a tick. The
+fallback does not keep its tick on an idle CPU: such an x86-64 machine would idle as no other
+machine does, and QEMU's emulator, which has no TSC-deadline mode and on which most x86-64 boots of
+continuous integration run, would never run a stopped tick. A one-shot count that has run out raises
+nothing more, so a tick that finds the tick stopped and does not stop it again restarts it. The
+count is 32 bits at divide-by-16, which holds the longest idle interval of a timer clocked at up to
+137 GHz; a longer one is cut to what it holds, and the interrupt comes early.
+
+**What an idle machine shows.** A CPU with no level-triggered line and no sleeper takes two timer
+interrupts a second. A check that any CPU's tick makes is then made up to `LONGEST_IDLE_MS` later on
+a machine whose every CPU idles: the log line of a VM generation change ([entropy.md](entropy.md)),
+and the first stuck-entry check of a line routed to a CPU whose tick is already stopped. The
+all-idle detector's threshold is that much longer than the least time work waits before it is
+reported ([scheduling-internals.md](scheduling-internals.md) § Softlockup Watchdog).
+
 ### Late Ticks
 
 Each CPU's timer interrupt, on entry and before `timer_tick`, reads the monotonic clock once,
 compares it with the deadline the previous tick armed, and arms the next
-(`sched::late_tick::on_tick`). The deadline is the previous tick's entry plus a period, a value of
+(`sched::late_tick::on_tick`). The deadline is the previous tick's entry plus a period, or the time
+an idle CPU stopped or restarted its tick for since (§ The Stopped Tick). It is a value of
 that clock and not of the counter: the TSC deadline or `stimecmp` holds the counter value it
-converts to, and x86-64's periodic mode, which re-arms in hardware, holds none
+converts to, and x86-64's local APIC timer, which counts down on its own, holds none
 ([arch-interface.md](arch-interface.md) § `timer`). A tick that entered a whole tick period or more
 past its deadline is recorded in a ring of 32 records in the CPU's `CpuDiag`
 (`LATE_TICK_RING`): the deadline in microseconds on the `ElapsedUs` clock, the tick's lateness,
@@ -1833,8 +1890,10 @@ that the CPU's pushes take ahead of it adds one tick, since a tick pushes one th
 for the higher one to block, yield or expire only while no CPU it may run on runs and queues only
 lower levels: when every such CPU runs or queues its level or above, or when hard affinity pins it.
 
-**Timed wakes** stay on the periodic tick (§ Timer-Driven Preemption): every ABI timeout is in
-milliseconds and the tick is 1 ms, so a one-shot timer buys no resolution the ABI can ask for. Each
+**Timed wakes** stay on the tick (§ Timer-Driven Preemption): every ABI timeout is in
+milliseconds and the tick is 1 ms, so a timer armed for a deadline itself buys no resolution the ABI
+can ask for. A CPU whose tick is stopped arms its timer for the tick its earliest deadline falls in
+(§ The Stopped Tick), so its sleepers wake no later than under a running tick. Each
 CPU's tick expires the sleepers that parked on that CPU, from its own sleep list, in a bounded
 batch ([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#sleep-list-invariants) § Sleep
 List Invariants). The wake a tick makes preempts wherever it is placed, as any other wake.
@@ -2140,9 +2199,9 @@ the wait, and loops. Masking before the checks means a wake IPI that lands betwe
 stays pending and ends the wait.
 
 A duty of the timer tick that a CPU without a running thread owes is done by the loop before each
-wait (`sched::idle_duties`), or needs nothing of an idle CPU. So the tick of an idle CPU does only
-the watchdog's heartbeat, checks and dump requests, the expiry of its sleep list, and the checks
-that any CPU's tick makes:
+wait (`sched::idle_duties`), or needs nothing of an idle CPU. So the timer interrupt of an idle CPU,
+whose tick is stopped (§ The Stopped Tick), does only the watchdog's heartbeat, checks and dump
+requests, the expiry of its sleep list, and the checks that any CPU's tick makes:
 
 | Duty | On a CPU that runs a thread | On an idle CPU | Bound |
 |---|---|---|---|
@@ -2152,8 +2211,8 @@ that any CPU's tick makes:
 | Interrupts' signals left to finish ([wait-protocol.md](wait-protocol.md) § An Event in an Interrupt) | At the next return to user mode, or an interrupt window of a long call | Before the wait, with no wait while one is left | The marking CPU's next return to user mode or idle pass |
 | Kernel-log reader signal ([kernel-log.md](kernel-log.md) § Reader notification) | The tick | Before the wait | One tick, or the appending CPU's next wait when that comes first |
 | Watchdog dump this CPU carries on ([scheduling-internals.md](scheduling-internals.md) § Softlockup Watchdog) | One registry batch a tick | One batch a pass, with no wait in between | The registry's batches |
-| VMGENID log line, kernel-log stall check | Every CPU's tick | The same | The first tick any CPU takes after the change or the due time |
-| Stuck I/O APIC entries (x86-64, `ioapic` § Stuck entries) | The timer interrupt of the CPU that owns the line, by a count of its ticks | The same | `CHECK_PERIOD_MS` of its ticks |
+| VMGENID log line, kernel-log stall check | Every CPU's tick | Every timer interrupt, which the CPU also arms for the stall's time when a record is unread as its tick stops | The first timer interrupt any CPU takes after the change or the due time, so at most `LONGEST_IDLE_MS` |
+| Stuck I/O APIC entries (x86-64, `ioapic` § Stuck entries) | The timer interrupt of the CPU that owns the line, by a due time on the clock | The same, which the CPU arms its timer for | `CHECK_PERIOD_MS` and a tick; `LONGEST_IDLE_MS` for the first check of a line routed while the CPU's tick is stopped |
 | Run limit, fair clock, slice, RT push, idle push, busy pull | The tick | Nothing: each acts on a running or a queued thread | — |
 
 The wait is a monitored wait on the CPU's idle wake word where every CPU has one: x86-64

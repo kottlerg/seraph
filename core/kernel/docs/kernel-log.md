@@ -113,11 +113,13 @@ keeps one reader cursor, not one per capability: whoever reads is the reader.
   record, an acknowledgement alone among them, does not restart it, and a quiet period with nothing
   unread does not count against the next record. The check is a few loads, writes nothing while no
   reader has stalled, and takes the lock only when they find a stall; the CPU that takes it first
-  detaches the reader. A stalled reader is detached, and in the same hold of `KLOG_LOCK` the kernel
-  writes one R line directly, `klog: reader stalled, record=<n> stalled_for=<ms> ms`, at warn,
-  naming the record the reader stalled at, the oldest unread one. Every other direct write of
-  `print` holds the same lock, so none comes before the report; the kernel's lines after it are
-  written directly too. The records already in the ring stay there.
+  detaches the reader. A CPU that stops its tick as it idles while a record is unread arms its timer
+  for the time the bound passes (`klog::stall_due_us`, [scheduler.md](scheduler.md) § The Stopped
+  Tick), so an idle machine finds the stall then. A stalled reader is detached, and in the same hold
+  of `KLOG_LOCK` the kernel writes one R line directly, `klog: reader stalled, record=<n>
+  stalled_for=<ms> ms`, at warn, naming the record the reader stalled at, the oldest unread one.
+  Every other direct write of `print` holds the same lock, so none comes before the report; the
+  kernel's lines after it are written directly too. The records already in the ring stay there.
 - **Attach after a stall.** The next read attaches the reader again and returns those records,
   and in the same hold appends one record, `klog: reader attached again, record=<n>`, at info,
   naming the record the stall report named (`ring::Cursor::on_read`, `ring::Cursor::detach`).

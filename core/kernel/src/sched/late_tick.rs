@@ -8,7 +8,8 @@
 //! kernel can prove was the host's (core/kernel/docs/scheduler.md § Late
 //! Ticks).
 //!
-//! Each tick compares its entry time with the deadline the previous tick armed.
+//! Each tick compares its entry time with the deadline the previous tick armed,
+//! or the one an idle CPU armed since in its place ([`set_due`]).
 //! A tick a period or more late is classified by what it interrupted:
 //!
 //! - **User mode**, at a PC other than the one this CPU's last return to user
@@ -318,8 +319,9 @@ pub struct LateTickSlot
 /// is every field's initial value: no deadline armed, no halt, no record.
 pub struct LateTicks
 {
-    /// The clock value the next tick is due at, the previous tick's entry plus
-    /// a period; 0 before the first tick. It is no register's value: the TSC
+    /// The clock value the next tick is due at: the previous tick's entry plus
+    /// a period, or what an idle CPU armed since in its place ([`set_due`]); 0
+    /// before the first tick. It is no register's value: the TSC
     /// deadline or `stimecmp` holds the counter value it converts to.
     armed: AtomicU64,
     /// The clock value at which the idle loop last halted this CPU, 0 when it
@@ -491,6 +493,15 @@ pub fn end_halt()
         .late_ticks
         .halt_stamp
         .store(0, Relaxed);
+}
+
+/// Record that this CPU's timer is armed for `due` instead of the deadline
+/// [`on_tick`] recorded, so its next tick is measured against that. Called with
+/// interrupts masked, beside the write of the timer (`sched::idle_tick`).
+#[cfg(not(test))]
+pub fn set_due(due: u64)
+{
+    super::this_cpu_diag().late_ticks.armed.store(due, Relaxed);
 }
 
 /// Forget the deadline and the halt this CPU's next tick is measured against:

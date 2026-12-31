@@ -748,7 +748,8 @@ VMGENID) drives QEMU's save/restore recipe host-side:
    (releasing the raw disk image's write lock).
 3. Boot again with a different GUID and `-incoming exec:cat <state>`; assert
    the kernel's `entropy: VM generation change detected` marker — printed by the
-   first timer tick's poll of the same live GUID to see it (the per-draw reseed compare is
+   first timer interrupt's poll of the same live GUID to see it, at most 500 ms after the resume on
+   an idle guest (the per-draw reseed compare is
    separate; see [core/kernel/docs/entropy.md](../core/kernel/docs/entropy.md)).
 4. Inject the terminal `help` sequence over QMP and assert the shell's output:
    the resumed guest still draws randomness and schedules normally after the

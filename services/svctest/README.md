@@ -907,6 +907,24 @@ and declines its fault itself. svcmgr allows three restarts of logd within its r
 `logd_reserve`, `logd_restart` and `logd_crash_block` use them. Without crashd on the image
 `logd_restart` kills logd alone and `logd_crash_block` logs its skip.
 
+crashd's bounds are times, 5 s after the decline on a logd that serves and 10 s on a report sent
+again, logd's restart included ([crashd operation](../crashd/docs/operation.md#bounds) § Bounds), so
+on a slow host it may give a report up. Each phase then logs that the report is not checked, with
+the time, and goes on, in these cases alone: the next instance first answered later than 5 s after
+the fault and holds crashd's line that the report is cut, stamped 10 s or more after the fault; it
+first answered later than 10 s after the fault; or, in `logd_crash_block`, logd was dead only 5 s or
+more after the child's fault; or, in `logd_restart`, procmgr listed the killed logd for 0.5 s or
+more after its main thread ended and the log holds no cut line: crashd waits 1 s for that
+teardown, after which a logd that still answers may tell it that the report is written. The last
+three are taken only once crashd can send no line any more, 13 s after the fault, and only when the
+next instance holds no line of the report, since a line there shows that crashd did send it again. A
+report found whole until then is the check made. Any other missing report fails the phase.
+
+The line names the report's id, or says that it is unknown (`crash_report::UNCHECKED_TAG`). `cargo
+xtask run --crash-reports` reads it, accepts that report without its last lines, which it lacks when
+crashd gave it up partway, and names it in the run's report
+([docs/testing.md](../../docs/testing.md#crash-reports) § Crash reports).
+
 Every logd query svctest makes through `caps[6]`, and every stream send of the
 `logd-name-probe-child` and `logd-reclaim-child`, is bounded by `LOGD_CALL_BOUND` (5 s): a query
 not answered within it fails, and a child whose send is not answered within it exits with a code of

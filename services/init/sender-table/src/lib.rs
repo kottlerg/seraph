@@ -140,16 +140,21 @@ impl SenderSlot
         self.used = 0;
     }
 
-    /// Give the slot to `badge` with an empty line, a full console budget and
-    /// no name, or, for a crash report's sender, the name only the receiver
+    /// Give the slot to `badge` with an empty line, the console debt `owed`
+    /// and no name, or, for a crash report's sender, the name only the receiver
     /// gives (`ipc::log_labels::CRASH_REPORT_NAME`), numbered in `names`.
-    fn claim(&mut self, badge: u64, names: &mut NameCounters<[NameCount; NAME_COUNTERS]>)
+    fn claim(
+        &mut self,
+        badge: u64,
+        owed: Budget,
+        names: &mut NameCounters<[NameCount; NAME_COUNTERS]>,
+    )
     {
         self.badge = badge;
         self.used = 0;
         self.name_used = 0;
         self.instance = 0;
-        self.budget = Budget::new();
+        self.budget = owed;
         self.left_out = 0;
         if is_crash_report(badge)
         {
@@ -221,6 +226,12 @@ pub enum Registration
 /// of init-logd's life, while an unnamed one already renders as `[?]`.
 /// Among candidates of the same kind, eviction is round-robin.
 ///
+/// An eviction forgives no console debt: a sender with no slot owes the most
+/// any evicted sender owed, less what the refill has paid off since. The table
+/// keeps no evicted badge, so it cannot tell a sender it evicted from a new
+/// one, and a new one that arrives while a sender past its budget is evicted
+/// waits for the refill as that sender would.
+///
 /// The table numbers each instance of a name over init-logd's life in its
 /// [`NameCounters`], which no eviction resets. The slot of a crash report's
 /// sender (`ipc::log_labels::is_crash_report`) is named and numbered when it
@@ -229,6 +240,8 @@ pub struct SenderTable<const N: usize>
 {
     slots: [SenderSlot; N],
     next_evict: usize,
+    /// The most any evicted sender owes: nothing until the first eviction.
+    evicted: Budget,
     names: NameCounters<[NameCount; NAME_COUNTERS]>,
 }
 
@@ -248,6 +261,7 @@ impl<const N: usize> SenderTable<N>
         Self {
             slots: [SenderSlot::empty(); N],
             next_evict: 0,
+            evicted: Budget::new(),
             names: NameCounters::new([NameCount::EMPTY; NAME_COUNTERS]),
         }
     }
@@ -295,7 +309,8 @@ impl<const N: usize> SenderTable<N>
             .enumerate()
             .find(|(_, s)| s.badge == 0)
         {
-            slot.claim(badge, &mut self.names);
+            // No slot is ever freed, so no sender has been evicted yet.
+            slot.claim(badge, self.evicted, &mut self.names);
             return (i, true);
         }
         // `next_evict` is always below `N`.
@@ -307,7 +322,8 @@ impl<const N: usize> SenderTable<N>
         self.next_evict = victim.checked_add(1).filter(|&next| next < N).unwrap_or(0);
         if let Some(slot) = self.slots.get_mut(victim)
         {
-            slot.claim(badge, &mut self.names);
+            self.evicted = self.evicted.max(slot.budget);
+            slot.claim(badge, self.evicted, &mut self.names);
         }
         (victim, true)
     }
@@ -315,14 +331,15 @@ impl<const N: usize> SenderTable<N>
     /// Whether a line message of the sender `badge` is refused at `now_us`:
     /// `None` when it is taken, else the milliseconds after which the sender
     /// sends it again (`ipc::stream_labels::WINDOW_FULL`; [`console`]). A
-    /// sender with no slot owes nothing.
+    /// sender with no slot owes what an eviction left it (see [`SenderTable`]).
     #[must_use]
     pub fn window_full(&self, badge: u64, now_us: u64) -> Option<u32>
     {
         self.slots
             .iter()
             .find(|s| badge != 0 && s.badge == badge)
-            .and_then(|s| s.budget.wait_ms(now_us))
+            .map_or(self.evicted, |s| s.budget)
+            .wait_ms(now_us)
     }
 
     /// Take `bytes`, the payload of a text message the sender `badge` sent at
@@ -828,6 +845,33 @@ mod tests
         }
         let refilled = (now - start) / US_PER_BYTE;
         assert!(written <= BURST_BYTES + refilled + 2 * MESSAGE_CONSOLE_BYTES as u64);
+    }
+
+    // Defect caught: a sender that takes a fresh burst each time a new sender
+    // evicts it, or a debt that an eviction leaves for good.
+    #[test]
+    fn an_eviction_forgives_no_debt()
+    {
+        let mut t = SenderTable::<2>::new();
+        let _ = named(&mut t, 1, b"a");
+        let start = 10_000_000;
+        let (mut now, mut written) = (start, 0u64);
+        for newcomer in 100..200
+        {
+            while t.window_full(7, now).is_none()
+            {
+                written += send(&mut t, 7, &b"x\n".repeat(FULL / 2), now).0.len() as u64;
+            }
+            let _ = named(&mut t, newcomer, b"n");
+            assert!(t.slots().iter().all(|s| s.badge() != 7));
+            assert!(t.window_full(7, now).is_some());
+            now += 10_000;
+        }
+        assert!(written <= console::most_taken_in(now - start));
+
+        now += BURST_BYTES * US_PER_BYTE;
+        assert_eq!(t.window_full(7, now), None);
+        assert_eq!(t.window_full(300, now), None);
     }
 
     // Defect caught: a boot service's lines refused. A crash report block of

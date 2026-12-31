@@ -62,7 +62,7 @@ pub const fn most_taken_in(elapsed_us: u64) -> u64
 
 /// A sender's debt of console bytes, as the time by which the refill has paid
 /// it off.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Budget
 {
     paid_at_us: u64,

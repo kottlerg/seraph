@@ -972,13 +972,11 @@ fn probe_worker(
     {
         return Err("latency: the exit's witness saw no death post");
     }
-    if !exits
-    {
-        // From the last acknowledgement to the call's end. An exit is probed to the
-        // end of its stretch only, which its last probe is past.
-        let end = END.load(Ordering::Acquire);
-        unacked.note((START.load(Ordering::Acquire), end), end);
-    }
+    // From the last acknowledgement to the call's end, which for an exit is the
+    // witness's: the host can hold the probe's CPU between its last
+    // acknowledgement and the read that ends the probing.
+    let end = END.load(Ordering::Acquire);
+    unacked.note((START.load(Ordering::Acquire), end), end);
     let mut measured = measured_from(
         margin,
         max_wait,

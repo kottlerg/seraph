@@ -48,9 +48,21 @@ pub const BURST_BYTES: u64 = 16 * 1024;
 /// never stops leaves the other half of the UART's time.
 pub const US_PER_BYTE: u64 = 174;
 
+/// The most console bytes init-logd's lines of one sender's text take in
+/// `elapsed_us`, however many messages the sender offers: the burst, what the
+/// refill pays off meanwhile, and the last message, which is taken for any
+/// room at all.
+#[must_use]
+pub const fn most_taken_in(elapsed_us: u64) -> u64
+{
+    BURST_BYTES
+        .saturating_add(elapsed_us.div_ceil(US_PER_BYTE))
+        .saturating_add(MESSAGE_CONSOLE_BYTES as u64)
+}
+
 /// A sender's debt of console bytes, as the time by which the refill has paid
 /// it off.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Budget
 {
     paid_at_us: u64,
@@ -210,6 +222,30 @@ mod tests
         let now = 3_600_000_000;
         budget.spend(usize::try_from(BURST_BYTES).unwrap(), now);
         assert!(budget.wait_ms(now).is_some());
+    }
+
+    // Defect caught: a stated ceiling below what the budget lets a sender that
+    // never pauses write, or so far above it that a budget that refuses
+    // nothing keeps to it.
+    #[test]
+    fn a_flood_takes_at_most_the_stated_bytes()
+    {
+        let mut budget = Budget::new();
+        let start = 5_000_000;
+        let (mut taken, mut offered) = (0, 0);
+        for elapsed in (0..10_000_000).step_by(1000)
+        {
+            offered += MESSAGE_CONSOLE_BYTES as u64;
+            if budget.wait_ms(start + elapsed).is_none()
+            {
+                budget.spend(MESSAGE_CONSOLE_BYTES, start + elapsed);
+                taken += MESSAGE_CONSOLE_BYTES as u64;
+            }
+            assert!(taken <= most_taken_in(elapsed), "{taken} in {elapsed} us");
+        }
+        let most = most_taken_in(10_000_000);
+        assert!(taken + 2 * MESSAGE_CONSOLE_BYTES as u64 > most);
+        assert!(offered > 100 * most);
     }
 
     #[test]

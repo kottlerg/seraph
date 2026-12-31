@@ -58,13 +58,13 @@
 
 use std::collections::HashMap;
 use std::os::seraph::{current_ipc_buf, startup_info};
-use std::time::{Duration, Instant};
 
 use ipc::badge::Kind;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
 use syscall_abi::{MAP_READ, MAP_WRITABLE, PAGE_SIZE};
 
 use super::memmgr::refuses_by_table;
+use super::progress::Progress;
 use super::session_servers::ServersUp;
 use super::swap::{
     CHUNK_LEN, CHUNK_PAGES, Fill, HOG_TICK, Hog, Ready, attach, await_swapped, detach,
@@ -101,12 +101,6 @@ const BUF_PAGES: u64 = CHUNK_PAGES;
 const CHI_SQUARE_BOUND: u64 = 512;
 /// Bytes of ciphertext the chi-square needs at the least.
 const CHI_SQUARE_MIN_BYTES: usize = 8192;
-/// How long the phase waits for the level to return to `NORMAL`, and for
-/// memmgr's swapped total to be the fixture's alone. A test wait bound.
-const SETTLE_BOUND: Duration = Duration::from_secs(30);
-/// How long the phase waits for a fault to reach its endpoint and be served.
-/// A test wait bound.
-const SERVE_BOUND: Duration = Duration::from_secs(30);
 
 /// The RAM slot store: each slot's bytes as the phase took them.
 pub(super) type Slots = HashMap<u32, Vec<u8>>;
@@ -359,18 +353,17 @@ fn chi_square(bytes: &[u8]) -> u64
         .saturating_sub(n)
 }
 
-/// Wait for the level to read `NORMAL`, where memmgr evicts nothing.
+/// Wait for the level to read `NORMAL`, where memmgr evicts nothing, more free
+/// pages than before a step of the wait ([`Progress`]).
 pub(super) fn await_normal()
 {
-    let start = Instant::now();
-    while pool().level != memmgr_labels::PRESSURE_NORMAL
-    {
-        assert!(
-            start.elapsed() < SETTLE_BOUND,
-            "{PHASE}: the level did not return to NORMAL in {SETTLE_BOUND:?}"
-        );
-        std::thread::sleep(HOG_TICK);
-    }
+    Progress::start()
+        .until(HOG_TICK, |progress| {
+            let status = pool();
+            let _ = progress.nearing(status.total.saturating_sub(status.free));
+            (status.level == memmgr_labels::PRESSURE_NORMAL).then_some(())
+        })
+        .unwrap_or_else(|why| panic!("{PHASE}: the level did not return to NORMAL: {why}"));
 }
 
 /// Make every range of every process resident but the fixture's main region,
@@ -380,8 +373,9 @@ pub(super) fn await_normal()
 /// chunk leaves the resident state again only by an eviction begun, which
 /// `QUERY_POOL_STATUS` `data[14]` counts: an unchanged count leaves no chunk
 /// outside the main region that `SWAP_TAKE` can take, a raw one included,
-/// which counts in no swapped total until it is written. Returns the
-/// fixture's swapped pages then.
+/// which counts in no swapped total until it is written. A round that leaves
+/// fewer such pages and evictions than every one before is a step of the wait
+/// ([`Progress`]). Returns the fixture's swapped pages then.
 pub(super) fn isolate(
     authority: u64,
     process: u64,
@@ -394,7 +388,7 @@ pub(super) fn isolate(
     let region_end = ready
         .region
         .saturating_add(ready.chunks.saturating_mul(CHUNK_LEN));
-    let start = Instant::now();
+    let mut progress = Progress::start();
     loop
     {
         let before = pool().evictions;
@@ -427,16 +421,18 @@ pub(super) fn isolate(
         let status = pool();
         let total = status.swapped / PAGE_SIZE;
         let moved = status.evictions.wrapping_sub(before);
-        if total == node && moved == 0
+        if progress.nearing(total.abs_diff(node).saturating_add(moved))
         {
             return node;
         }
-        assert!(
-            start.elapsed() < SETTLE_BOUND,
-            "{PHASE}: memmgr holds {total} pages swapped, the fixture {node}, and began \
-             {moved} evictions in the last round, after {SETTLE_BOUND:?} of making every \
-             other range resident"
-        );
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!(
+                "{PHASE}: memmgr holds {total} pages swapped, the fixture {node}, and began \
+                 {moved} evictions in the last round of making every other range resident: {why}"
+            );
+        }
         std::thread::sleep(HOG_TICK);
     }
 }
@@ -637,17 +633,18 @@ fn swap_client_phase(caps: &Caps)
         done(swap, slot_x, 0, "done x after the cancel"),
         memmgr_errors::SUCCESS
     );
-    let start = Instant::now();
-    while disk_and_free() != (0, free0)
-    {
-        assert!(
-            start.elapsed() < SERVE_BOUND,
-            "{PHASE}: {:?} (pages on disk, free slots) in {SERVE_BOUND:?}, expected (0, {free0}) \
-             once t was lost",
-            disk_and_free()
-        );
-        std::thread::sleep(HOG_TICK);
-    }
+    Progress::start()
+        .until_none(HOG_TICK, || {
+            let (on_disk, free) = disk_and_free();
+            on_disk.saturating_add(free.abs_diff(free0))
+        })
+        .unwrap_or_else(|why| {
+            panic!(
+                "{PHASE}: {:?} (pages on disk, free slots), expected (0, {free0}) once t was \
+                 lost; {why}",
+                disk_and_free()
+            )
+        });
 
     // The lost chunk is the one main-region chunk not present.
     let absent = absent_chunks(authority, process, &ready);

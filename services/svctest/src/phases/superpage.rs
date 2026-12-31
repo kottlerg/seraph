@@ -19,11 +19,12 @@
 //!   reading every page of both regions intact, and the end of every phase that
 //!   settles memory: every range resident and all RAM accounted.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use syscall_abi::PAGE_SIZE;
 
+use super::progress::Progress;
 use super::session_servers::ServersUp;
 use super::swap::{
     CHUNK_LEN, Fill, HOG_TICK, Hog, Ready, attach, detach, main_pages, memmgr_call, page_present,
@@ -52,8 +53,8 @@ const WINDOWS_RESERVED_WORD: usize = 46;
 const WINDOWS_FILLED_WORD: usize = 47;
 /// How long the phase waits, with the hog holding the level at `LOW` and the
 /// hot page read each tick, for memmgr to evict a cold chunk of the hot
-/// window. A test wait bound.
-const COLD_BOUND: Duration = Duration::from_secs(90);
+/// window, with no step of the wait seen ([`Progress`]). A test wait bound.
+const COLD_STALL: Duration = Duration::from_secs(90);
 
 /// The windows memmgr has reserved and those it has backed whole so far,
 /// from one `QUERY_POOL_STATUS` (`data[46]`, `data[47]`).
@@ -106,13 +107,20 @@ fn cold_absent(thread: u64, w: u64) -> usize
 }
 
 /// With the hog holding the level at `LOW`, read the hot page at `w` each
-/// tick until a chunk of its window other than its own is not present.
+/// tick until a chunk of its window other than its own is not present, an
+/// eviction memmgr began, of any chunk, a step of the wait ([`Progress`]).
 fn await_cold(hog: &mut Hog, fixture: &mut super::swap::Fixture, thread: u64, w: u64)
 {
-    let start = Instant::now();
+    let mut progress = Progress::start().stalled_after(COLD_STALL);
+    let mut evictions = pool().evictions;
     loop
     {
-        let _ = hog.tick();
+        let status = hog.tick();
+        if status.evictions != evictions
+        {
+            evictions = status.evictions;
+            progress.step();
+        }
         fixture.send(&format!("touch {w:x}"));
         let reply = fixture.line(Some(hog), "touched");
         assert_eq!(
@@ -124,13 +132,16 @@ fn await_cold(hog: &mut Hog, fixture: &mut super::swap::Fixture, thread: u64, w:
         {
             return;
         }
-        assert!(
-            start.elapsed() < COLD_BOUND,
-            "{PHASE}: a hot page kept its window's cold chunks resident: after {COLD_BOUND:?} \
-             the window at {w:#x} had every chunk present, {} pages held by the hog, level {}",
-            hog.pages,
-            pool().level
-        );
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!(
+                "{PHASE}: a hot page kept its window's cold chunks resident: the window at \
+                 {w:#x} had every chunk present, {} pages held by the hog, level {}: {why}",
+                hog.pages,
+                pool().level
+            );
+        }
         std::thread::sleep(HOG_TICK);
     }
 }

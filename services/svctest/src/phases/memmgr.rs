@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::os::seraph::{current_ipc_buf, startup_info};
+use std::time::Duration;
 
 use ipc::badge::{Kind, Rights};
 use ipc::gate::{BadgeLayout, Refusal, refusal_of};
@@ -15,6 +16,8 @@ use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX};
 
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
+use crate::phases::heap_commit::{children_charge, children_reclaimed};
+use crate::phases::progress::Progress;
 use crate::runner::Phase;
 use crate::suspend::Suspended;
 
@@ -1080,28 +1083,25 @@ fn memmgr_cspace_used() -> u64
 /// thread exits, racing svctest's startup, so a query issued too early sees a
 /// transient positive residual (donations still in flight). The residual only
 /// shrinks — `kernel_reserved` is fixed and `pool_total` only grows as
-/// donations land — so polling converges to zero on a clean system. A real
-/// leak (a page memmgr never takes ownership of) holds the residual above
-/// zero and the poll times out. memmgr counts a donated page on ownership,
-/// not on free-pool residency, so a run parked by a full pool still closes
-/// the identity. Registered last, the phase also requires that memmgr
-/// stranded no run in any phase before it (`QUERY_POOL_STATUS` `data[48]`):
-/// a run it could not file, its arena's reserve spent, stays out of
-/// circulation for good.
+/// donations land — so polling converges to zero on a clean system. A real leak
+/// (a page memmgr never takes ownership of) holds the residual above zero, and
+/// the wait ends once nothing has moved for its stall bound ([`Progress`]).
+/// memmgr counts a donated page on ownership, not on free-pool residency, so a
+/// run parked by a full pool still closes the identity. Registered last, the
+/// phase also requires that memmgr stranded no run in any phase before it
+/// (`QUERY_POOL_STATUS` `data[48]`): a run it could not file, its arena's
+/// reserve spent, stays out of circulation for good.
 pub fn ram_accounted_identity_phase(_: &Caps)
 {
     /// The `QUERY_POOL_STATUS` reply word of the pages memmgr stranded.
     const STRANDED_WORD: usize = 48;
-    // A test wait bound: it limits only how long the phase polls before it
-    // fails.
-    const MAX_POLL: u32 = 4096;
 
     let info = startup_info();
     let ipc_buf = current_ipc_buf();
     let req = ipc::IpcMessage::builder(ipc::memmgr_labels::QUERY_POOL_STATUS).build();
 
-    let mut terms = (0u64, 0u64, 0u64);
-    for _ in 0..MAX_POLL
+    let mut progress = Progress::start();
+    loop
     {
         // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
         let reply = unsafe { ipc::ipc_call(info.memmgr_endpoint, &req, ipc_buf) }
@@ -1113,8 +1113,8 @@ pub fn ram_accounted_identity_phase(_: &Caps)
         );
         let (system_ram, kernel_reserved, pool_total) =
             (reply.word(0), reply.word(1), reply.word(2));
-        terms = (system_ram, kernel_reserved, pool_total);
-        if system_ram == kernel_reserved.saturating_add(pool_total)
+        let residual = system_ram.abs_diff(kernel_reserved.saturating_add(pool_total));
+        if progress.nearing(residual)
         {
             let stranded = reply.word(STRANDED_WORD);
             assert_eq!(
@@ -1128,14 +1128,17 @@ pub fn ram_accounted_identity_phase(_: &Caps)
             );
             return;
         }
-        let _ = syscall::thread_yield();
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!(
+                "ram_accounted_identity FAILED: system_ram={system_ram} != \
+                 kernel_reserved={kernel_reserved} + pool_total={pool_total} \
+                 (residual={residual} bytes; leaked or double-counted): {why}"
+            );
+        }
+        std::thread::sleep(POOL_POLL);
     }
-
-    let (system_ram, kernel_reserved, pool_total) = terms;
-    let residual = system_ram.abs_diff(kernel_reserved.saturating_add(pool_total));
-    panic!(
-        "ram_accounted_identity FAILED: system_ram={system_ram} != kernel_reserved={kernel_reserved} + pool_total={pool_total} (residual={residual} bytes; leaked or double-counted)"
-    );
 }
 
 /// Label of the call a `reclaim-child` makes on its namespace cap, which
@@ -1195,30 +1198,29 @@ pub(crate) fn recheck_deferred()
 /// the kernel's choosing.
 pub(crate) fn settled_deferred_bytes() -> u64
 {
-    // A test wait bound: it limits only how many rechecks the settle takes.
-    const MAX_SETTLE: u32 = 256;
     super::procmgr::await_init_released();
+    let mut progress = Progress::counting();
     let mut last = deferred_bytes();
     let mut quiet = 0u32;
-    for _ in 0..MAX_SETTLE
+    while quiet < SETTLE_QUIET
     {
         recheck_deferred();
         let now = deferred_bytes();
         quiet = if now < last
         {
+            progress.step();
             0
         }
         else
         {
-            quiet
-                .checked_add(1)
-                .expect("quiet recheck count overflowed")
+            quiet.saturating_add(1)
         };
         last = now;
-        if quiet == SETTLE_QUIET
-        {
-            break;
-        }
+        assert!(
+            !progress.over(),
+            "memmgr's deferred total did not settle: it still fell, to {last} bytes, within the \
+             last {SETTLE_QUIET} rechecks"
+        );
     }
     last
 }
@@ -1228,24 +1230,70 @@ pub(crate) fn settled_deferred_bytes() -> u64
 const SETTLE_QUIET: u32 = 8;
 
 /// Trigger rechecks until memmgr's deferred total falls to `target` bytes or
-/// below; panics with `what` when it does not within the poll bound.
+/// below, a total that nears it a step of the wait ([`Progress`]); once none
+/// comes, panics with `what`.
 pub(crate) fn await_deferred_at_most(target: u64, what: &str)
 {
-    // A test wait bound: it limits only how long the phase polls before it
-    // fails. One recheck examines every run of a short deferred list.
-    const MAX_POLL: u32 = 64;
-    let mut last = 0;
-    for _ in 0..MAX_POLL
+    Progress::start()
+        .until_none(POOL_POLL, || {
+            recheck_deferred();
+            deferred_bytes().saturating_sub(target)
+        })
+        .unwrap_or_else(|why| {
+            panic!("{what}: memmgr's deferred total stayed above {target} bytes; {why}")
+        });
+}
+
+/// Wait until memmgr's deferred total stands at `floor` bytes or above: until
+/// the run of a process that ended, which something still reaches, is on the
+/// list. The teardown that puts it there goes on after the end of the process
+/// is seen. Panics with `what` once the wait is over ([`Progress`]).
+pub(super) fn await_deferred_at_least(floor: u64, what: &str)
+{
+    Progress::start()
+        .until_none(POOL_POLL, || floor.saturating_sub(deferred_bytes()))
+        .unwrap_or_else(|why| {
+            panic!("{what}: memmgr never deferred the {floor} bytes of a held run; {why}")
+        });
+}
+
+/// How often a wait on memmgr's totals reads them.
+const POOL_POLL: Duration = Duration::from_millis(1);
+
+/// Reads of memmgr's totals after which a window whose deferred runs are all
+/// pooled has failed ([`returns_in_window`]).
+const WINDOW_POLLS: u32 = 256;
+
+/// Whether `back` gives true in one window of a phase that runs several, since
+/// other processes move memmgr's totals inside one: `back` reads whether the
+/// totals are back, after a recheck of memmgr's deferred list each time.
+///
+/// What a window gave back and memmgr has not pooled yet is on that list, so
+/// the window goes on, however slow the host, while the list's total still
+/// falls to `deferred`, the one read before the window ([`Progress::nearing`]).
+/// With it back there, nothing of the window's is on its way: after
+/// [`WINDOW_POLLS`] reads another process has moved the totals, and the phase
+/// tries the next window. Allocates nothing, and reads no log history, so a
+/// child of svctest may use it.
+pub(crate) fn returns_in_window(deferred: u64, mut back: impl FnMut() -> bool) -> bool
+{
+    let mut progress = Progress::counting();
+    let mut polls: u32 = 0;
+    loop
     {
         recheck_deferred();
-        last = deferred_bytes();
-        if last <= target
+        if back()
         {
-            return;
+            return true;
         }
-        let _ = syscall::thread_yield();
+        polls = polls.saturating_add(1);
+        let pooled = progress.nearing(deferred_bytes().saturating_sub(deferred));
+        if (pooled && polls >= WINDOW_POLLS) || progress.over()
+        {
+            return false;
+        }
+        std::thread::yield_now();
     }
-    panic!("{what}: memmgr's deferred total stayed at {last} bytes, above {target}");
 }
 
 /// A `reclaim-child`: retype an endpoint from a one-page grant of its own,
@@ -1395,15 +1443,13 @@ pub fn frame_reclaim_live_object_phase(_: &Caps)
         .kill()
         .expect("frame_reclaim_live_object: killing reclaim-child failed");
     let _ = child.wait();
-    let after_kill = deferred_bytes();
-    assert!(
-        after_kill
-            >= baseline
-                .checked_add(syscall_abi::PAGE_SIZE)
-                .expect("deferred baseline plus a page overflowed"),
-        "frame_reclaim_live_object: the dead child's endpoint page was pooled \
-         (deferred {baseline} -> {after_kill} bytes)"
+    await_deferred_at_least(
+        baseline
+            .checked_add(syscall_abi::PAGE_SIZE)
+            .expect("deferred baseline plus a page overflowed"),
+        "frame_reclaim_live_object: the dead child's endpoint page",
     );
+    let after_kill = deferred_bytes();
 
     for i in 0..SPAWNS
     {
@@ -1776,25 +1822,6 @@ fn scan_grants(pages: u32, draws: usize, what: &str) -> (usize, usize)
     (nonzero, marker)
 }
 
-/// Trigger rechecks until memmgr's free total is back to `target` bytes, or
-/// the poll bound passes: other processes' allocations meanwhile can keep it
-/// below, which only makes the draws after it less likely to meet the runs a
-/// death returned, never makes them read a previous owner's words.
-fn await_free_at_least(target: u64)
-{
-    // A test wait bound: it limits only how long the phase polls.
-    const MAX_POLL: u32 = 64;
-    for _ in 0..MAX_POLL
-    {
-        recheck_deferred();
-        if pool_free_and_largest().0 >= target
-        {
-            return;
-        }
-        let _ = syscall::thread_yield();
-    }
-}
-
 /// A `scrub-child`: fill a contiguous grant of [`SCRUB_PAGES`] pages and a
 /// demand region of as many with [`SCRUB_MARKER`], then exit holding both, so
 /// memmgr reclaims them on the death. Exit codes: 2 = the grant request
@@ -1847,13 +1874,13 @@ fn scrub_child_main() -> !
 /// (services/memmgr/docs/memory-pool.md § Frame contents), whatever path
 /// returned it to the pool.
 ///
-/// The death path: a `scrub-child` fills a contiguous grant and a demand
-/// region of [`SCRUB_PAGES`] pages each with [`SCRUB_MARKER`] and exits
-/// holding both, so memmgr reclaims them when it dies. Once memmgr's free
-/// total is back, svctest draws [`SCRUB_DRAWS`] contiguous grants of the same
-/// size, which the pool's best fit takes from the runs the death
-/// returned, and reads a
-/// fresh demand region of [`SCRUB_DEMAND_PAGES`] pages.
+/// The death path: a `scrub-child` fills a contiguous grant and a demand region
+/// of [`SCRUB_PAGES`] pages each with [`SCRUB_MARKER`] and exits holding both,
+/// so memmgr reclaims them when it dies. Once memmgr has, and its free total is
+/// back unless another process took pages meanwhile, svctest draws
+/// [`SCRUB_DRAWS`] contiguous grants of the same size, which the pool's best
+/// fit takes from the runs the death returned, and reads a fresh demand region
+/// of [`SCRUB_DEMAND_PAGES`] pages.
 ///
 /// The release path through the deferred list: svctest fills a one-page grant,
 /// releases it while it still maps it, so memmgr defers it, then unmaps it so
@@ -1863,6 +1890,8 @@ fn scrub_child_main() -> !
 /// that hold the marker.
 pub fn frame_scrub_phase(_: &Caps)
 {
+    let children = children_charge();
+    let deferred = deferred_bytes();
     let before = pool_free_and_largest().0;
     let status = std::process::Command::new("/system/tests/svctest")
         .arg(SCRUB_CHILD_ROLE)
@@ -1873,7 +1902,11 @@ pub fn frame_scrub_phase(_: &Caps)
         "memmgr_frame_scrub: scrub-child exited {status} (2 = grant, 3 = reserve, 4 = map, \
          5 = demand region)"
     );
-    await_free_at_least(before);
+    children_reclaimed(children, "the scrub-child");
+    // Another process's allocations meanwhile can keep the total below, which
+    // only makes the draws less likely to meet the runs the death returned,
+    // never makes them read a previous owner's words.
+    let _ = returns_in_window(deferred, || pool_free_and_largest().0 >= before);
 
     let (grant_nonzero, grant_marker) =
         scan_grants(SCRUB_PAGES, SCRUB_DRAWS, "memmgr_frame_scrub: death draws");
@@ -2025,13 +2058,14 @@ pub(crate) fn take_pages(pages: u64) -> Vec<(u64, u64)>
 }
 
 /// Take grants into `held` until memmgr's level reads `Low` with at most 1/16
-/// of the pool free, within [`PRESSURE_WAIT`]; returns the free pages read.
-/// Each round takes the free pages down to `target`. Others give pages back at
-/// the level's fall (fatfs its clean cache, procmgr its retained bodies), and
-/// what they give can lift the level out of `Low` again.
+/// of the pool free; returns the free pages read. A round that takes pages is a
+/// step of the wait ([`Progress`]). Each round takes the free pages down to
+/// `target`. Others give pages back at the level's fall (fatfs its clean cache,
+/// procmgr its retained bodies), and what they give can lift the level out of
+/// `Low` again.
 pub(crate) fn hold_low(held: &mut Vec<(u64, u64)>, target: u64) -> u64
 {
-    let start = std::time::Instant::now();
+    let mut progress = Progress::start();
     loop
     {
         let (total, free, level) = pool_pressure_status();
@@ -2039,11 +2073,17 @@ pub(crate) fn hold_low(held: &mut Vec<(u64, u64)>, target: u64) -> u64
         {
             return free;
         }
-        assert!(
-            start.elapsed() < PRESSURE_WAIT,
-            "level {level} with {free} of {total} pages free, not held at Low"
-        );
-        held.extend(take_pages(free.saturating_sub(target)));
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!("level {level} with {free} of {total} pages free, not held at Low: {why}");
+        }
+        let over = free.saturating_sub(target);
+        if over > 0
+        {
+            progress.step();
+            held.extend(take_pages(over));
+        }
     }
 }
 

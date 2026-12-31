@@ -27,8 +27,11 @@ use std::time::{Duration, Instant};
 
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
+use syscall_abi::SyscallError;
 
+use super::memmgr::{deferred_bytes, pool_free_and_largest, recheck_deferred, returns_in_window};
 use super::procmgr::{SPAWN_TARGET_PATH, create_call, expect_create, spawn_target_file, with_head};
+use super::progress::Progress;
 
 pub fn phases() -> &'static [Phase]
 {
@@ -97,10 +100,9 @@ const FILL_GRANT_PAGES: u64 = 256;
 /// Grants the fill may take before it gives up: far more than the fill
 /// needs on any pool that can hold the child.
 const FILL_MAX_GRANTS: u32 = 1024;
-/// How long the child waits for the destroyed grandchild's charge to leave
-/// its subtree, rechecking memmgr's deferred list before each
-/// `QUERY_MEMORY_USAGE`. A test wait bound.
-const UNCHARGE_WAIT: Duration = Duration::from_secs(10);
+/// How often the child reads its subtree's charge while it waits for the
+/// destroyed grandchild's to leave it.
+const UNCHARGE_POLL: Duration = Duration::from_millis(1);
 /// Bytes of stack the handler thread touches before the fill, so that its
 /// work on the fault faults no stack page in once the child is at its max.
 const HANDLER_STACK_TOUCH: usize = 6 * 1024;
@@ -123,8 +125,6 @@ const HANDLED: i32 = -1;
 /// Sample windows the phase retries: memmgr's free-pool size is system-wide,
 /// and other processes (crasher shares the boot) can move it inside one.
 const POOL_WINDOWS: u32 = 8;
-/// Pool queries per window after the child's destroy. A test wait bound.
-const POOL_POLLS: u32 = 256;
 /// How long the phase waits for its child to exit. A test wait bound: the
 /// budget child's run is a few hundred IPC calls and the zeroing of its
 /// grants, the heap-commit hog's the zeroing of most of RAM.
@@ -139,8 +139,9 @@ fn memory_max_phase(_: &Caps)
     max_refusals_answer_limit();
     let reclaimed = (0..POOL_WINDOWS).any(|_| {
         let before = settled_pool_free();
+        let deferred = deferred_bytes();
         run_budget_child();
-        pool_settles_to(before)
+        returns_in_window(deferred, || pool_free_and_largest().0 == before)
     });
     assert!(
         reclaimed,
@@ -409,9 +410,9 @@ pub(crate) fn start(handle: u64, what: &str)
     );
 }
 
-/// How long a phase waits for procmgr's post of a child's end. A test wait
-/// bound.
-const END_WAIT_MS: u64 = 30_000;
+/// How long one receive of [`EndPost::wait`] blocks before the wait looks for
+/// its progress.
+const END_POLL_MS: u64 = 10;
 
 /// The end of one child, as procmgr posts it to an observer once memmgr has
 /// reclaimed what the child and every process below it held
@@ -460,21 +461,37 @@ impl EndPost
         self.taken
     }
 
-    /// Wait for the post (`what`, for the message).
+    /// Wait for the post (`what`, for the message), which follows the teardown
+    /// of the child and of every process below it: what memmgr charges
+    /// svctest's descendants falls with each, and a charge below every one
+    /// before is a step of the wait ([`Progress`]).
     pub(crate) fn wait(self, what: &str)
     {
-        let posted = if self.taken
+        let mut progress = Progress::start();
+        let posted = loop
         {
-            Ok(())
-        }
-        else
-        {
-            syscall::event_recv_timeout(self.queue, END_WAIT_MS).map(|_| ())
+            if self.taken
+            {
+                break Ok(());
+            }
+            match syscall::event_recv_timeout(self.queue, END_POLL_MS)
+            {
+                Ok(_) => break Ok(()),
+                Err(e) if e == SyscallError::WouldBlock as i64 =>
+                {}
+                Err(e) => break Err(format!("the receive failed ({e})")),
+            }
+            let _ = progress.nearing(super::heap_commit::children_charge());
+            progress.look();
+            if let Some(why) = progress.ended()
+            {
+                break Err(why);
+            }
         };
         let _ = syscall::cap_delete(self.queue);
-        if let Err(e) = posted
+        if let Err(why) = posted
         {
-            panic!("no end of {what} posted in {END_WAIT_MS} ms ({e})");
+            panic!("no end of {what} posted: {why}");
         }
     }
 }
@@ -663,24 +680,7 @@ fn await_exit(handle: u64, what: &str) -> u64
 pub(crate) fn settled_pool_free() -> u64
 {
     let _ = crate::phases::memmgr::settled_deferred_bytes();
-    crate::phases::memmgr::pool_free_and_largest().0
-}
-
-/// Whether memmgr's free pool reads `level` within [`POOL_POLLS`] polls, each
-/// after a recheck of memmgr's deferred list, on which runs of the child's
-/// that the kernel still held at its teardown wait.
-fn pool_settles_to(level: u64) -> bool
-{
-    for _ in 0..POOL_POLLS
-    {
-        crate::phases::memmgr::recheck_deferred();
-        if crate::phases::memmgr::pool_free_and_largest().0 == level
-        {
-            return true;
-        }
-        std::thread::yield_now();
-    }
-    false
+    pool_free_and_largest().0
 }
 
 // ── The budget child ─────────────────────────────────────────────────────────
@@ -791,7 +791,9 @@ pub(crate) fn fill_to(max: u64, ask: u64, requests: u32) -> Result<Option<(u64, 
 /// Create `/system/tests/fixtures/programs/spawn-target` under the child with a max above the
 /// child's own, check its node took what the child's node had left (memmgr's clamp,
 /// which procmgr relays in the create reply), destroy it unstarted, and wait
-/// until its charge has left the child's subtree.
+/// until its charge has left the child's subtree, each look after a recheck of
+/// memmgr's deferred list, a charge nearer that a step of the wait
+/// ([`Progress::counting`]: the child has no `logd.query`).
 fn grandchild_clamped()
 {
     use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
@@ -856,18 +858,19 @@ fn grandchild_clamped()
     {
         exit(CHILD_GRANDCHILD_NOT_CLAMPED);
     }
-    let start = Instant::now();
-    while start.elapsed() < UNCHARGE_WAIT
-    {
-        crate::phases::memmgr::recheck_deferred();
-        match memory_usage()
+    let uncharged = Progress::counting().until_none(UNCHARGE_POLL, || {
+        recheck_deferred();
+        let Some((own, _, subtree)) = memory_usage()
+        else
         {
-            Some((own, _, subtree)) if own == subtree => return,
-            Some(_) => std::thread::yield_now(),
-            None => exit(CHILD_USAGE_QUERY_FAILED),
-        }
+            exit(CHILD_USAGE_QUERY_FAILED)
+        };
+        subtree.saturating_sub(own)
+    });
+    if uncharged.is_err()
+    {
+        exit(CHILD_GRANDCHILD_STILL_CHARGED);
     }
-    exit(CHILD_GRANDCHILD_STILL_CHARGED);
 }
 
 /// Set up the touch's handling before the fill: register a one-page demand

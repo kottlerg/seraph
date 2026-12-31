@@ -14,7 +14,8 @@
 //! (`ipc::stream_labels::SENDER_NAMED`): init-logd takes such a message, and
 //! real-logd answers it `NAME_UNKNOWN`, which is how a thread learns that
 //! real-logd serves the endpoint, and stops. The fixture then logs what
-//! init-logd answered, which svctest's `logd_handover` phase reads, and exits.
+//! init-logd answered and in what time, which svctest's `logd_handover` phase
+//! reads, and exits.
 
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,8 @@ struct Answers
 {
     /// Messages init-logd took.
     taken: u64,
+    /// Those of them that are a line of control characters.
+    escapes: u64,
     /// Messages it refused `WINDOW_FULL`.
     refused: u64,
     /// Whether real-logd answered the last one.
@@ -57,6 +60,7 @@ impl Answers
     {
         Self {
             taken: self.taken.saturating_add(other.taken),
+            escapes: self.escapes.saturating_add(other.escapes),
             refused: self.refused.saturating_add(other.refused),
             handed_over: self.handed_over && other.handed_over,
         }
@@ -75,11 +79,19 @@ pub fn main()
         *last = b'\n';
     }
     let (blank, escapes) = (&blank, &escapes);
+    let start = Instant::now();
     let all = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..BLANK_THREADS)
-            .map(|_| blank)
-            .chain((0..ESCAPE_THREADS).map(|_| escapes))
-            .map(|text| scope.spawn(move || flood(text)))
+            .map(|_| scope.spawn(move || flood(blank)))
+            .chain((0..ESCAPE_THREADS).map(|_| {
+                scope.spawn(move || {
+                    let seen = flood(escapes);
+                    Answers {
+                        escapes: seen.taken,
+                        ..seen
+                    }
+                })
+            }))
             .collect();
         threads
             .into_iter()
@@ -92,20 +104,25 @@ pub fn main()
                 Answers::and,
             )
     });
+    // From before the first message to after the last answer, so no message was
+    // taken outside it.
+    let us = start.elapsed().as_micros();
     std::os::seraph::log::register_name(b"initflood");
     if all.handed_over
     {
         std::os::seraph::log!(
-            "flooded init-logd until the handover: taken={} refused={}",
+            "flooded init-logd until the handover: taken={} escapes={} refused={} us={us}",
             all.taken,
+            all.escapes,
             all.refused
         );
     }
     else
     {
         std::os::seraph::log!(
-            error: "no handover within {FLOOD_MS} ms: taken={} refused={}",
+            error: "no handover within {FLOOD_MS} ms: taken={} escapes={} refused={} us={us}",
             all.taken,
+            all.escapes,
             all.refused
         );
     }

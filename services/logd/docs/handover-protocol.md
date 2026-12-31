@@ -193,6 +193,8 @@ out depends on what a sender sends and never on the load of the host
   `WINDOW_FULL`, consumes nothing of it, and gives in `data[0]` the milliseconds after which to send
   it again, as logd does to a sender past its hold window ([ipc-interface.md](ipc-interface.md) §
   Hold window). A name registered past it is taken, and its line left off and counted as above.
+  A new sender that finds the slot table full evicts another sender's slot, and an eviction forgives
+  no debt: a sender with no slot owes the most any evicted sender still owes.
 
 The times below were measured on debug builds at 4 CPUs under QEMU, whose UART takes a byte as soon
 as the guest writes it and keeps no baud rate. The flood is the

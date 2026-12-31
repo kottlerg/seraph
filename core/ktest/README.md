@@ -319,6 +319,7 @@ concurrent notification and queue events.
 | `cpu_stop_restart.rs` | An application processor stops and starts again ([core/kernel/docs/cpu-stop.md](../kernel/docs/cpu-stop.md) § The test entry): the refusals; each sampled CPU, whose waiting threads run after its start in the order of their levels with their vector registers intact; one CPU stopped while the others run, for unmaps, placement, new interrupt targets, the watchdogs, stale translations and a source it serves; unpinned threads queued on a stopped CPU, which stay there until its start; a level-triggered line (up to 16 CPUs), which the boot CPU delivers while every other CPU is stopped, and which, routed when the boot CPU has no free slot, is delivered at the start of its CPU and at its next assertion when it asserted while that CPU was stopped; and stops and starts under wakes on every CPU. A release kernel refuses the query, and only the refusals run there |
 | `idle_past_watchdog_threshold.rs` | Every CPU idles past the all-idle softlockup threshold (ktest's only thread sleeps 4.5 s) and the kernel prints no `=== WATCHDOG` dump, since an idle system is not a stall ([core/kernel/docs/scheduling-internals.md § Softlockup Watchdog](../kernel/docs/scheduling-internals.md#softlockup-watchdog)); the failure is the kernel's dump, which `run --runs` and CI count as a failed boot |
 | `timed_sleep_each_cpu.rs` | A 20 ms sleep pinned to each CPU in turn, the boot CPU included, ends at its deadline, at most 250 ms late, with every other CPU idle: each CPU times out its own sleep list ([core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants](../kernel/docs/thread-lifecycle-and-sleep.md#sleep-list-invariants)) |
+| `idle_tick_stops.rs` | An idle CPU stops its tick: over a 1 s sleep pinned to each of the first four CPUs, the CPU's idle thread halts (`SYS_SYSTEM_INFO(IdleHalts)`) at most once per 500 ms and ten times more. The tick starts again for a thread that a wake from another CPU brings the idle CPU, which counts its own fair ticks there (`SYS_SYSTEM_INFO(FairTicks)`), on the boot CPU and on CPU 1 ([core/kernel/docs/scheduler.md § The Stopped Tick](../kernel/docs/scheduler.md#the-stopped-tick)) |
 
 Architecture-only Tier 2 scenarios live under `src/arch/<arch>/` and run through
 `crate::arch::run_integration`. On x86-64, `src/arch/x86_64/syscall_rflags_hardening.rs` checks that
@@ -332,9 +333,9 @@ load from any 2 MiB slot of the kernel image window, every one of which is deliv
 `#GP` instead of returning a kernel address; `src/arch/x86_64/ioport_revoke.rs` checks that revoking
 an `IoPort` cap withdraws the port access bound through its descendant from a reader on another CPU,
 whose next port read raises `#GP`. `src/arch/x86_64/ioport_switch.rs` checks that a thread's port
-permissions follow it across CPUs and context switches: a bind made while the thread runs on
-another CPU, a withdrawal made while it is switched out, and an unbound thread and a differently
-bound one each denied the port on a CPU whose TSS holds a bound thread's bitmap.
+permissions follow it across CPUs and context switches: a bind made while the thread runs on another
+CPU, a withdrawal made while it is switched out, and an unbound thread and a differently bound one
+each denied the port on a CPU whose TSS holds a bound thread's bitmap.
 `src/arch/x86_64/trap_redelivery.rs` checks that a fault-handler rebind redelivers a single-step
 `#DB`, a trap whose saved instruction pointer is past the stepped instruction, from the kernel: the
 second endpoint's message names the same instruction pointer, and the thread, its TF cleared,
@@ -349,19 +350,20 @@ on every CPU, the case pinned there in turn, the controls in effect equal the se
 inputs, the selection, and the controls in effect on every CPU (or on the first that differs).
 `src/arch/x86_64/irq_level_no_false_recovery.rs` checks that a level-triggered line held asserted
 across six stuck-entry check periods, acknowledged at each delivery, is delivered at every unmask,
-and that neither that storm nor the idle line after it logs an I/O APIC stuck-entry recovery
+that neither that storm nor the idle line after it logs an I/O APIC stuck-entry recovery
 ([core/kernel/src/arch/x86_64/ioapic.rs](../kernel/src/arch/x86_64/ioapic.rs) module doc § Stuck
-entries). On RISC-V, `src/arch/riscv64/sbi_gating.rs` checks that `SYS_SBI_CALL` refuses, through a
-cap holding every right, the SBI extensions outside the kernel floor (TIME, HSM, PMU, SUSP, DBCN and
+entries), and that the line's CPU, idle with its tick stopped, takes a timer interrupt for each
+check. On RISC-V, `src/arch/riscv64/sbi_gating.rs` checks that `SYS_SBI_CALL` refuses, through a cap
+holding every right, the SBI extensions outside the kernel floor (TIME, HSM, PMU, SUSP, DBCN and
 CPPC), a function of an admitted extension outside it (SRST function 1, Base function 7) and a
 reserved reset type, and refuses an admitted call the cap lacks the right for, and
 `src/arch/riscv64/single_step.rs` checks that a handler steps a thread of a fresh address space
-through a stub written there, one
-instruction at a time, by planting `c.ebreak` at the successor `riscv_step` computes (with
-`SYS_THREAD_WRITE_MEM` and `THREAD_MEM_TEXT`): each step's `FAULT_EXC_BREAKPOINT` names the stub's
-next instruction across a fall-through, a taken and a not-taken branch, `jal`, `c.addi`, a not-taken
-`c.beqz`, `c.j`, `auipc` and `jalr`, and the stub reads back as written, as [docs/fault-handling.md
-§ Debugging](../../docs/fault-handling.md#debugging) defines.
+through a stub written there, one instruction at a time, by planting `c.ebreak` at the successor
+`riscv_step` computes (with `SYS_THREAD_WRITE_MEM` and `THREAD_MEM_TEXT`): each step's
+`FAULT_EXC_BREAKPOINT` names the stub's next instruction across a fall-through, a taken and a
+not-taken branch, `jal`, `c.addi`, a not-taken `c.beqz`, `c.j`, `auipc` and `jalr`, and the stub
+reads back as written, as [docs/fault-handling.md §
+Debugging](../../docs/fault-handling.md#debugging) defines.
 
 ### Tier S — `src/stress/`
 

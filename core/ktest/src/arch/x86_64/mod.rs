@@ -49,7 +49,8 @@
 //!   every CPU are the ones selected, and the selection follows the design
 //!   note's rule over the reported inputs
 //! - `irq_level_no_false_recovery.rs` — the I/O APIC's stuck-entry check
-//!   recovers no level-triggered line that is delivering, nor one that is idle
+//!   recovers no level-triggered line that is delivering, nor one that is idle,
+//!   and an idle CPU with such a line has its timer interrupt at the checks
 
 mod acpi_shutdown;
 pub mod callee_saved;

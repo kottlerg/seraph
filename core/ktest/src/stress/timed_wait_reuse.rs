@@ -9,16 +9,15 @@
 //!
 //! ## The hazard
 //!
-//! The waiter's own CPU's tick pops an expired timed wait from that CPU's
-//! sleep list and claims it in the same tick, unless every try of the
-//! source's lock meets a holder: then the expiry is carried to a later tick
-//! of that CPU. Between such a pop and its carried claim, a sender can claim
-//! the timed wait, and the woken thread can queue an untimed wait on the same
-//! source. A timer claim of that untimed wait
-//! would time out a wait with no deadline: a notification wait returning 0
-//! bits, or an event receive returning `WouldBlock`. The claim rule that
-//! excludes it is core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep
-//! List Invariants, invariant 6.
+//! The waiter's own CPU's tick ends an expired timed wait. A sender can end it
+//! first, and the woken thread can then begin an untimed wait on the same
+//! source. A timer that had taken the deadline of the timed wait and ended the
+//! untimed one would time out a wait with no deadline: a notification wait
+//! returning 0 bits, or an event receive returning `WouldBlock`. The timer
+//! therefore ends the wait in the hold of the sleep list's lock in which it
+//! takes the deadline off the list, and a thread waits again only once its last
+//! deadline is off that list (core/kernel/docs/wait-protocol.md § Rules,
+//! `ClaimInHold`).
 //!
 //! ## How this exercises it
 //!
@@ -27,25 +26,21 @@
 //! controller, pinned to CPU 1, off the waiter's CPU, delivers during the
 //! timed wait either at once or, in late rounds, after a busy-wait swept
 //! across the deadline (see [`LATE_MIN_US`]), so the delivery and the
-//! timer's claim race; it then releases the untimed wait with a second
+//! timer race for the wait; it then releases the untimed wait with a second
 //! delivery if the waiter has not returned, repeated until it does (a
 //! notification release can coalesce with the first delivery into the timed
 //! wait), and drains any release the waiter left behind before the next
 //! cycle. The waiter runs on CPU 2 when there is one, CPU 0 otherwise: off
-//! the controller's CPU, so a delivery can hold the source's lock while the
-//! waiter's CPU's tick tries it. A round whose tick meets that hold carries
-//! its expiry, and the waiter, woken by the delivery, re-parks before the
-//! carried claim: the hazard. Userspace cannot see a carry, so the test does
-//! not show that a round reached it; the rule that refuses such a claim is
-//! checked by the kernel's host test
-//! `sched::thread::tests::a_carried_expiry_never_claims_a_later_park_of_the_thread`.
+//! the controller's CPU, so a delivery and the tick of the waiter's CPU run
+//! at once. Every order of the two, with the next wait after them, is run by the
+//! kernel's host tests (core/kernel/docs/wait-protocol.md § The Model).
 //!
 //! The test fails if a timed wait returns anything but a delivery or a
 //! timeout, if an untimed wait returns anything but a delivery, or if, for
 //! either source, the late rounds did not end in both deliveries and
-//! timeouts. Userspace cannot see whether a round landed between the pop and
-//! the claim; seeing both outcomes proves the sweep crossed the timer's claim
-//! point, so its finely spaced rounds near that point are the ones that race
+//! timeouts. Userspace cannot see how close a round's delivery and tick came;
+//! seeing both outcomes proves the sweep crossed the point where the timer ends
+//! the wait, so its finely spaced rounds near that point are the ones that race
 //! it. Every wait on the waiter is bounded ([`ENTER_TIMEOUT_US`],
 //! [`RESULT_SPINS`] then [`RELEASE_SLEEPS`]), so a waiter that never enters
 //! its timed wait, or never comes back from its untimed one, fails the test

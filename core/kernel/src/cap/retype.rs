@@ -1946,20 +1946,20 @@ mod tests
     #[test]
     fn an_endpoint_debit_takes_the_class_its_boots_cpu_count_sets()
     {
-        // 80 bytes of wrapper and state, then a hint byte per four CPUs: the
-        // 128-byte bin up to 192 CPUs, the 512-byte bin up to 1728, and whole
+        // 88 bytes of wrapper and state, then a hint byte per four CPUs: the
+        // 128-byte bin up to 160 CPUs, the 512-byte bin up to 1696, and whole
         // pages, split, above.
         use crate::ipc::endpoint::retype_bytes_for;
         use crate::sched::MAX_CPUS;
-        assert_eq!(retype_bytes_for(1), 81);
-        assert_eq!(retype_bytes_for(4), 81);
-        assert_eq!(retype_bytes_for(5), 82);
+        assert_eq!(retype_bytes_for(1), 89);
+        assert_eq!(retype_bytes_for(4), 89);
+        assert_eq!(retype_bytes_for(5), 90);
         for (cpu_count, class) in [
             (1, BIN_128),
-            (192, BIN_128),
-            (193, BIN_512),
-            (1728, BIN_512),
-            (1729, PAGE_SIZE as u64),
+            (160, BIN_128),
+            (161, BIN_512),
+            (1696, BIN_512),
+            (1697, PAGE_SIZE as u64),
         ]
         {
             assert_eq!(
@@ -1969,7 +1969,7 @@ mod tests
             );
         }
         let widest = retype_bytes_for(MAX_CPUS);
-        assert_eq!(widest, 80 + (MAX_CPUS / 4) as u64);
+        assert_eq!(widest, 88 + (MAX_CPUS / 4) as u64);
         assert_eq!(
             subpage_bin_for(round_to_class(widest)).is_some(),
             widest <= BIN_512

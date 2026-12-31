@@ -40,6 +40,7 @@ vfsd/
 │   ├── deadline.rs          # The bound on what one request waits for fs drivers
 │   ├── driver.rs            # Spawning and tearing down fatfs driver instances
 │   ├── endpoint.rs          # The two halves of a driver's endpoint, and the reaper that ends them
+│   │                        # and the caps of a relay no driver answered
 │   ├── fallthrough.rs       # Requests on the synthetic tree the root filesystem answers
 │   ├── grants.rs            # Granting a partition to a mount and cutting a grant off
 │   ├── headroom.rs          # vfsd's own `CSpace` held above a low-water mark of slots

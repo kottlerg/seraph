@@ -4,18 +4,17 @@
 // core/ktest/src/stress/waiter_claimed_delete.rs
 
 //! Stress: delete a waiter's Thread capability while a sender's delivery is
-//! claiming its park, then delete the source it was parked on.
+//! ending its wait, then delete the source it waited at.
 //!
 //! ## The hazard
 //!
-//! `dealloc_object(Thread)` (core/kernel/src/cap/object/mod.rs) unlinks a
-//! parked thread from its source by claiming the park under the source's lock
-//! (core/kernel/docs/thread-lifecycle-and-sleep.md § `dealloc_object(Thread)`
-//! Drain Protocol). A sender may have claimed the park first: it dequeued the
-//! thread and set `wake_in_flight`, and its wake has not yet landed. The
-//! delete must then wait out that wake before it frees the thread (the
-//! wake-in-flight gate), and the wake must find the thread `Exited` and drop
-//! it, with its park binding (`ipc_state`, `blocked_on_object`) cleared. A
+//! The delete of a waiting thread's last capability ends its wait by the exchange
+//! of its wait word, in the hold that marks it `Exited`, and takes it off its
+//! source's queue. A sender may have ended the wait first: it took the thread off
+//! the queue, and its wake has not yet landed. The delete must then wait for that
+//! wake before it frees the thread (`AwaitWake`), and the wake must find the
+//! thread `Exited` and make nothing of it but the last touch that says it is
+//! through (`TouchLast`; both in core/kernel/docs/wait-protocol.md § Rules). A
 //! delete that did not wait lets the sender write to a freed thread; a queue
 //! entry left for the thread is found by the source's later delete, which then
 //! reaches a freed thread.
@@ -33,7 +32,7 @@
 //! waiter has entered a wait (bounded by [`ENTRY_WAIT_US`]; a round that times
 //! out is tallied), spins a varying delay, and deletes the waiter's Thread
 //! capability, its only one, so the thread ends wherever it is: before, during,
-//! or after the sender's claim of the park. The controller then clears the live
+//! or after the sender's end of the wait. The controller then clears the live
 //! flag, waits until the sender is past its last delivery, and deletes the
 //! source's capability. The waiter and the sender run in ktest's own `CSpace`
 //! and use the controller's handles, so each delete is the object's last
@@ -43,12 +42,11 @@
 //! wait); every delivery succeeded (the controller waits the sender out of its
 //! delivery before deleting the source, so none fails legitimately); the waiter
 //! consumed deliveries across the rounds; and some delete landed on a waiter
-//! inside a wait (the race armed). Userspace cannot tell a park the delete
-//! claimed from one a delivery had already claimed, so that interleaving is
-//! reached statistically across the rounds, and each requirement counts the
-//! held rounds; the kernel's debug assertions (a freed object's lock or magic,
-//! `commit_blocked`'s parking-while-linked check, the spurious-resume
-//! tripwires) are the tripwires for an access to a freed thread.
+//! inside a wait (the race armed). Userspace cannot tell a wait the delete
+//! ended from one a delivery had already ended, so that interleaving is reached
+//! statistically across the rounds, and each requirement counts the held
+//! rounds; the kernel's debug assertions (a freed object's lock or magic, the
+//! wait word's own checks) are the tripwires for an access to a freed thread.
 //!
 //! ## What the host must give
 //!

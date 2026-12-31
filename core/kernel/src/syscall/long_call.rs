@@ -34,7 +34,8 @@
 /// slice ([`end_after_batch`]): on riscv64 every TLB shootdown IPI posts it
 /// too, and a set bit with none of these would end the call for a return that
 /// switches nothing. `SOLE_REF` is housekeeping that the return makes
-/// whenever the call ends, and does not stop it; nor does
+/// whenever the call ends, and does not stop it; nor does `SIGNAL`, which the call's
+/// own windows serve (`cap::object::interrupt_window`), nor
 /// `PMU_GRANT`, since the caller reads no counter while in the kernel and
 /// the return applies its grant before it runs in user mode again. An
 /// address-space hold and a hard-affinity move post no bit, so
@@ -218,6 +219,7 @@ mod tests
         assert!(!ends(0, not_consulted));
         assert!(!ends(return_work::SOLE_REF, not_consulted));
         assert!(!ends(return_work::PMU_GRANT, not_consulted));
+        assert!(!ends(return_work::SIGNAL, not_consulted));
         assert!(!ends(
             return_work::SOLE_REF | return_work::PMU_GRANT,
             not_consulted
@@ -226,7 +228,11 @@ mod tests
         // the scheduler's test decides, or one of the kinds the return makes
         // whenever the call ends.
         assert_eq!(
-            STOP_WORK | return_work::PREEMPT | return_work::SOLE_REF | return_work::PMU_GRANT,
+            STOP_WORK
+                | return_work::PREEMPT
+                | return_work::SOLE_REF
+                | return_work::PMU_GRANT
+                | return_work::SIGNAL,
             return_work::AT_SYSCALL
         );
     }

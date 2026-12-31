@@ -53,7 +53,7 @@ const ENDPOINTS: u64 = 4096;
 /// [`ENDPOINTS`]: an attempt inside which no probe was acknowledged grows the
 /// next one's cascade until the call outlasts the probe's delay
 /// (`latency::attempt_growing`), within 16 MiB of endpoints at the 128-byte
-/// size class of up to 192 CPUs.
+/// size class of up to 160 CPUs.
 const MOST_ENDPOINTS: u64 = 32 * ENDPOINTS;
 /// Pages of margin the cascade case's Memory piece holds beyond the pages its
 /// endpoints take ([`endpoint_piece_pages`]).

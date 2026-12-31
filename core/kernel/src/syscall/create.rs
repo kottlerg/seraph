@@ -745,16 +745,15 @@ unsafe fn build_event_queue(
 unsafe fn build_wait_set(carve: &Carve, capacity: u16) -> NonNull<KernelObjectHeader>
 {
     use crate::cap::object::{ObjectType, WaitSetObject};
-    use crate::cap::retype::{WAIT_SET_MEMBERS_OFFSET, wait_set_ring_offset};
+    use crate::cap::retype::WAIT_SET_MEMBERS_OFFSET;
     use crate::ipc::wait_set::{WaitSetMember, WaitSetState};
 
     let state = carve.field::<WaitSetState>(core::mem::size_of::<WaitSetObject>() as u64);
     let members = carve.field::<WaitSetMember>(WAIT_SET_MEMBERS_OFFSET);
-    let ring = carve.field::<u16>(wait_set_ring_offset(u64::from(capacity)));
-    // SAFETY: capacity is in range (`wait_set_capacity`); members and ring lie
-    // in the carved bytes, sized for them, unaliased, and living as long as the
-    // state.
-    let initial = unsafe { WaitSetState::new(capacity, members, ring) };
+    // SAFETY: capacity is in range (`wait_set_capacity`); the members and the ring
+    // after them lie in the carved bytes, sized for them, unaliased, and living as
+    // long as the state.
+    let initial = unsafe { WaitSetState::new(capacity, members) };
     // SAFETY: state lies in the carved bytes, aligned and the caller's alone.
     unsafe { core::ptr::write(state, initial) };
     // SAFETY: forwarded contract; WaitSetObject holds its header first.

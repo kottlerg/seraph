@@ -21,7 +21,7 @@
 //! CPU's `switch()` publishes its registers. The parking CPU's `schedule()`
 //! must leave such a claimed thread alone: requeueing it links it on the
 //! claiming CPU a second time, so that CPU runs it while it is linked, and its
-//! next park trips `commit_blocked`'s "parking while linked" assertion (or
+//! next park trips `block_current`'s "parking while linked" assertion (or
 //! the claiming CPU's hand-back trips "enqueue skipped").
 //!
 //! ## How this exercises it

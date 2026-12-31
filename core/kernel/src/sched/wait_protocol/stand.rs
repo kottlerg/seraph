@@ -12,7 +12,7 @@
 //! copies from and to user memory.
 
 use super::conform::{Conform, Kinds, ThreadView, View, Waiting};
-use super::model::{self, Model, Queue, Run, Wait, short, small};
+use super::model::{self, Link, Model, Phase, Queue, Run, Wait, Word, short, small};
 use crate::cap::cspace::NamedCap;
 use crate::cap::slot::{CapTag, Rights};
 use crate::cap::slot_header::{HeaderWord, SlotHeader};
@@ -20,14 +20,15 @@ use crate::host::{self, Actor, Runs, World};
 use crate::ipc::endpoint::{self, CallRendezvous, EndpointState, RecvMiss};
 use crate::ipc::event_queue::{self, EventEntry, EventQueueState};
 use crate::ipc::notification::{self, NotificationState};
+use crate::ipc::recv_park::Held;
 use crate::ipc::source::{Source, SourceHeader};
 use crate::ipc::wait_set::{self, WaitSetMember, WaitSetState};
 use crate::sched::thread::{
-    self, IpcThreadState, PARK_DISPOSITION_NO_RECEIVER, PARK_DISPOSITION_REPLY,
-    PARK_DISPOSITION_TIMED_OUT, ParkCancel, TCB_MAGIC, ThreadControlBlock, ThreadState,
+    self, IpcThreadState, TCB_MAGIC, ThreadControlBlock, ThreadState, WaitResult,
 };
 use crate::sched::turn::Returned;
-use crate::sched::{self, IDLE_PRIORITY, ParkCommit, PassedThread, Requeue, WakeHint, WakeLink};
+use crate::sched::wait_word::{Ender, Mark, Named};
+use crate::sched::{self, IDLE_PRIORITY, PassedThread, Requeue, WakeHint, WakeLink};
 use crate::sync::atomic::AtomicU32;
 use crate::syscall::ipc::{CallFinish, finish_call, wake_replied, wake_replied_passing};
 use core::mem::MaybeUninit;
@@ -275,6 +276,13 @@ struct Objects
 struct Pools
 {
     ring: [EventEntry; ENTRIES + 1],
+    set: SetArrays,
+}
+
+/// The members of the wait set, and its ready ring.
+#[repr(C)]
+struct SetArrays
+{
     members: [MaybeUninit<WaitSetMember>; MEMBERS],
     ready: [u16; MEMBERS + 1],
 }
@@ -328,8 +336,10 @@ impl Stand
         let at = Box::leak(Box::<Objects>::new_uninit()).as_mut_ptr();
         let pools = Box::into_raw(Box::new(Pools {
             ring: [EventEntry { payload: 0, tag: 0 }; ENTRIES + 1],
-            members: [const { MaybeUninit::uninit() }; MEMBERS],
-            ready: [0; MEMBERS + 1],
+            set: SetArrays {
+                members: [const { MaybeUninit::uninit() }; MEMBERS],
+                ready: [0; MEMBERS + 1],
+            },
         }));
         let stand: &'static Self = Box::leak(Box::new(Self {
             scene,
@@ -397,6 +407,14 @@ impl Stand
         for t in threads.filter(live)
         {
             view.threads[t] = self.thread_view(t);
+            if view.threads[t].run == Run::Exited
+                && view
+                    .cpus
+                    .iter()
+                    .any(|&(current, _)| current == Some(small(t)))
+            {
+                view.threads[t].word = None;
+            }
         }
         Some(view)
     }
@@ -457,22 +475,36 @@ impl Stand
         };
         // SAFETY: the slot is null or one of the world's, which are never freed.
         let slot = unsafe { tcb.recv_park_slot.as_ref() };
-        let linked = !tcb.ipc_wait_queue.load(Ordering::Relaxed).is_null()
-            || slot.is_some_and(|slot| slot.holds(tcb));
+        let queued = !tcb.ipc_wait_queue.load(Ordering::Relaxed).is_null();
+        let (live, owed, mark) = tcb.wait.peek();
+        let link = match slot.and_then(|slot| slot.holds(tcb))
+        {
+            Some(Held::InHand) => Link::InHand,
+            None if !queued => Link::None,
+            Some(Held::Here) | None if mark == Mark::Leaving => Link::Leaving,
+            Some(Held::Here) | None => Link::Linked,
+        };
+        let phase = match (live, owed)
+        {
+            (true, _) => Phase::Waiting,
+            (false, true) => Phase::Ended,
+            (false, false) => Phase::Idle,
+        };
         let told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
         ThreadView {
             run,
             queued: (tcb.queued_on.load(Ordering::Relaxed) >= 0).then(|| small(tcb.resident_cpu)),
             waits: (run == Run::Blocked).then(|| Waiting {
                 on,
-                linked,
                 deadline: small(tcb.sleep_deadline.peek()),
             }),
-            number: small(tcb.park_seq.peek()),
+            word: (run != Run::Running).then_some(Word {
+                phase,
+                link,
+                bound: mark == Mark::Bound,
+            }),
             owes: self.number_of(tcb.reply_tcb.peek()),
-            pending: tcb.wake_pending,
             upcall: tcb.upcall_pending.load(Ordering::Relaxed),
-            pinned: run != Run::Running && tcb.wake_in_flight.peek() != 0,
             told: (small(told[t].len()), told[t].last().map(|&(_, told)| told)),
         }
     }
@@ -580,14 +612,9 @@ impl Stand
         // SAFETY: the ring has the entries, and the pools outlive the queue.
         let queue = unsafe { EventQueueState::new(entries, pools.ring.as_mut_ptr()) };
         let members = u16::try_from(MEMBERS).expect("a few members");
-        // SAFETY: as above, of the members and the ready ring.
-        let set = unsafe {
-            WaitSetState::new(
-                members,
-                pools.members.as_mut_ptr().cast(),
-                pools.ready.as_mut_ptr(),
-            )
-        };
+        let arrays = (&raw mut pools.set).cast();
+        // SAFETY: as above, of the members and the ready ring after them.
+        let set = unsafe { WaitSetState::new(members, arrays) };
         let objects = Objects {
             idle: core::array::from_fn(|cpu| {
                 let state = if first[cpu].is_some()
@@ -657,6 +684,11 @@ impl Stand
             let runs = first[does.on] == Some(t);
             if !runs
             {
+                // A sleep it had is over, and this is the wake that is owed.
+                // SAFETY: the memory is the stand's, and no CPU runs yet.
+                let wait = unsafe { &(*self.tcb(t)).wait };
+                wait.arm(Named::Nowhere);
+                assert!(wait.end(Ender::Waker).is_some());
                 // SAFETY: the thread is on no queue, and no CPU runs yet.
                 unsafe { sched::enqueue_and_wake(self.tcb(t), does.on) };
             }
@@ -693,13 +725,11 @@ impl Stand
             }
             field!(sched_lock);
             field!(context_saved);
-            field!(wake_in_flight);
-            field!(expiry_pins);
+            field!(wait);
+            field!(wait_result);
             field!(reply_tcb);
             field!(sleep_deadline);
             field!(sleep_cpu);
-            field!(park_seq);
-            field!(park_disposition);
             self.world.name(tcb, format!("t{t}"));
         }
         self.world.name(self.notification(), "notification");
@@ -885,7 +915,7 @@ impl Stand
         // SAFETY: the object is not freed yet.
         let lock = unsafe { &(*self.header(on)).lock };
         // SAFETY: the object is drained; no lock is held.
-        unsafe { crate::ipc::wait_out_bound_tickets(lock) };
+        unsafe { crate::ipc::wait_out_tickets(lock) };
         assert!(
             lock.no_ticket_outstanding(),
             "a ticket is out on the lock of the freed {on:?}"
@@ -912,30 +942,30 @@ impl Stand
         }
     }
 
-    /// Wake the thread a post claimed, as each waking system call does.
+    /// Wake the thread whose wait an event ended, as each waking system call does.
     fn wake(tcb: Tcb)
     {
-        // SAFETY: the claim pins the thread until its wake.
+        // SAFETY: the wake it is owed pins the thread.
         let cpu = unsafe { sched::select_target_cpu(tcb) };
         // SAFETY: as above; no lock is held.
         unsafe { sched::enqueue_and_wake(tcb, cpu) };
     }
 
     /// The end of a wait on `on` that found nothing: drop the reference, give
-    /// the CPU up, and take what ended the park.
-    fn parked(&self, tcb: Tcb, on: On) -> Result<(), Told>
+    /// the CPU up, and take what ended the wait.
+    fn waited(&self, tcb: Tcb, on: On) -> Result<(), Told>
     {
         self.release(on, 1);
         Self::resumed(tcb, None)
     }
 
     /// Give the CPU up, to the thread `passed` reserved if there is one, and
-    /// take what ended the park.
+    /// take what ended the wait.
     fn resumed(tcb: Tcb, passed: Option<PassedThread>) -> Result<(), Told>
     {
         if let Some(passed) = passed
         {
-            // SAFETY: the reservation of this act's wake, after its park.
+            // SAFETY: the reservation of this act's wake, its wait committed.
             unsafe { sched::schedule_passing(passed) };
         }
         else
@@ -943,20 +973,21 @@ impl Stand
             // SAFETY: the running thread, holding no lock.
             unsafe { sched::schedule(Requeue::IfRunnable) };
         }
-        // SAFETY: the running thread, after its park.
-        match unsafe { thread::consume_park_cancel(tcb) }
+        // SAFETY: the running thread, back from its wait, holding no lock.
+        match unsafe { crate::ipc::finish_wait(tcb) }
         {
-            ParkCancel::None => Ok(()),
-            ParkCancel::Interrupted => Err(Told::Interrupted),
-            ParkCancel::TimedOut => Err(Told::TimedOut),
-            ParkCancel::NoReceiver => Err(Told::NoReceiver),
+            WaitResult::Delivered => Ok(()),
+            WaitResult::Reply => panic!("a reply for a thread that made no call"),
+            WaitResult::Interrupted => Err(Told::Interrupted),
+            WaitResult::TimedOut => Err(Told::TimedOut),
+            WaitResult::NoReceiver => Err(Told::NoReceiver),
         }
     }
 
     /// Take the word a waker left the running thread.
     fn word(tcb: Tcb) -> u64
     {
-        // SAFETY: the running thread owns its deposit after its park.
+        // SAFETY: the running thread owns its deposit after its wait.
         unsafe { core::mem::take(&mut (*tcb).wakeup_value) }
     }
 
@@ -1058,8 +1089,6 @@ impl Stand
         // lock is held.
         let ended = unsafe { crate::cap::object::end_dying_waits(tcb) };
         assert!(ended, "a scene kills no thread that kills another");
-        // SAFETY: as above.
-        unsafe { sched::expiry_pins_wait(tcb) };
         // SAFETY: nothing names the thread any more.
         unsafe { (*tcb).magic = 0 };
         self.world.free(tcb);
@@ -1084,8 +1113,6 @@ impl Stand
     /// `sys_notification_wait`.
     fn wait(&self, tcb: Tcb, for_ticks: u64) -> Told
     {
-        // SAFETY: the running thread, before its park.
-        unsafe { thread::open_park_episode(tcb) };
         let deadline = Self::deadline(for_ticks);
         // SAFETY: the reference the act took keeps the object.
         let got = unsafe { notification::notification_wait(self.notification(), tcb, deadline) };
@@ -1094,22 +1121,16 @@ impl Stand
             self.release(On::Notification, 1);
             return Told::Bits(short(bits));
         }
-        match self.parked(tcb, On::Notification)
+        match self.waited(tcb, On::Notification)
         {
             Ok(()) => Told::Bits(short(Self::word(tcb))),
-            Err(told) =>
-            {
-                Self::word(tcb);
-                told
-            }
+            Err(told) => told,
         }
     }
 
     /// `sys_event_recv`.
     fn take(&self, tcb: Tcb, for_ticks: u64) -> Told
     {
-        // SAFETY: the running thread, before its park.
-        unsafe { thread::open_park_episode(tcb) };
         let deadline = Self::deadline(for_ticks);
         // SAFETY: the reference the act took keeps the object.
         let got = unsafe { event_queue::event_queue_recv(self.queue(), tcb, deadline) };
@@ -1118,22 +1139,16 @@ impl Stand
             self.release(On::EventQueue, 1);
             return Told::Entry(short(entry.payload));
         }
-        match self.parked(tcb, On::EventQueue)
+        match self.waited(tcb, On::EventQueue)
         {
             Ok(()) => Told::Entry(short(Self::word(tcb))),
-            Err(told) =>
-            {
-                Self::word(tcb);
-                told
-            }
+            Err(told) => told,
         }
     }
 
     /// `sys_wait_set_wait`.
     fn wait_any(&self, tcb: Tcb, for_ticks: u64) -> Told
     {
-        // SAFETY: the running thread, before its park.
-        unsafe { thread::open_park_episode(tcb) };
         let deadline = Self::deadline(for_ticks);
         // SAFETY: the reference the act took keeps the object.
         let got = unsafe { wait_set::waitset_wait(self.set(), tcb, deadline) };
@@ -1142,52 +1157,27 @@ impl Stand
             self.release(On::WaitSet, 1);
             return Told::Badge(short(badge));
         }
-        match self.parked(tcb, On::WaitSet)
+        match self.waited(tcb, On::WaitSet)
         {
             Ok(()) => Told::Badge(short(Self::word(tcb))),
-            Err(told) =>
-            {
-                Self::word(tcb);
-                told
-            }
+            Err(told) => told,
         }
     }
 
     /// `sys_thread_sleep`.
     fn sleep(tcb: Tcb, for_ticks: u64) -> Told
     {
-        // SAFETY: the running thread, before its park.
-        unsafe { thread::open_park_episode(tcb) };
+        // SAFETY: the running thread, whose last wait it has finished.
+        unsafe { thread::begin_wait(tcb, Named::Nowhere) };
+        // SAFETY: the running thread has begun a wait, and holds no lock.
+        unsafe { crate::ipc::arm_timed_park(tcb, Self::deadline(for_ticks)) };
         // SAFETY: as above.
-        unsafe { sched::arm_sleep_deadline(tcb, Self::deadline(for_ticks)) };
-        // SAFETY: as above; no lock is held.
-        let commit = unsafe {
-            sched::commit_blocked_under_local_lock(tcb, IpcThreadState::None, core::ptr::null_mut())
-        };
-        if commit != ParkCommit::Committed
+        let _ = unsafe { sched::commit_wait(tcb, IpcThreadState::None, core::ptr::null_mut()) };
+        match Self::resumed(tcb, None)
         {
-            // SAFETY: the thread did not park, so the deadline is its own.
-            unsafe { (*tcb).sleep_deadline.store(0, Ordering::Relaxed) };
-            if commit == ParkCommit::RefusedWake
-            {
-                return Told::Done;
-            }
-            // SAFETY: the running thread, holding no lock.
-            unsafe { sched::schedule(Requeue::IfRunnable) };
-            return Told::Interrupted;
-        }
-        // SAFETY: the running thread, whose park committed.
-        let _ = unsafe { sched::sleep_list_add(tcb) };
-        // SAFETY: the running thread, holding no lock.
-        unsafe { sched::schedule(Requeue::IfRunnable) };
-        // SAFETY: the running thread, after its park.
-        if unsafe { thread::consume_park_interrupted(tcb) }
-        {
-            Told::Interrupted
-        }
-        else
-        {
-            Told::Done
+            Err(Told::TimedOut) => Told::Done,
+            Err(told) => told,
+            Ok(()) => panic!("nothing is delivered to a sleep"),
         }
     }
 
@@ -1198,11 +1188,6 @@ impl Stand
         // published.
         let msg = unsafe { &mut (*tcb).ipc_msg };
         msg.begin(label, 0);
-        // SAFETY: the running thread, before its park.
-        unsafe { thread::open_park_episode(tcb) };
-        #[cfg(debug_assertions)]
-        // SAFETY: as above.
-        unsafe { &(*tcb).park_episode }.fetch_add(1, Ordering::Relaxed);
         let deadline = Self::deadline(for_ticks);
         // SAFETY: the reference the act took keeps the endpoint; the running
         // thread, holding no lock.
@@ -1219,12 +1204,12 @@ impl Stand
         {
             CallRendezvous::Bound { server, hint } =>
             {
-                // SAFETY: the bind pins the server until this wake.
+                // SAFETY: the wake it is owed pins the server.
                 let target = unsafe { sched::select_wake_target(server, None, hint) };
                 if hint == WakeHint::Sync && target.link == WakeLink::Front
                 {
-                    // SAFETY: as above; the caller's park committed, and the
-                    // reservation goes to finish_call below.
+                    // SAFETY: as above; the caller is blocked, and the reservation
+                    // goes to finish_call below.
                     passed = unsafe { sched::wake_passing(server, target) };
                 }
                 else
@@ -1244,40 +1229,30 @@ impl Stand
         // SAFETY: the running thread, holding no lock; the reservation is this
         // call's.
         unsafe { finish_call(&mut Pin(self), passed) };
-        // SAFETY: the running thread, after its park.
-        let disposition = unsafe { (*tcb).park_disposition.load(Ordering::Acquire) };
-        #[cfg(debug_assertions)]
+        // SAFETY: the running thread, back from its wait, holding no lock.
+        match unsafe { crate::ipc::finish_wait(tcb) }
         {
-            // SAFETY: as above.
-            let parked = unsafe { &(*tcb).park_episode }.load(Ordering::Relaxed);
-            // SAFETY: as above.
-            let told = unsafe { &(*tcb).deposit_episode }.load(Ordering::Relaxed);
-            assert_eq!(parked, told, "a caller resumed with no result");
-        }
-        match disposition
-        {
-            // SAFETY: as above; the result was stamped after the message.
-            PARK_DISPOSITION_REPLY => Told::Reply(short(unsafe { (*tcb).ipc_msg.label })),
-            PARK_DISPOSITION_TIMED_OUT => Told::TimedOut,
-            PARK_DISPOSITION_NO_RECEIVER => Told::NoReceiver,
-            _ => Told::Interrupted,
+            // SAFETY: the reply is in the running thread's own message.
+            WaitResult::Reply => Told::Reply(short(unsafe { (*tcb).ipc_msg.label })),
+            WaitResult::Delivered => panic!("a caller goes on with no result"),
+            WaitResult::TimedOut => Told::TimedOut,
+            WaitResult::NoReceiver => Told::NoReceiver,
+            WaitResult::Interrupted => Told::Interrupted,
         }
     }
 
     /// `sys_ipc_recv`.
     fn receive(&self, tcb: Tcb, for_ticks: u64, answers: &mut Option<u64>) -> Told
     {
-        // SAFETY: the running thread, before its park.
-        unsafe { thread::open_park_episode(tcb) };
         let cap = NamedCap::new(self.receive_cap(), HANDLE);
         let deadline = Self::deadline(for_ticks);
         // SAFETY: the reference the act took keeps the endpoint; the running
         // thread, holding no lock.
         let got = unsafe { endpoint::endpoint_recv(self.endpoint(), cap, tcb, deadline) };
-        if matches!(got, Err(RecvMiss::NoSender | RecvMiss::ParkRefused))
+        if matches!(got, Err(RecvMiss::NoSender | RecvMiss::WaitOver))
         {
             *answers = None;
-            return match self.parked(tcb, On::Endpoint)
+            return match self.waited(tcb, On::Endpoint)
             {
                 Ok(()) => Self::received(tcb, Ok(()), answers),
                 Err(told) => told,
@@ -1301,7 +1276,7 @@ impl Stand
             }
             Err(RecvMiss::NoReceiver) => Told::NoReceiver,
             Err(RecvMiss::Interrupted) => Told::Interrupted,
-            Err(RecvMiss::NoSender | RecvMiss::ParkRefused) => Told::Empty,
+            Err(RecvMiss::NoSender | RecvMiss::WaitOver) => Told::Empty,
         }
     }
 
@@ -1311,12 +1286,12 @@ impl Stand
         // SAFETY: the running thread, holding no lock.
         let caller = unsafe { endpoint::endpoint_reply(tcb) }?;
         let label = answers.take().expect("a bound caller was received");
-        // SAFETY: the claim pins the caller, and makes its message this
-        // reply's, until the wake.
+        // SAFETY: the reply ended the caller's wait. The wake it is owed pins it,
+        // and its message is this reply's until then.
         let msg = unsafe { &mut (*caller).ipc_msg };
         msg.begin(label, 0);
         // SAFETY: as above, of its result.
-        unsafe { thread::stamp_park_deposit(caller, PARK_DISPOSITION_REPLY) };
+        unsafe { thread::leave_result(caller, WaitResult::Reply) };
         // SAFETY: as above; the server is the running thread.
         let returned = unsafe { sched::turn::return_turn(tcb, caller) };
         Some((caller, returned))
@@ -1326,7 +1301,7 @@ impl Stand
     fn wake_caller(tcb: Tcb, caller: Tcb, returned: Returned)
     {
         let hint = sched::fair::reply_hint(returned, || false);
-        // SAFETY: the claim pins the caller until this, its only wake.
+        // SAFETY: this is the wake the caller is owed, which pins it.
         if unsafe { wake_replied(caller, tcb, hint) }
         {
             // SAFETY: the running thread, holding no lock.
@@ -1356,22 +1331,20 @@ impl Stand
             self.release(On::Endpoint, 1);
             return Told::Empty;
         };
-        // SAFETY: the running thread, before its park.
-        unsafe { thread::open_park_episode(tcb) };
         let cap = NamedCap::new(self.receive_cap(), HANDLE);
         let deadline = Self::deadline(for_ticks);
         // SAFETY: the reference the act took keeps the endpoint; the running
         // thread, holding no lock.
         let got = unsafe { endpoint::endpoint_recv(self.endpoint(), cap, tcb, deadline) };
         self.release(On::Endpoint, 1);
-        let parked = matches!(got, Err(RecvMiss::NoSender));
-        let hint = sched::fair::reply_hint(returned, || parked);
-        if parked || matches!(got, Err(RecvMiss::ParkRefused))
+        let blocked = matches!(got, Err(RecvMiss::NoSender));
+        let hint = sched::fair::reply_hint(returned, || blocked);
+        if blocked || matches!(got, Err(RecvMiss::WaitOver))
         {
             let passed = if hint == WakeHint::Sync
             {
-                // SAFETY: the claim pins the caller until this, its only wake;
-                // the server's park committed.
+                // SAFETY: this is the wake the caller is owed, which pins it; the
+                // server is blocked.
                 unsafe { wake_replied_passing(caller) }
             }
             else
@@ -1500,18 +1473,24 @@ impl End<'_>
         }
         for (t, tcb) in self.threads()
         {
-            // A caller is pinned for its reply's wake from the binding on.
-            let bound = tcb.state == ThreadState::Blocked
-                && tcb.ipc_state == IpcThreadState::BlockedOnReply;
-            assert_eq!(
-                tcb.wake_in_flight.peek(),
-                u32::from(bound),
-                "t{t}'s wake pin"
-            );
-            assert_eq!(tcb.expiry_pins.peek(), 0, "t{t} keeps an expiry pin");
+            let waits = tcb.state == ThreadState::Blocked;
+            let mark = match tcb.ipc_state
+            {
+                _ if !waits => Mark::None,
+                IpcThreadState::None => Mark::None,
+                IpcThreadState::BlockedOnReply => Mark::Bound,
+                IpcThreadState::BlockedOnSend
+                | IpcThreadState::BlockedOnFault
+                | IpcThreadState::BlockedOnRecv
+                | IpcThreadState::BlockedOnNotification
+                | IpcThreadState::BlockedOnEventQueue
+                | IpcThreadState::BlockedOnWaitSet => Mark::Linked,
+            };
+            assert_eq!(tcb.wait.peek(), (waits, waits, mark), "t{t}'s word");
             match tcb.state
             {
-                ThreadState::Exited => assert_eq!(tcb.ipc_state, IpcThreadState::None),
+                ThreadState::Exited =>
+                {}
                 ThreadState::Blocked => self.check_wait(t, tcb),
                 state @ (ThreadState::Created
                 | ThreadState::Ready
@@ -1585,8 +1564,8 @@ impl End<'_>
             {
                 linked_at(On::Endpoint);
                 assert!(
-                    self.threads()
-                        .all(|(_, r)| r.ipc_state != IpcThreadState::BlockedOnRecv),
+                    self.threads().all(|(_, r)| r.state != ThreadState::Blocked
+                        || r.ipc_state != IpcThreadState::BlockedOnRecv),
                     "t{t} and a receiver wait for each other"
                 );
             }

@@ -44,8 +44,9 @@ const CSPACE_TOPUP_SLOTS: u64 = 2 * CSPACE_LOW_WATER;
 static HEADROOM: CSpaceHeadroom = CSpaceHeadroom::new(CSPACE_LOW_WATER, CSPACE_TOPUP_SLOTS);
 
 /// Hold vfsd's `CSpace` above [`CSPACE_LOW_WATER`] before an operation
-/// that keeps slots for a session: `OPEN_SESSION`, the making of a session's
-/// endpoint to a driver, and an anchor's walk. A run of failed top-ups is
+/// that keeps slots past its request: `OPEN_SESSION`, the making of a session's
+/// endpoint to a driver, an anchor's walk, and a relay that carries caps, whose
+/// end the reaper may have to finish. A run of failed top-ups is
 /// logged once, whichever thread's top-up failed; no vfsd thread is on
 /// logd's path.
 ///

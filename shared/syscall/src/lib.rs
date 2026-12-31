@@ -638,7 +638,7 @@ pub fn raw_cap_create(
 /// `memory_cap` is the source Memory-cap slot; it MUST carry `RIGHTS_MEM_RETYPE`
 /// and have at least `syscall_abi::retype_class_bytes(d)` of `available_bytes`,
 /// `d` being the boot's Endpoint debit (`SystemInfoType::EndpointRetypeBytes`,
-/// which the CPU count sizes): 128 B up to 192 CPUs, 512 B up to 1728, a page
+/// which the CPU count sizes): 128 B up to 160 CPUs, 512 B up to 1696, a page
 /// above. Bytes are debited from the Memory cap and credited back when the
 /// Endpoint is destroyed.
 ///

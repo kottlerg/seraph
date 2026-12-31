@@ -450,14 +450,16 @@ fn spawn_shutdown(sessiond: &'static Sessiond)
 }
 
 /// Make ready the calling thread, the stop thread or the shutdown thread, to
-/// serve while memory is critical: touch its stack, and park once, since the
-/// first blocking park makes the thread's notification, so a wait for the
-/// tables' lock later allocates nothing. Nothing unparks the thread yet, so
-/// the park waits its 1 ms.
+/// serve while memory is critical: touch its stack, and park once for no time,
+/// which makes the thread's notification and does not block, so a wait for the
+/// tables' lock later allocates nothing. The shutdown thread runs this after
+/// the service threads start, and from then on sessiond's start may wait for
+/// nothing but the CPU, since ubench measures as soon as a service thread
+/// answers it (services/ubench/README.md § Settled CPU).
 fn prepare_for_low_memory()
 {
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
-    std::thread::park_timeout(Duration::from_millis(1));
+    std::thread::park_timeout(Duration::ZERO);
 }
 
 /// Start the thread that serves the resolve endpoint, when sessiond made

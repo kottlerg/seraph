@@ -38,7 +38,7 @@
 //!      controller's reply; the upcall is delivered at that return, before
 //!      the thread runs on, and the reply is intact after it.
 //!   9. **Refused park.** A thread that a post reaches while it spins with no
-//!      syscall has its next blocking syscall, a notification wait, refused:
+//!      syscall has its next blocking syscall, a notification wait, end at once:
 //!      the wait returns `Interrupted` at once, and the upcall is delivered at
 //!      its return.
 //!  10. **Rights.** A Thread cap without `UPCALL` is refused

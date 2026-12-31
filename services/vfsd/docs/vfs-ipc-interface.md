@@ -413,8 +413,10 @@ node:
   and is refused `PermissionDenied` otherwise. A held cap that has died (its driver restarted, or
   its mount was removed) is walked to again once, on the session's endpoint to the driver. A
   request's relay, that walk included, is bounded as a whole by vfsd's fall-through bound (§
-  Bounds); the caps of a relay not answered within it are revoked wherever they went: vfsd relays
-  derivations of the caller's caps, never the caps themselves.
+  Bounds). vfsd relays derivations of the caller's caps, never the caps themselves, and revokes
+  those of a relay not answered within the bound wherever they went. A copy the driver made of one
+  can outlive the answer when the driver made more than 256
+  ([namespace-composition.md](namespace-composition.md) § Revocation).
 
 A driver's answer to a relay comes back as it is. vfsd's own refusal of a request on an anchor is in
 the codes of the request's protocol (`vfsd_session::refusal::refusal_label`): `NsError` for the
@@ -425,6 +427,7 @@ the codes of the request's protocol (`vfsd_session::refusal::refusal_label`): `N
 | The caller's badge carries other rights than the anchor's | — | `PERMISSION_DENIED` |
 | No anchor of the session at the index, or the walk to a dead cap's directory learned that none is there | `NotFound` | `NOT_FOUND` |
 | That walk met a bound (§ Bounds, or the driver's own) | `OutOfResources` | `TOO_MANY_OPEN` |
+| The request carries caps, and vfsd's `CSpace` cannot be topped up or its reaper has no room to take them back | — | `TOO_MANY_OPEN` |
 | That walk failed otherwise, or met a mount being restarted; the relay was not sent, was cut off, or was not answered within the bound | `IoError` | `IO_ERROR` |
 
 vfsd reaches each filesystem driver for a session on an endpoint it makes for that session and

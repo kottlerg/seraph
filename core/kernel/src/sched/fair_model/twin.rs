@@ -757,7 +757,7 @@ impl Kernel
     fn bind_parked(&mut self, caller: Tid, server: Tid)
     {
         // SAFETY: both are live test TCBs.
-        let _ = unsafe { turn::lend_and_take_turn(self.tcbs[server], self.tcbs[caller]) };
+        unsafe { turn::lend_and_take_turn(self.tcbs[server], self.tcbs[caller]) };
         self.bind(server, Some(caller));
         self.block(caller, Place::Called(server));
     }
@@ -808,7 +808,8 @@ impl Kernel
         After::RunsOn
     }
 
-    /// `cancel_park`, with another CPU's step inside the claim.
+    /// The end of the caller's wait from outside (`sched::abandon_wait`), with
+    /// another CPU's step inside `endpoint::take_caller_back`.
     fn cancel(&mut self, caller: Tid, amid: Amid)
     {
         if let Place::Sends(server) = self.places[caller]

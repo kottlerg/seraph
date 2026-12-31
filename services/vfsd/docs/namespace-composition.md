@@ -534,6 +534,15 @@ room for the end of both halves is promised before the endpoint is made, so an
 endpoint that exists can always be ended; a mount or a session's reach for which
 the heap has no such room fails.
 
+A filesystem driver also derives what it likes, from a cap that came with a request
+vfsd relayed to it (§ Session endpoints), and a client can be the driver's accomplice.
+vfsd relays a derivation of its own, and takes it back when the driver did not answer:
+the thread that relayed makes one revoke call for each cap, which ends at most 256
+capabilities, and hands the reaper what is left. The caller is answered then, so a copy
+the driver made past those can outlive the answer until the reaper has reached it. The
+room for each end is promised before the relay, and a request for which there is none
+is refused.
+
 The driver's block-device authority is one grant of virtio-blk's,
 which vfsd ends through the record's `grant`: it retires the grant
 (`BLK_RETIRE_PARTITION` on `grant`), after which virtio-blk ends the
@@ -591,10 +600,12 @@ SEND's parent ends each of them, and serves every request on the endpoint itself
   A held cap that has died (its driver restarted, or its mount was removed) is walked to again once,
   the same way, and the request sent on what the walk found, all within the request's one bound
   (`FALLTHROUGH_TIMEOUT_MS`). A request is answered `NotFound` only when that walk learns that no
-  directory is there; one whose walk meets a bound is answered `OutOfResources`, and one whose walk
-  fails otherwise or meets a mount being restarted, or that is not answered within the bound,
-  `IoError`, the caps it carried revoked wherever they went. A filesystem request reads each in
-  `fs_errors`' codes ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Sessions).
+  directory is there; one whose walk meets a bound is answered `OutOfResources`, as is one with caps
+  that vfsd has no room to take back (§ Revocation, § `CSpace` headroom), which is not relayed; and
+  one whose walk fails otherwise or meets a mount being restarted, or that is not answered within
+  the bound, `IoError`, the caps it carried revoked wherever they went (§ Revocation). A filesystem
+  request reads each in `fs_errors`' codes ([vfs-ipc-interface.md](vfs-ipc-interface.md) §
+  Sessions).
 
 A path that ends on a synthetic node with no mount on it is a root on that node; one that reaches a
 mount, or a name the tree does not hold, is an anchor (`VfsdRootBackend::session_root`).
@@ -792,13 +803,15 @@ anchor's walk, which holds more than that of a request that falls through, for t
 threads, the namespace threads, a receive thread for each session wait set, the watch thread, the
 workers and a restart's thread: about 730 slots.
 
-vfsd holds it before each operation that keeps slots for a session: `OPEN_SESSION`, the making
-of a session's endpoint to a driver (§ Per-session driver endpoints), and an anchor's walk. A
-failed top-up is retried at the next hold, and a run of them is logged once. While the headroom is
-short of the mark and its top-up was refused, the operation keeps no capability, so the slots left
-and the IPC receive reserve the next top-up's reply needs stay free: `OPEN_SESSION` is answered
-`OUT_OF_MEMORY`, a walk that would make an endpoint `NsError::OutOfResources`, and `PATH_ROOT`
-and `OWNER_ROOT` `TABLE_FULL` ([vfs-ipc-interface.md](vfs-ipc-interface.md)).
+vfsd holds it before each operation that keeps slots past its request: `OPEN_SESSION`, the making of
+a session's endpoint to a driver (§ Per-session driver endpoints), an anchor's walk, and a relay
+that carries caps, whose end the reaper may have to finish (§ Revocation). A failed top-up is
+retried at the next hold, and a run of them is logged once. While the headroom is short of the mark
+and its top-up was refused, the operation keeps no capability, so the slots left and the IPC receive
+reserve the next top-up's reply needs stay free: `OPEN_SESSION` is answered `OUT_OF_MEMORY`, a walk
+that would make an endpoint and a request with caps on an anchor `NsError::OutOfResources`
+(`TOO_MANY_OPEN` in `fs_errors`' codes), and `PATH_ROOT` and `OWNER_ROOT` `TABLE_FULL`
+([vfs-ipc-interface.md](vfs-ipc-interface.md)).
 
 ---
 

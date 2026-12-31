@@ -15,7 +15,7 @@
 //! ticket taken, a lock served, a read or write under held locks):
 //! - a signaller holding a pin on the source (`notification_send`,
 //!   `event_queue_post`, `endpoint_call`): the source lock, the back-pointer
-//!   read, the wait-set lock under it (`waitset_notify`);
+//!   read, the wait-set lock under it (`SetPass::hold`);
 //! - a waiter holding a pin on the wait set (`waitset_wait`'s readiness walk):
 //!   the wait-set lock, then a read of an occupied member's source state;
 //! - a remover and an adder, each pinning both objects (`sys_wait_set_remove`,
@@ -23,7 +23,7 @@
 //! - the source's teardown, once no pin on the source is left: the source lock;
 //!   with the back-pointer set, the wait-set lock under it, the member vacated
 //!   and the back-pointer cleared; then the lock taken once more
-//!   ([`super::wait_out_bound_tickets`]) and the source freed;
+//!   ([`super::wait_out_tickets`]) and the source freed;
 //! - the wait set's teardown, once no pin on it is left: the wait-set lock; for
 //!   an occupied member, a ticket on the source lock taken under it, held at
 //!   once both locks and the member detached, or queued, the wait-set lock
@@ -371,7 +371,7 @@ impl World
             Signaller::WaitW(t) if w.w.served(t) => Signaller::HoldBoth,
             Signaller::HoldBoth =>
             {
-                // waitset_notify reads the member under both locks.
+                // SetPass::hold reads the member under both locks.
                 if !w.member
                 {
                     return Err(Violation::Inconsistent);

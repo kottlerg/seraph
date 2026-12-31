@@ -20,7 +20,7 @@ const CALL: Act = Act::Call { for_ticks: 0 };
 const RECEIVE: Act = Act::Receive { for_ticks: 0 };
 const REPLY_RECEIVE: Act = Act::ReplyReceive { for_ticks: 0 };
 
-const WHOLE: Runs = Runs::Every(4000);
+const WHOLE: Runs = Runs::Every(10_000);
 const DRAWN: Runs = Runs::Drawn(300);
 
 /// A scene, and sets of what its threads are told that some run ends in.
@@ -183,6 +183,45 @@ const WAIT_SET: &[Case] = &[
             runs: DRAWN,
         },
         reached: &[],
+    },
+    Case {
+        // The wait at the set is over while the call has the CPU of its thread,
+        // so the call tells the set in several holds, and a server comes in one.
+        name: "set_call_past",
+        scene: Scene {
+            cpus: 2,
+            ticks: &[2],
+            members: &[On::Endpoint],
+            threads: &[
+                on(0, &[Act::WaitAny { for_ticks: 1 }]),
+                on(0, &[CALL]),
+                on(1, &[RECEIVE, Act::Reply]),
+            ],
+            runs: Runs::Drawn(2000),
+        },
+        reached: &[
+            &[&[TimedOut], &[Reply(512)], &[Call(512), Done]],
+            &[&[Badge(0)], &[Reply(512)], &[Call(512), Done]],
+        ],
+    },
+    Case {
+        // The same for a call that goes past a receive that is over.
+        name: "call_past",
+        scene: Scene {
+            cpus: 2,
+            ticks: &[2],
+            members: &[],
+            threads: &[
+                on(0, &[Act::Receive { for_ticks: 1 }]),
+                on(0, &[Act::Call { for_ticks: 1 }]),
+                on(1, &[RECEIVE, Act::Reply]),
+            ],
+            runs: Runs::Drawn(2000),
+        },
+        reached: &[
+            &[&[TimedOut], &[Reply(512)], &[Call(512), Done]],
+            &[&[TimedOut], &[TimedOut], &[]],
+        ],
     },
 ];
 

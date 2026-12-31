@@ -798,8 +798,8 @@ reaches the IPC source it was parked on only while that source is live (see [Cap
 Internals](../core/kernel/docs/capability-internals.md#storage-hybrid-radix-directory) § Storage:
 Hybrid Radix Directory and
 [thread-lifecycle-and-sleep.md](../core/kernel/docs/thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol)
-§ `dealloc_object(Thread)` Drain Protocol, step 10); a waker that claimed the thread (device IRQ
-delivery, fault delivery, a death post) keeps that source live until its wake completes.
+§ `dealloc_object(Thread)` Drain Protocol, steps 7 and 10); an event that ends a wait (device IRQ
+delivery, fault delivery, a death post) keeps that source live while it uses it.
 
 ### Exit reason
 

@@ -21,6 +21,22 @@ pub const SYSCALL_NR_OFFSET: usize = syscall_abi::REGS_RISCV64_X1_OFFSET + 16 * 
 /// `x10`).
 pub const SYSCALL_ARG0_OFFSET: usize = syscall_abi::REGS_RISCV64_X1_OFFSET + 9 * 8;
 
+/// Byte offset of the register an `ecall` returns its primary result in (`a0`).
+pub const SYSCALL_RET_OFFSET: usize = SYSCALL_ARG0_OFFSET;
+
+/// Byte offsets of the registers an `ecall` takes its first four arguments in
+/// (`a0` to `a3`).
+pub const SYSCALL_ARGS_OFFSETS: [usize; 4] = [
+    SYSCALL_ARG0_OFFSET,
+    SYSCALL_ARG0_OFFSET + 8,
+    SYSCALL_ARG0_OFFSET + 2 * 8,
+    SYSCALL_ARG0_OFFSET + 3 * 8,
+];
+
+/// The software breakpoint a debugger plants in a text: `c.ebreak`, which fits
+/// where any instruction starts.
+pub const BREAKPOINT: [u8; 2] = [0x02, 0x90];
+
 /// How far before the instruction pointer of a thread blocked in a syscall its
 /// `ecall` starts: the frame holds the `ecall`'s own address.
 pub const SYSCALL_INSN_BEFORE_IP: u64 = 0;

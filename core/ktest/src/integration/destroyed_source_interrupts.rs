@@ -7,9 +7,9 @@
 //! returns `Interrupted` when that object is destroyed under it — never a
 //! success carrying a payload nobody sent.
 //!
-//! The source's dealloc wake claims every queued waiter under the source lock
-//! and stamps its park episode `INTERRUPTED`; each waiter's resume consumes
-//! the stamp before reading `wakeup_value`. One phase per source, each with
+//! The source's dealloc ends every queued waiter's wait under the source lock
+//! and leaves its result `Interrupted`; each waiter reads the result when it goes
+//! on, before it reads `wakeup_value`. One phase per source, each with
 //! two queued waiters:
 //!
 //!   1. **`notification_wait`** (untimed).

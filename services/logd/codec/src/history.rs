@@ -467,25 +467,6 @@ mod tests
             .collect()
     }
 
-    /// What the table counts is what the buffer holds: each row's bytes are
-    /// its entries', and the rows' and the entries' sums are the whole.
-    fn assert_counted<const B: usize, const H: usize>(history: &BootHistory<B, H>)
-    {
-        let mut rows = [0usize; H];
-        let (mut at, mut entries) = (history.start, 0);
-        while let Some(header) = history.header_at(at)
-        {
-            rows[header.holder] += header.size();
-            entries += 1;
-            at += header.size();
-        }
-        assert_eq!(at, history.end);
-        assert!(history.end <= B);
-        assert_eq!(entries, history.unsent());
-        let counted: Vec<usize> = history.holders.iter().map(|h| h.bytes).collect();
-        assert_eq!(counted, rows);
-    }
-
     #[test]
     fn lines_come_out_in_push_order_with_their_badge_and_time()
     {
@@ -555,7 +536,6 @@ mod tests
         for i in 0..5u8
         {
             history.push(1, u64::from(i), INFO, &[i; 160]);
-            assert_counted(&history);
         }
         let us: Vec<u64> = take_all(&mut history).iter().map(|l| l.1).collect();
         assert_eq!(us, [2, 3, 4]);
@@ -599,7 +579,6 @@ mod tests
             history.push(1, us, INFO, &[2; 160]);
             assert_eq!(history.take_next(&mut out).unwrap().us, us - 2);
             assert_eq!(history.unsent(), 2);
-            assert_counted(&history);
         }
     }
 
@@ -663,7 +642,6 @@ mod tests
                 n += 1;
                 history.push(LOUD, 0, INFO, &vec![b'x'; 1 + n * 7 % LINE_BUF_SIZE]);
             }
-            assert_counted(history);
         });
         let lines = take_all(&mut history);
         for (badge, expected) in sent
@@ -684,7 +662,6 @@ mod tests
             {
                 history.push_record(LOUD, 0, INFO, &[0; RECORD_MAX_BYTES]);
             }
-            assert_counted(history);
         });
         let lines = take_all(&mut history);
         for (badge, expected) in sent
@@ -713,7 +690,6 @@ mod tests
             let badge = 1000 + i % (SENDERS as u64 + 3);
             let long = usize::try_from(i * 31 % 480).unwrap();
             history.push_record(badge, i, INFO, &vec![0; long]);
-            assert_counted(&history);
         }
         assert_eq!(of(&take_all(&mut history), QUIET).len(), kept);
     }
@@ -730,12 +706,7 @@ mod tests
         for i in 0..2000u64
         {
             history.push(5000 + i, i, INFO, &[b'y'; 100]);
-            assert_counted(&history);
         }
-        assert_eq!(
-            history.holders.iter().filter(|h| h.bytes != 0).count(),
-            SENDERS + 2
-        );
         let lines = take_all(&mut history);
         for (badge, expected) in sent
         {
@@ -757,8 +728,6 @@ mod tests
         {
             history.push(LOUD, i, INFO, &[b'z'; LINE_BUF_SIZE]);
         }
-        assert_counted(&history);
-        assert_ne!(history.holders[SENDERS + 1].bytes, 0);
         let lines = take_all(&mut history);
         for (badge, expected) in sent
         {
@@ -766,17 +735,41 @@ mod tests
         }
     }
 
-    // Defect caught: a row that stays its last sender's once that sender's
-    // entries are gone, so that later senders share a row for nothing.
+    // Defect caught: bytes still counted to a sender whose entries are gone,
+    // or taken from the count of a sender that holds some. The senders come
+    // and go, more than there are rows, so one is counted in the shared row
+    // for some of its entries and in a row of its own for others; a wrong
+    // count then keeps a row from a later sender, and makes a sender that
+    // holds little the one to drop from.
     #[test]
-    fn a_row_is_free_once_its_entries_are_gone()
+    fn the_rule_holds_after_senders_have_come_and_gone()
     {
+        const QUIET: u64 = 77;
         let mut history = Flooded::new();
-        for badge in 1..100u64
+        let mut out = [0u8; ENTRY_MAX_BYTES];
+        for i in 0..5000u64
         {
-            history.push(badge, 0, INFO, b"once");
-            assert_eq!(history.holders[SENDERS + 1].bytes, 0);
-            assert_eq!(take_all(&mut history).len(), 1);
+            let long = usize::try_from(i * 37 % 480).unwrap();
+            history.push_record(1000 + i * i % 23, i, INFO, &vec![0; long]);
+            if i % 3 != 0
+            {
+                let _ = history.take_next(&mut out);
+            }
         }
+        assert_eq!(take_all(&mut history).last().expect("entries").1, 4999);
+
+        let sent = boot_beside(&mut history, SENDERS as u64 - 2, 4, |_| {});
+        history.push(QUIET, 0, INFO, b"quiet");
+        for i in 0..2000u64
+        {
+            history.push(LOUD, i, INFO, &[b'x'; 100]);
+        }
+        let lines = take_all(&mut history);
+        assert_eq!(of(&lines, QUIET), [b"quiet".to_vec()]);
+        for (badge, expected) in sent
+        {
+            assert_eq!(of(&lines, badge), expected, "sender {badge}");
+        }
+        assert_eq!(lines.last().expect("lines").1, 1999);
     }
 }

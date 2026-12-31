@@ -15,10 +15,9 @@
 //!
 //! The phase ends the boot's entropyd through the debug authority, and awaits
 //! the line of the instance svcmgr restarts under the recipe's
-//! `restart = on_failure`, so that one line shows both paths of the
-//! `EntropyControl` copy: svcmgr's launch gives it, and a restart gives it
-//! again. The line is read from the history of that instance's badge, so the
-//! boot instance's cannot stand for it.
+//! `restart = on_failure`: that line shows that svcmgr gives a restarted
+//! instance the `EntropyControl` copy again. It is read from the history of
+//! that instance's badge, so the boot instance's cannot stand for it.
 //! Runs before the `logd_restart` phase, which replaces logd's table.
 
 use std::time::Duration;

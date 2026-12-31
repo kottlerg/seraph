@@ -331,7 +331,7 @@ pub fn case(case: TestCase) -> Case
         },
         // One boot per cause the architecture has.
         TestCase::Shutdown => Case {
-            arches: &[(Arch::X86_64, 11), (Arch::Riscv64, 10)],
+            arches: &[(Arch::X86_64, 12), (Arch::Riscv64, 11)],
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[CaseOption::Cause],

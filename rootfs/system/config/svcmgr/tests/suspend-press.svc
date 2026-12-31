@@ -1,0 +1,16 @@
+# /system/tests/svctest suspend — a fixture of the shutdown test.
+#
+# Recipe lives under /system/config/svcmgr/tests/, which svcmgr does NOT scan.
+# The `shutdown` case's `power-button` boot stages it into
+# /system/config/svcmgr/services/. svctest's `suspend` role sends pwrmgr a
+# SUSPEND with each delay named here, in milliseconds, 0 for none, through its
+# one seed, pwrmgr.suspend, the SUSPEND_AUTHORITY-tokened SEND.
+# The host presses the power button in the first and wakes the machine from the
+# second.
+# See xtask/README.md § The `shutdown` case.
+binary    = /system/tests/svctest
+argv      = svctest suspend 0 0
+restart   = never
+critical  = no
+namespace = none
+seed      = pwrmgr.suspend

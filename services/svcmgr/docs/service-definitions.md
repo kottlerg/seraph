@@ -775,15 +775,15 @@ restores them ([services/swapd/README.md](../../swapd/README.md)).
 
 A service on the path of a wake from a system sleep is a reserve service too: from the `SUSPEND` of
 the swap disk's driver to its `RESUME`, no page can come back from disk or leave for it, so the
-machine must come back whatever its memory
-([memmgr Memory Pool § Disk tier](../../memmgr/docs/memory-pool.md#disk-tier), **A system sleep**).
-That is why the last two recipes, pwrmgr's and acpid's, set the key and an actuator's must: acpid
-prepares the hardware for the sleep and handles its events after the wake, both while the disks are
-held. pwrmgr's pages are
-never evicted without it, since svcmgr creates it pinned, but outside the reserve memmgr refuses its
-growth at the growth floor, which ends it, and its restart waits for memory as above. The cost is a
-reserve service's: with the whole reserve spent, the create of pwrmgr's next instance is refused and
-it stays down for good, where outside the reserve its restart would have waited.
+machine must come back whatever its memory ([memmgr Memory Pool § Disk
+tier](../../memmgr/docs/memory-pool.md#disk-tier), **A system sleep**). That is why pwrmgr's and
+acpid's recipes set the key, and why a shutdown actuator's must: pwrmgr takes the machine through
+the sleep, and acpid prepares the hardware for it and handles its events after the wake, all while
+the disks are held. pwrmgr's pages are never evicted without it, since svcmgr creates it pinned, but
+outside the reserve memmgr refuses its growth at the growth floor, which ends it, and its restart
+waits for memory as above. The cost is a reserve service's: with the whole reserve spent, the create
+of pwrmgr's next instance is refused and it stays down for good, where outside the reserve its
+restart would have waited.
 
 With logd in the reserve, every `critical = yes` service is a reserve node. The rule reaches past
 svcmgr's recipes: the servers a reserve service's restart reads its binary through are reserve nodes

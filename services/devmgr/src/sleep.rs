@@ -842,6 +842,9 @@ impl phase::Machine for Moves<'_, '_, '_>
         suspended
     }
 
+    // Kept out of line: the `shutdown` case's `power-button` cause stops the
+    // machine here, in the last step before a sleep.
+    #[inline(never)]
     fn quiet(&mut self, _clear: &Clear) -> Result<(), NotQuiet>
     {
         self.machine.hotplug.pause();
@@ -887,6 +890,9 @@ impl phase::Machine for Moves<'_, '_, '_>
         }
     }
 
+    // Kept out of line: the `shutdown` case's `wake-devmgr` cause kills devmgr
+    // here, in the first step after a wake.
+    #[inline(never)]
     fn restore(&mut self)
     {
         let held = &mut *self.held;

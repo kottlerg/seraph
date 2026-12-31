@@ -594,7 +594,7 @@ fn launch(
 /// `shutdown_at`, whose kill or wedge resumed the target at `killed_at`, and
 /// whose serial stream ended at `ended_at` (`None`: not within the power-off
 /// budget): a power-off at least `floor` after the kill passes.
-fn judge(
+pub(super) fn judge(
     reason: &str,
     shutdown_at: Instant,
     killed_at: Instant,

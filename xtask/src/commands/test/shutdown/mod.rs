@@ -11,7 +11,11 @@
 //! - `reboot` ([`reboot`]): the `reboot` fixture's `REBOOT` resets the
 //!   machine, reason `guest-reset`.
 //! - `power-button` ([`power_button`], `x86_64` only): a press of the ACPI
-//!   power button over QMP powers it off, reason `guest-shutdown`.
+//!   power button over QMP powers it off, reason `guest-shutdown`, after one
+//!   that aborted a sleep and one that ended a sleep, neither of which may.
+//! - `wake-devmgr` ([`wake_devmgr`]): devmgr's death in its first step after a
+//!   wake, made from outside the guest, powers it off, reason
+//!   `guest-shutdown`, since no device comes back.
 //! - `memmgr`, `procmgr`, `procmgr-reaper`, `svcmgr`, `devmgr`, `vfsd`,
 //!   `logd` ([`core_death`]): the death of that core or critical service,
 //!   made from outside the guest, powers it off, reason `guest-shutdown`.
@@ -28,13 +32,16 @@
 mod core_death;
 mod power_button;
 mod reboot;
+mod sleeper;
+mod wake_devmgr;
 
-use crate::error::{Result, bail};
+use crate::error::{Context as _, Result, bail};
 
 use crate::argparse::ValueEnum as _;
 use crate::cli::ShutdownCause;
 use crate::commands::test::cases::CaseArgs;
 use crate::context::Context;
+use crate::disk::DiskLayout;
 use crate::qemu::validate_sysroot_for_launch;
 use crate::util::step;
 
@@ -54,6 +61,7 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
         {
             ShutdownCause::Reboot => reboot::run(ctx, args),
             ShutdownCause::PowerButton => power_button::run(ctx, args),
+            ShutdownCause::WakeDevmgr => wake_devmgr::run(ctx, args),
             ShutdownCause::Memmgr => core_death::run(ctx, args, Target::Memmgr),
             ShutdownCause::MemmgrLoop => core_death::run(ctx, args, Target::MemmgrLoop),
             ShutdownCause::MemmgrDeadlock => core_death::run(ctx, args, Target::MemmgrDeadlock),
@@ -84,4 +92,33 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
         passed.join(", ")
     ));
     Ok(())
+}
+
+/// Run `boot` on disk images that hold the test recipe `recipe`, as `cargo
+/// xtask build` installs it under `system/config/svcmgr/tests/`, among the
+/// recipes svcmgr launches. The recipe is always removed again and the images
+/// repacked in the layout they had.
+fn with_fixture(
+    ctx: &Context,
+    args: &CaseArgs,
+    recipe: &str,
+    boot: impl FnOnce(DiskLayout) -> Result<()>,
+) -> Result<()>
+{
+    let services = ctx.sysroot.join("system/config/svcmgr");
+    let staged = services.join("services").join(recipe);
+    let source = services.join("tests").join(recipe);
+    // Read before staging, so a failed staging repack cannot change the
+    // layout the restore writes.
+    let layout = crate::disk::current_layout(ctx)?;
+    std::fs::copy(&source, &staged)
+        .with_context(|| format!("staging {} as {}", source.display(), staged.display()))?;
+    let booted = crate::disk::create_disk_image(ctx, args.arch, layout).and_then(|()| boot(layout));
+    // Restore first, and surface its failure ahead of the boot's: a recipe
+    // left staged would take every later boot down.
+    std::fs::remove_file(&staged)
+        .with_context(|| format!("removing {}", staged.display()))
+        .and_then(|()| crate::disk::create_disk_image(ctx, args.arch, layout))
+        .context("restoring the disk images without the fixture")?;
+    booted
 }

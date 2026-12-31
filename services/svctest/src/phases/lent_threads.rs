@@ -10,14 +10,18 @@
 //!
 //! `procmgr_lent_threads` attaches to a `lent-threads` child, derives copies of
 //! a registered thread's cap, and lets the thread exit: the attach that then
-//! finds it gone answers in a small part of the time a revoke of the copies
-//! takes, and the copies end after it. Then the child declares itself
-//! undebuggable with copies left below two threads that run, more than one
-//! request ends: at its `SUCCESS` no copy is left, and neither thread is bound
-//! to svctest, their debugger.
+//! finds it gone is answered while most of the copies still stand, and they
+//! end after it. That is the order of two events and not a time, and the
+//! thread that reads it runs at a strict-priority level ([`MEASURE_LEVEL`]),
+//! above procmgr's retire thread while that ends the copies, so it holds on a
+//! machine of one CPU too. Then the child declares itself undebuggable with
+//! copies left below two threads that run, more than one request ends: at its
+//! `SUCCESS` no copy is left, and neither thread is bound to svctest, their
+//! debugger.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::seraph::startup_info;
+use std::os::seraph::thread::BuilderExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -30,9 +34,10 @@ use syscall_abi::{
 
 use crate::bootstrap::Caps;
 use crate::phases::crash::DEBUGGER_BADGE;
+use crate::phases::destroy_share::MEASURE_LEVEL;
 use crate::phases::memory_objects::call;
 use crate::phases::swap::{listed_badges, spawned_badge};
-use crate::phases::unmount::{assert_copies_end, derive_many};
+use crate::phases::unmount::{assert_copies_end, derive_many, is_live};
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -66,15 +71,20 @@ const DERIVED: usize = 16_384;
 /// Slots the phase takes beside its copies.
 const CSPACE_MARGIN: u64 = 64;
 
-/// The most rounds with an exiting thread. The least time of each kind counts,
-/// and the rounds stop once the bound holds: a host that takes a CPU away for a
-/// round only adds rounds, and a procmgr that ends the copies in the attach
-/// needs svctest's own time in every one.
+/// Copies between two that the phase reads when the attach is answered: the
+/// most one of the retire thread's calls ends, so the reads take a small part
+/// of the time the copies' end does.
+const SAMPLE_STEP: usize = 256;
+
+/// The most rounds with an exiting thread. One round in which the copies
+/// outlive the attach is enough: a host that takes the reading thread's CPU
+/// away for a round only adds rounds, and a procmgr that ends the copies in
+/// the attach leaves none in any.
 const ROUNDS: u32 = 16;
 
-/// The attach must take at most one part in this many of the time svctest's own
-/// revoke of as many copies takes.
-const ATTACH_SHARE: u32 = 4;
+/// At most one part in this many of the copies read may have ended when the
+/// attach is answered.
+const ENDED_SHARE: usize = 4;
 
 /// Copies below the first thread at the declaration: more than the
 /// `process_table::retire::DECLARE_REVOKES` calls of one request end.
@@ -281,19 +291,27 @@ fn lent_threads_phase(caps: &Caps)
         "{PHASE}: funding svctest's CSpace"
     );
     let mut child = Debuggee::spawn(authority);
-    exited_threads(authority, &mut child);
+    let mut child = std::thread::Builder::new()
+        .spawn_at_priority(MEASURE_LEVEL, move || {
+            exited_threads(authority, &mut child);
+            child
+        })
+        .unwrap_or_else(|e| panic!("{PHASE}: spawning the measuring thread failed: {e}"))
+        .join()
+        .unwrap_or_else(|_| panic!("{PHASE}: the measuring thread panicked"));
     declaration(authority, &mut child);
     child.finish();
 }
 
 /// The attach that finds a thread gone below whose cap [`DERIVED`] copies lie
-/// takes at most one part in [`ATTACH_SHARE`] of the time svctest's own revoke
-/// of as many takes, and lists the thread no more; every copy ends after it.
+/// is answered with at most one part in [`ENDED_SHARE`] of them ended, and
+/// lists the thread no more; every copy ends after it. Runs at
+/// [`MEASURE_LEVEL`].
 fn exited_threads(authority: u64, child: &mut Debuggee)
 {
-    let (mut revoke, mut attach) = (Duration::MAX, Duration::MAX);
-    let mut round: u32 = 0;
-    while round == 0 || (round < ROUNDS && attach.saturating_mul(ATTACH_SHARE) > revoke)
+    let read = DERIVED.div_ceil(SAMPLE_STEP);
+    let (mut ended, mut round) = (read, 0u32);
+    while round < ROUNDS && ended.saturating_mul(ENDED_SHARE) > read
     {
         round = round.saturating_add(1);
         child.step("spawn");
@@ -301,29 +319,27 @@ fn exited_threads(authority: u64, child: &mut Debuggee)
             .attach(authority, 1)
             .first()
             .expect("procmgr_lent_threads: the registered thread's cap");
-        derive_many(thread, RIGHTS_THREAD_OBSERVE, DERIVED, PHASE);
-        let start = Instant::now();
-        syscall::cap_revoke_all(thread).expect("procmgr_lent_threads: svctest's own revoke");
-        revoke = revoke.min(start.elapsed());
-
         let mut copies = derive_many(thread, RIGHTS_THREAD_OBSERVE, DERIVED, PHASE);
-        copies.push(thread);
         child.step("exit");
-        let start = Instant::now();
         child.attach(authority, 0);
-        attach = attach.min(start.elapsed());
+        let gone = copies
+            .iter()
+            .step_by(SAMPLE_STEP)
+            .filter(|&&copy| !is_live(copy))
+            .count();
+        ended = ended.min(gone);
+        copies.push(thread);
         assert_copies_end(&copies, PHASE);
     }
     std::os::seraph::log!(
-        "{PHASE}: {DERIVED} copies, svctest's own revoke {} us, the attach {} us, in {round} \
-         rounds",
-        revoke.as_micros(),
-        attach.as_micros()
+        "{PHASE}: {DERIVED} copies, {ended} of the {read} read ended when the attach was \
+         answered, in {round} rounds"
     );
     assert!(
-        attach.saturating_mul(ATTACH_SHARE) <= revoke,
-        "{PHASE}: the attach took {attach:?}, more than one part in {ATTACH_SHARE} of the \
-         {revoke:?} the revoke of {DERIVED} copies takes: it ended them itself"
+        ended.saturating_mul(ENDED_SHARE) <= read,
+        "{PHASE}: {ended} of {read} copies read had ended when the attach was answered, more \
+         than one part in {ENDED_SHARE}, in each of {round} rounds: the attach waited for \
+         their end"
     );
 }
 

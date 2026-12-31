@@ -12,6 +12,9 @@
 //! vfsd that serves a request makes one: it hands the half to the [`Reaper`].
 //! The driver alone derives from the receive half, so a revoke of that one ends
 //! the driver's service of the endpoint at once, whatever the clients derived.
+//!
+//! The same reaper finishes the end of a cap a relay lent a driver that did not
+//! answer (`crate::sessions`), of which the driver derives what it likes.
 
 use std::convert::Infallible;
 use std::io;
@@ -22,13 +25,14 @@ use root_backend::Mount;
 
 use crate::sessions::{self, Run};
 
-/// What the end of a half keeps until it is finished: the run of the session
-/// whose endpoint it is of, or nothing for a driver's service endpoint.
+/// What an end keeps until it is finished: the run of the session whose
+/// endpoint a half is of, or nothing for a driver's service endpoint and for a
+/// relay's cap.
 type Keeps = Option<Arc<Run>>;
 
-/// The reaper of the halves. Its thread gives a session's run back once the
-/// session's record and every half of an endpoint retyped from the run have let
-/// go of it.
+/// The reaper of the halves and of the relays' caps. Its thread gives a
+/// session's run back once the session's record and every half of an endpoint
+/// retyped from the run have let go of it.
 pub type Reaper = cap_reaper::Reaper<Keeps, Infallible, 1>;
 
 /// The rights of the clients' half: a cap a client is given derives from it with

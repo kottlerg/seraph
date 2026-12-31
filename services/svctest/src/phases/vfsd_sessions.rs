@@ -127,6 +127,7 @@ use namespace_protocol::{NamespaceRights, NsError, forward_rights_word, rights};
 use super::fs_sessions::{charge_handle, sub_node};
 use super::memmgr::{deferred_bytes, recheck_deferred, settled_deferred_bytes};
 use super::node_handle::{expect, handle_of, node_usage, notification};
+use super::progress::Progress;
 use super::unmount::{
     OWNERS, assert_copies_end, await_sessiond_mount, await_sessiond_unmount, data_drivers,
     derive_copies, derive_many, force_unmount_data, mount_data, new_data_driver, set_cwd_to_owners,
@@ -193,8 +194,9 @@ const CALL_BOUND_MS: u32 = 30_000;
 /// session request.
 const UNSERVED_BOUND_MS: u32 = 500;
 
-/// How long a phase waits for an owners notice, or for the record page to
-/// leave the node. A test wait bound.
+/// How long a phase waits for one step of vfsd's: a thread of its seen in a
+/// syscall, the charge of a session's first reach, or an owners notice. A test
+/// wait bound.
 const SETTLE_WAIT: Duration = Duration::from_secs(30);
 
 /// The filesystem driver instances one session reaches on endpoints of its
@@ -227,7 +229,7 @@ fn node_max(what: &str) -> u64
 }
 
 /// Every namespace right, the rights each root asks for.
-const ALL: u32 = NamespaceRights::ALL.raw();
+pub(super) const ALL: u32 = NamespaceRights::ALL.raw();
 
 /// The owner the roots phase opens a directory for.
 const OWNER: OwnerId = OwnerId(*b"svctest-owner-01");
@@ -237,12 +239,8 @@ const OWNER: OwnerId = OwnerId(*b"svctest-owner-01");
 /// (services/fs/fat/README.md), so at least one is served by a second set.
 const SET_AND_ONE: usize = 65;
 
-/// How long [`driver_restart_phase`] waits, at most, for vfsd's restart of
-/// the `/data/owners` driver. A test wait bound, long against a restart.
-const RESTART_WAIT: Duration = Duration::from_secs(30);
-
 /// The name vfsd gives the driver of its `/esp` mount (`LIST_PROCESSES`).
-const ESP_DRIVER_NAME: &[u8] = b"fatfs:/esp";
+pub(super) const ESP_DRIVER_NAME: &[u8] = b"fatfs:/esp";
 
 /// How long a session's walk may take, at most, while another session waits on
 /// a silent driver: half the bound vfsd ends that wait by
@@ -254,7 +252,7 @@ const UNSTALLED: Duration = Duration::from_secs(5);
 /// of vfsd's threads waiting on a wait set for the number to be settled.
 const SETTLED_LOOKS: u32 = 5;
 
-/// The time between two looks at vfsd's threads.
+/// The time between two looks at vfsd's threads, or at what memmgr holds.
 const LOOK_INTERVAL: Duration = Duration::from_millis(10);
 
 /// The name vfsd is listed under (`LIST_PROCESSES`).
@@ -281,11 +279,26 @@ const VFSD_WORKERS_FROM: usize = 2;
 const HELD_ROUNDS: u32 = 8;
 
 /// Call `cap` with `msg`, bounded by [`CALL_BOUND_MS`].
-fn call(cap: u64, msg: &IpcMessage, what: &str) -> IpcMessage
+pub(super) fn call(cap: u64, msg: &IpcMessage, what: &str) -> IpcMessage
+{
+    call_within(cap, msg, what, CALL_BOUND_MS)
+}
+
+/// The answer to `msg` on `cap` within `bound_ms`; a call not answered by
+/// then, or that fails, panics with `what`.
+fn call_within(cap: u64, msg: &IpcMessage, what: &str, bound_ms: u32) -> IpcMessage
 {
     // SAFETY: current_ipc_buf is this thread's registered IPC buffer page.
-    unsafe { ipc::ipc_call_timeout(cap, msg, std::os::seraph::current_ipc_buf(), CALL_BOUND_MS) }
-        .unwrap_or_else(|e| panic!("{what}: call not answered within {CALL_BOUND_MS} ms ({e})"))
+    unsafe { ipc::ipc_call_timeout(cap, msg, std::os::seraph::current_ipc_buf(), bound_ms) }
+        .unwrap_or_else(|e| panic!("{what}: call not answered within {bound_ms} ms ({e})"))
+}
+
+/// The answer to `msg` on `cap` within what is left of the wait `progress`
+/// bounds ([`call_within`]).
+fn call_in(progress: &Progress, cap: u64, msg: &IpcMessage, what: &str) -> IpcMessage
+{
+    // 0 would wait without bound.
+    call_within(cap, msg, what, progress.left_ms().max(1))
 }
 
 /// Send `request` on the minter, assert the reply's label is `want`, and
@@ -364,13 +377,13 @@ fn try_open(minter: u64, rights: u64, what: &str) -> Result<Session, u64>
 }
 
 /// A new endpoint's original cap.
-fn endpoint(what: &str) -> u64
+pub(super) fn endpoint(what: &str) -> u64
 {
     std::os::seraph::create_endpoint().unwrap_or_else(|| panic!("{what}: endpoint creation failed"))
 }
 
 /// A child of `cap` at `rights`.
-fn derive(cap: u64, rights: u64, what: &str) -> u64
+pub(super) fn derive(cap: u64, rights: u64, what: &str) -> u64
 {
     syscall::cap_derive(cap, rights)
         .unwrap_or_else(|e| panic!("{what}: deriving a cap at {rights:#x} failed ({e})"))
@@ -517,7 +530,7 @@ fn assert_dir(dir: u64, name: &str, what: &str)
 
 /// Assert that `cap` is a live directory cap: `NS_STAT` through it reads a
 /// directory.
-fn assert_live_dir(cap: u64, what: &str)
+pub(super) fn assert_live_dir(cap: u64, what: &str)
 {
     let (_, _, kind) = ns_stat(cap, std::os::seraph::current_ipc_buf())
         .unwrap_or_else(|e| panic!("{what}: NS_STAT replied {e:#x}"));
@@ -541,26 +554,42 @@ fn answered(cap: u64, bound_ms: u32) -> bool
     reply.is_ok()
 }
 
-/// Whether the node `node` holds `pages` pages within [`SETTLE_WAIT`]. Each
-/// look rechecks memmgr's deferred list: a run released while its last
-/// reference was still being dropped stays charged until something makes memmgr
-/// look at it again (services/memmgr/docs/memory-pool.md § Reclamation).
-fn node_settles_to(node: u64, pages: u64, what: &str) -> bool
+/// Call `look` until what it reads is 0: how far a count is from the one a
+/// phase waits for, which vfsd's reaper, the drivers and memmgr move without
+/// logging it. A look nearer to it than every one before is a step of the wait
+/// ([`Progress`]); once none comes, panic with `left`.
+fn await_nearing(mut look: impl FnMut() -> u64, left: &str)
 {
-    let start = Instant::now();
-    loop
-    {
-        recheck_deferred();
-        if node_usage(node, what).2 == pages
-        {
-            return true;
-        }
-        if start.elapsed() >= SETTLE_WAIT
-        {
-            return false;
-        }
-        std::thread::yield_now();
-    }
+    let mut nearest = u64::MAX;
+    Progress::start()
+        .until(LOOK_INTERVAL, |progress| {
+            let apart = look();
+            if apart < nearest
+            {
+                nearest = apart;
+                progress.step();
+            }
+            (apart == 0).then_some(())
+        })
+        .unwrap_or_else(|why| {
+            panic!("{left}; {nearest} from the count awaited at the nearest: {why}")
+        });
+}
+
+/// Wait until the node `node` holds `pages` pages, or panic with `left`, what
+/// stayed charged. Each look rechecks memmgr's deferred list: a run released
+/// while its last reference was still being dropped stays charged until
+/// something makes memmgr look at it again
+/// (services/memmgr/docs/memory-pool.md § Reclamation).
+fn await_node(node: u64, pages: u64, phase: &str, left: &str)
+{
+    await_nearing(
+        || {
+            recheck_deferred();
+            node_usage(node, phase).2.abs_diff(pages)
+        },
+        &format!("{phase}: {left}"),
+    );
 }
 
 /// The test minter's cap, asserted present.
@@ -635,9 +664,11 @@ fn open_end_phase(caps: &Caps)
         !answered(probe, UNSERVED_BOUND_MS),
         "{phase}: vfsd still receives on the session's endpoint after END_SESSION"
     );
-    assert!(
-        node_settles_to(session.node, 0, phase),
-        "{phase}: the record page stayed charged to the node after END_SESSION"
+    await_node(
+        session.node,
+        0,
+        phase,
+        "the record page stayed charged to the node after END_SESSION",
     );
     minter_call(
         minter,
@@ -941,20 +972,10 @@ fn hold_endpoint(endpoint: u64, what: &str)
 /// then finds reachable.
 fn await_deferred(floor: u64, phase: &str)
 {
-    let start = Instant::now();
-    loop
-    {
-        let deferred = deferred_bytes();
-        if deferred >= floor
-        {
-            return;
-        }
-        assert!(
-            start.elapsed() < SETTLE_WAIT,
-            "{phase}: memmgr deferred {deferred} bytes, not the {floor} of a held run"
-        );
-        std::thread::sleep(LOOK_INTERVAL);
-    }
+    await_nearing(
+        || floor.saturating_sub(deferred_bytes()),
+        &format!("{phase}: memmgr never deferred the {floor} bytes of a held run"),
+    );
 }
 
 /// Assert that the pages of the ended `session` leave its node once this thread
@@ -969,13 +990,17 @@ fn assert_pages_settle(session: &Session, fs_node: u64, run: u64, held_floor: u6
         "{phase}: the pages charged to the session's node while its endpoint's object lives"
     );
     hold_endpoint(0, phase);
-    assert!(
-        node_settles_to(fs_node, 0, phase),
-        "{phase}: the filesystem session's page outlived the session's endpoint"
+    await_node(
+        fs_node,
+        0,
+        phase,
+        "the filesystem session's page outlived the session's endpoint",
     );
-    assert!(
-        node_settles_to(session.node, 0, phase),
-        "{phase}: the record page or the endpoints' run stayed charged after END_SESSION"
+    await_node(
+        session.node,
+        0,
+        phase,
+        "the record page or the endpoints' run stayed charged after END_SESSION",
     );
 }
 
@@ -1323,53 +1348,77 @@ struct HeldStarts
     suspended: Suspended,
 }
 
+/// The caps of vfsd's [`DRIVER_STARTERS`] threads that create a driver, and
+/// of its [`VFSD_REAPERS`] others that wait on a condition variable while
+/// idle.
+///
+/// Idle, they are the threads of vfsd past [`VFSD_WORKERS_FROM`] parked in
+/// `SYS_NOTIFICATION_WAIT`: the list is in the order the threads registered in,
+/// and the reapers register after the others. Its other threads wait in a
+/// receive or on the watch set. A thread that waits for a lock parks there too,
+/// for as long as the lock is held, so the look is made again until it finds
+/// those threads alone, within [`SETTLE_WAIT`].
+fn idle_waiters(authority: u64, phase: &str) -> (Vec<u64>, Vec<u64>)
+{
+    let vfsd = super::crash::badge_named(authority, VFSD_NAME)
+        .unwrap_or_else(|| panic!("{phase}: LIST_PROCESSES lists no vfsd"));
+    let listed = threads_of(authority, vfsd, phase);
+    let start = Instant::now();
+    let mut starters = loop
+    {
+        let parked: Vec<u64> = listed
+            .iter()
+            .copied()
+            .skip(VFSD_WORKERS_FROM)
+            .filter(|&thread| {
+                crate::thread_util::parked_syscall(thread)
+                    .is_some_and(|(nr, _)| nr == syscall_abi::SYS_NOTIFICATION_WAIT)
+            })
+            .collect();
+        if parked.len() == DRIVER_STARTERS + VFSD_REAPERS
+        {
+            break parked;
+        }
+        assert!(
+            start.elapsed() < SETTLE_WAIT,
+            "{phase}: {} of vfsd's {} threads wait on a condition variable, not {}",
+            parked.len(),
+            listed.len(),
+            DRIVER_STARTERS + VFSD_REAPERS
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    for cap in listed
+    {
+        if !starters.contains(&cap)
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    }
+    let reapers = starters.split_off(DRIVER_STARTERS);
+    (starters, reapers)
+}
+
+/// The caps of vfsd's reaper threads.
+pub(super) fn vfsd_reapers(authority: u64, phase: &str) -> Vec<u64>
+{
+    let (starters, reapers) = idle_waiters(authority, phase);
+    for cap in starters
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    reapers
+}
+
 impl HeldStarts
 {
-    /// Find the threads and suspend them. Idle, they are the first
-    /// [`DRIVER_STARTERS`] of the threads of vfsd past [`VFSD_WORKERS_FROM`]
-    /// that wait on a condition variable, each parked in
-    /// `SYS_NOTIFICATION_WAIT`: the list is in the order the threads
-    /// registered in, and the [`VFSD_REAPERS`] others register after them. Its
-    /// other threads wait in a receive or on the watch set. A thread that waits for
-    /// a lock parks there too, for as long as the lock is held, so the look is
-    /// made again until it finds those threads alone, within [`SETTLE_WAIT`].
+    /// Find the threads ([`idle_waiters`]) and suspend them.
     fn hold(authority: u64, phase: &str) -> Self
     {
-        let vfsd = super::crash::badge_named(authority, VFSD_NAME)
-            .unwrap_or_else(|| panic!("{phase}: LIST_PROCESSES lists no vfsd"));
-        let listed = threads_of(authority, vfsd, phase);
-        let start = Instant::now();
-        let threads = loop
+        let (threads, reapers) = idle_waiters(authority, phase);
+        for cap in reapers
         {
-            let mut parked: Vec<u64> = listed
-                .iter()
-                .copied()
-                .skip(VFSD_WORKERS_FROM)
-                .filter(|&thread| {
-                    crate::thread_util::parked_syscall(thread)
-                        .is_some_and(|(nr, _)| nr == syscall_abi::SYS_NOTIFICATION_WAIT)
-                })
-                .collect();
-            if parked.len() == DRIVER_STARTERS + VFSD_REAPERS
-            {
-                parked.truncate(DRIVER_STARTERS);
-                break parked;
-            }
-            assert!(
-                start.elapsed() < SETTLE_WAIT,
-                "{phase}: {} of vfsd's {} threads wait on a condition variable, not {}",
-                parked.len(),
-                listed.len(),
-                DRIVER_STARTERS + VFSD_REAPERS
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        for cap in listed
-        {
-            if !threads.contains(&cap)
-            {
-                let _ = syscall::cap_delete(cap);
-            }
+            let _ = syscall::cap_delete(cap);
         }
         let suspended = Suspended::new(&threads, phase);
         Self { threads, suspended }
@@ -1420,28 +1469,29 @@ pub(super) fn list_threads_after(authority: u64, process: u64, threads: &mut Vec
     }
 }
 
+/// The label vfsd refuses an `NS_STAT` of `root` with, `None` when it answers
+/// it, within what is left of the wait `progress` bounds.
+fn refusal(progress: &Progress, root: u64) -> Option<u64>
+{
+    let stat = IpcMessage::new(ipc::ns_labels::NS_STAT);
+    let reply = call_in(progress, root, &stat, "NS_STAT of the owner root");
+    (reply.label != 0).then_some(reply.label)
+}
+
 /// Send requests on `root`, an owner root whose driver was killed under
 /// [`HeldStarts`], and require vfsd to refuse them `IoError`: `NS_STAT` until
-/// the first refusal, within [`RESTART_WAIT`], since the driver can answer one
-/// before it dies, and from then on every `NS_STAT` and every walk. Returns
-/// how many it refused.
+/// the first refusal, since the driver can answer one before it dies, which
+/// takes as long as the system makes progress ([`Progress`]), and from then on
+/// every `NS_STAT` and every walk. Returns how many it refused.
 fn refused_while_held(root: u64, phase: &str) -> u32
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let io_error = NsError::IoError.as_label();
-    let begun = Instant::now();
-    let first = loop
-    {
-        if let Err(e) = ns_stat(root, ipc_buf)
-        {
-            break e;
-        }
-        assert!(
-            begun.elapsed() < RESTART_WAIT,
-            "{phase}: the owner root is still served {RESTART_WAIT:?} after its driver was killed"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    };
+    let first = Progress::start()
+        .until(Duration::from_millis(1), |progress| refusal(progress, root))
+        .unwrap_or_else(|why| {
+            panic!("{phase}: the owner root is still served after its driver was killed: {why}")
+        });
     assert_eq!(
         first, io_error,
         "{phase}: the first refusal on the owner root after its driver was killed"
@@ -1530,9 +1580,10 @@ fn driver_restart_phase(caps: &Caps)
 }
 
 /// `OWNER_ROOT` on `session` once a driver of [`OWNERS`] other than the
-/// `seen` ones is listed and the call succeeds, within [`RESTART_WAIT`]. An
-/// `NS_STAT` of `root`, an owner root of the session, that vfsd refuses until
-/// then must be refused `IoError`.
+/// `seen` ones is listed and the call succeeds, however long the restart takes
+/// while the system makes progress ([`Progress`]). An `NS_STAT` of `root`, an
+/// owner root of the session, that vfsd refuses until then must be refused
+/// `IoError`.
 fn owner_root_after_restart(
     minter: u64,
     session: &Session,
@@ -1542,43 +1593,38 @@ fn owner_root_after_restart(
     phase: &str,
 ) -> u64
 {
-    let begun = Instant::now();
+    let request = minter_message(&MinterRequest::OwnerRoot {
+        session: session.id,
+        rights: ALL,
+        owner: OWNER,
+    });
     let mut last = None;
-    loop
-    {
-        if let Err(e) = ns_stat(root, std::os::seraph::current_ipc_buf())
-        {
-            assert_eq!(
-                e,
-                NsError::IoError.as_label(),
-                "{phase}: an NS_STAT of the owner root while its driver restarts"
-            );
-        }
-        if new_data_driver(authority, seen).is_some()
-        {
-            let request = MinterRequest::OwnerRoot {
-                session: session.id,
-                rights: ALL,
-                owner: OWNER,
-            };
-            let reply = call(minter, &minter_message(&request), "OWNER_ROOT");
+    Progress::start()
+        .until(Duration::from_millis(10), |progress| {
+            if let Some(refused) = refusal(progress, root)
+            {
+                assert_eq!(
+                    refused,
+                    NsError::IoError.as_label(),
+                    "{phase}: an NS_STAT of the owner root while its driver restarts"
+                );
+            }
+            new_data_driver(authority, seen)?;
+            let reply = call_in(progress, minter, &request, "OWNER_ROOT");
             if reply.label == vfsd_errors::SUCCESS
             {
-                return root_of(&reply, "OWNER_ROOT after the restart");
+                return Some(root_of(&reply, "OWNER_ROOT after the restart"));
             }
             for &cap in reply.caps()
             {
                 let _ = syscall::cap_delete(cap);
             }
             last = Some(reply.label);
-        }
-        assert!(
-            begun.elapsed() < RESTART_WAIT,
-            "{phase}: no OWNER_ROOT succeeded within {RESTART_WAIT:?} of the kill (last reply \
-             {last:#x?})"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+            None
+        })
+        .unwrap_or_else(|why| {
+            panic!("{phase}: no OWNER_ROOT succeeded after the kill (last reply {last:#x?}): {why}")
+        })
 }
 
 /// `OWNERS_STATE` through `minter`.

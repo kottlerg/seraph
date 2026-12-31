@@ -84,7 +84,7 @@ shared/cap-reaper/
 | [`services/logd`](../../services/logd/README.md) | The copies of the subscription tokens of an ended session's readers |
 | [`services/sessiond`](../../services/sessiond/README.md) | The parents of a session's capabilities, its view service's endpoints, and the endpoints of server profiles, each begun by the thread that ends it |
 | [`services/viewd`](../../services/viewd/README.md) | Through `services/fs/session`'s reaper: the objects of sockets and FIFOs, and the badges of jobs and launch views |
-| [`services/vfsd`](../../services/vfsd/README.md) | The two halves of each endpoint made for a filesystem driver: its service endpoint and each session's |
+| [`services/vfsd`](../../services/vfsd/README.md) | The two halves of each endpoint made for a filesystem driver: its service endpoint and each session's; and each capability of a request that vfsd relayed to a driver which did not answer |
 
 ---
 

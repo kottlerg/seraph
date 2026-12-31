@@ -206,7 +206,7 @@ drain is from logd's `started; pulling init-logd handover state` to its `handove
 | A 512-byte message of control characters, 2096 console bytes | 66 to 74 ms | 7 to 13 ms |
 | A 512-byte message of blank lines | about 1 ms | under 8 ms |
 | The drain with no flood | 8 ms (22 slots, 115 entries) | 35 ms (22 slots, 109 entries) |
-| The drain beside the flood | 6 ms (31 slots, 182 entries) | 128 ms (31 slots, 66 entries) |
+| The drain beside the flood | 8 ms (31 slots, 211 entries) | 75 ms (32 slots, 294 entries) |
 
 A UART that keeps 115200 baud takes 87 µs a byte, so by computation the first of these messages
 takes it 0.18 s, which real-logd's first call waits for at most once.

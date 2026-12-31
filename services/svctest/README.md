@@ -512,28 +512,29 @@ phase (`caps[6]` and `caps[24]`), the `logd_flood`, `logd_sinks`, `logd_flush`, 
 `logd_crash_block` phases (`caps[22]` and `caps[24]`), the `rtc_create_retry` phase (`caps[19]`),
 the `vfsd_gate` phase (`caps[4]`, `caps[5]`, `caps[14]` and `caps[26]`), the `blk_regions` phase
 (`caps[25]` and `caps[35]`), the `memmgr_swap_client`, `memmgr_swap_raw` and `swapd` phases
-(`caps[18]`), the `swapd` phase (`caps[29]`), the `swap_sleep` phase (`caps[34]` and `caps[35]`),
-the `sessiond_operator` phase (`caps[15]`, `caps[33]` and `caps[36]`), the `sessiond_shutdown` phase
-(the same), the `oom_policy` phase's session case (`caps[15]` and `caps[36]`), the `sessiond_share`
-phase (`caps[15]`), the `crash_report_badges` phase (`caps[6]`, `caps[15]`, `caps[27]` and
-`caps[35]`), the `crash_origin` phase (`caps[6]` and `caps[15]`), the `logd_restart` phase's session
-(`caps[15]`), the `sessiond_restart` phase (`caps[15]`, `caps[35]` and `caps[36]`), the
-`vfsd_unmount_remount` phase's `owner-server` case (`caps[36]`), the wait for the boot servers of
-each phase that fills memmgr's pool (`caps[35]` and `caps[36]`), the `crash_endpoint`,
-`entropyd_contribution`, `logd_reserve`, `logd_restart`, `logd_crash_block`, `logd_sinks`,
-`logd_flush`, `memmgr_swap`, `memmgr_node_reclaim`, `memmgr_swap_client`, `memmgr_swap_raw`,
-`memmgr_superpage`, `swapd`, `swap_sleep`, `vfsd_driver_death`, `vfsd_session_driver_restart`,
-`vfsd_session_receive_revoked`, `vfsd_session_silent_driver`, `devmgr_iommu_no_answer`,
-`rtc_create_retry`, `procmgr_snapshot`, `procmgr_lent_threads`, and `timed_rtc_restart` and
-`logdisk` phases, and the drivers hwrng restart phase (`caps[35]`), the `svcmgr_stop_service` phase
-(`caps[36]`, and `caps[35]` with `stopsrc` staged), the `svcmgr_log_sink_stopped`,
-`svcmgr_log_sink_stopped_death` and `procmgr_log_sink_stopped` phases (`caps[6]`, `caps[35]` and
-`caps[36]`), the `stopsrc_log_sink_stopped` phase (`caps[35]` and `caps[36]`), and the no-stop cases
-of the `oom_policy`, `logd_reserve` and `rtc_create_retry` phases (`caps[36]`), and the
-`pmu_authority` phase (`caps[37]`), instead fail their assertions. The seed-only phase thus fails
-the run on a zero `caps[1]` before the terminal pwrmgr shutdown phase, so that phase's own zero-cap
-skip is not reached; the panic hook's `SHUTDOWN` is then skipped for the same zero cap, and the run
-ends idle.
+(`caps[18]`), the `swapd` phase (`caps[29]`), the `devmgr_sleep` and `swap_sleep` phases (`caps[34]`
+and `caps[35]`), the `vfsd_held_disk` phase (`caps[4]`, `caps[25]`, `caps[26]`, `caps[34]` and
+`caps[35]`), the `sessiond_operator` phase (`caps[15]`, `caps[33]` and `caps[36]`), the
+`sessiond_shutdown` phase (the same), the `oom_policy` phase's session case (`caps[15]` and
+`caps[36]`), the `sessiond_share` phase (`caps[15]`), the `crash_report_badges` phase (`caps[6]`,
+`caps[15]`, `caps[27]` and `caps[35]`), the `crash_origin` phase (`caps[6]` and `caps[15]`), the
+`logd_restart` phase's session (`caps[15]`), the `sessiond_restart` phase (`caps[15]`, `caps[35]`
+and `caps[36]`), the `vfsd_unmount_remount` phase's `owner-server` case (`caps[36]`), the wait for
+the boot servers of each phase that fills memmgr's pool (`caps[35]` and `caps[36]`), the
+`crash_endpoint`, `entropyd_contribution`, `logd_reserve`, `logd_restart`, `logd_crash_block`,
+`logd_sinks`, `logd_flush`, `memmgr_swap`, `memmgr_node_reclaim`, `memmgr_swap_client`,
+`memmgr_swap_raw`, `memmgr_superpage`, `swapd`, `swap_sleep`, `vfsd_driver_death`,
+`vfsd_session_driver_restart`, `vfsd_session_receive_revoked`, `vfsd_session_silent_driver`,
+`devmgr_iommu_no_answer`, `rtc_create_retry`, `procmgr_snapshot`, `procmgr_lent_threads`, and
+`timed_rtc_restart` and `logdisk` phases, and the drivers hwrng restart phase (`caps[35]`), the
+`svcmgr_stop_service` phase (`caps[36]`, and `caps[35]` with `stopsrc` staged), the
+`svcmgr_log_sink_stopped`, `svcmgr_log_sink_stopped_death` and `procmgr_log_sink_stopped` phases
+(`caps[6]`, `caps[35]` and `caps[36]`), the `stopsrc_log_sink_stopped` phase (`caps[35]` and
+`caps[36]`), and the no-stop cases of the `oom_policy`, `logd_reserve` and `rtc_create_retry` phases
+(`caps[36]`), and the `pmu_authority` phase (`caps[37]`), instead fail their assertions. The
+seed-only phase thus fails the run on a zero `caps[1]` before the terminal pwrmgr shutdown phase, so
+that phase's own zero-cap skip is not reached; the panic hook's `SHUTDOWN` is then skipped for the
+same zero cap, and the run ends idle.
 
 The startup phases assert the recipe's launch surface: argv is exactly `svctest run`, walked from
 the front, from the back, and from both ends at once, and env carries `SERAPH_TEST=1` and

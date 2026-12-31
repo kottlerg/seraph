@@ -429,7 +429,9 @@ jobs:
         # `mkdisk --svctest` also stages the test-only device class files of
         # `sysroot/system/config/devmgr/tests/` (svcmgr does not scan that directory)
         # into `classes/`, and the svctest cell's boot attaches the test devices
-        # (`--test-devices`, below) the test-only drivers bind.
+        # (`--test-devices`, below) the test-only drivers bind. It also offers a
+        # sleep (`--suspend`): svctest's system_sleep phase sleeps the machine and
+        # wakes it by the clock's alarm.
         run: |
           case "${{ matrix.tester }}" in
             svctest)
@@ -482,10 +484,11 @@ jobs:
             x86_64-release-ktest)     budget=600 ;;   # worst pass 175.8 s
             *) echo "no budget for this cell" >&2; exit 1 ;;
           esac
-          # The svctest boot attaches the test devices its devmgr phases drive.
+          # The svctest boot attaches the test devices its devmgr phases drive, and
+          # offers the sleep its system_sleep phase takes.
           test_devices=
           if [ "${{ matrix.tester }}" = "svctest" ]; then
-            test_devices=--test-devices
+            test_devices="--test-devices --suspend"
           fi
           # Runs one boot the budget bounds. A pass over half its budget has
           # outgrown the worst pass the budget was derived from, a third of
@@ -593,7 +596,7 @@ jobs:
           xtask run \
             --arch ${{ matrix.arch }} \
             --runs 1 --timeout "$budget" \
-            --save-logs target/xtask/run-saved/crash-endpoint --test-devices \
+            --save-logs target/xtask/run-saved/crash-endpoint --test-devices --suspend \
             --crash-reports none
 
       - name: Run ktest under KVM

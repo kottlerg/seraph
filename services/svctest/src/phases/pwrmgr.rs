@@ -38,8 +38,11 @@ fn pwrmgr_check(send: u64) -> GateCheck<'static, pwrmgr_labels::Op, BadgeLayout>
 
 /// pwrmgr's gate: each label through the public `pwrmgr.deny` is refused for
 /// its missing right; and through `pwrmgr.shutdown.test` pwrmgr refuses an
-/// unknown label, each label with a word or a cap too many, and `SHUTDOWN`
-/// without its word. No request here is one pwrmgr acts on.
+/// unknown label, each label its right admits with a word or a cap too many,
+/// `SHUTDOWN` without its word, and `SUSPEND`, whose right is another.
+/// Through `pwrmgr.suspend` it refuses `SUSPEND` with a word too many and
+/// without its word, and every other label. No request here is one pwrmgr acts
+/// on.
 fn pwrmgr_gate_phase(caps: &Caps)
 {
     assert_ne!(
@@ -59,12 +62,29 @@ fn pwrmgr_gate_phase(caps: &Caps)
     );
     let holder = pwrmgr_check(caps.pwrmgr_shutdown_test);
     holder.refuses_unknown_label();
-    for label in pwrmgr_labels::LABELS
+    for label in [pwrmgr_labels::SHUTDOWN, pwrmgr_labels::REBOOT]
     {
         holder.refuses_extra_words(label);
         holder.refuses_extra_caps(label);
     }
     holder.refuses_too_few_words(pwrmgr_labels::SHUTDOWN);
+    holder.refuses_missing_right(pwrmgr_labels::SUSPEND);
+
+    assert_ne!(
+        caps.pwrmgr_suspend, 0,
+        "pwrmgr_gate: no pwrmgr.suspend seed in slot 36"
+    );
+    let sleeper = pwrmgr_check(caps.pwrmgr_suspend);
+    sleeper.refuses_unknown_label();
+    for label in pwrmgr_labels::LABELS
+    {
+        if label != pwrmgr_labels::SUSPEND
+        {
+            sleeper.refuses_missing_right(label);
+        }
+    }
+    sleeper.refuses_extra_words(pwrmgr_labels::SUSPEND);
+    sleeper.refuses_too_few_words(pwrmgr_labels::SUSPEND);
 }
 
 /// The `reboot` role, run by the `reboot` test recipe

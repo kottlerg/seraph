@@ -101,6 +101,8 @@ jobs:
         # `mkdisk --svctest` also stages the test-only device class files of
         # `sysroot/system/config/devmgr/tests/` into `classes/`, and its boots attach
         # the test devices (`--test-devices`, below) the test-only drivers bind.
+        # They also offer a sleep (`--suspend`): svctest's system_sleep phase
+        # sleeps the machine and wakes it by the clock's alarm.
         # The `burn-in` set co-stages memhog (memhog.svc), which svctest's
         # oom_policy phase has fill memory until oomd stops it. The set stages
         # crashd's svctest recipe, as build-test.yml's `ci` set does, so the phase's
@@ -161,10 +163,11 @@ jobs:
             x86_64-release-ktest)     budget=480 ;;   # worst pass 141.0 s (est.)
             *) echo "no budget for this cell" >&2; exit 1 ;;
           esac
-          # The svctest boots attach the test devices its devmgr phases drive.
+          # The svctest boots attach the test devices its devmgr phases drive, and
+          # offer the sleep its system_sleep phase takes.
           test_devices=
           if [ "${{ matrix.tester }}" = "svctest" ]; then
-            test_devices=--test-devices
+            test_devices="--test-devices --suspend"
           fi
           # The ktest boots offer a sleep and fail on a SKIP line, as the
           # validate job's ktest boot does (docs/testing.md § Gating).

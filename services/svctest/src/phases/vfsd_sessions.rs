@@ -48,6 +48,17 @@
 //!   (services/memmgr/docs/memory-pool.md § Reclamation). The driver's reaper
 //!   ends the filesystem session's liveness cap with every copy the client
 //!   derived from its own.
+//! - `vfsd_session_copies_end_apart`: a session derives [`TREE`] caps from a
+//!   node on its endpoint to the root filesystem's driver, and `END_SESSION` is
+//!   answered while most of them still stand, so their end keeps no thread
+//!   below vfsd's level from the CPU (`unmount::assert_copies_end_apart`). Every
+//!   one ends after it, and the session's pages leave its node.
+//! - `vfsd_session_end_behind_a_tree`: a session with [`LARGE_TREE`] derived caps
+//!   is ended, then one with a single cap, while a thread of svctest's spins in
+//!   the fair class, the reaper's class. The small session's caps end while the
+//!   large one's are still ending: vfsd's reaper gives each end one turn, so a
+//!   client waits for one call on another's tree, not for the tree
+//!   (shared/cap-reaper/README.md § The level).
 //! - `vfsd_session_receive_revoked`: svctest revokes the receive side it
 //!   handed vfsd and queues a call on the session's endpoint, which the wait
 //!   set vfsd serves the session from still reports. vfsd's receive threads
@@ -112,6 +123,9 @@
 //!   `UNWATCH_OWNERS` ends the watch, and a second one replies
 //!   `NO_SESSION`.
 
+use std::os::seraph::thread::BuilderExt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ipc::IpcMessage;
@@ -124,13 +138,15 @@ use ipc::vfsd_labels::{
 use ipc::{memmgr_labels, procmgr_errors, procmgr_labels};
 use namespace_protocol::{NamespaceRights, NsError, forward_rights_word, rights};
 
+use super::destroy_share::MEASURE_LEVEL;
 use super::fs_sessions::{charge_handle, sub_node};
 use super::memmgr::{await_deferred_at_least, recheck_deferred, settled_deferred_bytes};
 use super::node_handle::{expect, handle_of, node_usage, notification};
 use super::progress::Progress;
 use super::unmount::{
-    OWNERS, assert_copies_end, await_sessiond_mount, await_sessiond_unmount, data_drivers,
-    derive_copies, derive_many, force_unmount_data, mount_data, new_data_driver, set_cwd_to_owners,
+    OWNERS, TREE, assert_copies_end, assert_copies_end_apart, await_sessiond_mount,
+    await_sessiond_unmount, data_drivers, derive_copies, derive_many, force_unmount_data,
+    fund_copies, is_live, mount_data, new_data_driver, set_cwd_to_owners,
 };
 use crate::bootstrap::Caps;
 use crate::ipc_util::fs::{fs_create, fs_open_in, fs_session};
@@ -152,6 +168,14 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: "vfsd_session_driver_caps",
             run: driver_caps_phase,
+        },
+        Phase {
+            name: "vfsd_session_copies_end_apart",
+            run: copies_end_apart_phase,
+        },
+        Phase {
+            name: "vfsd_session_end_behind_a_tree",
+            run: end_behind_a_tree_phase,
         },
         Phase {
             name: "vfsd_session_receive_revoked",
@@ -939,6 +963,175 @@ fn reset_phase(caps: &Caps)
         );
     }
     std::os::seraph::log!("{phase}: RESET_SESSIONS ended the minter's 2 sessions");
+}
+
+/// See the module documentation.
+fn copies_end_apart_phase(caps: &Caps)
+{
+    let phase = "vfsd_session_copies_end_apart";
+    let minter = minter_of(caps, phase);
+    fund_copies(TREE, phase);
+    let end_session = move |_| {
+        let holding = Holding::open(minter, TREE, phase);
+        let asked = Instant::now();
+        holding.end(minter);
+        let answered = asked.elapsed();
+        let copies = holding.copies.clone();
+        (copies, answered, holding)
+    };
+    assert_copies_end_apart(phase, end_session, move |_, holding| holding.settle(phase));
+}
+
+/// A session that holds a node on its endpoint to the root filesystem's driver.
+struct Holding
+{
+    session: Session,
+    tests: u64,
+    /// Caps derived from the node's, then the node's own.
+    copies: Vec<u64>,
+}
+
+impl Holding
+{
+    /// Open a session, and derive `count` caps from the cap of a node it reaches.
+    fn open(minter: u64, count: usize, phase: &str) -> Self
+    {
+        let session = open(minter, phase);
+        let tests =
+            path_root(minter, &session, "/system/tests", ALL, vfsd_errors::SUCCESS).unwrap_or(0);
+        let ipc_buf = std::os::seraph::current_ipc_buf();
+        let (file, _, _) = ns_lookup(tests, b"svctest", u64::from(ALL), ipc_buf)
+            .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP replied {e:#x}"));
+        let mut copies = derive_many(file, syscall::RIGHTS_EP_SEND, count, phase);
+        copies.push(file);
+        Self {
+            session,
+            tests,
+            copies,
+        }
+    }
+
+    /// `END_SESSION`, which must succeed.
+    fn end(&self, minter: u64)
+    {
+        minter_call(
+            minter,
+            &MinterRequest::End {
+                session: self.session.id,
+            },
+            vfsd_errors::SUCCESS,
+            "END_SESSION",
+        );
+    }
+
+    /// Wait until the ended session's pages have left its node, and delete its
+    /// caps.
+    fn settle(self, phase: &str)
+    {
+        let Session {
+            node,
+            parent,
+            original,
+            ..
+        } = self.session;
+        await_node(
+            node,
+            0,
+            phase,
+            "the record page or the endpoints' run stayed charged after the copies ended",
+        );
+        for cap in [self.tests, parent, original, node]
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    }
+}
+
+/// Copies the large session of [`end_behind_a_tree_phase`] derives: at least 256
+/// calls of the revoke, several timer ticks of the reaper's time, so the phase's
+/// thread, which wakes on a tick, looks while they are ending.
+const LARGE_TREE: usize = 4 * TREE;
+
+/// Copies between two of the large session's that the phase reads.
+const LARGE_STEP: usize = 1024;
+
+/// The most rounds of that phase. One round in which the small session's end
+/// passes the large one's is enough: a host that takes the reading thread's CPU
+/// away only adds rounds, and a reaper that ends one capability before the next
+/// has ended every copy by then in each.
+const BEHIND_ROUNDS: u32 = 16;
+
+/// How long that phase waits for the small session's end: a test wait bound.
+const BEHIND_WAIT: Duration = Duration::from_secs(60);
+
+/// See the module documentation.
+fn end_behind_a_tree_phase(caps: &Caps)
+{
+    let phase = "vfsd_session_end_behind_a_tree";
+    let minter = minter_of(caps, phase);
+    fund_copies(LARGE_TREE, phase);
+    // The large session's owner, at svctest's own level of the fair class.
+    let owner_runs = Arc::new(AtomicBool::new(true));
+    let runs = Arc::clone(&owner_runs);
+    let owner = std::thread::spawn(move || {
+        while runs.load(Ordering::Relaxed)
+        {
+            std::hint::spin_loop();
+        }
+    });
+    let measured = std::thread::Builder::new()
+        .spawn_at_priority(MEASURE_LEVEL, move || {
+            let mut best = 0;
+            for round in 1..=BEHIND_ROUNDS
+            {
+                let large = Holding::open(minter, LARGE_TREE, phase);
+                let small = Holding::open(minter, 1, phase);
+                large.end(minter);
+                small.end(minter);
+                let handed = Instant::now();
+                while small.copies.iter().any(|&copy| is_live(copy))
+                {
+                    assert!(
+                        handed.elapsed() < BEHIND_WAIT,
+                        "{phase}: the small session's caps outlived it"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let took = handed.elapsed();
+                let left = large
+                    .copies
+                    .iter()
+                    .step_by(LARGE_STEP)
+                    .filter(|&&copy| is_live(copy))
+                    .count();
+                assert_copies_end(&large.copies, phase);
+                let all = handed.elapsed();
+                std::os::seraph::log!(
+                    "{phase}: round {round}: the small session's end took {} us, {left} of the \
+                     large one's copies read left then, all ended after {} us",
+                    took.as_micros(),
+                    all.as_micros()
+                );
+                large.settle(phase);
+                small.settle(phase);
+                best = best.max(left);
+                if left > 0
+                {
+                    break;
+                }
+            }
+            best
+        })
+        .unwrap_or_else(|e| panic!("{phase}: spawning the measuring thread failed: {e}"))
+        .join();
+    owner_runs.store(false, Ordering::Relaxed);
+    let _ = owner.join();
+    let left = measured.unwrap_or_else(|_| panic!("{phase}: the measuring thread panicked"));
+    assert!(
+        left > 0,
+        "{phase}: in each of {BEHIND_ROUNDS} rounds every copy of the large session's had ended \
+         before the small one's: its end waited for the tree, not for one turn"
+    );
 }
 
 /// Copies of a filesystem session's liveness cap [`driver_caps_phase`] derives:

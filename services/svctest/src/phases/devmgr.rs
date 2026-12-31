@@ -148,6 +148,7 @@
 //! last of the phases that use the fixture.
 
 use std::os::seraph::startup_info;
+use std::os::seraph::thread::BuilderExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -156,8 +157,10 @@ use ipc::gate::{BadgeLayout, Table};
 
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
+use crate::phases::destroy_share::MEASURE_LEVEL;
 use crate::phases::drivers::await_driver;
 use crate::phases::progress::Progress;
+use crate::phases::unmount::{TREE, is_live};
 use crate::runner::Phase;
 use crate::suspend::Suspended;
 
@@ -1878,10 +1881,72 @@ fn newest_withdrawn(progress: &mut Progress) -> Option<u64>
     newest
 }
 
+/// Copies between two that [`assert_withdrawal_shares_the_cpu`] reads: a
+/// quarter of what one call ends, so the first call ends some of them.
+const WITHDRAWN_STEP: usize = 64;
+
+/// How long the withdrawal may take to end a first copy: a test wait bound.
+const WITHDRAWN_WAIT: Duration = Duration::from_secs(30);
+
+/// Assert that devmgr's withdrawal of the fixture, which is about to exit, leaves
+/// the only CPU of a one-CPU machine to a thread below devmgr's level while its
+/// reaper still has most of the copies to end. `copies` are some of those of each
+/// capability of the fixture's.
+///
+/// A thread at [`MEASURE_LEVEL`] reads the copies without a pause until one has
+/// ended, and counts what is left then. On one CPU it runs only when no thread
+/// of a higher level does, so a reaper at devmgr's level has ended every copy
+/// before the thread sees the first gone, whatever the host does. On more CPUs
+/// the two run side by side, the host decides what the thread sees, and the count
+/// is only logged: the fixture exits once a boot, so there is no second round.
+fn assert_withdrawal_shares_the_cpu(copies: [Vec<u64>; 2])
+{
+    let read = copies.iter().map(Vec::len).sum::<usize>();
+    let left = std::thread::Builder::new()
+        .spawn_at_priority(MEASURE_LEVEL, move || {
+            let left = || {
+                copies
+                    .iter()
+                    .flatten()
+                    .filter(|&&copy| is_live(copy))
+                    .count()
+            };
+            let begun = Instant::now();
+            loop
+            {
+                if left() < read
+                {
+                    // The pass that saw it can have begun before the
+                    // withdrawal did, and read the copies before that.
+                    return left();
+                }
+                assert!(
+                    begun.elapsed() < WITHDRAWN_WAIT,
+                    "devmgr_msi_release: no copy ended with the exited fixture"
+                );
+            }
+        })
+        .unwrap_or_else(|e| panic!("devmgr_msi_release: spawning the reading thread ({e})"))
+        .join()
+        .unwrap_or_else(|_| panic!("devmgr_msi_release: the reading thread panicked"));
+    let cpus = syscall::system_info(syscall_abi::SystemInfoType::CpuCount as u64)
+        .expect("devmgr_msi_release: the CPU count");
+    std::os::seraph::log!(
+        "devmgr_msi_release: {left} of the {read} copies read left when the first was seen gone, \
+         {cpus} CPUs"
+    );
+    assert!(
+        cpus > 1 || left > read / 2,
+        "devmgr_msi_release: {left} of {read} copies read were left when a thread below devmgr \
+         first ran after the withdrawal began: it waited for their end"
+    );
+}
+
 /// The fixture exits with its interrupt raised, devmgr withdraws it, and every
 /// copy of its `Interrupt` cap and of its registers' `Mmio` cap that svctest
 /// took or derived before is revoked, more of each than one kernel call ends,
-/// which devmgr's reaper thread carries on. devmgr then settles the fixture's
+/// which devmgr's reaper thread carries on in the fair class, below a service of
+/// a lower level than devmgr ([`assert_withdrawal_shares_the_cpu`]). devmgr then settles the fixture's
 /// memory, which its log line tells ([`WITHDRAWN_LINES`]), and
 /// `system_ram == kernel_reserved + pool_total` holds. devmgr's control
 /// thread releases the device, which frees the message-signaled target devmgr
@@ -1894,11 +1959,8 @@ fn msi_release_phase(caps: &Caps)
 {
     const WITHDRAW_POLL: Duration = Duration::from_millis(10);
 
-    // More than two calls of `SYS_CAP_REVOKE` end.
-    const COPIES: usize = 600;
-
-    let interrupts = take_copies(caps, ipc::test_dma_labels::INTERRUPT_COPY, COPIES);
-    let registers = take_copies(caps, ipc::test_dma_labels::REGISTERS_COPY, COPIES);
+    let interrupts = take_copies(caps, ipc::test_dma_labels::INTERRUPT_COPY, TREE);
+    let registers = take_copies(caps, ipc::test_dma_labels::REGISTERS_COPY, TREE);
     let alive = |cap: &u64| syscall::cap_info(*cap, syscall_abi::CAP_INFO_TAG_RIGHTS).is_ok();
     assert!(
         interrupts.iter().chain(&registers).all(alive),
@@ -1915,6 +1977,13 @@ fn msi_release_phase(caps: &Caps)
         ipc::devmgr_errors::SUCCESS,
         "devmgr_msi_release: FIXTURE_EXIT status"
     );
+    assert_withdrawal_shares_the_cpu([&interrupts, &registers].map(|copies| {
+        copies
+            .iter()
+            .copied()
+            .step_by(WITHDRAWN_STEP)
+            .collect::<Vec<_>>()
+    }));
     let mut query = Ok(0);
     let withdrawn = Progress::new(caps.logd_query).until(WITHDRAW_POLL, |_| {
         query = query_class(caps.test_dma_class, 0, "test-dma");

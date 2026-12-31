@@ -25,7 +25,7 @@
 //! The thread that measures runs at a strict-priority level
 //! ([`MEASURE_LEVEL`]), so the members do not keep it from a CPU, and a
 //! teardown's release, which runs in the fair class
-//! (`ipc::sched_policy::PROCMGR_RELEASE_PRIORITY`), does for one syscall at
+//! (`ipc::sched_policy::RELEASE_PRIORITY`), does for one syscall at
 //! most: on a machine of one CPU too, the phase sends its destroys and reads
 //! the stops while a child is torn down.
 
@@ -79,7 +79,7 @@ const MEMBERS: usize = 16;
 
 /// The level of the measuring thread: the top of svctest's band
 /// (svctest.svc's `sched_max`), above every fair thread.
-const MEASURE_LEVEL: u8 = 21;
+pub(super) const MEASURE_LEVEL: u8 = 21;
 
 /// How long the phase waits for the members to stop. A test wait bound.
 const STOP_WAIT: Duration = Duration::from_secs(30);

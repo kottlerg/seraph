@@ -85,11 +85,24 @@ pub fn tick_of(us: u64, rate: u64) -> u64
     us.saturating_mul(rate) / 1_000_000
 }
 
+/// The first microsecond of the clock that falls in timer tick `tick` at `rate`
+/// ticks a second, [`tick_of`]'s inverse, rounded up so that the time returned is
+/// never still in the tick before; 0 while the timer has no rate.
+#[inline]
+pub fn us_of_tick(tick: u64, rate: u64) -> u64
+{
+    if rate == 0
+    {
+        return 0;
+    }
+    tick.saturating_mul(1_000_000).div_ceil(rate)
+}
+
 #[cfg(test)]
 mod tests
 {
     use super::*;
-    use crate::arch::current::timer::{TEST_COUNTS_PER_US, TEST_RATE, us_of};
+    use crate::arch::current::timer::{TEST_COUNTS_PER_US, TEST_RATE, counts_of, us_of};
     use crate::sched::late_tick::{Interrupted, classify};
 
     /// Timer ticks a second, the kernel's 1 ms period.
@@ -246,5 +259,43 @@ mod tests
                 "wake {wake}"
             );
         }
+    }
+
+    // Defect guarded: a sleep's deadline armed a count before the tick it is
+    // keyed at, whose interrupt then finds nothing due.
+    #[test]
+    fn a_tick_is_armed_at_its_first_clock_value()
+    {
+        let clock_of = |tick| counts_of(us_of_tick(tick, TICK_RATE), TEST_RATE);
+        for tick in [1, 2, 499, 500, 86_400_000]
+        {
+            let armed = clock_of(tick);
+            assert_eq!(super::tests::tick(armed), tick);
+            assert_eq!(super::tests::tick(armed - 1), tick - 1);
+        }
+        assert_eq!(clock_of(0), 0);
+    }
+
+    // Defect guarded: an inverse that rounds down where a tick is no whole number
+    // of microseconds, or a counter that a microsecond is no whole number of.
+    #[test]
+    fn a_tick_that_is_no_whole_number_of_microseconds_rounds_up()
+    {
+        for tick in 1..1_000
+        {
+            let us = us_of_tick(tick, 1_024);
+            assert_eq!(tick_of(us, 1_024), tick);
+            assert_eq!(tick_of(us - 1, 1_024), tick - 1);
+        }
+        assert_eq!(us_of_tick(5, 0), 0, "no rate");
+    }
+
+    // Defect guarded: a list with no sleeper, keyed at the last tick there is,
+    // taken for one due at a wrapped clock value.
+    #[test]
+    fn the_last_tick_lies_far_past_every_other_deadline()
+    {
+        let never = counts_of(us_of_tick(u64::MAX, TICK_RATE), TEST_RATE);
+        assert!(never > 100 * 365 * 86_400_000 * PERIOD);
     }
 }

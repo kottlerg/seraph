@@ -24,13 +24,17 @@
 //!    periods), acknowledged at each delivery, so every unmask is delivered at
 //!    once; every acknowledgement must be followed by a delivery;
 //! 2. an idle line: lowered, acknowledged and left unmasked for [`IDLE_MS`]
-//!    (more than two check periods);
+//!    (more than two check periods), while the thread sleeps on the CPU the line is
+//!    routed to, which idles with its tick stopped
+//!    (`core/kernel/docs/scheduler.md` § The Stopped Tick). The halts of its idle
+//!    thread count its timer interrupts: it takes one for each check, which it arms
+//!    its timer for, and few others;
 //! 3. the kernel log since the storm began must hold no recovery line
 //!    ([`RECOVERY_WORDS`]).
 
 use syscall::{
     IRQ_MODE_LEVEL, RIGHTS_ALL, cap_create_notification, cap_delete, cap_derive, irq_ack,
-    irq_register, irq_route, kernel_log_read, notification_wait_timeout, thread_sleep,
+    irq_register, irq_route, kernel_log_read, notification_wait_timeout, thread_set_affinity,
 };
 use syscall_abi::{KLOG_RECORD_MAX, kernel_log_records};
 
@@ -40,8 +44,24 @@ use crate::{TestContext, TestResult};
 /// How long the line is held asserted, in ms: more than five check periods.
 const STORM_MS: u64 = 600;
 /// How long the line is left unmasked and idle, in ms: more than two check
-/// periods, so a line suspected at one check would be recovered at the next.
-const IDLE_MS: u64 = 300;
+/// periods, so a line suspected at one check would be recovered at the next, and two
+/// of the longest intervals an idle CPU with no line lets pass.
+const IDLE_MS: u64 = 1000;
+/// The interval between two checks (`ioapic::CHECK_PERIOD_MS`), in ms.
+const CHECK_PERIOD_MS: u64 = 100;
+/// The least halts of the line's CPU in one [`IDLE_MS`]: a CPU that checks its line
+/// takes ten timer interrupts there, of which a host that holds the CPU can merge some,
+/// and one that arms its timer for no check takes three.
+const LEAST_HALTS: u64 = 7;
+/// The halts allowed beside one per check, as in `integration::idle_tick_stops`.
+const OTHER_HALTS: u64 = 10;
+/// Windows of [`IDLE_MS`] before the CPU's timer fails.
+const WINDOWS: u32 = 3;
+/// The CPU the line is routed to: the boot CPU, while it has a free vector
+/// (`interrupts::route_device_irq`).
+const LINE_CPU: u32 = 0;
+/// The affinity argument that clears a thread's hard affinity.
+const AFFINITY_ANY: u32 = u32::MAX;
 /// Wait for a delivery that must come, in ms, through [`crate::scaled_bound`].
 const DELIVERY_TIMEOUT_MS: u64 = 1000;
 /// The words of the kernel's recovery line (`ioapic::check_line`).
@@ -85,7 +105,9 @@ fn on_line(ctx: &TestContext, holder: u64) -> TestResult
             crate::klog::drain();
             let from = crate::klog::written().saturating_add(1);
             storm(holder, ntf)?;
-            idle(holder)?;
+            let idled = idle(ctx, holder);
+            thread_set_affinity(ctx.thread_cap, AFFINITY_ANY).ok();
+            idled?;
             no_recovery_since(ctx.kernel_log_cap, from)
         });
     cap_delete(ntf).ok();
@@ -124,12 +146,35 @@ fn storm(holder: u64, ntf: u64) -> TestResult
 }
 
 /// Step 2: lower the line, acknowledge the last delivery, and leave the line
-/// unmasked and idle for [`IDLE_MS`].
-fn idle(holder: u64) -> TestResult
+/// unmasked and idle for [`IDLE_MS`], asleep on its CPU, whose halts it counts.
+/// The thread stays pinned there.
+fn idle(ctx: &TestContext, holder: u64) -> TestResult
 {
     quiet_tx_interrupt();
     irq_ack(holder).map_err(|_| "integration::irq_level_no_false_recovery: irq_ack failed")?;
-    thread_sleep(IDLE_MS).map_err(|_| "integration::irq_level_no_false_recovery: sleep failed")
+    for _ in 0..WINDOWS
+    {
+        let (halts, slept_ms) = crate::integration::idle_tick_stops::halts_over_a_sleep(
+            ctx.thread_cap,
+            LINE_CPU,
+            IDLE_MS,
+        )?;
+        let most = slept_ms
+            .div_ceil(CHECK_PERIOD_MS)
+            .saturating_add(OTHER_HALTS);
+        crate::log_args(format_args!(
+            "irq_level_no_false_recovery: slept_ms={slept_ms} halts={halts} least={LEAST_HALTS} \
+             most={most}"
+        ));
+        if halts >= LEAST_HALTS && halts <= most
+        {
+            return Ok(());
+        }
+    }
+    Err(
+        "integration::irq_level_no_false_recovery: an idle CPU with a level line did not have its \
+         timer interrupt at the line's checks",
+    )
 }
 
 /// Step 3: read the kernel log from record `from` on, leaving ktest's

@@ -748,7 +748,8 @@ VMGENID) drives QEMU's save/restore recipe host-side:
    (releasing the raw disk image's write lock).
 3. Boot again with a different GUID and `-incoming exec:cat <state>`; assert
    the kernel's `entropy: VM generation change detected` marker — printed by the
-   first timer tick's poll of the same live GUID to see it (the per-draw reseed compare is
+   first timer interrupt's poll of the same live GUID to see it, at most 500 ms after the resume on
+   an idle guest (the per-draw reseed compare is
    separate; see [core/kernel/docs/entropy.md](../core/kernel/docs/entropy.md)).
 4. Inject the terminal `help` sequence over QMP and assert the shell's output:
    the resumed guest still draws randomness and schedules normally after the
@@ -891,10 +892,11 @@ boots run the wait, and each requires the kernel's line naming it:
   `stress::idle_wake_race`, `stress::load_balance_handoff_steal`,
   `integration::idle_pull_starved_ready`, `integration::idle_past_watchdog_threshold`,
   `integration::rt_push_waiting`, `integration::rt_wake_placement`,
-  `integration::rt_wake_preempt` and `integration::async_wake_placement`. The x86_64 debug
-  build job builds it (`build --ktest-only <selection> --skip-lints`) when the cell is owed and
-  ships it as `tree-x86_64-idlewait`. A whole x86_64 ktest on the wait takes over three times its
-  halting boot's host time under TCG, which the cell's budget does not hold.
+  `integration::rt_wake_preempt`, `integration::async_wake_placement` and
+  `integration::idle_tick_stops`. The x86_64 debug build job builds it
+  (`build --ktest-only <selection> --skip-lints`) when the cell is owed and ships it as
+  `tree-x86_64-idlewait`. A whole x86_64 ktest on the wait takes over three times its halting
+  boot's host time under TCG, which the cell's budget does not hold.
 
 Every other ktest boot, the x86_64 cell's own and both release cells', runs the halting idle, so
 CI boots both idle paths on both architectures. Locally:

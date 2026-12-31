@@ -251,6 +251,19 @@ pub fn apic_ticks_per_sec(apic_ticks: u64, tsc_ticks: u64, tsc_hz: u64) -> Optio
     (tps != 0).then_some(tps)
 }
 
+/// The local-APIC timer's initial count for an interrupt `tsc_ticks` TSC ticks from
+/// now, at `apic_hz` timer ticks and `tsc_hz` TSC ticks a second: rounded up, at least
+/// one, since a zero count stops the timer, and at most what the 32-bit register holds,
+/// which interrupts early.
+pub fn one_shot_count(tsc_ticks: u64, apic_hz: u64, tsc_hz: u64) -> u32
+{
+    // In u128: a long interval times the timer's rate exceeds u64.
+    let count = u128::from(tsc_ticks)
+        .saturating_mul(u128::from(apic_hz))
+        .div_ceil(u128::from(tsc_hz.max(1)));
+    u32::try_from(count).unwrap_or(u32::MAX).max(1)
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -486,5 +499,36 @@ mod tests
     {
         assert_eq!(apic_ticks_per_sec(625_000, 0, 3_000_000_000), None);
         assert_eq!(apic_ticks_per_sec(0, 30_000_000, 3_000_000_000), None);
+    }
+
+    // Defect guarded: a count that truncates to a short one or to zero, which stops the
+    // timer and leaves its CPU without an interrupt.
+    #[test]
+    fn one_shot_count_scales_the_interval_and_stays_in_the_register()
+    {
+        // 500 ms at 3 GHz, on a 62.5 MHz timer.
+        assert_eq!(
+            one_shot_count(1_500_000_000, 62_500_000, 3_000_000_000),
+            31_250_000
+        );
+        assert_eq!(one_shot_count(49, 62_500_000, 3_000_000_000), 2);
+        assert_eq!(one_shot_count(0, 62_500_000, 3_000_000_000), 1);
+        assert_eq!(one_shot_count(1_000, 62_500_000, 0), u32::MAX);
+        assert_eq!(
+            one_shot_count(u64::MAX, u64::MAX, TSC_RATE_MAX_HZ),
+            u32::MAX
+        );
+    }
+
+    // Defect guarded: a longest idle interval that the register cuts short on a fast
+    // timer. A core-crystal or bus clock of 4 GHz counts at 250 MHz at divide-by-16.
+    #[test]
+    fn one_shot_count_holds_half_a_second_of_the_fastest_timer()
+    {
+        let half_second = TSC_RATE_MAX_HZ / 2;
+        assert_eq!(
+            one_shot_count(half_second, 250_000_000, TSC_RATE_MAX_HZ),
+            125_000_000
+        );
     }
 }

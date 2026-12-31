@@ -455,20 +455,21 @@ on it or moves a queued thread's level there (`link`, `relink`), under its `lock
 lock (`lock_saving_flags`, `unlock_saved_flags`). `tick_backlog`, the backlog episode the CPU's
 previous tick found, `idle_push_cursor` and `rt_push_cursor`, where the scans of its two pushes
 start, and `balance_cursor`, where a busy CPU's empty-queue scan starts
-([scheduler.md](scheduler.md) § Load Balancing), are written and read only by their
-own CPU's `timer_tick`, after `sched::init` sets the cursors at boot; `in_idle_set`, whether the CPU
-is in the idle-CPU set, only by its `timer_tick` and its idle loop. `wake_cursor`, where the
-placement scans of the wakes a CPU makes start, is written and read only by the placements of wakes
-made on that CPU. The CPU's idle wake word, which sits in its own per-CPU slab
-(`sched::IDLE_WAKES_PTR`, read through `sched::idle_wake_for`) beside the scheduler rather than in
-it, is owned by no lock: its idle thread sets and clears its flag, and any CPU's `wake_idle_cpu`
-clears it, each with a read-modify-write (§ Wake Protocol Invariants, invariant 4).
-`backlog_episode`, the CPU's backlog episode, is owned by `lock`: written only by `link` and
-`remove_from_queue`, and read only by the CPU's own `timer_tick`, all under it. `non_empty`, `load`,
-`backlog_episode`, `tick_backlog`, `in_idle_set` and the scan cursors are atomics with
-their own orderings (§ Atomic Ordering Invariants). The words of the idle-CPU set
-(`sched::IDLE_CPUS_PTR`) are owned by no lock: each CPU sets and clears its own bit, and any CPU's
-tick reads them.
+([scheduler.md](scheduler.md) § Load Balancing), are written and read only by their own CPU's
+`timer_tick`, after `sched::init` sets the cursors at boot; `in_idle_set`, whether the CPU is in the
+idle-CPU set, only by its `timer_tick` and its idle loop; and `tick_stopped`, whether its tick is
+stopped ([scheduler.md](scheduler.md) § The Stopped Tick), only by its `timer_tick`, its dispatch
+from the idle thread and its stop, each with interrupts masked. `wake_cursor`, where the placement
+scans of the wakes a CPU makes start, is written and read only by the placements of wakes made on
+that CPU. The CPU's idle wake word, which sits in its own per-CPU slab (`sched::IDLE_WAKES_PTR`,
+read through `sched::idle_wake_for`) beside the scheduler rather than in it, is owned by no lock:
+its idle thread sets and clears its flag, and any CPU's `wake_idle_cpu` clears it, each with a
+read-modify-write (§ Wake Protocol Invariants, invariant 4). `backlog_episode`, the CPU's backlog
+episode, is owned by `lock`: written only by `link` and `remove_from_queue`, and read only by the
+CPU's own `timer_tick`, all under it. `non_empty`, `load`, `backlog_episode`, `tick_backlog`,
+`in_idle_set`, `tick_stopped` and the scan cursors are atomics with their own orderings (§ Atomic
+Ordering Invariants). The words of the idle-CPU set (`sched::IDLE_CPUS_PTR`) are owned by no lock:
+each CPU sets and clears its own bit, and any CPU's tick reads them.
 
 **Lock primitive.** All locks above except the derivation tree lock are `crate::sync::Spinlock`
 (IRQ-disabling, first come first served); the derivation tree lock is a bare spin lock (below), and
@@ -1848,6 +1849,7 @@ Consumer side (`idle_thread_entry`, `core/kernel/src/sched/mod.rs`):
 2. has_work = current_scheduler().has_runnable()   // non_empty.load(Acquire)
 3. if has_work {
        if monitored: idle_wake.end_poll()          // swap(0, AcqRel)
+       end_halt()                                  // the next halt is another one
        if duties_done && stop_requested()
              && !holds_against_stop() { stop_this_cpu() }  // returns only if the halt is refused;
                                                  // on the boot CPU it makes the asked sleep
@@ -1861,14 +1863,16 @@ Consumer side (`idle_thread_entry`, `core/kernel/src/sched/mod.rs`):
        enable interrupts; continue;
    }
 3b. enter the idle-CPU set, if not in it          // a hint (scheduler.md § Load Balancing)
-4. note_idle_halt()                                // this CPU's idle-halt count
+4. if !halt_goes_on() { note_idle_halt() }         // this CPU's idle-halt count
+   note_halt()                                     // the halt's stamp (scheduler.md § Late Ticks)
 5. if monitored {
        wait_on_word(word, POLLING)   // x86: monitor; re-read; sti;mwait
                                      // riscv: lr.w (re-read); wrs.nto; csrsi SIE
-       idle_wake.end_poll()          // swap(0, AcqRel)
+       if idle_wake.end_poll() { end_halt() }      // swap(0, AcqRel): a waker ended the wait
    } else {
        halt_until_interrupt()        // x86: sti;hlt   riscv: wfi (atomic)
    }
+   suspend_halt()                                  // nothing if an interrupt or a wake ended it
 ```
 
 `monitored` is `arch::current::cpu::idle_wait_available()`, chosen once at boot
@@ -1877,11 +1881,15 @@ monitor (on riscv64 the `lr.w` is both), and waits only while the flag is still 
 returns with interrupts enabled, after a store to the word's line, an interrupt, or a spurious
 wake.
 
-Step 4 counts the halt, a monitored wait or `hlt`/`wfi`, in the CPU's own diagnostic record
-before it is taken, so a thread whose wake ends it, and which the CPU runs next, reads the halt in
-the count
-(`SYS_SYSTEM_INFO(IdleHalts)`, [syscalls.md](syscalls.md) § `SYS_SYSTEM_INFO`). The idle thread
-is its one writer, a Relaxed load and store, and a syscall on the same CPU its one reader.
+Step 4 counts the halt, a monitored wait or `hlt`/`wfi`, in the CPU's own diagnostic record before
+it is taken, so a thread whose wake ends it, and which the CPU runs next, reads the halt in the
+count (`SYS_SYSTEM_INFO(IdleHalts)`, [syscalls.md](syscalls.md) § `SYS_SYSTEM_INFO`). The idle
+thread is its one writer, a Relaxed load and store, and a syscall on the same CPU its one reader. A
+wait that returned with no interrupt and no wake goes on as the same halt, which the count holds
+once: `mwait` and `wrs.nto` may return for any reason, and QEMU's TCG returns from both at once on
+a machine of two vCPUs or more, so an idle vCPU there passes this loop about every microsecond. An
+interrupt taken in kernel mode, an NMI or SSE event apart, and step 3 before it dispatches end the
+halt (`end_halt`), so the next one is counted.
 
 Consumer side at a return to user mode (`sched::preempt_if_outranked`,
 `core/kernel/src/sched/mod.rs`; [scheduler.md](scheduler.md) § Wake Preemption):
@@ -2247,6 +2255,7 @@ the ordering choice is required for correctness; relaxations would introduce a r
 | `rt_push_cursor` (per `PerCpuScheduler`, `AtomicUsize`) | `core/kernel/src/sched/run_queue.rs` (decl in `PerCpuScheduler`; ops `rt_push_cursor` / `set_rt_push_cursor`, called from `try_push_waiting_rt`) | Relaxed `store`, by `sched::init` at boot, then by the owning CPU's `timer_tick` only | Relaxed `load`, by the owning CPU's `timer_tick` only | Single-CPU state: one CPU writes and reads it, so no ordering edge is needed; it only orders the RT push's scan, which the push revalidates under the run-queue locks. |
 | `idle_push_cursor` (per `PerCpuScheduler`, `AtomicUsize`) | `core/kernel/src/sched/run_queue.rs` (decl in `PerCpuScheduler`; ops `idle_push_cursor` / `set_idle_push_cursor`, called from `try_push_to_idle`) | Relaxed `store`, by `sched::init` at boot, then by the owning CPU's `timer_tick` only | Relaxed `load`, by the owning CPU's `timer_tick` only | Single-CPU state: one CPU writes and reads it, so no ordering edge is needed; it only orders the push's scan of the idle-CPU set, which the push revalidates under the run-queue locks. |
 | `in_idle_set` (per `PerCpuScheduler`, `AtomicBool`) | `core/kernel/src/sched/run_queue.rs` (decl in `PerCpuScheduler`; ops `joins_idle_set`, called from the idle loop, and `leaves_idle_set`, called from `running_tick_duties` and `quiesce_for_stop`) | Relaxed `store`, by the owning CPU only, interrupts masked | Relaxed `load`, by the owning CPU only | Single-CPU state: it mirrors the CPU's own bit of the idle-CPU set, so the CPU writes the shared word only on a change. |
+| `tick_stopped` (per `PerCpuScheduler`, `AtomicBool`) | `core/kernel/src/sched/run_queue.rs` (decl in `PerCpuScheduler`; ops `mark_tick_stopped`, called from `idle_tick::settle`, and `clear_tick_stopped`, called from `idle_tick::restart` and `quiesce_for_stop`) | Relaxed `store`, by the owning CPU only, interrupts masked | Relaxed `load`, by the owning CPU only (`idle_tick::restart`, from `schedule_dispatch` and `idle_tick::settle`), interrupts masked | Single-CPU state: it says what the CPU's own timer is armed for, and is written beside each write of that timer. |
 | Idle-CPU set words (`sched::idle_cpus::IdleCpus`, `AtomicU64` per 64 CPUs) | `core/kernel/src/sched/idle_cpus.rs`; storage at `IDLE_CPUS_PTR` | Relaxed `fetch_or` of its own bit by a CPU's idle loop, after its masked checks and before its halt; Relaxed `fetch_and` of it by that CPU's `timer_tick` that finds a thread running, and by its stop (`quiesce_for_stop`) | Relaxed `load`, by any CPU's `timer_tick` with a backlog to push | A hint: it names CPUs worth reading. The push reads `has_no_work` before it picks a CPU and again under both run-queue locks, and the wake of the thread it links rests on invariants 1 to 4 of § Wake Protocol Invariants, never on the bit, so no ordering edge is needed. A bit read early or late costs a push one tick ([scheduler.md § Load Balancing](scheduler.md#load-balancing)). |
 | Count of the CPUs not in the online set (`cpu_online::OFFLINE`, `AtomicU32`) | `core/kernel/src/cpu_online.rs` | Relaxed `fetch_add` (`leave`) before the CPU clears its bit; Release `fetch_sub` (`enter`) after it sets it | Acquire `load` (`is_online`) | A CPU that sees the bit clear sees the count above 0; one that sees 0 sees what every CPU wrote before it entered, since the updates are read-modify-writes. |
 | Online set words (`cpu_online`, `AtomicU64` per 64 CPUs) | `core/kernel/src/cpu_online.rs` | Release `fetch_or` (`enter`) and Release `fetch_and` (`leave`) of its own bit by the CPU, each followed by a `SeqCst` fence | Acquire `load` (`is_online`); in `release_offline`, after a `SeqCst` fence | Two store-buffering pairs with a shootdown initiator, which writes its request before its fence: of the initiator and a leaving CPU at least one sees the other, and so of the initiator and an entering one ([memory-internals.md](memory-internals.md) § SMP TLB Shootdown). |
@@ -2258,7 +2267,7 @@ the ordering choice is required for correctness; relaxations would introduce a r
 | `DeliveryGate::seq` (per CPU), `IrqRoute::bindings`, the `LineMasks` words, and `IrqBinding::next`, `IrqBinding::notification` and `IrqBinding::holder` (per IRQ line and binding) | `core/kernel/src/irq.rs` (decl) | `seq`: written only by its own CPU, with interrupts disabled: SeqCst `fetch_add` in `DeliveryGate::enter` (`deliver`, from `dispatch_device_irq`; and on x86-64 `within_own_gate`, from the stuck-entry check `ioapic::check_stuck_entries`) before the slot entry is read, Release `fetch_add` in `DeliveryGate::exit` after the delivery's last access to a binding, a notification, and a woken waiter. `bindings` and `next`: SeqCst `store` in `link_line` (a new binding, linked at the head after its own fields) and in `unbind_line` (the unlink), under the routing lock. `notification`: SeqCst `store` in `link_line`, `bind_message`, and `renotify` (a rebind), under the routing lock. After the wait, `unregister` stores null to `notification` and `next` with Relaxed, under the lock: the binding is unlinked or its slot unbound, and no delivery that could read it is running. `holder` (the object whose counted reference the binding holds), `IrqBinding::bit`, `IrqRoute::mode` (the mode the line's route recorded), `IrqRoute::target` (the packed CPU and slot a routed line is delivered to) and `IrqRoute::holders` (the route holders) are read and written only under the lock, Relaxed. `InterruptObject::route_held` is stored `true` Relaxed by `irq::route` under the lock and loaded Relaxed in the Interrupt teardown (`cap/object/mod.rs`) after the object's last reference is gone. `bound`: SeqCst `fetch_or` in `take` and `fetch_and` in `unbind_begin`, under the lock; `owing`: SeqCst `fetch_or` in `LineMasks::deliver` (interrupt context) and `take`, `fetch_and` in `ack` and `unbind_settle`, under the lock | `seq`: SeqCst `load`, then an Acquire `load` spin while it is odd and unchanged (`DeliveryGate::wait_out`, spin site `irq:route-drain`), on the CPU that delivers the source a change just unlinked a binding from, unbound a message target of, replaced a binding's notification on, released the slot of, or linked a first binding to, before the change releases the routing lock. `bound`: SeqCst `load` in `deliver_line` after the gate's entry. `bindings`, `next`, `notification`: SeqCst `load` in `deliver_line`'s walk and in `deliver` for a bound message target | A Dekker pair: the gate's entry precedes the slot-entry, mask, list, and notification loads, and a change's SeqCst slot-entry store, unlink, bound-bit clear, or notification store precedes its gate load, all SeqCst. A delivery that read a binding or a notification before a change removed it is therefore ordered before that write, so it either reads the new state and touches nothing removed, or its odd count is seen by the change, which waits for the Release exit before releasing the lock. An unbind clears its owing bit only after that wait, so a delivery that read the old bound mask cannot leave the removed bit owing. A line's first binding is linked before its gate load, so a delivery that read the empty list entered first and is waited for, and its mask, which precedes its exit, reaches the controller before the receiver's first acknowledgement can unmask the line. A bound binding holds a counted reference on its Notification's object, so a `NotificationState` outlives every binding that names it, and the Notification teardown touches no route. The exit orders every access the delivery made to the `IrqBinding` before the Interrupt teardown frees its object, and to the `NotificationState` before a rebind or an unbind gives up the reference the binding held ([ipc-internals.md](ipc-internals.md) § Device IRQ delivery). |
 | `GUARD_EPOCH` (the kernel-stack guard epoch) | `core/kernel/src/mm/stack_guard.rs` (decl; advanced in `hole` and, with shadow stacks on, in `close`; read in `flush_before_run` and `flush_if_behind`) | AcqRel `fetch_add` in `hole` and `close`, after the edit, which takes no lock | Acquire `load` in `flush_before_run` (every `schedule()` switch-in and `sched::enter`), before the CPU's whole-TLB flush, whose record is the epoch loaded then; and in `flush_if_behind` (with shadow stacks on: each timer tick that finds a thread running, each pass of the idle loop before it waits, and on riscv64 an S-mode store access fault) | The edit is published before the epoch it is stamped with; a CPU whose Acquire load reads an epoch at or past a thread's stamp therefore flushes after that thread's edit is visible and drops its stale guard translation. Each advance is an RMW on one chain, so every earlier hole is covered too. The same flush drops a stale not-present entry for any page a guard fill (`close`) made present again before the thread's hole, since that fill's edit precedes the advance of the hole: `close` runs before the slab's free, and the retype allocator's lock (Release at its unlock, Acquire at the next owner's lock) hands the page to the creator whose `hole` advances the epoch; a page reused as the thread's kernel stack is such a page, which is why the flush is the whole TLB rather than the guard page alone. A CPU whose record equals the epoch keeps no translation of a page as a shadow stack after the `close` that ended it, which is what lets riscv64 retry a store access fault on a CPU that is behind and halt on one that is not. A Relaxed advance or read, or a record of an epoch read after the flush, would let a CPU record an epoch whose edit it did not flush. |
 | `TABLE_BASE`, `TABLE_LINES`, and `GATES` (the IRQ routing table and the delivery gates) | `core/kernel/src/irq.rs` (decl) | Release `store` of the gate slab's base, then of the table's base, then of its line count, once in `init_table` (Phase 5, BSP) | Acquire `load` of the line count, then of the table's base, in `route_of` (`dispatch_device_irq`); Acquire `load` of the gate slab's base in `gate` (`dispatch_device_irq`, and a change's wait) | Publication: a reader of a nonzero line count sees the base and the zero-filled table stored before it, and a reader of a non-null gate base the zero-filled gates. No source is routed or minted before `init_table`, so a delivery before it finds no gate, delivers nothing, and is acknowledged. |
-| `VECTOR_ROWS` and `EID_ROWS`, and the `SlotEntry` words of their rows (per-CPU slot to source: x86-64 device vectors, riscv64 IMSIC identities) | `core/kernel/src/arch/x86_64/ioapic.rs`, `core/kernel/src/arch/riscv64/aia.rs` (decl); `SlotEntry` in `core/kernel/src/irq.rs` | `VECTOR_ROWS`: Release `store` of the slab base once in `init_vector_storage`, and `EID_ROWS` once in `init_eid_storage` (both from `init_ap_percpu_storage`, Phase 4, BSP, before any source is routed). Entries: SeqCst `store` (`SlotEntry::store`) under the IRQ routing lock, on the row of the CPU the source is routed or minted to: `Line` when a line is routed to the slot and `Unbound` when a message target is minted on it (`ioapic::assign_vector`, `aia::take_identity`), `Bound` by `irq::bind_message`, `Unbound` by `irq::unbind_message`, and `Free` when the slot is released (`ioapic::release_vector`, `aia::release_identity`); the x86-64 row's `cursor` is read and written only under that lock, Relaxed, and its `level_lines` written under that lock by `ioapic::route` and `ioapic::unroute`, Relaxed; its `check_countdown` is read and written only by the row's CPU's timer interrupt, Relaxed | `VECTOR_ROWS`, `EID_ROWS`: Acquire `load` in `vector_row`, `eid_row`. Entries: SeqCst `load` in `irq::deliver` after the CPU's gate entry, on the current CPU's row, reached through `ioapic::slot_for_vector` (`idt::irq_dispatch`) or `aia::claim` (`dispatch_external`), interrupt context, and in `ioapic::check_stuck_entries` inside the gate, which also loads the row's `level_lines` Relaxed before it; SeqCst `load` under the routing lock by its holder | Publication: the entry is stored before the controller is programmed to deliver the source to the slot (an x86-64 redirection entry, an APLIC target), or before the message target's capability is returned to its minter, so a delivery on the slot reads the source it was assigned; a clearing store pairs with the CPU's gate (the `DeliveryGate::seq` row). A delivery latched before a release reads `Free` and signals nothing, unless the slot was taken again before it was serviced, when it reaches the new owner as one spurious delivery. On a level-triggered x86-64 line a delivery latched before a release also leaves the entry's Remote IRR set until its EOI. The release's mask writes the entry from its kept low dword, whose Remote IRR bit is zero, which clears the bit on an I/O APIC that lists it read/write (the ICH9); on one that makes it read-only (the 82093AA) it stays set when the line is routed again before that delivery's EOI, and `ioapic::route` EOIs the pin before programming the line again. A stale `level_lines` read only runs or skips one check: the check judges only the slots it reads inside the gate. |
+| `VECTOR_ROWS` and `EID_ROWS`, and the `SlotEntry` words of their rows (per-CPU slot to source: x86-64 device vectors, riscv64 IMSIC identities) | `core/kernel/src/arch/x86_64/ioapic.rs`, `core/kernel/src/arch/riscv64/aia.rs` (decl); `SlotEntry` in `core/kernel/src/irq.rs` | `VECTOR_ROWS`: Release `store` of the slab base once in `init_vector_storage`, and `EID_ROWS` once in `init_eid_storage` (both from `init_ap_percpu_storage`, Phase 4, BSP, before any source is routed). Entries: SeqCst `store` (`SlotEntry::store`) under the IRQ routing lock, on the row of the CPU the source is routed or minted to: `Line` when a line is routed to the slot and `Unbound` when a message target is minted on it (`ioapic::assign_vector`, `aia::take_identity`), `Bound` by `irq::bind_message`, `Unbound` by `irq::unbind_message`, and `Free` when the slot is released (`ioapic::release_vector`, `aia::release_identity`); the x86-64 row's `cursor` is read and written only under that lock, Relaxed, and its `level_lines` written under that lock by `ioapic::route` and `ioapic::unroute`, Relaxed; its `check_due` is read and written only by the row's CPU's timer interrupt, Relaxed | `VECTOR_ROWS`, `EID_ROWS`: Acquire `load` in `vector_row`, `eid_row`. Entries: SeqCst `load` in `irq::deliver` after the CPU's gate entry, on the current CPU's row, reached through `ioapic::slot_for_vector` (`idt::irq_dispatch`) or `aia::claim` (`dispatch_external`), interrupt context, and in `ioapic::check_stuck_entries` inside the gate, which also loads the row's `level_lines` Relaxed before it; SeqCst `load` under the routing lock by its holder | Publication: the entry is stored before the controller is programmed to deliver the source to the slot (an x86-64 redirection entry, an APLIC target), or before the message target's capability is returned to its minter, so a delivery on the slot reads the source it was assigned; a clearing store pairs with the CPU's gate (the `DeliveryGate::seq` row). A delivery latched before a release reads `Free` and signals nothing, unless the slot was taken again before it was serviced, when it reaches the new owner as one spurious delivery. On a level-triggered x86-64 line a delivery latched before a release also leaves the entry's Remote IRR set until its EOI. The release's mask writes the entry from its kept low dword, whose Remote IRR bit is zero, which clears the bit on an I/O APIC that lists it read/write (the ICH9); on one that makes it read-only (the 82093AA) it stays set when the line is routed again before that delivery's EOI, and `ioapic::route` EOIs the pin before programming the line again. A stale `level_lines` read only runs or skips one check: the check judges only the slots it reads inside the gate. |
 | `KEPT_ENTRIES` and `KEPT_ENTRY_COUNT`, and the `KeptEntry` words of their table (each GSI's kept x86-64 I/O APIC redirection-entry low dword, `low`, and the stuck-entry check's `marks`) | `core/kernel/src/arch/x86_64/ioapic.rs` (decl) | Relaxed `store` of `KEPT_ENTRY_COUNT`, then Release `store` of the table's base to `KEPT_ENTRIES`, once in `init_entry_storage` (Phase 5, BSP, before any GSI is routed). Words: Relaxed `store` of `low` by `ioapic::route`, and of `marks` by `ioapic::route` and the stuck-entry check (`check_line`), under `IOAPIC_LOCK` | Acquire `load` of `KEPT_ENTRIES`, then Relaxed `load` of `KEPT_ENTRY_COUNT`, in `kept_entries`. Words: Relaxed `load` of `low` by `ioapic::mask`, `ioapic::unmask` and `ioapic::unroute` (`write_kept`) and the check, and of `marks` by `ioapic::route` and the check, under `IOAPIC_LOCK` | The base's Release publishes the count stored before it and the zero-filled table. Every access to a word holds `IOAPIC_LOCK`, which orders it with the redirection-entry writes it goes with, so a mask or an unmask writes the word the last route kept. |
 | `fault_badges` (per TCB, one per fault class) | `core/kernel/src/sched/thread.rs` (decl) | Relaxed `swap` in `ipc::fault::publish_bindings`, in the same `sched_lock` hold as the class's `fault_handlers` swap; the hold compares both old values with the new ones and, on a change, reads whether a delivery of that class is in flight (`ipc::fault::delivery_in_flight`) | Relaxed `load` in `fault_dispatch` (`pin_binding`), `ipc::fault::InheritedBindings::of`, and `sys_thread_get_fault_handler`, in the same `sched_lock` hold as the class's `fault_handlers` load | Published with the class's `fault_handlers` entry as one unit: the lock orders the pair, so a faulter reads the badge bound with the endpoint it pins. The value is the derivation badge of the bound Endpoint cap, not a binder-chosen word ([docs/fault-handling.md](../../../docs/fault-handling.md#security) § Security). |
 | `receivers` (per Endpoint, `AtomicU32`) | `core/kernel/src/ipc/endpoint.rs` (decl); `EndpointState::note_receiver_filled` and `note_receiver_released` (from the slot hooks `note_slot_filled` / `note_slot_released`); `EndpointState::has_receiver` | `AcqRel` `fetch_add`; `SeqCst` `fetch_sub` | Acquire `load` in `has_receiver`, under `ep.lock` in `endpoint_call`, `endpoint_recv` and `endpoint_try_recv`, and in `end_receives` and the interrupt drain; `SeqCst` `load` in `park_in_slot`, after a receiver's lock-free publish | Count of capability slots naming the endpoint with the Receive right. A call or receive reads it under `ep.lock` and fails with `NoReceiver` at zero; the release whose decrement made it zero then has `ep.lock` taken and the queues drained, by its own thread or by the reaper, so a call either sees zero or queues before that drain, which releases it. A receive reads its own capability's slot header before the count, and the free closes that header with Release after the decrement, so a receive whose capability was the last reads zero. A receiver published without the lock and that drain meet through the `SeqCst` pair ([ipc-internals.md](ipc-internals.md) § Wait Queues, Ordering). |
@@ -2702,9 +2711,10 @@ tick. A dump immediately after a debugger detach is that artifact, not a wedge.
 of every CPU that is not wedged at least once per `LONGEST_IDLE_MS` (0.5 s, the scans' cadence
 `DETECTOR_SCAN_INTERVAL_MS`), whether the CPU idles or not, and a compile-time assertion keeps that
 interval at most an eighth of `WEDGE_GRACE_SECONDS`. An idle CPU has no exemption and no mark of its
-own: a CPU can wedge in its idle halt, and only a heartbeat that goes stale there shows it. Every
-CPU takes a tick each period, an idle one included, which is inside that bound. What each detector
-depends on:
+own: a CPU can wedge in its idle halt, and only a heartbeat that goes stale there shows it. A CPU
+that runs a thread takes a tick each period. An idle one stops its tick and takes a timer interrupt
+at least once per `LONGEST_IDLE_MS` ([scheduler.md](scheduler.md) § The Stopped Tick), which is that
+bound. What each detector depends on:
 
 - *The heartbeats* (3 above and 4 below): a healthy CPU's stamp is at most `LONGEST_IDLE_MS` old,
   against a grace of 8 s or more and a hardlockup allowance of twice that.
@@ -2718,7 +2728,10 @@ depends on:
 - *The scans' cadence* (2 and 3) is a due time in that counter (`scan_due`), since a counter that
   moves by more than one can pass any single value.
 - *A pass or a sweep under way* (1 above 128 CPUs, and 2) moves on one step per timer interrupt of
-  the BSP, so its length in time is the number of its steps times the interval between them.
+  the BSP, so its length in time is the number of its steps times the interval between them. An idle
+  BSP keeps its tick until the pass or the sweep is through (`watchdog_mid_scan`), so that interval
+  is one period. A sweep of the detector 1 that begins and ends at one tick, as every sweep of up to
+  128 CPUs does, is then made once per timer interrupt of an idle BSP.
 
 **4. Hardlockup detector (every CPU, its own counter's overflow).** Detects a CPU wedged in kernel
 mode with interrupts masked when no other CPU is left to observe it: the all-CPU wedge, in which no
@@ -3043,15 +3056,12 @@ adds one lock acquire at thread create/destroy and a walk per `CSpace` or
 
 ## Summarized By
 
-[core/kernel/README.md](../README.md),
-[Architecture Abstraction Layer](arch-interface.md),
-[Capability Subsystem Internals](capability-internals.md),
-[Stopping and Restarting a CPU](cpu-stop.md),
-[Kernel Cross-Boundary Disclosure Inventory](cross-boundary-disclosure.md),
-[Kernel Initialization Sequence](initialization.md),
-[IPC Subsystem Internals](ipc-internals.md),
-[SMP Scheduler/IPC Hotpath Redesign — per-TCB `sched_lock` (authoritative serializer)](sched-ipc-redesign.md),
-[Scheduler Internals](scheduler.md), [Syscall Interface Specification](syscalls.md),
-[Thread Lifecycle and Sleep List Invariants](thread-lifecycle-and-sleep.md),
-[Coding Standards](../../../docs/coding-standards.md),
+[core/kernel/README.md](../README.md), [Architecture Abstraction Layer](arch-interface.md),
+[Capability Subsystem Internals](capability-internals.md), [Stopping and Restarting a
+CPU](cpu-stop.md), [Kernel Cross-Boundary Disclosure Inventory](cross-boundary-disclosure.md),
+[Kernel Initialization Sequence](initialization.md), [IPC Subsystem Internals](ipc-internals.md),
+[SMP Scheduler/IPC Hotpath Redesign — per-TCB `sched_lock` (authoritative
+serializer)](sched-ipc-redesign.md), [Scheduler Internals](scheduler.md), [Syscall Interface
+Specification](syscalls.md), [Thread Lifecycle and Sleep List
+Invariants](thread-lifecycle-and-sleep.md), [Coding Standards](../../../docs/coding-standards.md),
 [Fault Handling](../../../docs/fault-handling.md)

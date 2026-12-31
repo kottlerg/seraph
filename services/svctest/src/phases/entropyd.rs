@@ -13,14 +13,12 @@
 //! no `EntropyControl` cap of its own: svcmgr gives the authority to one
 //! service.
 //!
-//! The boot's entropyd logs its line to init-logd, whose ring keeps the newest
-//! 16 KiB, so another sender's lines can take its place before logd takes the
-//! ring over (the `initflood` fixture's do when the handover comes late). The
-//! phase therefore ends that entropyd through the debug authority, and awaits
+//! The phase ends the boot's entropyd through the debug authority, and awaits
 //! the line of the instance svcmgr restarts under the recipe's
-//! `restart = on_failure`, which logs to logd itself. The line is read from
-//! the history of that instance's badge, so no earlier one can stand for it,
-//! and it shows that the restart delivered the `EntropyControl` copy again.
+//! `restart = on_failure`, so that one line shows both paths of the
+//! `EntropyControl` copy: svcmgr's launch gives it, and a restart gives it
+//! again. The line is read from the history of that instance's badge, so the
+//! boot instance's cannot stand for it.
 //! Runs before the `logd_restart` phase, which replaces logd's table.
 
 use std::time::Duration;

@@ -2135,10 +2135,12 @@ pub fn cspace_slot_headroom(self_cspace: u64) -> u64 {
 /// `pool_donate`.
 ///
 /// After a success, `slots` general allocations succeed and the arena can still
-/// take one more page, 31 bodies; a burst of `n` such operations needs `slots` of at
-/// least `n` plus 56 for each 31 bodies past those. Call it before a known
-/// burst of cap acquisitions (a cache filling its slots) or periodically to
-/// hold headroom above a low-water mark.
+/// take one more page, 31 bodies (`CSPACE_BODIES_PER_PAGE`). No greater `slots`
+/// promises it a second one, since the headroom counts the free slots of pages
+/// the `CSpace` already has, which hold no body: a burst of more such operations
+/// calls this before each 31 of them. Call it before a known burst of cap
+/// acquisitions (a cache filling its slots) or periodically to hold headroom
+/// above a low-water mark.
 ///
 /// The headroom is shared by every capability allocation of the process, so
 /// another thread's allocations can take the donated slots before the

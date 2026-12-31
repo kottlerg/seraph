@@ -1517,6 +1517,7 @@ unmatched token falls through to the normal run.
 | `silent-close-child`        | `fs_std`       | `std_exit_past_silent_driver` (fake fs)     |
 | `one-file-child`            | `fs_std`       | `sessiond_operator` (`/temp` of a session)  |
 | `write-child`               | `fs_std`       | `std_frame_write_interrupted` (fake fs)     |
+| `held-write-child`          | `fs_std`       | `std_frame_write_held` (fake fs)            |
 | `open-reclaim-child`        | `fs_opens`     | `fs_reclaims_dead_opens` (killed client)    |
 | `session-undeliverable-child` | `fs_opens` | `fs_reclaims_dead_opens` (failed session reply) |
 | `read-undeliverable-child` | `fs_opens` | `fs_reclaims_dead_opens` (failed memory-cap read replies) |

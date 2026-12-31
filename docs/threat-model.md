@@ -940,18 +940,20 @@ service executes as built, since procmgr verified it.
   and below those of a crash service that is gone, to their end, for which a new registration of a
   crash service waits at most 1 s. A process that declares itself undebuggable while a debugger
   holds its threads' capabilities takes one of procmgr's four workers for 16 calls a request, and
-  itself waits for as many requests as the debugger's copies make. In two places a thread that
-  serves clients still repeats the call to its end
-  ([#2749](https://github.com/kottlerg/seraph/issues/2749)). vfsd's does so when a filesystem driver
-  did not answer a request that carried a capability, and any service's that writes a file does so
-  below the page it lent the filesystem driver. What waits for the end is what the client had: its
-  memory and its place in the service's tables. Where it was a driver, it is its device too, which
-  devmgr neither gives to a driver nor resets before, and with it, for at most 10 s each, a system
-  sleep and the eject of that device's card, which devmgr then refuses ([devmgr's
-  responsibilities.md](../services/devmgr/docs/responsibilities.md#withdrawal) § Withdrawal). A
-  client that asks for a driver of the class meanwhile, and would find none, is answered late, by at
-  most the same 10 s, and the reaper's CPU time is the service's. Such a driver can make a sleep
-  fail for as long as the end of its copies takes.
+  itself waits for as many requests as the debugger's copies make. In one place a thread that serves
+  clients still repeats the call to its end
+  ([#2749](https://github.com/kottlerg/seraph/issues/2749)): vfsd's, when a filesystem driver did
+  not answer a request that carried a capability. A program that wrote a file makes one call when it
+  closes it, for the page it lent the filesystem driver. Where the driver kept more than that call
+  ends, or a mapping, the page stays charged to the program until the driver has dropped it
+  ([ruststd README](../runtime/ruststd/README.md#file-write-frames) § File write frames). What waits
+  for the end is what the client had: its memory and its place in the service's tables. Where it was
+  a driver, it is its device too, which devmgr neither gives to a driver nor resets before, and with
+  it, for at most 10 s each, a system sleep and the eject of that device's card, which devmgr then
+  refuses ([devmgr's responsibilities.md](../services/devmgr/docs/responsibilities.md#withdrawal) §
+  Withdrawal). A client that asks for a driver of the class meanwhile, and would find none, is
+  answered late, by at most the same 10 s, and the reaper's CPU time is the service's. Such a driver
+  can make a sleep fail for as long as the end of its copies takes.
 - While any program's revoke has not ended, every derive in the system first takes two capabilities
   out of that revoke's tree, which costs it about 1,500 instructions more. A program can leave a
   revoke unfinished on purpose. It costs others only as many derives as half the capabilities it

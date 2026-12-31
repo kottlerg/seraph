@@ -1969,11 +1969,12 @@ succeed and must have waited past its bound
 ([docs/power-management.md](../../docs/power-management.md#what-a-client-sees) § What a client
 sees): procmgr creates `spawn-target` from a file node looked up before the phase; a `Command` spawn
 runs it by its path; sessiond opens a session, whose leader then echoes; a running session's view
-reads a block of an app's file; svcmgr, when the staged set declares `crasher-worker`, restarts it
-after a fault taken in the phase; and crashd writes the core of a `crashme` that faults in the
-phase, checked as `crashd_cores` checks one. A lookup vfsd answers `Held`, to keep its last
-namespace thread free, is made again. The disks are held longer than crashd's 60 s on a core, the
-longest bound of all.
+reads a block of an app's file; another session's view resolves a file of an app it had not reached,
+which walks to the app's store, has the seal verified and reads it; svcmgr, when the staged set
+declares `crasher-worker`, restarts it after a fault taken in the phase; and crashd writes the core
+of a `crashme` that faults in the phase, checked as `crashd_cores` checks one. A lookup vfsd answers
+`Held`, to keep its last namespace thread free, is made again. The disks are held longer than
+crashd's 60 s on a core, the longest bound of all.
 
 On a machine whose `hwrng` driver is the TPM's, the `device-sleep` role takes the same phase and
 abort, and then reads the driver ([docs/testing.md](../../docs/testing.md#tpm-tpm-case) § TPM). It

@@ -15,6 +15,9 @@
 //!   leader, and has procmgr create both.
 //! - A session's view service reads a block of an app's file, looked up before
 //!   the phase.
+//! - Another session's view service resolves a file of an app it has not reached
+//!   before, so that it walks to the app's store, has procmgr verify the seal and
+//!   reads it.
 //! - svcmgr restarts the `crasher-worker` fixture, when it is staged.
 //! - crashd writes the core of a `crashme` started before the phase. Its bound on
 //!   a core is the longest of all, so it sets how long the disks are held.
@@ -30,7 +33,7 @@ use std::time::{Duration, Instant};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use namespace_protocol::NamespaceRights;
 use svctest_fixtures::Fixture;
-use svctest_fixtures::apps::{CRASHME_APP, CRASHME_EXEC};
+use svctest_fixtures::apps::{CRASHME_APP, CRASHME_EXEC, IDENTITY_APP, IDENTITY_EXEC};
 
 use super::crash::badges_named;
 use super::critical_creates::discard_child;
@@ -52,6 +55,9 @@ const POLL: Duration = Duration::from_millis(50);
 
 /// The bytes read of the app's file.
 const READ_BYTES: u64 = 64;
+
+/// The first bytes of a program's file.
+const PROGRAM_MAGIC: &[u8] = b"\x7fELF";
 
 /// The name `LIST_PROCESSES` gives an instance of the fixture, its recipe's
 /// `argv`.
@@ -78,9 +84,22 @@ pub(super) struct Prepared
     reading: Session,
     app_file: u64,
     app_bytes: Vec<u8>,
+    /// Another, and the root of an app's tree in its view, which the view service
+    /// mints without a look at the store. Not the view of `reading`, whose one
+    /// thread for the apps the read holds.
+    reaching: Session,
+    app_root: u64,
     service: Option<Service>,
     crashing: Child,
     cores: BTreeSet<String>,
+}
+
+/// The node at `path` below `dir`, a view's directory.
+fn reach(dir: u64, path: &str) -> Result<u64, (u64, u64)>
+{
+    let rights = u64::from(NamespaceRights::ALL.raw());
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    ns_lookup_path(dir, path.as_bytes(), rights, ipc_buf).map(|(node, ..)| node)
 }
 
 /// The first bytes of the app file `node`, or its server's refusal.
@@ -95,18 +114,17 @@ impl Prepared
     pub(super) fn new(caps: &Caps) -> Box<Self>
     {
         let operator = operator(caps, PHASE);
-        let (reading, view) = open_with_view(caps, PHASE);
-        let path = format!("apps/{CRASHME_APP}/{CRASHME_EXEC}");
-        let (app_file, ..) = ns_lookup_path(
-            view,
-            path.as_bytes(),
-            u64::from(NamespaceRights::ALL.raw()),
-            std::os::seraph::current_ipc_buf(),
-        )
-        .unwrap_or_else(|(e, at)| panic!("{PHASE}: {path} in a view: {e:#x} at {at}"));
-        let _ = syscall::cap_delete(view);
-        let app_bytes =
-            read_app(app_file).unwrap_or_else(|e| panic!("{PHASE}: reading {path}: {e:#x}"));
+        let session_with = |path: &str| {
+            let (session, view) = open_with_view(caps, PHASE);
+            let node = reach(view, path)
+                .unwrap_or_else(|(e, at)| panic!("{PHASE}: {path} in a view: {e:#x} at {at}"));
+            let _ = syscall::cap_delete(view);
+            (session, node)
+        };
+        let (reading, app_file) = session_with(&format!("apps/{CRASHME_APP}/{CRASHME_EXEC}"));
+        let app_bytes = read_app(app_file)
+            .unwrap_or_else(|e| panic!("{PHASE}: reading {CRASHME_APP}'s file: {e:#x}"));
+        let (reaching, app_root) = session_with(&format!("apps/{IDENTITY_APP}"));
         let service = fixtures::staged(Fixture::CrasherWorker).then(|| {
             let fixture = svcmgr::worker_fixture(PHASE);
             let nonce = svcmgr::probe_nonce(fixture, PHASE, "PROBE_INSTANCE before the phase");
@@ -119,6 +137,8 @@ impl Prepared
             reading,
             app_file,
             app_bytes,
+            reaching,
+            app_root,
             service,
             crashing: start_crashme(),
             cores,
@@ -160,6 +180,8 @@ impl Prepared
             reading,
             app_file,
             app_bytes,
+            reaching,
+            app_root,
             service,
             mut crashing,
             cores,
@@ -181,6 +203,7 @@ impl Prepared
         });
         let opened = timed(move || Session::try_open(operator, PHASE));
         let read = timed(move || read_app(app_file));
+        let reached = timed(move || reach(app_root, IDENTITY_EXEC));
         let let_go = crashing
             .stdin
             .take()
@@ -195,6 +218,9 @@ impl Prepared
             read,
             app_file,
             app_bytes,
+            reaching,
+            app_root,
+            reached,
             service,
             crashed,
             cores,
@@ -232,6 +258,9 @@ pub(super) struct Sent
     read: JoinHandle<Timed<Result<Vec<u8>, u64>>>,
     app_file: u64,
     app_bytes: Vec<u8>,
+    reaching: Session,
+    app_root: u64,
+    reached: JoinHandle<Timed<Result<u64, (u64, u64)>>>,
     service: Option<Service>,
     crashed: JoinHandle<Timed<std::io::Result<ExitStatus>>>,
     cores: BTreeSet<String>,
@@ -283,6 +312,20 @@ impl Sent
         );
         let _ = syscall::cap_delete(self.app_file);
         self.reading.close(PHASE);
+
+        let reached = waited("a view's first reach of an app", self.reached, least).unwrap_or_else(
+            |(e, at)| panic!("{PHASE}: {IDENTITY_EXEC} of an app in the phase: {e:#x} at {at}"),
+        );
+        let program = read_app(reached);
+        assert!(
+            matches!(&program, Ok(bytes) if bytes.starts_with(PROGRAM_MAGIC)),
+            "{PHASE}: the file of an app reached in the phase: {program:x?}"
+        );
+        for cap in [reached, self.app_root]
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        self.reaching.close(PHASE);
 
         if let Some(Service { fixture, nonce }) = self.service
         {

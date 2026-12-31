@@ -121,7 +121,7 @@ impl Apps
         {
             let verified = bound.run(
                 |&code| code == procmgr_errors::BUSY || code == procmgr_errors::IO_ERROR,
-                || verify(place, bound),
+                || verify(place),
             );
             if let Err(code) = verified
             {
@@ -157,6 +157,23 @@ impl Apps
     }
 }
 
+/// `place`'s store directory, reached within [`Bound::run`]'s call deadline on a
+/// bound of its own: a walk on the request's would count that from a phase's end
+/// itself, and leave `run`, whose deadline the phase used up, no phase to make its
+/// operation again for.
+fn store_directory(place: &Place, ipc_buf: *mut u64) -> Option<u64>
+{
+    let bound = Bound::start(viewd_apps::REQUEST_DEADLINE_MS);
+    walk::directory(
+        &bound,
+        root_dir_cap(),
+        &place.directory,
+        DIRECTORY_RIGHTS,
+        ipc_buf,
+    )
+    .ok()
+}
+
 /// Have procmgr verify `place`'s seal: `READ_APP_FILE` of the reserved
 /// path `seal`, which procmgr looks up only once the seal verifies, so its
 /// `NOT_IN_SEAL` answers that it did; a read it makes, of a seal that lists
@@ -166,17 +183,10 @@ impl Apps
 /// remains of the request's deadline. procmgr's refusal code
 /// otherwise, or `IO_ERROR` when the store directory is not reached or a call
 /// fails.
-fn verify(place: &Place, bound: &Bound) -> Result<(), u64>
+fn verify(place: &Place) -> Result<(), u64>
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let directory = walk::directory(
-        bound,
-        root_dir_cap(),
-        &place.directory,
-        DIRECTORY_RIGHTS,
-        ipc_buf,
-    )
-    .map_err(|_| procmgr_errors::IO_ERROR)?;
+    let directory = store_directory(place, ipc_buf).ok_or(procmgr_errors::IO_ERROR)?;
     let request = procmgr_labels::ReadAppFileRequest {
         pin: place.pin,
         seal_hash: place.seal_hash,

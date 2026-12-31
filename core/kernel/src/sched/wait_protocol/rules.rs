@@ -534,6 +534,36 @@ const NEEDS: &[Need] = &[
             ],
         ),
     ),
+    // A poll leaves nothing at the endpoint that a caller could take in place of
+    // its link, so calls that end can be linked behind it without end.
+    need(
+        Rule::StopAtLater,
+        Broken::Unbounded,
+        scene(
+            &[2],
+            &[
+                on(0, &[Act::Call { for_ticks: 1 }, Act::Call { for_ticks: 1 }]),
+                on(1, &[Act::TryReceive]),
+            ],
+        ),
+    ),
+    // The second wait takes the bit of the first send, so the third is linked, and
+    // the bit of the second send keeps the first one at work.
+    need(
+        Rule::StopAtLater,
+        Broken::Unbounded,
+        scene(
+            &[2],
+            &[
+                on(
+                    0,
+                    &[Act::Wait { for_ticks: 1 }, WAIT, Act::Wait { for_ticks: 1 }],
+                ),
+                on(1, &[Act::Send(1)]),
+                on(2, &[Act::Send(2)]),
+            ],
+        ),
+    ),
     need(
         Rule::KeepMarks,
         Broken::StaleLink,

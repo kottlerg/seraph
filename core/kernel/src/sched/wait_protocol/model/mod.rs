@@ -608,8 +608,9 @@ pub enum Broken
     Stuck,
     /// A thread waits for what has come.
     Missed,
-    /// A CPU tries a lock again and again with interrupts masked, or a
-    /// timeout stays off while another CPU keeps a lock busy.
+    /// A CPU tries a lock again and again with interrupts masked, a timeout
+    /// stays off while another CPU keeps a lock busy, or an event lasts for as
+    /// long as others add to what it goes past.
     Unbounded,
     /// An upcall ended a call.
     CutCall,
@@ -703,6 +704,8 @@ pub enum Rule
     PastInTurns,
     /// An event is at the object before it goes on past waits that are over.
     OfferFirst,
+    /// An event goes past no wait that was linked after it came.
+    StopAtLater,
     /// A claimant ends a wait in the hold in which it finds the thread: a wait
     /// needs no number.
     ClaimInHold,

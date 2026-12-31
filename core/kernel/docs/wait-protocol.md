@@ -151,9 +151,9 @@ itself, until it runs. An event that meets one takes it off (`ipc/pass.rs`):
 - A call or a receive that goes on past them is linked and runs. In each hold it goes on only while
   its own wait is live, and a partner it finds there takes it in that hold, as if it had been found
   at once. It commits its wait when it has met every thread that was there.
-- So the event has only the threads to look at that were in the queue when it came. It ends after
-  at most that many, whatever others add behind them. A poll ends in the same way, and leaves
-  nothing.
+- So the event has only the threads to look at that were in the queue when it came
+  (`StopAtLater`). It ends after at most that many, whatever others add behind them. A poll ends in
+  the same way, and leaves nothing.
 - The object's end takes threads off in the same bounded holds. None comes to wait at an object
   that ends.
 
@@ -391,6 +391,7 @@ The end of a wait by the word needs these rules too (their scenes are in `rules.
 | `RereadSet`: an event that goes past waits in a wait set reads the member's link to the set again in each hold | It reaches a freed set |
 | `PastInTurns`: one hold takes a fixed number of threads off | A hold grows with the waits that are over |
 | `OfferFirst`: an event is at the object before it goes past waits that are over | A thread that came meanwhile waits for what is there |
+| `StopAtLater`: an event goes past no wait that was linked after it came | It lasts for as long as others link waits that end |
 | `FullGoesPast`: a post that finds no room goes past the waits that are over before it fails | It fails with a thread waiting for an entry |
 | `StartAgain`: a post that finds room only in a later hold starts again with every thread that waits by then | A thread that came while the queue was empty waits for the entry |
 | `FinishEvent`: a CPU with an object on its list makes a finish before it runs user code or halts | A thread waits for the bit that is there |

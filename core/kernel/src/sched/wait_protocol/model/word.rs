@@ -117,7 +117,9 @@ impl Taking<'_>
     }
 
     /// Take a wait that is over off `queue`, as one outcome each, and `go_on`
-    /// with the threads still to look at. False when there is none.
+    /// with the threads still to look at. False when there is none. One that is not
+    /// in `seen` was linked after the event came: a thread can be linked again
+    /// before each further hold, so an event that goes past such a one has no end.
     pub fn take_off(
         &mut self,
         queue: Queue,
@@ -125,7 +127,12 @@ impl Taking<'_>
         go_on: impl Fn(&mut Self, u8) -> Step,
     ) -> Result<bool, Broken>
     {
-        let over = self.over(queue, seen);
+        let stops = self.model.keeps(Rule::StopAtLater);
+        let over = self.over(queue, if stops { seen } else { ALL });
+        if over.iter().any(|&at| seen & bit(at) == 0)
+        {
+            return Err(Broken::Unbounded);
+        }
         if over.len() > PAST && !self.model.keeps(Rule::PastInTurns)
         {
             return Err(Broken::Unbounded);

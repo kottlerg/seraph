@@ -844,7 +844,7 @@ fn check_source_contained(authority: u64, phase: &str)
     use ipc::stopsrc_labels as src;
     assert_ne!(
         authority, 0,
-        "{phase}: no debug-authority cap in slot 35 (debug_authority = yes)"
+        "{phase}: no debug-authority cap in slot 36 (debug_authority = yes)"
     );
     let fixture = provided_endpoint(src::NAME, phase);
     let before = badges_named(authority, STOPSRC_PATH);
@@ -915,7 +915,7 @@ fn svcmgr_stop_service_phase(caps: &Caps)
     let stop_cap = caps.stop_authority;
     assert_ne!(
         stop_cap, 0,
-        "{phase}: no stop-authority cap in slot 36 (stop_authority = yes)"
+        "{phase}: no stop-authority cap in slot 37 (stop_authority = yes)"
     );
 
     let staged = fixtures::staged(Fixture::CrasherWorker);
@@ -1055,7 +1055,7 @@ fn svcmgr_gate_phase(caps: &Caps)
 
     assert_ne!(
         caps.stop_authority, 0,
-        "{phase}: no stop-authority cap in slot 36 (stop_authority = yes)"
+        "{phase}: no stop-authority cap in slot 37 (stop_authority = yes)"
     );
     let stop = GateCheck {
         table: &svcmgr_labels::STOP_TABLE,
@@ -1304,6 +1304,7 @@ const SEED_ONLY_NAMES: &[&[u8]] = &[
     ipc::published_names::DEVMGR_BIND,
     ipc::published_names::DEVMGR_ACPI,
     ipc::published_names::DEVMGR_SLEEP,
+    ipc::published_names::DEVMGR_PHASE,
     ipc::published_names::VFSD_MOUNT,
     ipc::published_names::VFSD_DENY,
     ipc::published_names::SVCMGR_GRANT,
@@ -1396,23 +1397,8 @@ fn provided_seed_only() -> Vec<String>
     names
 }
 
-/// `QUERY_ENDPOINT` through the per-process SEND refuses every seed-only
-/// name with `UNKNOWN_NAME` and no cap, and resolves the public ones with a
-/// cap. The names it refuses hold each seed-only name a staged recipe provides
-/// ([`provided_seed_only`]). svctest's own non-zero seeds show the names they
-/// resolve from are published; `devmgr.shutdown`, which only pwrmgr seeds, and `devmgr.acpi`,
-/// which only acpid seeds, are published by the same loop as
-/// `devmgr.registry` and `devmgr.bind`, `memmgr.hold`, which only crashd
-/// seeds, by the loop that publishes `memmgr.swap`, `acpid.power`,
-/// which only pwrmgr seeds, by the same `provides` loop as `acpid.deny`,
-/// which resolves, `sessiond.console`, which only the terminal seeds, by that
-/// of `sessiond.operator`, and the other
-/// `devmgr.class.*` names by the same class loop as `devmgr.class.serial` and
-/// `devmgr.class.input`, among them `devmgr.class.debug-port`, which only the
-/// `debug-echo` fixture and `gdbstub` seed. A queryable seed-only name would
-/// hand its authority to every process, and `devmgr.bind`, whose seeds keep
-/// `GRANT`, its `GRANT` too.
-fn svcmgr_seed_only_names_refused_phase(caps: &Caps)
+/// Every seed of svctest's that is published seed-only arrived.
+fn assert_seed_only_seeds(caps: &Caps)
 {
     for (cap, shown) in [
         (caps.root_fs, "rootfs.root"),
@@ -1446,6 +1432,7 @@ fn svcmgr_seed_only_names_refused_phase(caps: &Caps)
         (caps.pwrmgr_shutdown_test, "pwrmgr.shutdown.test"),
         (caps.timed_test, "timed.test"),
         (caps.devmgr_sleep, "devmgr.sleep"),
+        (caps.devmgr_phase, "devmgr.phase"),
         (caps.sessiond_operator, "sessiond.operator"),
         (caps.sessiond_shutdown, "sessiond.shutdown"),
         (caps.crashd_core, "crashd.core"),
@@ -1453,6 +1440,27 @@ fn svcmgr_seed_only_names_refused_phase(caps: &Caps)
     {
         assert_ne!(cap, 0, "svcmgr_seed_only_names_refused: no {shown} seed");
     }
+}
+
+/// `QUERY_ENDPOINT` through the per-process SEND refuses every seed-only
+/// name with `UNKNOWN_NAME` and no cap, and resolves the public ones with a
+/// cap. The names it refuses hold each seed-only name a staged recipe provides
+/// ([`provided_seed_only`]). svctest's own non-zero seeds show the names they
+/// resolve from are published; `devmgr.shutdown`, which only pwrmgr seeds, and `devmgr.acpi`,
+/// which only acpid seeds, are published by the same loop as
+/// `devmgr.registry` and `devmgr.bind`, `memmgr.hold`, which only crashd
+/// seeds, by the loop that publishes `memmgr.swap`, `acpid.power`,
+/// which only pwrmgr seeds, by the same `provides` loop as `acpid.deny`,
+/// which resolves, `sessiond.console`, which only the terminal seeds, by that
+/// of `sessiond.operator`, and the other
+/// `devmgr.class.*` names by the same class loop as `devmgr.class.serial` and
+/// `devmgr.class.input`, among them `devmgr.class.debug-port`, which only the
+/// `debug-echo` fixture and `gdbstub` seed. A queryable seed-only name would
+/// hand its authority to every process, and `devmgr.bind`, whose seeds keep
+/// `GRANT`, its `GRANT` too.
+fn svcmgr_seed_only_names_refused_phase(caps: &Caps)
+{
+    assert_seed_only_seeds(caps);
     for name in provided_seed_only()
     {
         assert!(

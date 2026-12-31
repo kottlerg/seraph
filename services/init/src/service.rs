@@ -1161,6 +1161,23 @@ fn request_block_class(registry_ep: u64, ipc_buf: *mut u64) -> Option<u64>
     block_class.ok().map(|send| send.cap)
 }
 
+/// vfsd's SEND on devmgr's registry that carries `PHASE_QUERY` alone, on which
+/// it asks whether a system sleep holds the disks, derived from `registry_ep`,
+/// init's own badge-0 registry source.
+fn derive_phase_query(registry_ep: u64) -> Option<u64>
+{
+    let derived = syscall::cap_derive_badge(
+        registry_ep,
+        syscall::RIGHTS_EP_SEND,
+        ipc::devmgr_labels::authority_badge(ipc::devmgr_labels::PHASE_QUERY),
+    );
+    if derived.is_err()
+    {
+        log(LEVEL_WARN, "vfsd: phase query SEND derive failed");
+    }
+    derived.ok()
+}
+
 /// The boot device record the kernel copied into `InitInfo`, in the form
 /// vfsd's round 1 carries it. The kernel checked the record, so each flagged
 /// part is passed on as it stands.
@@ -1230,6 +1247,13 @@ pub fn create_vfsd_with_caps(
         destroy_partial_child(process_handle, ipc_buf);
         return None;
     };
+    let Some(phase_query) = derive_phase_query(spawn.registry_ep)
+    else
+    {
+        let _ = syscall::cap_delete(block_class);
+        destroy_partial_child(process_handle, ipc_buf);
+        return None;
+    };
     // Derived last, and deleted on every failure before round 1 delivers it:
     // it carries the Receive right, which would keep a call on vfsd's service
     // endpoint waiting instead of failing with `NoReceiver`
@@ -1237,11 +1261,11 @@ pub fn create_vfsd_with_caps(
     let Ok(service_copy) = syscall::cap_derive(spawn.vfsd_service_ep, syscall::RIGHTS_ALL)
     else
     {
-        let _ = syscall::cap_delete(block_class);
+        delete_undelivered(&[block_class, phase_query]);
         destroy_partial_child(process_handle, ipc_buf);
         return None;
     };
-    let round1_caps = [service_copy, block_class];
+    let round1_caps = [service_copy, block_class, phase_query];
 
     if !start_process(
         process_handle,
@@ -1255,7 +1279,7 @@ pub fn create_vfsd_with_caps(
         return None;
     }
 
-    // Round 1: [service, block class] and the boot device record
+    // Round 1: [service, block class, phase query] and the boot device record
     // (`ipc::vfsd_bootstrap`); log + procmgr auto-delivered via ProcessInfo.
     let boot_device = vfsd_boot_device(&info.boot_device).to_words();
     if serve(

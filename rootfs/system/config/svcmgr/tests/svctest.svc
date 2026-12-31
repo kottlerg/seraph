@@ -120,6 +120,9 @@
 # sleep's device phase alone, through which the devmgr_sleep phase takes
 # one from its first step to its last. It rides after
 # sessiond.shutdown, and device-sleep.svc alone seeds it beside this recipe.
+# devmgr.phase is the SEND on that registry with the right to ask whether such a
+# phase is open alone: the vfsd_held_disk phase asks through it, and the devmgr
+# deny phase that it reaches nothing else. It rides after devmgr.sleep.
 # stop_authority = yes delivers svcmgr's stop-kind SEND in the slot
 # after that, through which the svcmgr_stop_service phase stops and lists
 # services and lists the stop sources. pmu_authority = yes delivers svcmgr's
@@ -147,7 +150,7 @@ restart   = never
 critical  = no
 namespace = universal
 cwd       = /data/owners
-seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount vfsd.deny logd.query devmgr.class.serial devmgr.class.input devmgr.class.test-dma devmgr.class.test-fault devmgr.class.serial-deny devmgr.class.input-deny devmgr.class.framebuffer-deny vfsd.swap sessiond.operator devmgr.class.hwrng devmgr.class.hwrng-deny memmgr.swap devmgr.class.rtc svcmgr.grant crashd.core logd.flush logd.follow logd.control devmgr.class.block vfsd.sessions.test logd.sessions.test acpid.power.test swapd.restore pwrmgr.shutdown.test timed.test stopsrc.ctl.test sessiond.shutdown devmgr.sleep
+seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount vfsd.deny logd.query devmgr.class.serial devmgr.class.input devmgr.class.test-dma devmgr.class.test-fault devmgr.class.serial-deny devmgr.class.input-deny devmgr.class.framebuffer-deny vfsd.swap sessiond.operator devmgr.class.hwrng devmgr.class.hwrng-deny memmgr.swap devmgr.class.rtc svcmgr.grant crashd.core logd.flush logd.follow logd.control devmgr.class.block vfsd.sessions.test logd.sessions.test acpid.power.test swapd.restore pwrmgr.shutdown.test timed.test stopsrc.ctl.test sessiond.shutdown devmgr.sleep devmgr.phase
 debug_authority = yes
 stop_authority  = yes
 pmu_authority   = yes

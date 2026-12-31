@@ -1704,7 +1704,8 @@ impl Registry
     /// slots is refused (`firmware::headroom::registry_refusal`).
     fn handle(&self, req: &Admitted<'_, RegistryOp>, ipc_buf: *mut u64, reply: &mut Reply)
     {
-        if !headroom::hold()
+        if firmware::headroom::registry_takes_slots(req.op())
+            && !headroom::hold()
             && let Some(code) = firmware::headroom::registry_refusal(req.op())
         {
             reply.set_status(code);
@@ -1749,7 +1750,7 @@ impl Registry
             RegistryOp::WatchClass => self.watch_class(req, reply),
             RegistryOp::DeclineRestart => self.decline_restart(req, reply),
             RegistryOp::DeviceLocation => self.query_device_location(req, reply),
-            RegistryOp::DevicePhase => self.query_device_phase(req, reply),
+            RegistryOp::DevicePhase => self.query_device_phase(reply),
         }
     }
 
@@ -2044,31 +2045,12 @@ impl Registry
 
     /// `QUERY_DEVICE_PHASE`: reply whether a system sleep's device phase is
     /// open, or when the last one ended, from the record the control thread
-    /// keeps, so no answer waits for a step of the phase. Refused on a class
-    /// SEND of another class than `block`, whose holders alone wait for a
-    /// disk. Logs nothing, as `QUERY_DEVICE` does not.
-    fn query_device_phase(&self, req: &Admitted<'_, RegistryOp>, reply: &mut Reply)
+    /// keeps, so no answer waits for a step of the phase. A holder of the right
+    /// may ask as often as it likes, so an answer takes no slot and none of the
+    /// workers' waiting places. Logs nothing, as `QUERY_DEVICE` does not.
+    fn query_device_phase(&self, reply: &mut Reply)
     {
-        let ClassBadge { slot, .. } = match self.class_of(req)
-        {
-            Ok(class) => class,
-            Err(code) => return reply.set_status(code),
-        };
-        let phase = {
-            let state = self.lock();
-            state
-                .served
-                .classes
-                .name(slot)
-                .filter(|name| name.as_str() == ipc::devmgr_labels::PHASE_CLASS)
-                .map(|_| state.phase.answer(now_ms()))
-        };
-        let Some(phase) = phase
-        else
-        {
-            reply.set_status(ipc::devmgr_errors::INVALID_REQUEST);
-            return;
-        };
+        let phase = self.lock().phase.answer(now_ms());
         let [state, ago_ms] = phase.words();
         reply.set(
             IpcMessage::builder(ipc::devmgr_errors::SUCCESS)

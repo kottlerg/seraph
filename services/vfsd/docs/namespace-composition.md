@@ -694,13 +694,15 @@ A system sleep holds the disks from the suspend of each `block` driver to its re
 devices answer slowly, than any bound vfsd puts on a filesystem driver. A filesystem driver waits
 for its disk without a bound and serves one request at a time, so it answers nothing meanwhile, as
 one that failed does. vfsd tells the two apart by devmgr's answer to `QUERY_DEVICE_PHASE`, sent on
-its `block` class SEND: whether a device phase is open, and how long ago the last one ended. It asks
-when a bound has passed, and before each step that cannot be sent twice (below). It does not ask the
-block driver, which it trusts less than itself, and which could say without end that it is held.
+a SEND that carries `PHASE_QUERY` alone: whether a device phase is open, and how long ago the last
+one ended. It asks when a bound has passed, and before each step that cannot be sent twice (below).
+It does not ask the block driver, which it trusts less than itself, and which could say without end
+that it is held.
 
-**The rule** (`vfsd_session::hold`, host-tested; `src/hold.rs` and `src/deadline.rs` serve it).
-A driver is given up when it has not answered for the whole of its bound, counted from the start of
-the request's wait or from the end of the last phase, whichever is later.
+**The rule** ([shared/held-disk](../../../shared/held-disk/README.md), host-tested; `src/hold.rs`
+and `src/deadline.rs` serve it). A driver is given up when it has not answered for the whole of its
+bound, counted from the start of the request's wait or from the end of the last phase, whichever is
+later.
 
 - While a phase is open, the request waits in vfsd and asks again every 100 ms. One question at a
   time is under way however many requests wait, and each takes an answer to a question asked after

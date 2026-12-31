@@ -284,10 +284,11 @@ pub unsafe fn query_device_location(
     class_call_location(&reply)
 }
 
-/// Send [`devmgr_labels::QUERY_DEVICE_PHASE`] on the `block` class SEND
-/// `class_send`, bounded by `timeout_ms` milliseconds ([`ipc_call_timeout`]),
-/// and return what devmgr states of its device phases. A `timeout_ms` of 0 is
-/// a bound already passed: no call is made. Logs nothing.
+/// Send [`devmgr_labels::QUERY_DEVICE_PHASE`] on `phase_send`, a registry SEND
+/// carrying [`devmgr_labels::PHASE_QUERY`], bounded by `timeout_ms`
+/// milliseconds ([`ipc_call_timeout`]), and return what devmgr states of its
+/// device phases. A `timeout_ms` of 0 is a bound already passed: no call is
+/// made. Logs nothing.
 ///
 /// # Safety
 /// `ipc_buf` must point to the calling thread's registered IPC buffer page.
@@ -298,7 +299,7 @@ pub unsafe fn query_device_location(
 /// [`devmgr_labels::QUERY_DEVICE_PHASE`] names; a `SUCCESS` reply whose words
 /// state no phase reads as devmgr's `INVALID_REQUEST`.
 pub unsafe fn query_device_phase(
-    class_send: u64,
+    phase_send: u64,
     ipc_buf: *mut u64,
     timeout_ms: u32,
 ) -> Result<devmgr_labels::DevicePhase, ClassCallError>
@@ -306,7 +307,7 @@ pub unsafe fn query_device_phase(
     let timeout_ms = call_bound(Some(timeout_ms))?;
     let request = IpcMessage::new(devmgr_labels::QUERY_DEVICE_PHASE);
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
-    let reply = unsafe { ipc_call_timeout(class_send, &request, ipc_buf, timeout_ms) }
+    let reply = unsafe { ipc_call_timeout(phase_send, &request, ipc_buf, timeout_ms) }
         .map_err(ClassCallError::Call)?;
     class_call_phase(&reply)
 }

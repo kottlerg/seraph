@@ -14,6 +14,8 @@
 //! Round 1 (`ipc::bootstrap` caps + data words):
 //! * `caps[0]` — vfsd's service endpoint (full rights; its RECV side).
 //! * `caps[1]` — the `block` class SEND on devmgr's registry endpoint.
+//! * `caps[2]` — a SEND on that endpoint carrying
+//!   `devmgr_labels::PHASE_QUERY` alone.
 //! * `data[0..BOOT_DEVICE_WORDS]` — the boot device ([`BootDevice`]), as
 //!   the kernel copied it into `InitInfo.boot_device`:
 //!   * `data[0]` — bits 0..32 the flags (bit 0 [`FLAG_ESP`], bit 1

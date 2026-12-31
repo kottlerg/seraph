@@ -117,6 +117,8 @@ pub struct VfsdCaps
     /// The `block` class SEND init requested from devmgr; `QUERY_DEVICE` on
     /// it yields each disk's whole-disk cap.
     pub block_class: u64,
+    /// The SEND on devmgr's registry endpoint that carries `PHASE_QUERY` alone.
+    pub phase_query: u64,
     pub service_ep: u64,
     pub fatfs_module_cap: u64,
     /// The fatfs module's size in bytes, which its cap, covering whole
@@ -136,9 +138,10 @@ pub struct VfsdCaps
 // ── Bootstrap ──────────────────────────────────────────────────────────────
 //
 // init → vfsd bootstrap plan:
-//   Round 1 (2 caps, ipc::vfsd_bootstrap::BOOT_DEVICE_WORDS data words):
+//   Round 1 (3 caps, ipc::vfsd_bootstrap::BOOT_DEVICE_WORDS data words):
 //     caps[0]: service endpoint (vfsd receives on this)
 //     caps[1]: the `block` class SEND on devmgr's registry endpoint
+//     caps[2]: a SEND on that endpoint carrying `PHASE_QUERY` alone
 //     data:    the boot device record, laid out by `ipc::vfsd_bootstrap`
 //   Round 2 (1 cap, 1 data word):
 //     caps[0]: fatfs module memory cap
@@ -161,7 +164,7 @@ fn bootstrap_caps(info: &std::os::seraph::StartupInfo, ipc_buf: *mut u64) -> Opt
     let round1 = unsafe { ipc::bootstrap::request_round(info.creator_endpoint, ipc_buf) }
         .inspect_err(|e| std::os::seraph::log!(error: "bootstrap round refused, label={e:#x}"))
         .ok()?;
-    if round1.cap_count < 2 || round1.done
+    if round1.cap_count < 3 || round1.done
     {
         std::os::seraph::log!(
             error: "bootstrap round 1 malformed, caps={} done={}",
@@ -197,6 +200,7 @@ fn bootstrap_caps(info: &std::os::seraph::StartupInfo, ipc_buf: *mut u64) -> Opt
     Some(VfsdCaps {
         service_ep: round1.caps[0],
         block_class: round1.caps[1],
+        phase_query: round1.caps[2],
         procmgr_ep: info.procmgr_endpoint,
         memmgr_ep: info.memmgr_endpoint,
         fatfs_module_cap: round2.caps[0],
@@ -385,7 +389,7 @@ fn main() -> !
     std::os::seraph::log!("starting");
     log_boot_device(&caps.boot_device);
 
-    if caps.service_ep == 0 || caps.block_class == 0
+    if caps.service_ep == 0 || caps.block_class == 0 || caps.phase_query == 0
     {
         std::os::seraph::log!(error: "missing required endpoints");
         setup_failed();
@@ -491,7 +495,7 @@ fn main() -> !
 
     let boot_module_cap = caps.fatfs_module_cap;
     let hold = hold::Hold::new(
-        caps.block_class,
+        caps.phase_query,
         SERVICE_THREAD_COUNT,
         NAMESPACE_THREAD_COUNT,
     );

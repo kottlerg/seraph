@@ -259,17 +259,17 @@ pub(crate) fn registry_check<'a>(
 }
 
 /// The labels devmgr serves on a class SEND.
-const CLASS_LABELS: [u64; 5] = [
+const CLASS_LABELS: [u64; 4] = [
     ipc::devmgr_labels::QUERY_DEVICE,
     ipc::devmgr_labels::WATCH_CLASS,
     ipc::devmgr_labels::DECLINE_RESTART,
     ipc::devmgr_labels::QUERY_DEVICE_LOCATION,
-    ipc::devmgr_labels::QUERY_DEVICE_PHASE,
 ];
 
 /// The class labels on `devmgr.registry` and on `devmgr.bind`, client badges,
-/// are refused for the wrong kind, and `MINT_CLASS_SEND` for the missing
-/// `CLASS_AUTHORITY`.
+/// are refused for the wrong kind, and `MINT_CLASS_SEND` and
+/// `QUERY_DEVICE_PHASE` for the missing right. On `devmgr.phase` every label but
+/// `QUERY_DEVICE_PHASE` is refused.
 fn class_deny_phase(caps: &Caps)
 {
     for (cap, name) in [
@@ -283,6 +283,19 @@ fn class_deny_phase(caps: &Caps)
             check.refuses_wrong_kind(label);
         }
         check.refuses_missing_right(ipc::devmgr_labels::MINT_CLASS_SEND);
+        check.refuses_missing_right(ipc::devmgr_labels::QUERY_DEVICE_PHASE);
+    }
+    let phase = registry_check(caps.devmgr_phase, "devmgr.phase", "devmgr_class_deny");
+    for label in ipc::devmgr_labels::REGISTRY_LABELS
+    {
+        if CLASS_LABELS.contains(&label)
+        {
+            phase.refuses_wrong_kind(label);
+        }
+        else if label != ipc::devmgr_labels::QUERY_DEVICE_PHASE
+        {
+            phase.refuses_missing_right(label);
+        }
     }
 }
 

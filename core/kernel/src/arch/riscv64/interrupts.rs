@@ -1980,6 +1980,7 @@ fn riscv_exception_name(cause: u64) -> &'static str
         13 => "load page fault",
         15 => "store/AMO page fault",
         18 => "software check",
+        19 => "hardware error",
         _ => "unknown",
     }
 }

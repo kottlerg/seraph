@@ -80,7 +80,7 @@ const ROUND_STALL: Duration = Duration::from_mins(1);
 
 /// The directory of the drivers devmgr starts, which their process names begin
 /// with.
-const DRIVER_DIR: &[u8] = b"/system/services/drivers/";
+pub(super) const DRIVER_DIR: &[u8] = b"/system/services/drivers/";
 
 /// The bound on one write to the serial driver: past the driver's stall bound
 /// (`TX_STALL_MS`, 1 s), so the driver ends a write first, however slow the
@@ -141,7 +141,7 @@ pub fn phases() -> &'static [Phase]
 /// Send the step `label` on `send`, again while devmgr is `BUSY`: the reply's
 /// status and whether another step follows. A `SLEEP_STEP` asks for a timed
 /// wake after `delay_ms`.
-fn step(send: u64, label: u64, delay_ms: u64) -> (u64, bool)
+pub(super) fn step(send: u64, label: u64, delay_ms: u64) -> (u64, bool)
 {
     let msg = if label == SLEEP_STEP
     {

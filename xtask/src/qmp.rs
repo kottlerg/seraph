@@ -299,6 +299,25 @@ pub fn powerdown(socket: &Path, timeout: Duration) -> Result<String>
     client.wait_shutdown(timeout)
 }
 
+/// Run the human monitor's `command`, for what QMP has no command of its own,
+/// and return its trimmed answer: empty from a command that has nothing to say.
+pub fn monitor(socket: &Path, command: &str) -> Result<String>
+{
+    let mut client = Client::connect(socket)?;
+    client.send(&format!(
+        r#"{{"execute":"human-monitor-command","arguments":{{"command-line":{}}}}}"#,
+        json_string(command)
+    ))?;
+    let reply = client.read_result().context("human-monitor-command")?;
+    let answer = string_field(&reply, "return").unwrap_or_default();
+    // The line ends arrive escaped.
+    Ok(answer
+        .replace("\\r", "")
+        .replace("\\n", " ")
+        .trim()
+        .to_owned())
+}
+
 /// Wake the sleeping guest: wait up to `timeout` for it to be asleep, then
 /// send `system_wakeup`. The wait closes the race between a guest that says it
 /// is about to sleep and QEMU, which refuses a wake while the guest runs.

@@ -92,6 +92,17 @@ The three threads own one buffer each, so a restore never waits for a buffer beh
 block driver serves one request at a time, so a restore can wait behind one write in flight, about
 2.5 ms under KVM and 3.6 ms under TCG for a slot.
 
+## A system sleep
+
+swapd is told nothing of a system sleep. While the block driver is suspended for one, it leaves
+swapd's requests in its queue
+([docs/power-management.md](../../../docs/power-management.md) § What a client sees), and each
+thread waits in its call: the write-out thread in one write, the want thread in one read, and the
+main thread in the read of one restore, with further faults waiting on the endpoint. No call has a
+time limit, so none fails for the wait. After the driver's `RESUME` each request is served as it
+stands ([memmgr Memory Pool](../../memmgr/docs/memory-pool.md#disk-tier) § Disk tier, **A system
+sleep**).
+
 ---
 
 ## Disk Failure

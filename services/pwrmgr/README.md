@@ -264,7 +264,13 @@ outlives acpid's restarts too, and on RISC-V `QUERY_SHUTDOWN_DEVICE` re-derives 
 `SbiControl` derivation on every call from the cap devmgr holds, so nothing is consumed
 ([devmgr](../devmgr/docs/responsibilities.md#responsibilities)).
 
-`critical = no`: a permanently-dead pwrmgr (restart budget exhausted)
+Its recipe sets `reserve = yes`, as a shutdown actuator's must, so pwrmgr's budget node is a node of
+memmgr's system reserve: a wake from a system sleep runs through pwrmgr, and while the disks are
+held no page can leave memory for swap to make room for it
+([`reserve`](../svcmgr/docs/service-definitions.md#reserve)). With the whole reserve spent, the
+create of pwrmgr's next instance is refused, and svcmgr leaves pwrmgr down.
+
+`critical = no`: a permanently-dead pwrmgr (restart budget exhausted, or its create refused memory)
 cannot power the platform off, so the graceful-shutdown-via-`pwrmgr.shutdown`
 escalation would be circular. The honest terminal state is logged and the
 system continues degraded

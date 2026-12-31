@@ -61,6 +61,7 @@ use crate::mm::PAGE_SIZE;
 use crate::mm::UserSpan;
 #[cfg(not(test))]
 use crate::mm::kernel_pt_pool::KernelPtPool;
+use crate::mm::page_table::SpansInFlight;
 #[cfg(not(test))]
 use crate::mm::page_table::{
     Cpus, Edit, Edited, Flush, PROMOTE_BATCH, Root, UserTables, WarmLargeLeaf,
@@ -238,6 +239,12 @@ pub struct AddressSpace
     /// IF=1 to deliver IPIs). Preemption is prevented by caller's
     /// `preempt_disable()`.
     pt_lock: AtomicBool,
+    /// The spans of the edits that have released `pt_lock` with the invalidation
+    /// of their changes still to come: added under `pt_lock`, removed with no lock
+    /// once the invalidation is complete, and read under `pt_lock` by an edit that
+    /// changed nothing
+    /// (core/kernel/docs/memory-internals.md § Edits of an Address Space).
+    in_flight: SpansInFlight,
     /// Hardware address-space tag (x86-64 PCID / RISC-V ASID), or `0` when
     /// untagged (unclaimed, or the full-flush fallback when tagging is
     /// unavailable). Claimed lazily on first `activate` from
@@ -866,6 +873,7 @@ impl AddressSpace
             root_virt,
             active_cpus: AtomicCpuMask::unattached(),
             pt_lock: AtomicBool::new(false),
+            in_flight: SpansInFlight::new(),
             tag: AtomicU16::new(0),
             tag_gen: AtomicU64::new(0),
             tlb_gen: AtomicU64::new(0),
@@ -1199,9 +1207,10 @@ impl AddressSpace
     /// Unmap each of the `page_count` pages from `virt_base` that still maps
     /// the matching page of the physical span from `phys_base`, leaving any
     /// page the user has since unmapped or remapped to other memory in place,
-    /// then invalidate the span's TLB entries on every CPU that runs this
-    /// address space, whether or not a page was unmapped. Returns the number of
-    /// pages unmapped.
+    /// after which no CPU uses such a page through the span: each piece that
+    /// unmapped one, or that met the span of an edit whose invalidation was still
+    /// to come, is invalidated on every CPU that runs this address space. Returns
+    /// the number of pages unmapped.
     ///
     /// Withdraws a `SYS_MMIO_MAP` mapping when its `Mmio` object is freed
     /// (`MmioObject::withdraw_mappings`). Intermediate page tables stay. The
@@ -2149,6 +2158,12 @@ unsafe impl Edited for AddressSpace
     fn unlock(&self)
     {
         self.pt_lock.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    fn in_flight(&self) -> &SpansInFlight
+    {
+        &self.in_flight
     }
 
     #[inline]

@@ -355,7 +355,9 @@ impl MapOutcome
 {
     /// Whether committing this rewrite requires a synchronous cross-CPU TLB
     /// shootdown. Only [`MapOutcome::Replace`] can strand a dangerous stale
-    /// entry; `Fresh` and `Widen` rely on the spurious-fault retry path.
+    /// entry; `Fresh` and `Widen` rely on the spurious-fault retry path. An edit
+    /// can owe one besides for what another edit has still to invalidate
+    /// (core/kernel/docs/memory-internals.md § Edits of an Address Space).
     #[must_use]
     pub fn needs_remote_shootdown(self) -> bool
     {

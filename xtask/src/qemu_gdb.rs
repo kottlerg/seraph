@@ -511,11 +511,16 @@ mod tests
 
     /// A stub over one end of a socket pair whose other end has sent `sent`
     /// and closed, as QEMU's gdbstub closes its socket as QEMU ends.
+    ///
+    /// The other end is shut down, not only dropped: a process another test
+    /// starts holds a copy of it between its fork and its exec, and the
+    /// connection stays open until that copy closes, while a shutdown ends it
+    /// whoever holds one.
     fn closed_after(sent: &[u8]) -> Stub
     {
         let (ours, mut theirs) = UnixStream::pair().unwrap();
         theirs.write_all(sent).unwrap();
-        drop(theirs);
+        theirs.shutdown(std::net::Shutdown::Both).unwrap();
         Stub::over_unix(ours, Duration::from_secs(10)).unwrap()
     }
 

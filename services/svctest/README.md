@@ -1334,7 +1334,7 @@ resolver it gives fourth, and `RESOLVE_COMMAND` on the view's root, are each ref
 `REQUEST_REFUSED` with `Refusal::WrongKind`. Once the leader's exit has ended the session, none of
 the four copies nor the node reached through the first answers `NS_STAT`, the 600
 capabilities svctest derived from the copy of the view root, more than one `SYS_CAP_REVOKE` covers,
-are gone within 30 s, and `HOLD_ROOTS` of the ended key replies `NO_SESSION`. A session of the
+end with it, and `HOLD_ROOTS` of the ended key replies `NO_SESSION`. A session of the
 `composed` profile, whose sets are the image set and both of the services layer's test sets, has the
 view service log the clash of the command name `identity`, which the fixtures set's identity app and
 the composition set's twin both export, and the composition set's row of the identity app under
@@ -1372,7 +1372,7 @@ of an app's file answers `NS_STAT` as the file does. A file in `/temp` and an ap
 each read page after page in a session on a node of procmgr's `READ_SESSION_MAX_PAGES`, as procmgr
 reads an image, with no read refused, and a second page held at once is refused `LIMIT`. The roots
 of the three trees, walked to from the view's root, serve a directory while the session runs and
-none answers `NS_STAT` within 5 s of its end. A socket and a FIFO made in `/runtime`, of each of
+none answers `NS_STAT` once it has ended. A socket and a FIFO made in `/runtime`, of each of
 whose caps svctest derived more copies than one `SYS_CAP_REVOKE` covers, end with every copy once
 their nodes are removed, and the names bind again; the same two end with the session. A session of
 the `scratch` profile, `persist = none`, writes and reads back `/files/kept`, and a second session

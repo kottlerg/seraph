@@ -159,6 +159,7 @@ dependencies = [
  "crash-report",
  "crashd-core-file",
  "crashd-oom-hold",
+ "held-disk",
  "ipc",
  "recv-pool",
  "syscall",

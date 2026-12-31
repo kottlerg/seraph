@@ -169,8 +169,10 @@ console shows as four bytes each. Each thread sends its next message as soon as 
 answered, a refusal included. The fixture registers no display name and says in each message that it
 did (`ipc::stream_labels::SENDER_NAMED`): init-logd takes such a message, and logd answers it
 `NAME_UNKNOWN`, on which the thread stops. Once every thread has stopped so, the fixture registers
-the name `initflood`, logs `flooded init-logd until the handover: taken=<n> refused=<n>`, the
-messages init-logd took and those it refused `WINDOW_FULL`, and exits. When no handover has come
+the name `initflood`, logs `flooded init-logd until the handover: taken=<n> escapes=<n> refused=<n>
+us=<n>`, the messages init-logd took, those of them of control characters, those it refused
+`WINDOW_FULL`, and the microseconds from before the first message to after the last answer, and
+exits. When no handover has come
 after 60 s (`FLOOD_MS`), or a call failed, it logs `no handover within 60000 ms` with the same
 counts at error.
 

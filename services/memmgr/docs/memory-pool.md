@@ -811,12 +811,14 @@ exactly like an in-use bootstrap arena. Growth stops at the peak concurrent node
 slots the receive threads' caches hold — freed nodes return to the arena's own free list and are
 reused — so spawn/grow/die churn leaks no pages. Refilling the free list can draw a pool frame and
 map it from inside a fault handler; this is bounded (one frame, plus its page-table funding, plus at
-most one deferred recheck per section of G when a selection fails; see [Reclamation](#reclamation)),
-with no recursion into per-process accounting, and never breaks the identity. For a fault in a
-committed region, the pages a growth takes are drawn from the region's metadata bound
-([Commit](#commit)). `QUERY_POOL_STATUS` reports the metadata's pages, the arena's, the index's, the
-swap slot map's, the zero frames, the receive threads' runs and the pages retyped into memmgr's own
-kernel objects, as `metadata_bytes` ([`ipc-interface.md`](ipc-interface.md) § Label 6).
+most one deferred recheck per section of G and the top-ups of memmgr's `CSpace` between a pass's
+batches ([CSpace headroom](#cspace-headroom)) when a selection fails; see
+[Reclamation](#reclamation)), with no recursion into per-process accounting, and never breaks the
+identity. For a fault in a committed region, the pages a growth takes are drawn from the region's
+metadata bound ([Commit](#commit)). `QUERY_POOL_STATUS` reports the metadata's pages, the arena's,
+the index's, the swap slot map's, the zero frames, the receive threads' runs and the pages retyped
+into memmgr's own kernel objects, as `metadata_bytes` ([`ipc-interface.md`](ipc-interface.md) §
+Label 6).
 
 **Metadata charge.** The arena slots a process's requests keep are charged to a budget node
 ([Distribution policy](#distribution-policy)), so the max of a node and the growth floor bound the
@@ -1309,13 +1311,14 @@ acts on a reserved chunk of it: a partial fault and `FILL_REGION` release the ch
 (`Ledger::release_reserved_chunk`), a demotion as above. A selection that comes up short makes one
 pass over the chain of windows, releasing `RELEASE_WINDOWS` (8) windows at a time, the oldest first,
 and selecting again after each batch, until it is met, no chunk is reserved, or every window on the
-chain has been looked at (`Ledger::select_releasing`), after it drains the caches and before it
-rechecks the deferred runs ([Reclamation](#reclamation)), so no reservation fails an allocation, a
-refill or an admission the pool could meet with it released. The window records are chained oldest
-first, so a release reaches the window whose reservations stood longest, the one its process touches
-least. A window whose release stops with a chunk still reserved, a chunk on its run pinned or a
-split refused, moves to the end of the chain and the pass goes on, each window on the chain looked
-at once at most, so one such window never keeps the others' reservations.
+chain has been looked at (`Ledger::select_releasing`), with a top-up of memmgr's `CSpace` before
+each batch when it is short (§ CSpace headroom), after it drains the caches and before it rechecks
+the deferred runs ([Reclamation](#reclamation)), so no reservation fails an allocation, a refill or
+an admission the pool could meet with it released. The window records are chained oldest first, so a
+release reaches the window whose reservations stood longest, the one its process touches least. A
+window whose release stops with a chunk still reserved, a chunk on its run pinned or a split
+refused, moves to the end of the chain and the pass goes on, each window on the chain looked at once
+at most, so one such window never keeps the others' reservations.
 
 **Bound.** At most `RESERVING_WINDOWS_MAX` (256) windows hold a reserved chunk at once, the length
 of the chain. A fault that would open one more first releases the oldest window it can, as a
@@ -1589,8 +1592,9 @@ budgets). memmgr cannot request memory from anyone else, so it funds its own slo
   slot of `CSPACE_LOW_WATER`, since a fault's run and a superpage window's release take splits with
   no inner beside them, and `CACHE_CHUNKS_MAX` for each receive thread. The base covers one batch of
   a short selection's releases, `RELEASE_WINDOWS` windows of at most 31 splits (§ Superpage
-  windows). The slots cannot stand in for the bodies: the headroom also counts the free slots of
-  pages the `CSpace` already has, which hold no body.
+  windows); a pass of more tops up before each batch, under its hold of G, from the free pool as it
+  stands, with no release of its own. The slots cannot stand in for the bodies: the headroom also
+  counts the free slots of pages the `CSpace` already has, which hold no body.
 - When the budget falls below those pages, or the headroom below the mark plus their slots
   (`syscall_abi::cspace_topup_pages_for`), it pulls a contiguous run of `CSPACE_TOPUP_PAGES` (16)
   frames from the pool, or a single frame when no such run is free, and donates it to its own
@@ -2201,10 +2205,10 @@ no two contiguous pages are free for a donation, or a thread of the process maps
 of one map and takes the donated pages faster than four rounds fund them. The arena's growth to
 record a committed fault's run ([Metadata Arena](#metadata-arena)) is drawn from the region's
 metadata bound as a donation is from its reservation, without admission: the pages the growth takes
-from the pool, the arena page and any page tables memmgr's own map of it needs, leave the bound and
-`promised`, so the free pages outside `promised` do not fall for metadata the commitment already
-counts. Growth past what is left of the bound takes free pages outside `promised`, as an uncommitted
-region's does.
+from the pool, the arena page and any page tables memmgr's own map of it needs, but not a top-up of
+memmgr's `CSpace` one of its selections made, leave the bound and `promised`, so the free pages
+outside `promised` do not fall for metadata the commitment already counts. Growth past what is left
+of the bound takes free pages outside `promised`, as an uncommitted region's does.
 
 **Overcommit.** An overcommit allowance A lets memmgr promise past its free pages. A commitment,
 which takes no frame when it is made, is admitted when `free + A - promised - F >= want`; every

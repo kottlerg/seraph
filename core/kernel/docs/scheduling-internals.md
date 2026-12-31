@@ -2854,10 +2854,10 @@ thread stranded in a wedged CPU's run queue — were invisible before this enume
 
 **Cost:** per tick per CPU, one conversion of the tick's entry clock to a tick (`tick_at`) plus one
 Relaxed heartbeat store (APs add one Relaxed load + compare for the BSP check); per BSP tick the
-counter's advance, which divides only after an interval longer than a period, the cadence's compare,
-and two early-exit loops over one sweep window of at most `CPU_SCAN_WINDOW` (128) CPUs (the idle
-sample, which stops at the first CPU with work, and, once the system has not been seen idle for the
-threshold, the dispatch-stamp scan, which stops at the first CPU with a recent dispatch); the
+counter's advance, which divides only after an interval that is not one period, the cadence's
+compare, and two early-exit loops over one sweep window of at most `CPU_SCAN_WINDOW` (128) CPUs (the
+idle sample, which stops at the first CPU with work, and, once the system has not been seen idle for
+the threshold, the dispatch-stamp scan, which stops at the first CPU with a recent dispatch); the
 AP-stamp sweep, one window of at most 128 APs per scan, runs only on the 0.5 s cadence, and the
 registry scan, which that cadence starts, walks one batch per BSP tick until the pass ends; one
 plain stamp store per commit of a wait; three Relaxed stores per syscall (the dispatcher's

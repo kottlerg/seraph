@@ -474,36 +474,47 @@ static WATCHDOG_LAST_ENTRY: core::sync::atomic::AtomicU64 = core::sync::atomic::
 static DETECTOR_SCAN_DUE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// How far [`WATCHDOG_TICK_COUNTER`] advances at a timer interrupt of the BSP with
-/// the given `times`, the one before having entered when the clock read `last`: the
-/// whole periods, to the nearest, from `last` to the earlier of the interrupt's
-/// deadline and its entry, so an interrupt that came late adds what the timer was
-/// armed for and not its lateness. At least one, which is all a BSP that ticks each
-/// period adds, with no division; and one when there is no span to measure: before the
-/// first interrupt (`last` 0), or with no deadline armed.
+/// the given `times`, the one before having entered when the clock read `last`: one
+/// when the timer was armed for a period from there, which is every tick of a BSP
+/// that ticks each period, and [`periods_armed`] otherwise.
+#[inline]
 fn watched_ticks(last: u64, times: late_tick::TickTimes) -> u64
+{
+    if times.due.wrapping_sub(last) == times.period
+    {
+        return 1;
+    }
+    periods_armed(last, times)
+}
+
+/// The whole periods, to the nearest, from `last` to the earlier of the interrupt's
+/// deadline and its entry, so an interrupt that came late adds what the timer was
+/// armed for and not its lateness. At least one; and one when there is no span to
+/// measure: before the first interrupt (`last` 0), or with no deadline armed.
+#[cold]
+fn periods_armed(last: u64, times: late_tick::TickTimes) -> u64
 {
     if last == 0 || times.due == 0
     {
         return 1;
     }
     let span = times.due.min(times.entry).saturating_sub(last);
-    if span <= times.period
-    {
-        return 1;
-    }
     // A period is never zero: each `timer::init` stores at least one.
     span.saturating_add(times.period / 2)
         .checked_div(times.period)
         .unwrap_or(1)
+        .max(1)
 }
 
 /// Whether a scan due from `due` is to run at `now`, both values of
 /// [`WATCHDOG_TICK_COUNTER`]: the value the next is due from, `interval` on, or
-/// `None` while this one is not due. A due time, since the counter moves by more
-/// than one tick at a time and can pass any one value.
-fn scan_due(now: u64, due: u64, interval: u64) -> Option<u64>
+/// `None` while this one is not due, when `interval` is not worked out. A due time,
+/// since the counter moves by more than one tick at a time and can pass any one
+/// value.
+#[inline]
+fn scan_due(now: u64, due: u64, interval: impl FnOnce() -> u64) -> Option<u64>
 {
-    (now >= due).then(|| now.saturating_add(interval))
+    (now >= due).then(|| now.saturating_add(interval()))
 }
 
 /// BSP tick (of [`WATCHDOG_TICK_COUNTER`]) at which the all-idle detector
@@ -1531,7 +1542,7 @@ fn watchdog_tick_and_check(times: late_tick::TickTimes)
     let next_scan = scan_due(
         now,
         DETECTOR_SCAN_DUE.load(core::sync::atomic::Ordering::Relaxed),
-        ticks_for_ms(DETECTOR_SCAN_INTERVAL_MS),
+        || ticks_for_ms(DETECTOR_SCAN_INTERVAL_MS),
     );
     if let Some(next) = next_scan
     {
@@ -12233,7 +12244,7 @@ mod watchdog_time_tests
         for step in steps
         {
             now += step;
-            if let Some(next) = scan_due(now, due, DETECTOR_SCAN_INTERVAL_MS)
+            if let Some(next) = scan_due(now, due, || DETECTOR_SCAN_INTERVAL_MS)
             {
                 due = next;
                 at.push(now);

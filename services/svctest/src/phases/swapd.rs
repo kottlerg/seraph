@@ -108,11 +108,11 @@ const PHASE: &str = "swapd";
 /// The slots swapd registers: the swap partition is 256 MiB of 64 KiB slots.
 const SWAP_SLOTS: u64 = 4096;
 /// swapd's name in `LIST_PROCESSES`, its recipe's `argv`.
-const SWAPD_NAME: &[u8] = b"swapd";
+pub(super) const SWAPD_NAME: &[u8] = b"swapd";
 /// The processes of the storage path beside swapd, by their names in
 /// `LIST_PROCESSES`: devmgr, which init creates from its boot module, and
 /// the block driver, which devmgr creates from its install path.
-const STORAGE_NAMES: [&str; 2] = ["devmgr", "/system/services/drivers/virtio-blk"];
+pub(super) const STORAGE_NAMES: [&str; 2] = ["devmgr", "/system/services/drivers/virtio-blk"];
 /// Chunks of the fixture's main region each part awaits swapped before it
 /// takes or writes any.
 const SWAPPED_CHUNKS: u64 = 6;
@@ -144,7 +144,7 @@ fn main_chunks(ready: &Ready) -> Vec<u64>
 
 /// `MAKE_RESIDENT` of each chunk of the main region in turn, from its start,
 /// until one replies pending at a chunk on disk: that chunk's base.
-fn first_pending_chunk(authority: u64, process: u64, ready: &Ready) -> Option<u64>
+pub(super) fn first_pending_chunk(authority: u64, process: u64, ready: &Ready) -> Option<u64>
 {
     for base in main_chunks(ready)
     {
@@ -316,7 +316,7 @@ fn part_a(
 /// must be the main region's ([`main_to_disk`]). Each call takes its own wait
 /// for the boot servers, since oomd may stop them while an earlier one holds
 /// the level at `CRITICAL`.
-fn to_disk(
+pub(super) fn to_disk(
     up: ServersUp,
     authority: u64,
     hog: &mut Hog,

@@ -680,8 +680,8 @@ which is what svcmgr's own node is. svctest's test phases set both flags, `CREAT
 see procmgr refuse it; in the default image no process has a max of its own, and no default
 per-process max exists. svcmgr sets
 `CREATE_RESERVE` for a service whose recipe sets `reserve = yes`, oomd's, sessiond's, crashd's,
-logd's and swapd's in the default image, and starts every other service outside the reserve
-([services/svcmgr/docs/service-definitions.md](../../svcmgr/docs/service-definitions.md)
+logd's, swapd's and pwrmgr's in the default image, and starts every other service outside the
+reserve ([services/svcmgr/docs/service-definitions.md](../../svcmgr/docs/service-definitions.md)
 § `reserve`). devmgr, a reserve node, sets it for each driver of the `block` device class and for
 the IOMMU driver, the storage path swapd calls
 ([docs/driver-binding.md](../../../docs/driver-binding.md) § Driver Declarations).

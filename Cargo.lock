@@ -1305,6 +1305,7 @@ name = "svcmgr"
 version = "0.1.8"
 dependencies = [
  "death-set",
+ "held-disk",
  "ipc",
  "namespace-protocol",
  "objsig",
@@ -1323,6 +1324,7 @@ name = "svcmgr-defs"
 version = "0.1.8"
 dependencies = [
  "death-set",
+ "held-disk",
  "hwrng-protocol",
  "ipc",
  "logd-codec",

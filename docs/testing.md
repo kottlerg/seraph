@@ -3286,16 +3286,15 @@ its CPU from every level below its own, the whole fair class included ([Schedule
 Classes](../core/kernel/docs/scheduler.md#scheduling-classes)); at more than one CPU another CPU
 runs those threads and the wait ends, so only a boot at one CPU finds such a wait. The svctest boot
 also has the [initflood](../services/fixtures/service-modes/README.md#initflood) fixture log more
-than init-logd's history holds before logd takes it over, 13 to 25 s after boot. At the 4 CPUs of
-CI's svctest cells logd takes over at 3 to 9 s, before the flood fills the history, so those cells
-cannot show that it keeps every other sender's lines; the host tests of `logd-codec` hold that rule.
-No changed line identifies such a wait, and that rule needs no boot, so no surface could owe the
-cell to a pull request without a judgement call; the release host runs boot it whatever the
-release's pull requests touched. Its budgets, 1020 s for svctest and 120 s for usertest, are each
-the larger of three times the slower of two riscv64 boots on the reference host (svctest 339 s and
-331 s, usertest 19 s and 16 s) and that boot plus 100 s, rounded up to a minute, the rule the disk
-variations' budget follows; a change to those boots' times
-re-derives them. The x86_64 boots, under KVM, take 158 s and 3 s.
+than init-logd's history holds before logd takes it over. At the 4 CPUs of CI's svctest cells logd
+takes over before the flood fills the history, so those cells cannot show that it keeps every other
+sender's lines; the host tests of `logd-codec` hold that rule. No changed line identifies such a
+wait, and that rule needs no boot, so no surface could owe the cell to a pull request without a
+judgement call; the release host runs boot it whatever the release's pull requests touched. Its
+budgets, 1020 s for svctest and 120 s for usertest, are each the larger of three times the slower of
+two riscv64 boots on the reference host (svctest 339 s and 331 s, usertest 19 s and 16 s) and that
+boot plus 100 s, rounded up to a minute, the rule the disk variations' budget follows; a change to
+those boots' times re-derives them. The x86_64 boots, under KVM, take 158 s and 3 s.
 
 ```sh
 # One-CPU cell, per architecture (clean between architectures):

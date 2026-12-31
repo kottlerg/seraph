@@ -16,3 +16,6 @@ pub const NO_DEVICE: u64 = 4;
 /// A [`super::acpid_labels::WAIT_EVENT`] was superseded by a later one
 /// before an event arrived.
 pub const SUPERSEDED: u64 = 5;
+/// A [`super::acpid_labels::SLEEP_PREPARE`] refused since an event wants the
+/// machine awake.
+pub const EVENT_PENDING: u64 = 6;

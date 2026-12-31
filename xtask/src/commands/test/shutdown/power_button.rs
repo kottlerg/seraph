@@ -51,7 +51,7 @@ use super::reboot::{PWRMGR_END_MARKER, SESSIOND_END_MARKER};
 use crate::util::{require_tool, step};
 
 /// acpid's line once the events are armed. Kept in sync with
-/// `services/acpid/src/server.rs`.
+/// `services/acpid/src/server/mod.rs`.
 const ARMED_MARKER: &str = "events armed";
 
 /// The terminal's line once the system is up. Kept in sync with
@@ -59,7 +59,7 @@ const ARMED_MARKER: &str = "events armed";
 const READY_MARKER: &str = "terminal: READY for injection";
 
 /// acpid's line for a press its event thread found, which its evaluation
-/// thread logs. Kept in sync with `services/acpid/src/server.rs`.
+/// thread logs. Kept in sync with `services/acpid/src/server/mod.rs`.
 const PRESS_MARKER: &str = "power button pressed";
 
 /// pwrmgr's line before it powers off on the press. Kept in sync with

@@ -8,15 +8,17 @@
 //! where the platform has a legacy mode, run the module-level code and the
 //! initialization walk, then evaluate each PCI host bridge's `_PRT`, `_OSC`
 //! and `_CRS`, and the `_PRT` of each PCI-to-PCI bridge below them that has
-//! one, push the results to devmgr, and take the lines of the Generic Event
-//! Devices. The event blocks and the SCI are acquired at the start, and a start
-//! that devmgr does not report as a restart clears the events there, before
-//! anything else can fail and restart acpid. Every failure is logged and the
-//! sequence goes on with what it has; the thread then arms the events and
-//! serves (`crate::server`).
+//! one, push the results to devmgr, find the devices that can wake the machine
+//! from a sleep, and take the lines of the Generic Event Devices. The event
+//! blocks and the SCI are acquired at the start, and a start that devmgr does
+//! not report as a restart clears the events there, before anything else can
+//! fail and restart acpid. Every failure is logged and the sequence goes on
+//! with what it has; the thread then arms the events and serves
+//! (`crate::server`).
 
 use acpid::bridge::{self, Bridge, Osc, PciBridge};
 use acpid::hotplug::{self, HotplugSlots};
+use acpid::sleep::{self, NoWake, WakeDevice};
 use acpid::{Failure, Why, event_device, walk};
 use aml::namespace::NodeId;
 use aml::{Data, Evaluator, Namespace};
@@ -48,7 +50,7 @@ pub fn run(
 ) -> !
 {
     let thread = std::os::seraph::thread::current_thread_cap();
-    let power = arch::current::Power::acquire(devmgr, aspace, thread);
+    let mut power = arch::current::Power::acquire(devmgr, aspace, thread);
     let events = arch::current::Events::acquire(devmgr, thread).map(|events| server::EventSource {
         events,
         power_button: fixed_power_button(devmgr, aspace),
@@ -57,12 +59,17 @@ pub fn run(
     let mut ns = load(devmgr, aspace);
     let mut hotplug_slots = HotplugSlots::default();
     let mut event_lines = EventLines::default();
+    let mut wake_devices = Vec::new();
     // Whether or not the DSDT loaded: the fixed power button the events arm
     // raises the SCI only in ACPI mode, and the switch needs no AML.
-    arch::current::enable_acpi(devmgr, thread, &power);
+    arch::current::enable_acpi(devmgr, thread, &mut power);
     if let Some((ns, tables)) = &mut ns
     {
-        (hotplug_slots, event_lines) = start(ns, *tables, devmgr, &mut platform);
+        let gpes = events
+            .as_ref()
+            .map_or(0, |source| source.events.layout().gpe_count());
+        (hotplug_slots, event_lines, wake_devices) =
+            start(ns, *tables, devmgr, &mut platform, gpes);
     }
     server::serve(
         service,
@@ -72,6 +79,7 @@ pub fn run(
         server::Sources {
             events,
             event_lines,
+            wake_devices,
             hotplug: server::HotplugSource {
                 devmgr: hotplug_devmgr,
                 slots: hotplug_slots,
@@ -97,20 +105,51 @@ fn fixed_power_button(devmgr: &Devmgr, aspace: u64) -> bool
     })
 }
 
+/// The devices of `present` that can wake the machine from a sleep by one of the
+/// `gpes` GPEs of the `GPE0` block ([`sleep::wake_devices`]), those that cannot
+/// logged. Without a GPE there is none to find.
+fn find_wake_devices(ev: &mut Evaluator<'_>, present: &[NodeId], gpes: u16) -> Vec<WakeDevice>
+{
+    if gpes == 0
+    {
+        return Vec::new();
+    }
+    let (found, left_out, failures) = sleep::wake_devices(ev, present, gpes);
+    log_failures(ev, &failures);
+    for (node, why) in left_out
+    {
+        std::os::seraph::log!(
+            "{}: cannot wake the machine, reason={}",
+            path(ev.namespace(), node),
+            match why
+            {
+                NoWake::State => "state",
+                NoWake::Gpe => "gpe",
+                NoWake::PowerResources => "power-resources",
+            }
+        );
+    }
+    let gpes: Vec<u16> = found.iter().map(|device| device.gpe).collect();
+    std::os::seraph::log!("wake devices: gpes={gpes:?}");
+    found
+}
+
 /// Evaluate the loaded namespace `ns` of `tables` tables: the module-level
 /// code, the initialization walk, and each PCI host bridge's results and
 /// each PCI-to-PCI bridge's `_PRT`, pushed to devmgr. Returns the hotplug
 /// slots acpid serves, behind the ports of the host bridges found
-/// ([`HotplugSlots`]), and the event devices' lines it took, with `platform`
-/// watching the control-method power buttons.
+/// ([`HotplugSlots`]), the event devices' lines it took, and the devices that
+/// can wake the machine by one of the `gpes` GPEs of the `GPE0` block, with
+/// `platform` watching the control-method power buttons.
 fn start(
     ns: &mut Namespace,
     tables: usize,
     devmgr: &Devmgr,
     platform: &mut Platform<'_>,
-) -> (HotplugSlots, EventLines)
+    gpes: u16,
+) -> (HotplugSlots, EventLines, Vec<WakeDevice>)
 {
-    let (walk, bridges, below, sources) = {
+    let (walk, bridges, below, sources, wake_devices) = {
         let mut ev = Evaluator::new(ns, platform);
         let module = ev.run_module_code();
         if module.faults > 0
@@ -130,7 +169,8 @@ fn start(
         log_failures(&ev, &failures);
         let (sources, failures) = event_device::sources(&mut ev, &walk.present);
         log_failures(&ev, &failures);
-        (walk, bridges, below, sources)
+        let wake_devices = find_wake_devices(&mut ev, &walk.present, gpes);
+        (walk, bridges, below, sources, wake_devices)
     };
     let below = addresses(ns, platform, below);
     let mut ev = Evaluator::new(ns, platform);
@@ -199,7 +239,7 @@ fn start(
         sources.buttons.len()
     );
     platform.watch_buttons(sources.buttons);
-    (HotplugSlots::new(bridges), event_lines)
+    (HotplugSlots::new(bridges), event_lines, wake_devices)
 }
 
 /// Each of the PCI-to-PCI bridges `below` with its address, as

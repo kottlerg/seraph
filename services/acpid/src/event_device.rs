@@ -449,7 +449,7 @@ pub fn last_take(
 }
 
 #[cfg(test)]
-mod tests
+pub(crate) mod tests
 {
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -516,6 +516,12 @@ mod tests
     /// which reports nothing.
     fn machine() -> Namespace
     {
+        machine_with(&[])
+    }
+
+    /// [`machine`] with the terms `rest` in its table too.
+    pub(crate) fn machine_with(rest: &[Vec<u8>]) -> Namespace
+    {
         let events = [
             on_line(35, &notify(b"PWRB", 0x80)),
             on_line(36, &notify(b"PWRB", 0x02)),
@@ -537,13 +543,14 @@ mod tests
                     ]
                     .concat(),
                 ),
+                rest.concat(),
             ]
             .concat(),
         )])
     }
 
     /// The sources of `ns` among its present devices, with no failure.
-    fn find(ns: &mut Namespace, sim: &mut Sim) -> Sources
+    pub(crate) fn find(ns: &mut Namespace, sim: &mut Sim) -> Sources
     {
         let mut ev = Evaluator::new(ns, sim);
         let present = walk::initialize(&mut ev).present;
@@ -565,10 +572,10 @@ mod tests
     /// The lines that have signalled, and each acknowledgement, added to
     /// `steps` as "ack", beside what a [`Sim`] given the same list adds.
     #[derive(Default)]
-    struct Controller
+    pub(crate) struct Controller
     {
-        signalled: Vec<usize>,
-        acknowledged: Vec<usize>,
+        pub(crate) signalled: Vec<usize>,
+        pub(crate) acknowledged: Vec<usize>,
         steps: Rc<RefCell<Vec<&'static str>>>,
     }
 

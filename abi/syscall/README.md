@@ -18,9 +18,10 @@ constants (`CSPACE_SLOTS_PER_PAGE`, `CSPACE_BODIES_PER_PAGE`, `IOPORT_BINDING_TA
 scheduling, message, event-queue, and wait-set limits, the exit-reason and fault-protocol constants,
 the register-file and extended-state image layouts (`REGS_*`, `EXT_REGS_*`), the
 `SYS_THREAD_LIST_PAGES` run (`PageRun`, `PAGE_RUN_*`, `MAX_PAGE_RUNS`), `KERNEL_VERSION`, and
-`SystemInfoType`, and one helper over them:
+`SystemInfoType`, and two helpers over them:
 `cspace_topup_pages`, the donation that leaves a `CSpace` a given slot headroom and a page of growth
-budget beyond it for its body arena.
+budget beyond it for its body arena, and `cspace_topup_pages_for`, the same with the arena pages
+of a given number of bodies.
 
 **Constraints:** `no_std`; each cross-boundary type carries an explicit stable repr
 (`#[repr(C)]` structs, fixed-width integer-repr enums); no dependencies outside `core` (the

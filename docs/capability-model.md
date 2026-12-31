@@ -1244,7 +1244,8 @@ budget reported by `SYS_CAP_INFO` is authoritative. See
 A `CSpace`'s budget also funds the kernel objects a syscall inserting into
 it creates without a Memory cap (the objects of range derivations) and the port-binding tables of
 its threads, so such a call returns the refillable `OutOfMemory` when the budget is spent; a funder
-therefore keeps a page of budget beyond the slots it funds. A derivation's object can outlive the
+therefore keeps a page of budget beyond the slots it funds, or the pages the objects it is about to
+create take. A derivation's object can outlive the
 `CSpace` when its capability moves elsewhere: a dead `CSpace` returns its donations at once but for
 the pages such bodies sit on, each of which stays held to its Memory cap until its last body goes,
 the analogue of a retyped object pinning its Memory cap (see

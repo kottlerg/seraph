@@ -1397,17 +1397,46 @@ pub const IOPORT_BINDING_TABLE_PAGES: u64 = 3;
 #[must_use]
 pub const fn cspace_topup_pages(headroom: u64, budget_bytes: u64, slots: u64) -> u64
 {
+    cspace_topup_pages_for(headroom, budget_bytes, slots, 0)
+}
+
+/// [`cspace_topup_pages`] for an operation that also makes `bodies` bodies in
+/// the `CSpace`'s arena: pages to donate so that the `CSpace` holds `slots`
+/// general slots and, beyond them, the arena pages of `bodies` bodies as growth
+/// budget, one page at least; zero when it already does.
+///
+/// The two are held apart because the headroom also counts the free slots of
+/// pages the `CSpace` already has, which hold no body: only the budget tells
+/// whether the arena can take another page. The arena's free bodies cannot be
+/// read, so none is counted.
+#[must_use]
+pub const fn cspace_topup_pages_for(
+    headroom: u64,
+    budget_bytes: u64,
+    slots: u64,
+    bodies: u64,
+) -> u64
+{
+    let arena = bodies.div_ceil(CSPACE_BODIES_PER_PAGE);
+    let arena = if arena == 0 { 1 } else { arena };
     let slot_short = slots
-        .saturating_add(CSPACE_SLOTS_PER_PAGE)
-        .saturating_sub(headroom);
-    let budget_short = budget_bytes < PAGE_SIZE;
-    if slot_short == 0 && !budget_short
+        .saturating_add(arena.saturating_mul(CSPACE_SLOTS_PER_PAGE))
+        .saturating_sub(headroom)
+        .div_ceil(CSPACE_SLOTS_PER_PAGE);
+    let budget_short = arena.saturating_sub(budget_bytes / PAGE_SIZE);
+    let pages = if slot_short > budget_short
+    {
+        slot_short
+    }
+    else
+    {
+        budget_short
+    };
+    if pages == 0
     {
         return 0;
     }
-    let pages = slot_short.div_ceil(CSPACE_SLOTS_PER_PAGE);
-    let pages = if pages == 0 { 1 } else { pages };
-    // `pages` is at most `u64::MAX / CSPACE_SLOTS_PER_PAGE + 1`, so this
+    // `pages` is at most `u64::MAX / CSPACE_BODIES_PER_PAGE + 1`, so this
     // cannot saturate.
     pages.saturating_add(1)
 }
@@ -2952,6 +2981,41 @@ mod tests
             "ceil((256 + 56) / 56) + 1"
         );
         assert_eq!(cspace_topup_pages(256 + s - 1, p, 256), 2);
+    }
+
+    // The defect caught: free slots of pages in use counted as room for the
+    // body arena, so an operation of several arena pages finds no page for the
+    // second.
+    #[test]
+    fn a_cspace_top_up_holds_the_pages_of_its_bodies_as_budget()
+    {
+        let p = PAGE_SIZE;
+        let s = CSPACE_SLOTS_PER_PAGE;
+        let b = CSPACE_BODIES_PER_PAGE;
+        assert_eq!(
+            cspace_topup_pages_for(10_000, p, 256, 4 * b + 1),
+            5,
+            "ample slots, four arena pages short"
+        );
+        assert_eq!(cspace_topup_pages_for(10_000, 5 * p, 256, 4 * b + 1), 0);
+        assert_eq!(
+            cspace_topup_pages_for(256 + 5 * s - 1, 5 * p, 256, 4 * b + 1),
+            2,
+            "the slots would take one of the arena's pages"
+        );
+        assert_eq!(
+            cspace_topup_pages_for(256 + 5 * s, 5 * p, 256, 4 * b + 1),
+            0
+        );
+        for bodies in [0, 1, b]
+        {
+            assert_eq!(cspace_topup_pages_for(256 + s, p, 256, bodies), 0);
+            assert_eq!(cspace_topup_pages_for(1000, 0, 256, bodies), 2);
+        }
+        assert_eq!(
+            cspace_topup_pages_for(0, 0, u64::MAX, u64::MAX),
+            u64::MAX.div_ceil(b) + 1
+        );
     }
 
     // Defects guarded: an encode or decode that drops index or generation bits

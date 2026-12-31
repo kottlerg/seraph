@@ -2125,10 +2125,10 @@ pub fn cspace_slot_headroom(self_cspace: u64) -> u64 {
 /// A `CSpace` keeps its last `CSPACE_IPC_RECV_RESERVE` free slots for IPC
 /// capability transfer, so general allocations (`cap_create_*`, `cap_copy`,
 /// `cap_derive`, memory splits, received grants that a handler then derives
-/// from) fail with `OutOfMemory` first. A memory split, a derivation of an
-/// `Mmio`, `IoPort`, or `Interrupt` capability or of part of a `SchedControl`
-/// one, and an `Mmio` mapping past its object's inline records also take a body
-/// from the `CSpace`'s arena, which draws whole pages from the same growth budget.
+/// from) fail with `OutOfMemory` first. A memory split, a message-signaled
+/// `Interrupt`, and a derivation of an `Mmio`, `IoPort`, or `Interrupt`
+/// capability or of part of a `SchedControl` one also take a body from the
+/// `CSpace`'s arena, which draws whole pages from the same growth budget.
 /// This helper measures the headroom above the reserve and the budget and, when
 /// either is short (`syscall_abi::cspace_topup_pages`), requests Memory from
 /// memmgr, in runs of any length, and donates each run to the pool via
@@ -2159,7 +2159,7 @@ pub fn cspace_slot_headroom(self_cspace: u64) -> u64 {
 /// after donations that were made is no failure.
 #[stable(feature = "seraph_ext", since = "1.0.0")]
 pub fn fund_cspace_slot_budget(self_cspace: u64, slots: u64) -> bool {
-    pal_alloc::fund_cspace_slot_budget(self_cspace, slots)
+    pal_alloc::fund_cspace_slot_budget(self_cspace, slots, 0)
 }
 
 /// A `CSpace` held above a low-water mark of general slots by every thread of
@@ -2171,9 +2171,10 @@ pub fn fund_cspace_slot_budget(self_cspace: u64, slots: u64) -> bool {
 /// holds one of these as a `static` and calls [`hold`](Self::hold) before
 /// each operation that allocates slots keeps its headroom
 /// ([`cspace_slot_headroom`]) at or above `low_water`, with a page of growth
-/// budget beyond it for the body arena (`syscall_abi::cspace_topup_pages`):
-/// below either, the hold funds the pool for `topup_slots` from memmgr. The
-/// mark is sized to cover every allocation the process's threads can make
+/// budget beyond it for the body arena, or the pages of the bodies
+/// [`with_bodies`](Self::with_bodies) states
+/// (`syscall_abi::cspace_topup_pages_for`): below either, the hold funds the
+/// pool for `topup_slots` and those pages from memmgr. The mark is sized to cover every allocation the process's threads can make
 /// while one of them tops up, since:
 ///
 /// - one thread at a time reads and funds the pool; a thread that finds
@@ -2190,6 +2191,7 @@ pub fn fund_cspace_slot_budget(self_cspace: u64, slots: u64) -> bool {
 pub struct CSpaceHeadroom {
     low_water: u64,
     topup_slots: u64,
+    bodies: u64,
     state: pool_funding::LowWaterHold,
 }
 
@@ -2204,7 +2206,20 @@ impl CSpaceHeadroom {
     #[rustc_allow_const_fn_unstable(rustc_private)]
     #[must_use]
     pub const fn new(low_water: u64, topup_slots: u64) -> Self {
-        Self { low_water, topup_slots, state: pool_funding::LowWaterHold::new() }
+        Self { low_water, topup_slots, bodies: 0, state: pool_funding::LowWaterHold::new() }
+    }
+
+    /// The hold, keeping growth budget for the arena pages of `bodies` bodies
+    /// beyond `low_water` instead of one page: for a service whose threads make
+    /// more than a page of them (`CSPACE_BODIES_PER_PAGE`) between two holds. No
+    /// slot mark stands in for them, since the headroom also counts the free
+    /// slots of pages the `CSpace` already has, which hold no body.
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    #[rustc_const_stable(feature = "seraph_ext", since = "1.0.0")]
+    #[must_use]
+    pub const fn with_bodies(mut self, bodies: u64) -> Self {
+        self.bodies = bodies;
+        self
     }
 
     /// Hold `self_cspace`, the calling process's own `CSpace`, above the
@@ -2231,8 +2246,12 @@ impl CSpaceHeadroom {
         !self
             .state
             .hold(
-                || pal_alloc::cspace_below_low_water(self_cspace, self.low_water),
-                || pal_alloc::fund_cspace_slot_budget(self_cspace, self.topup_slots),
+                || {
+                    pal_alloc::cspace_below_low_water(self_cspace, self.low_water, self.bodies)
+                },
+                || {
+                    pal_alloc::fund_cspace_slot_budget(self_cspace, self.topup_slots, self.bodies)
+                },
             )
             .is_refused()
     }

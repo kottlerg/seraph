@@ -1900,9 +1900,9 @@ pub fn cspace_general_headroom(self_cspace: u64) -> u64 {
 /// derivations of part of a range). No greater `slots` promises it a second
 /// page, since the headroom counts the free slots of pages the `CSpace` already
 /// has, which hold no body: a burst of more such operations calls this before
-/// each 31 of them. Call before a known burst of cap acquisitions, or
-/// periodically to keep headroom above a low-water mark, so a service never
-/// meets the hard `OutOfMemory` of an exhausted `CSpace`.
+/// each 31 of them, or states their number in `bodies`. Call before a known
+/// burst of cap acquisitions, or periodically to keep headroom above a
+/// low-water mark, so a service never meets the hard `OutOfMemory` of an exhausted `CSpace`.
 ///
 /// The headroom is shared by every capability allocation of the process, so
 /// the top-up is not reserved for the caller's burst: another thread's
@@ -1911,22 +1911,29 @@ pub fn cspace_general_headroom(self_cspace: u64) -> u64 {
 /// donations follow `pool_funding::top_up`: the shortfall each round reads,
 /// in at most `pool_funding::FUND_ROUNDS` rounds of one donation or more.
 ///
-/// `slots == 0` still keeps the arena's page. Returns `false` only when a
-/// top-up was needed and could not be had: memmgr is unreachable or refuses
-/// the grant, or the kernel refuses the donation. A headroom that reads short
-/// after donations that were made is no failure, since another thread's
-/// allocations took it.
+/// `bodies` holds the arena pages of that many bodies as growth budget instead
+/// of the one (`syscall_abi::cspace_topup_pages_for`), for a caller that knows
+/// how many its operation makes; `slots == 0` and `bodies == 0` still keep one
+/// page. Returns `false` only when a top-up was needed and could not be had:
+/// memmgr is unreachable or refuses the grant, or the kernel refuses the
+/// donation. A headroom that reads short after donations that were made is no
+/// failure, since another thread's allocations took it.
 ///
 /// A granted run's cap takes a free slot, the IPC receive reserve's included,
 /// until it is donated, so a grant to a `CSpace` with no free slot is first
 /// recovered through the slot reserve ([`request_memory_caps`]). A call that
 /// leaves the `CSpace` funded takes a slot reserve when the process holds none
 /// ([`refill_cspace_reserve`]).
-pub fn fund_cspace_slot_budget(self_cspace: u64, slots: u64) -> bool {
+pub fn fund_cspace_slot_budget(self_cspace: u64, slots: u64, bodies: u64) -> bool {
     let short = || {
         let budget =
             syscall::cap_info(self_cspace, syscall_abi::CAP_INFO_CSPACE_BUDGET).unwrap_or(0);
-        syscall_abi::cspace_topup_pages(cspace_general_headroom(self_cspace), budget, slots)
+        syscall_abi::cspace_topup_pages_for(
+            cspace_general_headroom(self_cspace),
+            budget,
+            slots,
+            bodies,
+        )
     };
     let donate = |pages: u64| {
         donate_pool_pages(pages, |cap, n| syscall::pool_donate(cap, self_cspace, n).is_ok())
@@ -1938,13 +1945,14 @@ pub fn fund_cspace_slot_budget(self_cspace: u64, slots: u64) -> bool {
     funded
 }
 
-/// Whether `self_cspace`'s general headroom is below `low_water` slots plus a
-/// page's slots, or its growth budget below a page
-/// (`syscall_abi::cspace_topup_pages`): the test a low-water hold makes
-/// before it funds.
-pub fn cspace_below_low_water(self_cspace: u64, low_water: u64) -> bool {
+/// Whether `self_cspace`'s growth budget is below the arena pages of `bodies`
+/// bodies, one at least, or its general headroom below `low_water` slots plus
+/// those pages' slots (`syscall_abi::cspace_topup_pages_for`): the test a
+/// low-water hold makes before it funds.
+pub fn cspace_below_low_water(self_cspace: u64, low_water: u64, bodies: u64) -> bool {
     let budget = syscall::cap_info(self_cspace, syscall_abi::CAP_INFO_CSPACE_BUDGET).unwrap_or(0);
-    syscall_abi::cspace_topup_pages(cspace_general_headroom(self_cspace), budget, low_water) != 0
+    let headroom = cspace_general_headroom(self_cspace);
+    syscall_abi::cspace_topup_pages_for(headroom, budget, low_water, bodies) != 0
 }
 
 /// Abort the calling thread via `SYS_THREAD_EXIT`. Used as the allocation-

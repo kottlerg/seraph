@@ -1021,21 +1021,23 @@ impl RegistryState
 /// from and the control thread fills, and the read-only authority the
 /// workers serve from beside it.
 ///
-/// Lock order: the state lock is taken before no lock but the heap's, which
-/// a table that grows under it takes, and which may call memmgr
+/// Lock order: the state lock is taken before no lock but two. One is the
+/// heap's, which a table that grows under it takes, and which may call memmgr
 /// (`docs/ipc-design.md` § Multi-threaded servers: memmgr never calls devmgr,
-/// so the call back that section forbids cannot come). While it is held a
-/// thread makes no other IPC call, logs nothing (a log line takes the log
-/// sender's lock, and is a call to logd, which may itself be waiting on a
-/// registry query, where the sender could not be started), spawns no thread,
-/// and takes no other lock; it runs only table operations and syscalls that
-/// do not block. A worker replies with a SEND derived from a served driver's
-/// endpoint before it releases the lock (a reply does not block), so a
-/// withdrawal's end of the endpoint cannot delete the derived cap, and the
-/// slot be reused, between the derivation and the reply. A withdrawal takes
-/// its driver out of the table under the lock, leaving its tombstone, and
-/// makes its IPC once the lock is released; no query reaches the driver from
-/// then on.
+/// so the call back that section forbids cannot come). The other is the link's
+/// of the [`iommu::IommuClient`], which [`ServedDrivers::serve_ready`] takes to
+/// see whether the driver failed, and under which no other lock is taken and no
+/// call made. While the state lock is held a thread makes no other IPC call,
+/// logs nothing (a log line takes the log sender's lock, and is a call to logd,
+/// which may itself be waiting on a registry query, where the sender could not
+/// be started), spawns no thread, and takes no other lock; it runs only table
+/// operations and syscalls that do not block. A worker replies with a SEND
+/// derived from a served driver's endpoint before it releases the lock (a reply
+/// does not block), so a withdrawal's end of the endpoint cannot delete the
+/// derived cap, and the slot be reused, between the derivation and the reply. A
+/// withdrawal takes its driver out of the table under the lock, leaving its
+/// tombstone, and makes its IPC once the lock is released; no query reaches the
+/// driver from then on.
 struct Registry
 {
     state: Mutex<RegistryState>,

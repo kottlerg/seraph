@@ -2317,16 +2317,16 @@ two boots, the `rollback` case's three boots, the `enrolment` case's twenty-thre
 `secureboot` case's five boots, the `wedge` case's boots (two on x86_64, four on riscv64), on x86_64
 the `machine-check` case's boot and the `vmgenid` case's save/restore boot pair, the `storage-roles`
 case's five boots, the `blk-stall` case's boot, the `launch-stall` case's boot, and the `shutdown`
-case's boots, eleven on x86_64 (the reboot, the power button, the seven core deaths and the two
-memmgr wedges) and ten on riscv64. The `ktest` cell's cases are the `kaslr` case's three boots, the
-`pstore` case's three, the `varstore` case's, five on x86_64 and one on riscv64, and on riscv64 the
-`zicfiss` case's two; the `svctest` cell has none. The terminal, wedge and machine-check boots have
-*no* shutdown-invoking harness: the `terminal`, `wedge` and `machine-check` cases compute the
-verdict host-side and kill QEMU themselves. The reboot boot's fixture invokes `REBOOT`, the host
-reads the reset over QMP, and QEMU exits on its own. Each core-death boot is powered off by the
-death it makes, read over QMP, and QEMU exits on its own. The power-button boot is powered off by
-its press: the host presses the button over QMP, reads the power-off there, and QEMU exits on its
-own.
+case's boots, twelve on x86_64 (the reboot, the power button, the failed wake, the seven core deaths
+and the two memmgr wedges) and eleven on riscv64. The `ktest` cell's cases are the `kaslr` case's
+three boots, the `pstore` case's three, the `varstore` case's, five on x86_64 and one on riscv64,
+and on riscv64 the `zicfiss` case's two; the `svctest` cell has none. The terminal, wedge and
+machine-check boots have *no* shutdown-invoking harness: the `terminal`, `wedge` and `machine-check`
+cases compute the verdict host-side and kill QEMU themselves. The reboot boot's fixture invokes
+`REBOOT`, the host reads the reset over QMP, and QEMU exits on its own. Each core-death boot is
+powered off by the death it makes, read over QMP, and QEMU exits on its own. The power-button boot
+is powered off by its last press: the host presses the button over QMP, reads the power-off there,
+and QEMU exits on its own. The failed-wake boot is powered off by pwrmgr once devmgr is dead.
 
 A local run of a cell takes `--lanes` as CI does when the host allows it: each lane's boots are
 small boots of the host launch rules

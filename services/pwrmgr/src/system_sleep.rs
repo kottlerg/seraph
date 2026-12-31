@@ -9,13 +9,13 @@
 //! on the kernel with the architecture's sleep authority
 //! ([`PowerOff::sleep_authority`](crate::arch::current::PowerOff::sleep_authority)).
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ipc::log_flush::Flush;
 use ipc::{
     IpcMessage, acpid_errors, acpid_labels, devmgr_busy, devmgr_errors, pwrmgr_errors, reply,
 };
-use pwrmgr::suspend::{self, ENTRY_BOUND_MS, End, Machine, Outcome, Step};
+use pwrmgr::suspend::{self, ENTRY_BOUND_MS, End, Machine, Outcome, PRESS_WINDOW, Step};
 
 use crate::Power;
 
@@ -32,12 +32,6 @@ const _: () = assert!(
     (ACPID_BOUND_MS as u64) < ENTRY_BOUND_MS,
     "acpid's bound leaves the kernel's sleep call no time"
 );
-
-/// How long after acpid's last acknowledgement of a sleep, or after its abort,
-/// a press of the power button is dropped: the press that woke the machine, or
-/// one made while the devices were coming back, reaches pwrmgr within it
-/// (docs/power-management.md § Wake Sources).
-const PRESS_WINDOW: Duration = Duration::from_secs(1);
 
 /// What pwrmgr holds to take the machine through a sleep.
 #[derive(Clone, Copy)]

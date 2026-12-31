@@ -87,7 +87,9 @@ QEMU's riscv64 `virt` machine, which has no power button, gives that reply. With
 whose power-off did not take effect, acpid dying while holding it, a later `WAIT_EVENT` taking its
 place, or a reply that is malformed or names no event), the next one is made one second later
 (`WAIT_EVENT_RETRY`), so no answer of acpid's makes the thread spin; acpid keeps an event that comes
-in between, and a run of failed calls is logged once.
+in between, and a run of failed calls is logged once. After a press that a sleep dropped or that
+ended one, the next call is made after 20 ms (`PRESS_RETRY`): a press is judged when it is
+collected, so one made in the pause would else be judged once the sleep's window is over.
 `cargo xtask test shutdown --cause power-button` checks the press
 ([docs/testing.md](../../docs/testing.md#power-button-shutdown-case) § Power button) on x86-64.
 

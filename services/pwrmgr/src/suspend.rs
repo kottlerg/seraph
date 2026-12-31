@@ -10,6 +10,9 @@
 //! button and a request to end the system mean while one is under way
 //! ([`Presses`]). The binary passes the calls ([`Machine`]).
 
+use core::time::Duration;
+
+use crate::events;
 use ipc::reply::{self, Fault};
 use ipc::{IpcMessage, acpid_errors, acpid_labels, devmgr_errors, devmgr_labels, pwrmgr_errors};
 use syscall_abi::SyscallError;
@@ -21,6 +24,12 @@ use syscall_abi::SyscallError;
 pub const ENTRY_BOUND_MS: u64 = 45_000;
 
 const _: () = assert!(ENTRY_BOUND_MS + 10_000 <= devmgr_labels::STEP_TIMEOUT_MS);
+
+/// How long after acpid's last acknowledgement of a sleep, or after its abort,
+/// a press of the power button is dropped: the press that woke the machine, or
+/// one made while the devices were coming back, reaches pwrmgr within it
+/// (docs/power-management.md § Wake Sources).
+pub const PRESS_WINDOW: Duration = Duration::from_secs(1);
 
 /// One step of devmgr's device phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,6 +351,22 @@ pub enum Press
     /// Nothing: the press woke the machine, or came while the devices were
     /// coming back.
     Dropped,
+}
+
+impl Press
+{
+    /// How long the watch waits before it asks acpid again
+    /// ([`events::watch`]): a press made before then is not judged until then,
+    /// so one of a sleep is followed at once.
+    #[must_use]
+    pub const fn again(self) -> Duration
+    {
+        match self
+        {
+            Self::ShutDown => events::WAIT_EVENT_RETRY,
+            Self::Cancelled | Self::Dropped => events::PRESS_RETRY,
+        }
+    }
 }
 
 /// Whether a sleep and an end of the system may begin, and what a press does,

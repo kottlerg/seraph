@@ -7832,6 +7832,19 @@ fn cspace_low_water() -> u64
         .saturating_add(per_thread.saturating_mul(RECEIVE_THREADS.load(Ordering::Relaxed)))
 }
 
+/// The bodies of memmgr's `CSpace` arena [`hold_cspace_headroom`] keeps growth
+/// budget for: a split takes one and an inner takes none, so half the slots of
+/// [`CSPACE_LOW_WATER`], and for every receive thread the splits of a cache
+/// refill. The slots cannot stand in for them: the headroom also counts the
+/// free slots of pages the `CSpace` already has, which hold no body.
+fn cspace_bodies() -> u64
+{
+    (CSPACE_LOW_WATER / 2).saturating_add(
+        u64::from(free_pool::CACHE_CHUNKS_MAX)
+            .saturating_mul(RECEIVE_THREADS.load(Ordering::Relaxed)),
+    )
+}
+
 /// Pool pages one top-up donates (`CSPACE_SLOTS_PER_PAGE` slots each).
 const CSPACE_TOPUP_PAGES: u32 = 16;
 
@@ -7848,11 +7861,11 @@ fn cspace_headroom(self_cspace: u64) -> u64
         .saturating_sub(syscall_abi::CSPACE_IPC_RECV_RESERVE)
 }
 
-/// Keep memmgr's `CSpace` above [`CSPACE_LOW_WATER`] general slots, with a page
-/// of growth budget beyond them for its body arena, by donating pool frames to
-/// its slot-page pool (`pool_donate`), so its own splits and derivations never
-/// meet an exhausted `CSpace` and its receives keep the IPC receive reserve
-/// (services/memmgr/docs/memory-pool.md § `CSpace` headroom). The donated pages
+/// Keep memmgr's `CSpace` above [`cspace_low_water`] general slots, with the
+/// arena pages of [`cspace_bodies`] bodies as growth budget beyond them, by
+/// donating pool frames to its slot-page pool (`pool_donate`), so its own
+/// splits and derivations never meet an exhausted `CSpace` and its receives
+/// keep the IPC receive reserve (services/memmgr/docs/memory-pool.md § `CSpace` headroom). The donated pages
 /// leave the free pool for good, like the metadata arena's: they stay in
 /// `pool_total` as memmgr-owned metadata. memmgr cannot ask anyone else for
 /// this memory, which is why it funds itself from its own pool. A failed top-up
@@ -7892,12 +7905,17 @@ fn sole_receiver_cspace_used(self_cspace: u64) -> Option<u64>
 /// Whether memmgr's own `CSpace` `self_cspace` is below the headroom
 /// [`hold_cspace_headroom`] keeps. Every grant's split takes a body from the
 /// arena as well as a slot, and the arena draws whole pages from the same
-/// growth budget, so a page of it is held beyond the slots
-/// (`syscall_abi::cspace_topup_pages`).
+/// growth budget, so the pages of [`cspace_bodies`] are held beyond the slots
+/// (`syscall_abi::cspace_topup_pages_for`).
 fn cspace_short(self_cspace: u64) -> bool
 {
     let budget = syscall::cap_info(self_cspace, syscall_abi::CAP_INFO_CSPACE_BUDGET).unwrap_or(0);
-    syscall_abi::cspace_topup_pages(cspace_headroom(self_cspace), budget, cspace_low_water()) != 0
+    syscall_abi::cspace_topup_pages_for(
+        cspace_headroom(self_cspace),
+        budget,
+        cspace_low_water(),
+        cspace_bodies(),
+    ) != 0
 }
 
 /// Grow memmgr's own `CSpace` `self_cspace` by a run from its pool

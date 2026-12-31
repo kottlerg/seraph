@@ -52,6 +52,7 @@ use std::os::seraph::{ObjectGrant, mem_map_funded, reserve_pages, startup_info};
 use std::sync::Arc;
 use std::time::Duration;
 
+use cap_reaper::{End, Reap};
 use ipc::gate::{Admitted, gate};
 use ipc::reply::Fault;
 use ipc::serve::Reply;
@@ -78,6 +79,7 @@ use session::{
 use syscall_abi::{MAP_WRITABLE, PAGE_SIZE, SyscallError};
 
 use crate::deadline::{Deadline, FALLTHROUGH_TIMEOUT, FALLTHROUGH_TIMEOUT_MS};
+use crate::endpoint::Reaper;
 use crate::lock::{Held, Locked};
 use crate::{OWNERS_PATH, VfsdRuntime, delete_caps};
 
@@ -1683,20 +1685,22 @@ fn serve_anchor(
             reply.set_status(refusal_label(admitted.label(), NsError::PermissionDenied));
             return;
         }
-        let Some(caps) = Lent::of(admitted.caps())
-        else
+        lent = match Lent::of(&rt.reaper, admitted.caps())
         {
-            delete_caps(admitted.caps());
-            reply.set_status(refusal_label(admitted.label(), NsError::IoError));
-            return;
+            Ok(lent) => lent,
+            Err(refused) =>
+            {
+                delete_caps(admitted.caps());
+                reply.set_status(refusal_label(admitted.label(), refused));
+                return;
+            }
         };
-        lent = caps;
         once = true;
         copy_of(admitted, &lent.sent)
     };
     let relayed = Relayed { msg, once };
     answer_relay(
-        rt, id, index, anchor, &relayed, &lent, deadline, ipc_buf, reply,
+        rt, id, index, anchor, &relayed, lent, deadline, ipc_buf, reply,
     );
 }
 
@@ -1738,19 +1742,21 @@ fn answer_relay(
     index: usize,
     anchor: Anchor,
     relayed: &Relayed,
-    lent: &Lent,
+    lent: Lent,
     deadline: &Deadline<'_>,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
 {
     let outcome = relay(rt, id, index, anchor, relayed, deadline, ipc_buf);
-    lent.end(
-        outcome
-            .as_ref()
-            .map(|_| ())
-            .map_err(|&unanswered| unanswered),
-    );
+    if outcome.is_ok()
+    {
+        lent.settle(&rt.reaper);
+    }
+    else
+    {
+        lent.take_back(&rt.reaper);
+    }
     reply.set_or_delete_caps(match outcome
     {
         Ok(answer) => answer,
@@ -1891,9 +1897,13 @@ fn relay(
 /// (`sent`), the cap the relay moves. A relay its bound ends may or may not
 /// have been received, so the sent caps are then ended by revoking each
 /// `hold`, which reaches its `sent` wherever it went and nothing else of the
-/// caller's. A relay the driver answered moved its sent caps, unless the
-/// kernel refused the transfer and left them vfsd's
+/// caller's. How much the driver derived from one is the driver's choice, so
+/// the relaying thread makes one call of that revoke, and the reaper the rest
+/// (`crate::endpoint`). A relay the driver answered moved its sent caps, unless
+/// the kernel refused the transfer and left them vfsd's
 /// (docs/ipc-design.md § Message Format).
+///
+/// The reaper's room for the end of each `hold` is promised while this lives.
 #[derive(Default)]
 struct Lent
 {
@@ -1904,13 +1914,28 @@ struct Lent
 
 impl Lent
 {
-    /// The caps to relay for `caps`; `None`, every cap derived here deleted,
-    /// when a derivation fails, `caps` then still the caller's to delete.
-    fn of(caps: &[u64]) -> Option<Self>
+    /// The caps to relay for `caps`.
+    ///
+    /// # Errors
+    ///
+    /// Every cap derived here is deleted, and `caps` still the caller's to
+    /// delete: `OutOfResources` when vfsd's `CSpace` or `reaper` has no room
+    /// for an end, and `IoError` when a derivation fails.
+    fn of(reaper: &Reaper, caps: &[u64]) -> Result<Self, NsError>
     {
         let mut lent = Self::default();
+        // A hold whose end the reaper finishes keeps its slot past the request.
+        if !caps.is_empty() && !crate::headroom::hold()
+        {
+            return Err(NsError::OutOfResources);
+        }
         for &cap in caps
         {
+            if !reaper.promise()
+            {
+                lent.settle(reaper);
+                return Err(NsError::OutOfResources);
+            }
             let pair = syscall::cap_derive(cap, syscall::RIGHTS_ALL)
                 .ok()
                 .and_then(|hold| {
@@ -1924,33 +1949,43 @@ impl Lent
             let Some((hold, sent)) = pair
             else
             {
-                lent.end(Err(Unanswered::Unsent));
-                return None;
+                reaper.withdraw();
+                lent.settle(reaper);
+                return Err(NsError::IoError);
             };
             lent.hold.push(hold);
             lent.sent.push(sent);
         }
         lent.kept = caps.to_vec();
-        Some(lent)
+        Ok(lent)
     }
 
-    /// Release the caps once the relay ended as `outcome`. Unanswered, each
-    /// sent cap is revoked wherever it is. Then each sent handle is deleted:
-    /// one the transfer moved, or the revoke ended, names nothing, its slot's
-    /// generation having moved on, so its delete fails and reaches no cap
-    /// that took the slot since; one the kernel refused to transfer is still
-    /// vfsd's, and is deleted.
-    fn end(&self, outcome: Result<(), Unanswered>)
+    /// Release the caps of a relay the driver answered, or that was not made.
+    /// Each sent handle is deleted: one the transfer moved names nothing, its
+    /// slot's generation having moved on, so its delete fails and reaches no
+    /// cap that took the slot since; one the kernel refused to transfer is
+    /// still vfsd's, and is deleted.
+    fn settle(self, reaper: &Reaper)
     {
-        if outcome.is_err()
+        for _ in &self.hold
         {
-            for &hold in &self.hold
-            {
-                let _ = syscall::cap_revoke_all(hold);
-            }
+            reaper.withdraw();
         }
         delete_caps(&self.sent);
         delete_caps(&self.hold);
+        delete_caps(&self.kept);
+    }
+
+    /// Release the caps of a relay that ended unanswered. Each sent cap is
+    /// revoked wherever it is, by one call here and by `reaper` from there on,
+    /// and its handle then deleted as [`Self::settle`] does.
+    fn take_back(self, reaper: &Reaper)
+    {
+        for &hold in &self.hold
+        {
+            let _ = reaper.begin(Reap::new(None, [(hold, End::Revoke)]));
+        }
+        delete_caps(&self.sent);
         delete_caps(&self.kept);
     }
 }

@@ -268,19 +268,20 @@ admits, as a compile-time assertion holds.
 
 Once `INIT` has composed the view, four threads (`NAMESPACE_THREADS`) receive on the namespace
 endpoint. A walk forwarded to an entry, or walking to it, waits on the entry's server for up to
-`CALL_TIMEOUT_MS` as a whole (§ Forwarded walks), so a server that does not answer holds each thread
-that calls it so long. A launch view's call is made only once it is admitted
+`CALL_TIMEOUT_MS` as a whole (§ Forwarded walks), so a server that does not answer holds each
+thread that calls it so long. A launch view's call is made only once it is admitted
 (`viewd_compose::forwards`): while its job has fewer than two such calls in flight
 (`FORWARDS_PER_JOB`), and the launch views together fewer than three, the threads less the leader's
 share (`LEADER_SHARE`, 1). Otherwise the walk is answered `Busy` at once and makes no call: nothing
 was done, and its client sends it again, as std does with the pauses and the bound of a launch
-refused `CWD_BUSY` (below). Every forwarded entry's calls are counted but the tmpfs trees', whose
-thread serves from memory and calls no server a client reaches; the session view's are not counted,
-and neither is the walk of the leader's launch to its child's working directory, made in the child's
-launch view before its job has a process (`Launches::counts`). A call that read its launch view just
-before the job ended is counted as any other of the job's. So one namespace thread is always free of
-the launch views' calls and serves the leader's walks, and one job's wedged server holds at most two
-threads.
+refused `CWD_BUSY` (below). While a sleep's device phase is open (§ A held disk) the answer is
+`Held`, and `CWD_HELD` for a launch. Every forwarded entry's calls are counted but the tmpfs
+trees', whose thread serves from memory and calls no server a client reaches; the session view's
+are not counted, and neither is the walk of the leader's launch to its child's working directory,
+made in the child's launch view before its job has a process (`Launches::counts`). A call that read
+its launch view just before the job ended is counted as any other of the job's. So one namespace
+thread is always free of the launch views' calls and serves the leader's walks, and one job's
+wedged server holds at most two threads.
 
 A jobs thread waits on a server only in the walk to a child's working directory: the kernel confirms
 that the launcher's handle is procmgr's before any call on it, the manifest and the seal are read
@@ -312,6 +313,25 @@ spawn `ResourceBusy`. The walk to the working directory is made in the child's l
 its admission among the jobs threads' walks it is a call of the launch views' too: one the namespace
 threads answer `Busy`, while the job's two calls or the launch views' three are held, refuses the
 launch `CWD_BUSY` as well.
+
+### A held disk
+
+While the device phase of a system sleep lasts, no filesystem driver answers what needs its disk
+([docs/power-management.md](../../../docs/power-management.md#what-a-client-sees) § What a client
+sees). Each bound of the view service on a server of files (`CALL_TIMEOUT_MS`, the apps thread's
+`REQUEST_DEADLINE_MS`, `ADOPT_DEADLINE_MS`) counts only time without such a phase: when one passes,
+the view service asks devmgr on the SEND sessiond gives it as `viewd.phase`, waits an open phase
+out, and makes the request again with the whole bound from the phase's end
+([shared/held-disk](../../../shared/held-disk/README.md)). It gives the server up when no phase
+overlapped the wait. Only what may be done twice goes through a bound: a lookup, a creation that a
+lookup follows, a read (`src/bound.rs`).
+
+No thread is kept free of these waits: nothing that ends a phase needs a view, so what a view
+answers from memory may wait with the rest. A request that is not admitted meanwhile is answered
+`Held` or `CWD_HELD` once a thread that waits has heard from devmgr that a phase is open, which is
+at the latest `CALL_TIMEOUT_MS` after the wait began and so before a client's `BUSY_WAIT_MS` ends.
+
+### Other threads
 
 One more thread drains the ends of launched processes and jobs procmgr posts ([launch.md](launch.md)
 § Lifetimes). The view is read-only after `INIT` apart from the forwarded entries' caps, whose table

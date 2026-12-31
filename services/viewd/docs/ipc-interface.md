@@ -13,7 +13,8 @@ decoders and the gate table are `shared/ipc/src/viewd_labels.rs`; the reply code
 ## Endpoints
 
 sessiond creates the four endpoints for each session's view service, keeps their originals for
-the session's life, and serves the view service a cap on each in its named rounds:
+the session's life, and serves the view service a cap on each in its named rounds, with a copy of
+its SEND to ask devmgr for a sleep's device phase, `viewd.phase` ([view.md](view.md) § A held disk):
 
 - **The request endpoint**, `viewd.request`, whose one receiver is the view service's main thread,
   which serves sessiond and the leader alone; the view service holds RECV, SEND and GRANT on it, and
@@ -421,6 +422,7 @@ stays unstarted. `TICKET` on the same badge reads the referral's end (§ Label 8
 | `REFERRALS_FULL` | A path, or with `LAUNCH_ASKS` a part an ask places, lies beyond the job's ceiling or is covered only by an ask on consent while the job holds `REFERRALS_PER_JOB` (4) tickets, or the session has spent its ticket serials |
 | `CWD_ABSENT` | The child's composed view does not hold the working directory |
 | `CWD_BUSY` | The walk to a working directory outside the tmpfs trees is not admitted while other walks wait on servers (`WALKS_PER_JOB` 1 a job, `LAUNCH_WALKS_MAX` 2 in all), checked once the request decodes and its badge resolves, before any refusal or referral that needs procmgr or the composition (a path naming no entry a launch grants among them), which a request sent again once a walk ends then meets; or, once the launch reaches the walk, the walk is not admitted among the launch views' forwarded calls (`FORWARDS_PER_JOB` 2 a job, `LAUNCH_FORWARDS_MAX` 3 in all); nothing was installed, and the request may be sent again on the same launcher handle until one ends, for `viewd_labels::BUSY_WAIT_MS` (20 s) at most, by when a walk a stalled server holds has ended. Not `LIMIT`, which stays until the launcher or its job frees something |
+| `CWD_HELD` | As `CWD_BUSY`, while a system sleep holds the disks that the walks in flight wait for ([view.md](view.md) § A held disk): the request may be sent again the same way, and `viewd_labels::BUSY_WAIT_MS` counts from the last such answer |
 | `LIMIT` | The job holds its `PROCESSES_PER_JOB` (96) places, one for each of its processes and each observer whose end the view service has not received, no view serial is left for it ([launch.md](launch.md) § Bounds), or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256) |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
 | `IO_ERROR` | A call to procmgr or a read failed, or the walk to the working directory failed |
@@ -453,10 +455,13 @@ view service also composes here the holdings the server's session view holds fro
 leader's entry's asks granted by the session's rules within the whole session
 ([view.md](view.md) § The tree).
 
-The view service answers within `ADOPT_DEADLINE_MS` (50 s) of the start of its answer: each call
-it makes is bounded by what remains of it, and a call the deadline ends fails the request
+The view service answers within `ADOPT_DEADLINE_MS` (50 s) of the start of its answer, or of the
+end of a system sleep's device phase that overlapped it ([view.md](view.md) § A held disk): each
+call it makes is bounded by what remains of it, and a call the deadline ends fails the request
 (`NOT_ADMITTED` for the query of procmgr's record, `IO_ERROR` otherwise). sessiond waits
-`ADOPT_TIMEOUT_MS` (60 s), above it.
+`ADOPT_TIMEOUT_MS` (60 s), above it, counted the same way; when a phase outlasted that wait,
+sessiond sends the request again with a new installer, and `ALREADY_ADOPTED` then answers that the
+first one was carried out.
 
 Reply `SUCCESS` with no word and no cap. cap[1] is deleted on every path.
 
@@ -618,6 +623,7 @@ Reply `SUCCESS` with no word and no cap: the view is installed, and the child ma
 | `NOT_ADMITTED` | As for `LAUNCH_VIEW`, for the launcher handle |
 | `CWD_ABSENT` | The view does not hold the working directory |
 | `CWD_BUSY` | As for `LAUNCH_VIEW`: the walk to a working directory outside the tmpfs trees is not admitted while other walks wait on servers (`WALKS_PER_JOB` 1 a job, `LAUNCH_WALKS_MAX` 2 in all), checked once the request decodes and its badge resolves, before any refusal that needs procmgr, which a request sent again once a walk ends then meets; or, once the launch reaches the walk, the walk is not admitted among the launch views' forwarded calls (`FORWARDS_PER_JOB` 2 a job, `LAUNCH_FORWARDS_MAX` 3 in all); nothing was installed, and the request may be sent again on the same launcher handle until one ends, for `viewd_labels::BUSY_WAIT_MS` (20 s) at most, by when a walk a stalled server holds has ended. Not `LIMIT`, which stays until the launcher or its job frees something |
+| `CWD_HELD` | As `CWD_BUSY`, while a system sleep holds the disks that the walks in flight wait for ([view.md](view.md) § A held disk): the request may be sent again the same way, and `viewd_labels::BUSY_WAIT_MS` counts from the last such answer |
 | `LIMIT` | The job holds its `PROCESSES_PER_JOB` (96) places, as for `LAUNCH_VIEW` |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
 | `IO_ERROR` | A call to procmgr failed, or the walk to the working directory failed |

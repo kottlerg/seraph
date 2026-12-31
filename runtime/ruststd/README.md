@@ -555,11 +555,16 @@ starts programs only
 A process of a job walks its job's launch view, whose view service forwards at most two calls of a
 job, and three of all jobs, to other servers at once, and answers a walk past them `NsError::Busy`
 ([services/viewd/docs/view.md](../../services/viewd/docs/view.md) § Threads). Every `std::fs` path
-walk sends such a request again, pausing as a spawn refused `CWD_BUSY` does (§ Working directory):
-for `viewd_labels::BUSY_WAIT_MS` (20 s) at most from the walk's first such answer, and not once the
-next pause would reach the thread's call deadline (§ Call deadline). It then fails
-`ErrorKind::ResourceBusy`, so threads that open files at once wait for each other, and an open fails
-this way only when other walks take each freed place, or a server holds the places, past the wait.
+walk and directory listing sends such a request again, pausing as a spawn refused `CWD_BUSY` does
+(§ Working directory): for `viewd_labels::BUSY_WAIT_MS` (20 s) at most from the walk's first such
+answer, and not once the next pause would reach the thread's call deadline (§ Call deadline). A
+server that answers `NsError::Held` does not admit the request because a system sleep holds the
+disks ([docs/power-management.md](../../docs/power-management.md#what-a-client-sees) § What a
+client sees): the request is sent again too, and the wait counts from that answer, so it ends by
+the thread's call deadline alone while the sleep lasts, `ErrorKind::TimedOut`. A walk still
+answered `Busy` at the wait's end fails `ErrorKind::ResourceBusy`, so threads that open files at
+once wait for each other, and an open fails this way only when other walks take each freed place,
+or a server holds the places, past the wait.
 
 A cap on an unmounted filesystem is dead: vfsd's `UNMOUNT` revokes the
 driver's endpoint, which frees every cap derived from it in every
@@ -811,20 +816,20 @@ ends it before the deadline: a leader that spawns on a badge serves `REFERRALS` 
 than the spawning one, or the spawn waits out the deadline.
 
 An app's child takes no capability the spawner did not grant: `CommandExt::namespace_cap`,
-`cwd_dir_cap`, `bootstrap_caps`, a restore and a pinned child are refused `InvalidInput` on an app's
-route before anything is created, since the view service builds the child's namespace and its
+`cwd_dir_cap`, `bootstrap_caps`, a restore and a pinned child are refused `InvalidInput` on an
+app's route before anything is created, since the view service builds the child's namespace and its
 creator rounds are its own; descriptors are refused the same way for another app's entry and a
 command, and a program of the spawner's own app takes them (§ Descriptors) unless the `Command`
-names a job badge, on which it is launched as its app's entry and refused as one. The view service's
-refusals map to `io::ErrorKind`: `NOT_FOUND` and `CWD_ABSENT` to `NotFound`; `NOT_ASKED`,
-`NOT_IN_VIEW`, `NOT_DECLARED`, `NOT_ADMITTED`, `LEADER_ONLY`, `NOT_INHERITABLE` and a referral's end
-to `PermissionDenied`; `LIMIT` and `REFERRALS_FULL` to `QuotaExceeded`; `CWD_BUSY`, once std has
-sent the request again for as long as it may (§ Working directory), to `ResourceBusy`;
-`INVALID_ARGUMENT`, `CWD_REFUSED` and `EXEC_AMBIGUOUS` to `InvalidInput`; `MANIFEST_REFUSED` to
-`InvalidData`; `OUT_OF_MEMORY` to `OutOfMemory`; `STALE_JOB` and `JOB_LAUNCHED`, a job badge that
-launches nothing more, to `StaleNetworkFileHandle`, as is a call on a job badge whose slot holds no
-capability, a job that ended, whose badges the view service revoked. A refusal after the create
-destroys the created child, which never starts.
+names a job badge, on which it is launched as its app's entry and refused as one. The view
+service's refusals map to `io::ErrorKind`: `NOT_FOUND` and `CWD_ABSENT` to `NotFound`; `NOT_ASKED`,
+`NOT_IN_VIEW`, `NOT_DECLARED`, `NOT_ADMITTED`, `LEADER_ONLY`, `NOT_INHERITABLE` and a referral's
+end to `PermissionDenied`; `LIMIT` and `REFERRALS_FULL` to `QuotaExceeded`; `CWD_BUSY`, once std
+has sent the request again for as long as it may (§ Working directory), to `ResourceBusy`, and
+`CWD_HELD` to `TimedOut`; `INVALID_ARGUMENT`, `CWD_REFUSED` and `EXEC_AMBIGUOUS` to `InvalidInput`;
+`MANIFEST_REFUSED` to `InvalidData`; `OUT_OF_MEMORY` to `OutOfMemory`; `STALE_JOB` and
+`JOB_LAUNCHED`, a job badge that launches nothing more, to `StaleNetworkFileHandle`, as is a call
+on a job badge whose slot holds no capability, a job that ended, whose badges the view service
+revoked. A refusal after the create destroys the created child, which never starts.
 
 ### Working directory
 
@@ -839,15 +844,17 @@ view service walks the path in the child's view: a path the view holds is the ch
 directory, and one it does not is refused `CWD_ABSENT`, `NotFound` here, with nothing started. std
 never substitutes another directory. A path outside the tmpfs trees is walked only while the view
 service's jobs threads have a walk to spare, one a job and two a session at once, and is refused
-`CWD_BUSY` otherwise (services/viewd/docs/view.md § Threads), as is one its view's namespace threads
-answer `Busy` (§ Namespace capabilities): std sends the request again, pausing 2 ms and then twice
-as long each time, at most 64 ms, for `viewd_labels::BUSY_WAIT_MS` (20 s) at most, and stops early
-when the next pause would reach the thread's call deadline (§ Call deadline); either way the spawn
-then fails `ResourceBusy`. A request sent again that the deadline ends fails `TimedOut`, as any call
-does. A walk a stalled server holds ends within the wait, but a freed place goes to whichever spawn
-asks first, so a spawn can wait the whole bound and still fail. The child's `PWD` is the path named,
-so its `std::env::current_dir` answers it. A spawner with no recorded path names none, and the child
-has no working directory.
+`CWD_BUSY` otherwise (services/viewd/docs/view.md § Threads), as is one its view's namespace
+threads answer `Busy` (§ Namespace capabilities): std sends the request again, pausing 2 ms and
+then twice as long each time, at most 64 ms, for `viewd_labels::BUSY_WAIT_MS` (20 s) at most, and
+stops early when the next pause would reach the thread's call deadline (§ Call deadline); either
+way the spawn then fails `ResourceBusy`. Refused `CWD_HELD`, a system sleep holding the disks the
+walks wait for, the request is sent again the same way with the wait counted from that answer, and
+only the thread's call deadline ends it, `TimedOut`. A request sent again that the deadline ends
+fails `TimedOut`, as any call does. A walk a stalled server holds ends within the wait, but a freed
+place goes to whichever spawn asks first, so a spawn can wait the whole bound and still fail. The
+child's `PWD` is the path named, so its `std::env::current_dir` answers it. A spawner with no
+recorded path names none, and the child has no working directory.
 
 ### The own app's files
 

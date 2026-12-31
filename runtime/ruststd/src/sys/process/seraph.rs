@@ -2541,7 +2541,8 @@ fn app_request(
 /// other walks wait on servers, is sent again after a pause for
 /// `viewd_labels::BUSY_WAIT_MS` at most, and not once its next pause would
 /// reach the thread's call deadline ([`BusyWait`]), so the refusal, not the
-/// deadline, ends the spawn.
+/// deadline, ends the spawn. Refused `CWD_HELD`, a sleep holding the disks those
+/// walks wait for, it has the whole bound again.
 ///
 /// # Errors
 ///
@@ -2560,7 +2561,8 @@ fn install_view(view: AppView, handle: u64, cwd: Option<&str>, ipc_ptr: *mut u64
             (_, Some(ticket)) if !view.inherit => {
                 return await_referral(view.job, ticket, ipc_ptr);
             }
-            (viewd_errors::CWD_BUSY, _) if busy.pause() => {}
+            (viewd_errors::CWD_BUSY, _) if busy.pause(false) => {}
+            (viewd_errors::CWD_HELD, _) if busy.pause(true) => {}
             (code, _) => return Err(map_viewd_error(code)),
         }
     }
@@ -2708,6 +2710,8 @@ fn map_viewd_error(code: u64) -> io::Error {
         viewd_errors::LIMIT => (K::QuotaExceeded, "LIMIT"),
         viewd_errors::REFERRALS_FULL => (K::QuotaExceeded, "REFERRALS_FULL"),
         viewd_errors::CWD_BUSY => (K::ResourceBusy, "CWD_BUSY"),
+        // Sent again until the caller's deadline.
+        viewd_errors::CWD_HELD => (K::TimedOut, "CWD_HELD"),
         viewd_errors::INVALID_ARGUMENT => (K::InvalidInput, "INVALID_ARGUMENT"),
         viewd_errors::CWD_REFUSED => (K::InvalidInput, "CWD_REFUSED"),
         viewd_errors::EXEC_AMBIGUOUS => (K::InvalidInput, "EXEC_AMBIGUOUS"),

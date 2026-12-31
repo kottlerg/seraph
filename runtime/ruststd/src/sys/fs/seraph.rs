@@ -572,6 +572,22 @@ const NS_DEFINED_RIGHTS: u64 = {
     (LOOKUP | READDIR | STAT | READ | WRITE | EXEC | MUTATE_DIR | ADMIN) as u64
 };
 
+/// Whether the walk or listing that `reply` answers is sent again, after a pause
+/// of the wait `busy`, which starts at the first such answer: the server did not
+/// admit it while others wait (`Busy`), or while a sleep holds the disks (`Held`),
+/// which counts the wait again ([`BusyWait`]). The reply's caps are then deleted.
+fn send_again(reply: &IpcMessage, busy: &mut Option<BusyWait>) -> bool
+{
+    let held = reply.label == NsError::Held.as_label();
+    if !(held || reply.label == NsError::Busy.as_label())
+        || !busy.get_or_insert_with(BusyWait::new).pause(held)
+    {
+        return false;
+    }
+    delete_reply_caps(reply);
+    true
+}
+
 /// Internal kind-parameterised walk shared by [`walk_path_to_file`] and
 /// [`walk_path_to_dir`]. `requested_rights` is the mask sent on every
 /// hop; the namespace server intersects it against parent rights and
@@ -579,15 +595,15 @@ const NS_DEFINED_RIGHTS: u64 = {
 /// pass `0xFFFF`; callers walking-and-attenuating a subtree pass the
 /// target rights mask directly.
 ///
-/// A path with no components (e.g. `"/"`) denotes the anchor directory
-/// itself: directory walks (`Dir`/`Any`) return an owned copy of
-/// `root_cap`, with the endpoint rights it carries, when `requested_rights` includes every right in
-/// [`NS_DEFINED_RIGHTS`], and `InvalidInput` otherwise, since no hop
-/// narrows the anchor; file walks reject it with `InvalidInput`.
+/// A path with no components (e.g. `"/"`) denotes the anchor directory itself:
+/// directory walks (`Dir`/`Any`) return an owned copy of `root_cap`, with the
+/// endpoint rights it carries, when `requested_rights` includes every right in
+/// [`NS_DEFINED_RIGHTS`], and `InvalidInput` otherwise, since no hop narrows
+/// the anchor; file walks reject it with `InvalidInput`.
 ///
-/// A request answered `Busy`, which the view service did not admit, is sent
-/// again after a pause ([`BusyWait`], one wait for the whole walk); one still
-/// not admitted at the wait's end fails `ResourceBusy`.
+/// A request its server did not admit is sent again after a pause
+/// ([`send_again`], one wait for the whole walk); one still answered `Busy` at
+/// the wait's end fails `ResourceBusy`.
 fn walk_components(
     root_cap: u64,
     path_str: &str,
@@ -692,9 +708,8 @@ fn walk_components(
                 return Err(err);
             }
         };
-        if reply.label == NsError::Busy.as_label() && busy.get_or_insert_with(BusyWait::new).pause()
+        if send_again(&reply, &mut busy)
         {
-            delete_reply_caps(&reply);
             continue;
         }
         // The server is not trusted, so its reply is taken whole or not at
@@ -2504,6 +2519,9 @@ fn ns_error_to_io(error: NsError) -> io::Error
             io::const_error!(io::ErrorKind::OutOfMemory, "ns: server out of resources"),
         NsError::Busy =>
             io::const_error!(io::ErrorKind::ResourceBusy, "ns: request not admitted"),
+        // Sent again until the caller's deadline ([`send_again`]).
+        NsError::Held =>
+            io::const_error!(io::ErrorKind::TimedOut, "ns: a sleep holds the disks"),
     }
 }
 
@@ -2981,9 +2999,17 @@ fn ns_readdir_one(
     let msg = IpcMessage::builder(ns_labels::NS_READDIR)
         .word(0, idx)
         .build();
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    let reply = unsafe { deadline_call(dir_cap, &msg, ipc_buf) }
-        .map_err(|e| call_error(dir_cap, e, "seraph fs: NS_READDIR ipc_call failed"))?;
+    let mut busy: Option<BusyWait> = None;
+    let reply = loop
+    {
+        // SAFETY: ipc_buf is the registered IPC buffer.
+        let reply = unsafe { deadline_call(dir_cap, &msg, ipc_buf) }
+            .map_err(|e| call_error(dir_cap, e, "seraph fs: NS_READDIR ipc_call failed"))?;
+        if !send_again(&reply, &mut busy)
+        {
+            break reply;
+        }
+    };
     let entry = client::readdir_reply(reply.label, reply.data_bytes(), reply.caps())
         .map_err(|error| {
             delete_reply_caps(&reply);

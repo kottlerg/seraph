@@ -1633,6 +1633,7 @@ dependencies = [
  "app-manifest",
  "crypto",
  "fs-session",
+ "held-disk",
  "ipc",
  "namespace-protocol",
  "objsig",

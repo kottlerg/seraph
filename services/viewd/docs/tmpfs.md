@@ -260,9 +260,10 @@ wakes, so a signal reaches both; the next signal waits for the wakes, up to one 
 endpoint ([apps.md](apps.md) § Threads and locks).
 
 A third is the reaper (`fs_session::ends`), one for the tmpfs, the apps endpoint and the badges of
-jobs and launch views, which `INIT` starts before them: it ends what a client derived from a
-capability of theirs past the calls the thread that ends the capability makes itself, one
-`SYS_CAP_REVOKE` of each such capability in turn, with none of the locks below held.
+jobs and launch views, which `INIT` starts before them, its stack held from its start: it ends what
+a client derived from a capability of theirs past the calls the thread that ends the capability
+makes itself, one `SYS_CAP_REVOKE` of each such capability in turn, with none of the locks below
+held.
 
 One thread receives on the tmpfs endpoint, so the trees see one request at a time; the view
 service's request thread makes a job's tree on a `JOB_BADGE`, and the launch drain thread ends it at

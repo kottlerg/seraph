@@ -42,8 +42,12 @@
 //!   the roots; `END_SESSION` ends the driver's service of its caps, and so the
 //!   filesystem session, whose page leaves the node it was charged to; vfsd's
 //!   reaper then ends the caps, with every cap the session derived from one of
-//!   them, and gives the run back. The driver's reaper ends the filesystem
-//!   session's liveness cap with every copy the client derived from its own.
+//!   them, and gives the run back. svctest keeps the endpoint's object alive
+//!   past that, so memmgr defers the run: its pages stay charged until svctest
+//!   lets go and memmgr looks at the run again
+//!   (services/memmgr/docs/memory-pool.md § Reclamation). The driver's reaper
+//!   ends the filesystem session's liveness cap with every copy the client
+//!   derived from its own.
 //! - `vfsd_session_receive_revoked`: svctest revokes the receive side it
 //!   handed vfsd and queues a call on the session's endpoint, which the wait
 //!   set vfsd serves the session from still reports. vfsd's receive threads
@@ -121,6 +125,7 @@ use ipc::{memmgr_labels, procmgr_errors, procmgr_labels};
 use namespace_protocol::{NamespaceRights, NsError, forward_rights_word, rights};
 
 use super::fs_sessions::{charge_handle, sub_node};
+use super::memmgr::{deferred_bytes, recheck_deferred, settled_deferred_bytes};
 use super::node_handle::{expect, handle_of, node_usage, notification};
 use super::unmount::{
     OWNERS, assert_copies_end, await_sessiond_mount, await_sessiond_unmount, data_drivers,
@@ -307,7 +312,7 @@ fn root_of(reply: &IpcMessage, what: &str) -> u64
 }
 
 /// A session svctest opened, and the caps it keeps for it.
-struct Session
+pub(super) struct Session
 {
     /// The session's id.
     id: SessionId,
@@ -320,7 +325,7 @@ struct Session
 }
 
 /// Open a session on a new endpoint through `minter`.
-fn open(minter: u64, what: &str) -> Session
+pub(super) fn open(minter: u64, what: &str) -> Session
 {
     open_with(
         minter,
@@ -435,7 +440,7 @@ fn grants(cap: u64) -> bool
 }
 
 /// End `session` as its minter does: revoke the parent, then `END_SESSION`.
-fn end(minter: u64, session: &Session, what: &str)
+pub(super) fn end(minter: u64, session: &Session, what: &str)
 {
     syscall::cap_revoke_all(session.parent)
         .unwrap_or_else(|e| panic!("{what}: revoking the parent failed ({e})"));
@@ -455,7 +460,13 @@ fn end(minter: u64, session: &Session, what: &str)
 
 /// A root of `session` at `path`, asserting `PATH_ROOT` replies `want`;
 /// the root when it is `SUCCESS`.
-fn path_root(minter: u64, session: &Session, path: &str, rights: u32, want: u64) -> Option<u64>
+pub(super) fn path_root(
+    minter: u64,
+    session: &Session,
+    path: &str,
+    rights: u32,
+    want: u64,
+) -> Option<u64>
 {
     let what = format!("PATH_ROOT {path}");
     let path = RootPath::new(path.as_bytes()).unwrap_or_else(|| panic!("{what}: no root path"));
@@ -530,12 +541,16 @@ fn answered(cap: u64, bound_ms: u32) -> bool
     reply.is_ok()
 }
 
-/// Whether the node `node` holds `pages` pages within [`SETTLE_WAIT`].
+/// Whether the node `node` holds `pages` pages within [`SETTLE_WAIT`]. Each
+/// look rechecks memmgr's deferred list: a run released while its last
+/// reference was still being dropped stays charged until something makes memmgr
+/// look at it again (services/memmgr/docs/memory-pool.md § Reclamation).
 fn node_settles_to(node: u64, pages: u64, what: &str) -> bool
 {
     let start = Instant::now();
     loop
     {
+        recheck_deferred();
         if node_usage(node, what).2 == pages
         {
             return true;
@@ -549,7 +564,7 @@ fn node_settles_to(node: u64, pages: u64, what: &str) -> bool
 }
 
 /// The test minter's cap, asserted present.
-fn minter_of(caps: &Caps, phase: &str) -> u64
+pub(super) fn minter_of(caps: &Caps, phase: &str) -> u64
 {
     assert_ne!(
         caps.vfsd_sessions_test, 0,
@@ -910,6 +925,60 @@ fn reset_phase(caps: &Caps)
 /// past what one `SYS_CAP_REVOKE` covers.
 const LIVENESS_COPIES: usize = 600;
 
+/// Bind this thread's upcall class to `endpoint`, or unbind it for 0. A
+/// binding keeps a reference on the endpoint's object, whatever becomes of the
+/// caps on it (docs/fault-handling.md § Liveness), and nothing sends this
+/// thread an upcall while [`driver_caps_phase`] holds one.
+fn hold_endpoint(endpoint: u64, what: &str)
+{
+    let own = std::os::seraph::thread::current_thread_cap();
+    syscall::thread_set_fault_handler(own, endpoint, syscall_abi::FAULT_CLASS_UPCALL)
+        .unwrap_or_else(|e| panic!("{what}: binding this thread's upcall class failed ({e})"));
+}
+
+/// Wait until memmgr defers at least `floor` bytes: until vfsd's reaper has
+/// released the run of the endpoint [`driver_caps_phase`] holds, which memmgr
+/// then finds reachable.
+fn await_deferred(floor: u64, phase: &str)
+{
+    let start = Instant::now();
+    loop
+    {
+        let deferred = deferred_bytes();
+        if deferred >= floor
+        {
+            return;
+        }
+        assert!(
+            start.elapsed() < SETTLE_WAIT,
+            "{phase}: memmgr deferred {deferred} bytes, not the {floor} of a held run"
+        );
+        std::thread::sleep(LOOK_INTERVAL);
+    }
+}
+
+/// Assert that the pages of the ended `session` leave its node once this thread
+/// lets go of the endpoint it holds, of which `run` pages stay charged until
+/// then, and that the filesystem session's page leaves `fs_node`.
+fn assert_pages_settle(session: &Session, fs_node: u64, run: u64, held_floor: u64, phase: &str)
+{
+    await_deferred(held_floor, phase);
+    assert_eq!(
+        node_usage(session.node, phase).2,
+        run,
+        "{phase}: the pages charged to the session's node while its endpoint's object lives"
+    );
+    hold_endpoint(0, phase);
+    assert!(
+        node_settles_to(fs_node, 0, phase),
+        "{phase}: the filesystem session's page outlived the session's endpoint"
+    );
+    assert!(
+        node_settles_to(session.node, 0, phase),
+        "{phase}: the record page or the endpoints' run stayed charged after END_SESSION"
+    );
+}
+
 /// See the module documentation.
 fn driver_caps_phase(caps: &Caps)
 {
@@ -971,6 +1040,11 @@ fn driver_caps_phase(caps: &Caps)
         "{phase}: a second driver's endpoint charged the session's node again"
     );
 
+    // The binding outlives every cap on the endpoint, so memmgr finds its run
+    // reachable when vfsd's reaper releases it.
+    hold_endpoint(file, phase);
+    let held_floor =
+        settled_deferred_bytes().saturating_add(run.saturating_mul(syscall_abi::PAGE_SIZE));
     syscall::cap_revoke_all(session.parent)
         .unwrap_or_else(|e| panic!("{phase}: revoking the parent failed ({e})"));
     for (cap, shown) in roots
@@ -996,14 +1070,7 @@ fn driver_caps_phase(caps: &Caps)
         );
     }
     assert_copies_end(&copies, phase);
-    assert!(
-        node_settles_to(fs_node, 0, phase),
-        "{phase}: the filesystem session's page outlived the session's endpoint"
-    );
-    assert!(
-        node_settles_to(session.node, 0, phase),
-        "{phase}: the record page or the endpoints' run stayed charged after END_SESSION"
-    );
+    assert_pages_settle(&session, fs_node, run, held_floor, phase);
     for (cap, _) in held
     {
         let _ = syscall::cap_delete(cap);

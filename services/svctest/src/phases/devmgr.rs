@@ -259,11 +259,12 @@ pub(crate) fn registry_check<'a>(
 }
 
 /// The labels devmgr serves on a class SEND.
-const CLASS_LABELS: [u64; 4] = [
+const CLASS_LABELS: [u64; 5] = [
     ipc::devmgr_labels::QUERY_DEVICE,
     ipc::devmgr_labels::WATCH_CLASS,
     ipc::devmgr_labels::DECLINE_RESTART,
     ipc::devmgr_labels::QUERY_DEVICE_LOCATION,
+    ipc::devmgr_labels::QUERY_DEVICE_PHASE,
 ];
 
 /// The class labels on `devmgr.registry` and on `devmgr.bind`, client badges,
@@ -1803,35 +1804,94 @@ fn iommu_no_answer_phase(caps: &Caps)
     );
 }
 
-/// The fixture exits with its interrupt raised, devmgr withdraws it, a copy of
-/// its `Interrupt` cap that svctest took before is revoked, and
+/// A copy of a capability of the `test-dma` fixture's device that svctest took,
+/// and `count` or a few more it derived from the copy.
+fn take_copies(caps: &Caps, label: u64, count: usize) -> Vec<u64>
+{
+    let reply = call_test_dma(caps, label, "devmgr_msi_release");
+    assert_eq!(
+        reply.label,
+        ipc::devmgr_errors::SUCCESS,
+        "devmgr_msi_release: status of label {label}"
+    );
+    let copy = reply.caps().first().copied().unwrap_or(0);
+    let self_cspace = std::os::seraph::startup_info().self_cspace;
+    let mut copies = vec![copy];
+    while copies.len() <= count
+    {
+        // Each copy takes a body as well as a slot, and one top-up leaves the
+        // arena a page of bodies, however many slots are free already.
+        let batch = syscall_abi::CSPACE_BODIES_PER_PAGE;
+        assert!(
+            std::os::seraph::fund_cspace_slot_budget(self_cspace, batch),
+            "devmgr_msi_release: no CSpace room for {batch} copies"
+        );
+        for _ in 0..batch
+        {
+            copies.push(
+                syscall::cap_derive(copy, syscall::RIGHTS_ALL).unwrap_or_else(|e| {
+                    panic!(
+                        "devmgr_msi_release: deriving from the copy of label {label} failed ({e})"
+                    )
+                }),
+            );
+        }
+    }
+    copies
+}
+
+/// The ends of the lines devmgr logs once no copy of a withdrawn driver's
+/// register caps is left: its memory is released behind an IOMMU, which blocks
+/// the device, and held for the boot without one, since the fixture declares no
+/// reset.
+const WITHDRAWN_LINES: [&str; 2] = [
+    ": driver withdrawn, its memory released",
+    ": not confirmed quiet, driver memory held for the boot",
+];
+
+/// The arrival sequence of the newest of [`WITHDRAWN_LINES`] in logd's history.
+fn newest_withdrawn(progress: &mut Progress) -> Option<u64>
+{
+    let mut newest = None;
+    progress.read(|entry| {
+        let text = std::str::from_utf8(entry.bytes).unwrap_or("");
+        if WITHDRAWN_LINES
+            .iter()
+            .any(|line| text.trim_end().ends_with(line))
+        {
+            newest = newest.max(Some(entry.seq));
+        }
+    });
+    newest
+}
+
+/// The fixture exits with its interrupt raised, devmgr withdraws it, and every
+/// copy of its `Interrupt` cap and of its registers' `Mmio` cap that svctest
+/// took or derived before is revoked, more of each than one kernel call ends,
+/// which devmgr's reaper thread carries on. devmgr then settles the fixture's
+/// memory, which its log line tells ([`WITHDRAWN_LINES`]), and
 /// `system_ram == kernel_reserved + pool_total` holds. devmgr's control
 /// thread releases the device, which frees the message-signaled target devmgr
-/// minted for it, right after the class answers `WITHDRAWN`, and no request
-/// svctest can make observes that release's end, so the assertion here may
-/// precede the free; the `ram_accounted_identity` phase, which runs after
-/// every devmgr phase, asserts the identity again once it has long run. The
-/// last phase that uses the fixture: none serves the class afterwards.
+/// minted for it, once the last copy's end is taken, and no request svctest can
+/// make observes that release's end, so the assertion here may precede the free;
+/// the `ram_accounted_identity` phase, which runs after every devmgr phase,
+/// asserts the identity again once it has long run. The last phase that uses the
+/// fixture: none serves the class afterwards.
 fn msi_release_phase(caps: &Caps)
 {
     const WITHDRAW_POLL: Duration = Duration::from_millis(10);
 
-    let copied = call_test_dma(
-        caps,
-        ipc::test_dma_labels::INTERRUPT_COPY,
-        "devmgr_msi_release",
-    );
-    assert_eq!(
-        copied.label,
-        ipc::devmgr_errors::SUCCESS,
-        "devmgr_msi_release: INTERRUPT_COPY status"
-    );
-    let interrupt = copied.caps().first().copied().unwrap_or(0);
-    let alive = |cap| syscall::cap_info(cap, syscall_abi::CAP_INFO_TAG_RIGHTS).is_ok();
+    // More than two calls of `SYS_CAP_REVOKE` end.
+    const COPIES: usize = 600;
+
+    let interrupts = take_copies(caps, ipc::test_dma_labels::INTERRUPT_COPY, COPIES);
+    let registers = take_copies(caps, ipc::test_dma_labels::REGISTERS_COPY, COPIES);
+    let alive = |cap: &u64| syscall::cap_info(*cap, syscall_abi::CAP_INFO_TAG_RIGHTS).is_ok();
     assert!(
-        alive(interrupt),
-        "devmgr_msi_release: INTERRUPT_COPY carried no live cap"
+        interrupts.iter().chain(&registers).all(alive),
+        "devmgr_msi_release: a copy is no live cap"
     );
+    let released = newest_withdrawn(&mut Progress::new(caps.logd_query));
     let exit = call_test_dma(
         caps,
         ipc::test_dma_labels::FIXTURE_EXIT,
@@ -1857,13 +1917,23 @@ fn msi_release_phase(caps: &Caps)
             "devmgr_msi_release: the exited fixture was not withdrawn (last query {query:?}): {why}"
         );
     }
+    for (copies, what) in [(interrupts, "Interrupt"), (registers, "Mmio")]
+    {
+        Progress::new(caps.logd_query)
+            .until(WITHDRAW_POLL, |_| (!copies.iter().any(alive)).then_some(()))
+            .unwrap_or_else(|why| {
+                panic!(
+                    "devmgr_msi_release: a copy of the withdrawn fixture's {what} cap outlived \
+                     it: {why}"
+                )
+            });
+    }
     Progress::new(caps.logd_query)
-        .until(WITHDRAW_POLL, |_| (!alive(interrupt)).then_some(()))
+        .until(WITHDRAW_POLL, |progress| {
+            (newest_withdrawn(progress) > released).then_some(())
+        })
         .unwrap_or_else(|why| {
-            panic!(
-                "devmgr_msi_release: a copy of the withdrawn fixture's Interrupt cap outlived it: \
-                 {why}"
-            )
+            panic!("devmgr_msi_release: no new line of {WITHDRAWN_LINES:?} from devmgr: {why}")
         });
     crate::phases::memmgr::ram_accounted_identity_phase(caps);
 }

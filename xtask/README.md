@@ -94,9 +94,9 @@ xtask/
 │   │       ├── mod.rs          # Dispatch: the unit tests, a case, a cell
 │   │       ├── cases.rs        # The case registry; the runners of a case and of a cell
 │   │       ├── host.rs         # The unit tests (TEST_RELAXED_LINTS)
-│   │       ├── terminal.rs     # One module per case: terminal, wedge, cet, vmgenid, tpm,
-│   │       │                   #   kaslr, signing, dma_confinement, rollback, enrolment,
-│   │       │                   #   secureboot, hotplug, zicfiss
+│   │       ├── terminal.rs     # One module per case: terminal, wedge, machine_check, cet,
+│   │       │                   #   vmgenid, tpm, kaslr, signing, dma_confinement,
+│   │       │                   #   rollback, enrolment, secureboot, hotplug, zicfiss
 │   │       ├── debug_port/     # The debug-port case: mod.rs; echo.rs (the transport boot),
 │   │       │                   #   gdb.rs (the GDB stub boot)
 │   │       └── shutdown/       # The shutdown case: mod.rs; reboot.rs, power_button.rs,
@@ -651,7 +651,7 @@ boots ktest, which runs no svcmgr to launch the stub.
 | `--fail` | `SOME TESTS FAILED\|KERNEL EXCEPTION\|FATAL:\|PANIC( at \|: )\|=== WATCHDOG\|entropy: SELFTEST FAIL` | Regex marking a failed run; the **first** match wins, the log is preserved as `FAIL-<run>.log`, and failure takes precedence over success. The default's markers are explained below the table |
 | `--fail-also` | (none) | A further regex marking a failed run, matched beside `--fail` rather than in its place, so the default's markers still apply: a log matching either is `FAIL`, at `--fail`'s precedence and with its `--fail-grace-secs` kill. The framebuffer device cell passes `'framebuffer case skipped'`, so a boot in which svctest's framebuffer case skips fails |
 | `--require` | (none) | A regex a line of the log must match for the run to pass; repeatable, each must match a line. A run whose `--pass` matched but whose log has no line matching one of them is `FAIL`, its reason naming the pattern |
-| `--crash-reports` | (none) | Check the crash service's report blocks in each passing run's log: every block must be complete and hold the fields its kind, thread, and status require, read with `shared/crash-report`, the crate crashd emits them with ([services/crashd/docs/block-format.md](../services/crashd/docs/block-format.md)); the copies of a block sent again read as one and must agree, a marker or value that a line inside a stall span (as `--whole-lines` defines one) ends in is read, unless a line outside gives it, and held against nothing, and a block may lack as many other lines as are torn in such spans between its markers, their values not required. `reports` also requires one `vm` and one `exception` block of the `crashme` fixture's main thread and one `exception` block of a `spawned` thread (its `worker` mode), found through the badge logd's `reclaim:` line names it by, each complete, its walk starting at its instruction pointer, matched by the kernel's `handler declined, reason=0x<id>` line, and carrying the stack pointer the kernel's `USERSPACE FAULT` register dump of that line's thread prints, so the block read the thread the kernel killed; the `vm` block's `addr` must also be the faulting address that dump prints (`cr2` on x86_64, `stval` on riscv64). `none` requires no block at all. A run whose check fails is `FAIL`, its reason the check's; a `QEMU-CRASH` run is not checked. CI's svctest boot passes `reports`, its `crash-endpoint` svctest boot and its usertest boot `none`; the model is in [docs/testing.md](../docs/testing.md) § Crash reports |
+| `--crash-reports` | (none) | Check the crash service's report blocks in each passing run's log: every block must be complete and hold the fields its kind, thread, and status require, read with `shared/crash-report`, the crate crashd emits them with ([services/crashd/docs/block-format.md](../services/crashd/docs/block-format.md)); the copies of a block sent again read as one and must agree, a marker or value that a line inside a stall span (as `--whole-lines` defines one) ends in is read, unless a line outside gives it, and held against nothing, and a block may lack as many other lines as are torn in such spans between its markers, their values not required. A block may be incomplete only when a line of svctest's `logd_restart` or `logd_crash_block` phase, one of each at the most, names its id as not checked, logd's restart having outlasted crashd's bounds, and then lacks its last lines alone: it has no end marker, no required field is absent before the last field that is there, beyond as many as are torn as above, each value has the form of its key, and its copies agree; the run's report names each. `reports` also requires one `vm` and one `exception` block of the `crashme` fixture's main thread and one `exception` block of a `spawned` thread (its `worker` mode), found through the badge logd's `reclaim:` line names it by, each complete, its walk starting at its instruction pointer, matched by the kernel's `handler declined, reason=0x<id>` line, and carrying the stack pointer the kernel's `USERSPACE FAULT` register dump of that line's thread prints, so the block read the thread the kernel killed; the `vm` block's `addr` must also be the faulting address that dump prints (`cr2` on x86_64, `stval` on riscv64). `none` requires no block at all. A run whose check fails is `FAIL`, its reason the check's; a `QEMU-CRASH` run is not checked. CI's svctest boot passes `reports`, its `crash-endpoint` svctest boot and its usertest boot `none`; the model is in [docs/testing.md](../docs/testing.md) § Crash reports |
 | `--whole-lines` | (none) | Check the console in each passing run's log between the lines `<TAG> begin` and `<TAG> end ...`: every line there is one console line, and each sender's numbered lines arrive whole, in order, none missing, except in a stall span: from the kernel's `klog: reader stalled` report to its `klog: reader attached again` record, a line that is not one console line is torn and accepted, and each sender's numbers may skip, and the end line's counts exceed the lines seen, by no more lines than the span's torn lines hold ([docs/testing.md](../docs/testing.md#console-whole-lines) § Console whole lines). Repeatable: each tag's window is checked. A run whose check fails is `FAIL`, its reason the check's, naming the tag; a passing run whose window a stall span reached prints a `note:` line naming it; a `QEMU-CRASH` run is not checked. CI's svctest boot passes `--whole-lines whole-lines --whole-lines serial-burst --whole-lines log-flood`, the tags svctest's `console_whole_lines`, `serial_transmit` and `logd_flood` phases log ([services/svctest/README.md](../services/svctest/README.md); the console is in [docs/console-model.md](../docs/console-model.md)) |
 | `--fail-grace-secs` | `10` | After the first `--fail` match, the first launch-failed or death line of rule 2 below, or the first refusal line of rule 3, wait this many seconds (bounded by `--timeout`) before SIGKILL, so the trailing fault dump still lands in the log. A crashed run thus aborts ~grace seconds after the first match instead of idling to `--timeout` |
 | `--hold-on-hang` | off | On a hard-timeout `HANG` (no `--fail` match), do not kill QEMU: print the attach instructions and block until the instance is terminated externally, preserving the wedged guest for a debugger. Pair with `--debug-listen`. Requires `--parallel 1` |
@@ -1162,6 +1162,7 @@ options it takes:
 | `wedge` | x86_64 (2), riscv64 (4) | init | usertest | none |
 | `cet` | x86_64 (2) | ktest | host run | none |
 | `zicfiss` | riscv64 (2) | ktest | ktest | none |
+| `machine-check` | x86_64 (1) | init | usertest | none |
 | `vmgenid` | x86_64 (2) | init | usertest | none |
 | `tpm` | x86_64 (2) | init | host run | none |
 | `kaslr` | x86_64 (3), riscv64 (3) | ktest | ktest | `--riscv-mmu`, `--x86-paging` |
@@ -1340,6 +1341,26 @@ icount), each gdbstub reply by twenty seconds, the search for the CPU halted in 
 for every CPU halted there at once, by 100 stops 100 ms apart, and the report by two minutes (five
 for the spin boots'). The case fails, killing QEMU, on any of those bounds, on a gdbstub it cannot
 reach, and on a report line that is missing or wrong.
+
+#### The `machine-check` case
+
+Raise a machine check on the last application processor and then on the boot CPU, and check the
+kernel's report of each and its log of an error left in their banks before it started, x86_64 only
+([docs/testing.md](../docs/testing.md#machine-checks-machine-check-case) § Machine checks). Boots
+the current sysroot's default boot headless with a QMP socket, runs the monitor's `mce` command for
+each CPU while the firmware runs, waits for the terminal's `terminal: READY for injection` line, and
+runs it for each CPU again.
+
+```sh
+cargo xtask build
+cargo xtask mkdisk
+cargo xtask test machine-check [--cpus N] [--mem MIB]
+```
+
+The boot to the READY line is bounded by five minutes and each report by 30 s. The case fails,
+killing QEMU, on either bound, on a line of the log or of a report that is missing or wrong, and
+when QEMU resets the machine or refuses a command. With `--cpus 1` it raises one on the boot CPU
+alone.
 
 #### The `cet` case
 
@@ -3877,7 +3898,7 @@ error prints no `tip:` lines. An argument that is not valid UTF-8 is refused wit
 `InvalidUtf8` error wherever it stands, a path value among them, which clap passed on as its
 bytes.
 
-`src/argparse/reference/` holds the evidence: every help screen of the table (113), and 7340 command
+`src/argparse/reference/` holds the evidence: every help screen of the table (113), and 7341 command
 lines with their outcome (the command and the values parsed, or the error's kind and message),
 recorded from clap 4.6 before the parser replaced it. `cargo xtask test` parses each command line
 and prints each screen through the table, and fails on any difference. A change to the table that

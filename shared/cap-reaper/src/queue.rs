@@ -239,7 +239,7 @@ mod tests
             }
             while let Some(end) = q.take_next()
             {
-                let what = end.turn(&mut |_| Ok(()), &mut |_| Ok(())).unwrap();
+                let (what, _) = end.turn(&mut |_| Ok(()), &mut |_| Ok(())).unwrap();
                 q.finished(Some(what));
             }
             assert_eq!(

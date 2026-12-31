@@ -34,6 +34,8 @@ procmgr/
 │                                 attach and detach refusals and image
 │                                 span, the process names, the
 │                                 thread registry and crash badges,
+│                                 the turns of the exited threads a
+│                                 debugger was handed,
 │                                 the process tree (parent links,
 │                                 destroy marks, re-parenting), the
 │                                 image-sharing layout and cache, the
@@ -75,6 +77,12 @@ procmgr/
 │   │                           #   with no signature check, its creator's identity
 │   ├── snapshot.rs             # SNAPSHOT: the held capture, the image it names, the
 │   │                           #   account's grants, the seal
+│   ├── endings.rs              # The end of a process: its mark, the stop thread, the teardown
+│   │                           #   threads, the retire thread for exited threads' caps
+│   ├── request.rs              # A request the gate admitted, as its handlers read it
+│   ├── client_wait.rs          # The bound on requests that wait on their senders' servers
+│   ├── restore.rs              # CREATE_RESTORE: the reads of a checkpoint's object, the
+│   │                           #   new process's bootstrap surfaces and regions
 │   ├── job_control.rs          # STOP, CONTINUE, STOP_SELF, OBSERVE, INTERRUPT,
 │   │                           #   TAKE_EVENTS and EXIT_AS: the stop's hold of a space
 │   │                           #   beside a capture's, observer events, the interrupt's
@@ -596,7 +604,28 @@ memory comes back, and its end is posted, later: the release waits while threads
 strict-priority class keep every CPU, as memmgr's compression worker at the same level does
 ([core/kernel/docs/scheduler.md](../../core/kernel/docs/scheduler.md) § Priority Authority). Only a
 service the image trusts gets a band that reaches that class. The caps of a crash service that is
-gone are released the same way, on the crash decliner's thread (§ Concurrency).
+gone are released the same way, on the crash decliner's thread (§ Concurrency), and so are the
+copies of an exited thread's cap, on the retire thread.
+
+**A thread that exits in a process that runs on.** A sweep of the process's registry finds it, and
+deletes procmgr's cap. When an attach had handed copies of that cap out, a debugger chose how many
+capabilities lie below it, so the sweep only takes the thread off the list, and the **retire
+thread** (`procmgr-retire`) ends them (`process_table::retire`, host-tested): it takes the processes
+with such threads in turn, one `SYS_CAP_REVOKE` each, at most 256 capabilities, at
+`PROCMGR_RELEASE_PRIORITY` with no lock held, and finds the thread again by its process's badge and
+its cap's handle before it deletes the cap. The registry is the queue: the thread stays in it,
+counted against its process's own bound, so nothing is allocated for it, and a teardown that comes
+first ends it with the rest. While services keep every CPU from the retire thread the copies stay,
+and only the process whose threads they name can reach its bound for it
+([docs/ipc-interface.md](docs/ipc-interface.md) § Label 22: `REGISTER_THREAD`). It is no
+`shared/cap-reaper`, whose thread takes a lock that procmgr's workers would wait for under the table
+lock, and which this one, at its level, could be kept from giving back.
+
+A declaration ends the same copies for a process that runs on, on the worker that serves it, since
+the declarer waits for that end: at most 16 calls a request at procmgr's own level, about a quarter
+of a millisecond (16 µs a call on x86-64 under KVM), in which one of the four workers serves no
+other request and the threads of lower levels wait on that CPU between two calls
+([docs/ipc-interface.md](docs/ipc-interface.md) § Label 21: `DECLARE_NO_DEBUG`).
 
 **Whose turn it is.** A stop or a teardown is picked by process tree. The tree served next is the
 one that has waited longest, since it began to wait or since it was last served, whichever is later,
@@ -632,12 +661,13 @@ memory stays charged to them until their teardown. The table counts a teardown i
 create draws its badge.
 
 **A child whose create is refused** after its entry was inserted (a reply that cannot be delivered,
-a hold that cannot be armed) is torn down by the create's worker before its reply. It never ran, so
-its teardown takes no longer than its create did, and runs at procmgr's own level throughout, and
-its creator holds nothing that would tell it of a later end.
+a hold that cannot be armed) is torn down by the create's worker before its reply. It never ran, and
+no attach reaches it before its create is answered, so its teardown takes no longer than its create
+did, and runs at procmgr's own level throughout, and its creator holds nothing that would tell it of
+a later end.
 
-procmgr stops at its start when it cannot start the stop thread or the first teardown thread; with
-fewer than three teardown threads it warns and runs on those it has.
+procmgr stops at its start when it cannot start the stop thread, the retire thread or the first
+teardown thread; with fewer than three teardown threads it warns and runs on those it has.
 
 ---
 
@@ -647,7 +677,8 @@ procmgr serves its service endpoint on a pool of four request workers (`RECV_WOR
 thread among them), on the [`shared/recv-pool`](../../shared/recv-pool/README.md) crate, and reaps
 on a thread of its own, the reaper (`procmgr-reaper`), the only thread that waits on the death
 queues' wait set. The stop thread and the teardown threads end what a destroy or a death marked (§
-Process Ends), so neither a worker nor the reaper waits for a teardown. The pressure thread
+Process Ends), so neither a worker nor the reaper waits for a teardown, and the retire thread ends
+the copies of exited threads' caps (§ Process Ends). The pressure thread
 (`procmgr-pressure`), waits on memmgr's pressure signal and releases the retained bodies (§ Image
 Sharing, Retained bodies); it serves no request, and calls only memmgr and, when it ends, logd. A
 create that waits on a slow file server, on memmgr, or on the kernel holds one worker; the others go
@@ -751,14 +782,17 @@ itself and destroys the child without posting to its relay.
 The marks of a process's end, the choice of the next stop and of the next teardown, and the take of
 an entry are each one hold of the table lock, none of which grows with what the process holds, so
 one child with many capabilities delays no request that reads the table. Every stop and every
-teardown runs with the lock released (§ Process Ends). Two condition variables of the table lock
-wake the stop thread and the teardown threads: a mark wakes the first; a stop, the end of a teardown
-and a `RELEASE_HOLD` the second. Until a teardown thread takes its
-entry, a marked process stays in the table: `LIST_PROCESSES` and `QUERY_LIVE_PROCESSES` still name
-it, so a process neither names runs no thread, and no create draws its badge before its teardown has
-ended. A `RELEASE_HOLD` that finds the child still in the table lifts its hold, and one that comes
-during its teardown marks the parked record, whose `PROCESS_DIED` a teardown thread sends after it,
-so memmgr takes the child's frames back only once its page tables are gone.
+teardown runs with the lock released (§ Process Ends), and so does every revoke below a thread's cap
+of a process that runs on. The retire thread's look for its next thread reads one thread of each
+entry, so it grows with the live processes as other walks of the table do, not with their threads.
+Three condition variables of the table lock wake the stop thread, the teardown threads and the
+retire thread: a mark wakes the first; a stop, the end of a teardown and a `RELEASE_HOLD` the
+second; and a sweep that retired a thread the third. Until a teardown thread takes its entry, a
+marked process stays in the table: `LIST_PROCESSES` and `QUERY_LIVE_PROCESSES` still name it, so a
+process neither names runs no thread, and no create draws its badge before its teardown has ended. A
+`RELEASE_HOLD` that finds the child still in the table lifts its hold, and one that comes during its
+teardown marks the parked record, whose `PROCESS_DIED` a teardown thread sends after it, so memmgr
+takes the child's frames back only once its page tables are gone.
 
 The reaper checks, after each pass, for a gone crash service, for gone debuggers and for gone
 dumpers, whose deaths woke it. A worker makes the same checks before it serves each request: the

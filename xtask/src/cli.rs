@@ -1631,6 +1631,9 @@ value_enum! {
         Secureboot,
         /// The softlockup watchdog reports a CPU wedged with interrupts off.
         Wedge,
+        /// The kernel reports a machine check raised on an application
+        /// processor and on the boot CPU (`x86_64` only).
+        MachineCheck,
         /// The kernel detects a VM generation change across a snapshot
         /// restore (`x86_64` only).
         Vmgenid,

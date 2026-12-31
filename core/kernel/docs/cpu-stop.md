@@ -206,7 +206,7 @@ same but for these:
 | `select_mitigations`, then `apply_mitigations_this_cpu` | `apply_mitigations_this_cpu` | The selection is kept |
 | The handoff stack, its floor and, with shadow stacks on, its shadow stack (`prepare_boot_cpu`) | The idle stack, its floor and its shadow stack (`prepare_ap`) | The boot CPU runs its idle thread at a sleep, so the stack's content is dead, as an application processor's is |
 | `percpu::init_bsp` stores the TSS pointer | `percpu::init_ap` clears the owner of the vector registers | The registers are lost |
-| `interrupts::init` and `init_bsp_local`: the CPU's trap entry, vector state, counter grants and own interrupt controller; then the machine's I/O APICs or APLIC domains, their storage and their probe | `interrupts::init_ap` for the CPU's own state, `restore_interrupts` for the machine's | The storage and the probe's result are kept |
+| `interrupts::init` and `init_bsp_local`: the CPU's trap entry, vector state, counter grants, machine checks and own interrupt controller; then the machine's I/O APICs or APLIC domains, their storage and their probe | `interrupts::init_ap` for the CPU's own state, `restore_interrupts` for the machine's | The storage and the probe's result are kept |
 | `fpu::report_save_area` reads the vector register length (riscv64) or the save area's size (x86-64) | riscv64 checks the length against the boot's | The size is kept |
 | `timer::init` finds the rate of the clock and starts it at 0 | `timer::init_ap`, after `restore_first` continued the clock | The rate is kept |
 | Phase 5 checks the paging extensions, picks the idle wait, sizes the tag pool, seeds the entropy pool and samples its self-test; the topology records the core | Nothing | The results are kept (§ The restart) |

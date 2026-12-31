@@ -25,7 +25,7 @@ use firmware_tables::fadt::SleepRegister;
 
 /// The operations a fuzz input's first byte names by its value: every one of
 /// the registry's, the 8 whose requests [`decode`] reads first.
-pub(crate) const OPS: [RegistryOp; 20] = [
+pub(crate) const OPS: [RegistryOp; 21] = [
     RegistryOp::RegionGrant,
     RegistryOp::PciConfig,
     RegistryOp::OscResult,
@@ -46,6 +46,7 @@ pub(crate) const OPS: [RegistryOp; 20] = [
     RegistryOp::SleepStep,
     RegistryOp::WakeStep,
     RegistryOp::AbortStep,
+    RegistryOp::DevicePhase,
 ];
 
 /// The request `input` states: its operation, the entry of [`OPS`] the first
@@ -164,6 +165,7 @@ fn acceptable(op: RegistryOp, words: &[u64]) -> bool
         | RegistryOp::WatchClass
         | RegistryOp::DeclineRestart
         | RegistryOp::DeviceLocation
+        | RegistryOp::DevicePhase
         | RegistryOp::SleepStep
         | RegistryOp::WakeStep
         | RegistryOp::AbortStep => false,

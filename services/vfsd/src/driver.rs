@@ -30,9 +30,11 @@
 //! return the driver's process handle.
 
 use std::os::seraph::process::ArgvEnvCap;
+use std::time::Duration;
 
 use ipc::{IpcMessage, fs_labels, procmgr_labels};
 
+use crate::deadline::{Deadline, FALLTHROUGH_TIMEOUT_MS};
 use crate::endpoint::{self, Halves};
 use crate::worker_pool::{BootstrapOrder, CreateFromFileOrder, WorkerPool, delete_bootstrap_caps};
 use crate::{VfsdCaps, VfsdRuntime};
@@ -267,17 +269,10 @@ fn start_driver(
     }
     else
     {
-        spawn_via_vfs(
-            caps,
-            pool,
-            bootstrap,
-            badged_creator,
-            driver,
-            rt.system_root_cap,
-        )
+        spawn_via_vfs(rt, bootstrap, badged_creator, driver)
     }?;
 
-    let send = probe_driver(driver.endpoint, ipc_buf);
+    let send = probe_driver(rt, driver.endpoint, ipc_buf);
     if send.is_none()
     {
         // A driver that did not answer the probe in time may still run: end
@@ -291,14 +286,15 @@ fn start_driver(
 /// handling reads the volume's boot sector. A driver that died before it
 /// received the probe leaves the call unanswered, since vfsd holds the
 /// endpoint's receive half; the bound turns that, and a driver that does not
-/// answer, into a failed spawn.
+/// answer, into a failed spawn. A sleep that holds the disk is waited out
+/// ([`Deadline`]).
 const PROBE_TIMEOUT_MS: u32 = 10_000;
 
 /// Derive vfsd's `SEND_GRANT` on `endpoint` and probe the driver behind it
 /// with `FS_MOUNT`. Returns the derived cap when the driver accepts the
 /// probe; on `None` a derived cap is left for the caller's end of
 /// `endpoint`.
-fn probe_driver(endpoint: Halves, ipc_buf: *mut u64) -> Option<u64>
+fn probe_driver(rt: &VfsdRuntime, endpoint: Halves, ipc_buf: *mut u64) -> Option<u64>
 {
     // vfsd's SEND_GRANT copy carries the FS_MOUNT BPB-validation probe and
     // the `cap_derive_badge`-ing of the synthetic-root and caller-root caps
@@ -308,20 +304,20 @@ fn probe_driver(endpoint: Halves, ipc_buf: *mut u64) -> Option<u64>
     // Probe the driver with FS_MOUNT: fatfs validates the BPB in its handler
     // and replies with fs_errors::SUCCESS or an error label.
     let mount_msg = IpcMessage::new(fs_labels::FS_MOUNT);
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    let mount_reply =
-        match unsafe { ipc::ipc_call_timeout(send, &mount_msg, ipc_buf, PROBE_TIMEOUT_MS) }
+    // A second probe reads the sector again.
+    let bound = Duration::from_millis(u64::from(PROBE_TIMEOUT_MS));
+    let mount_reply = match Deadline::within(&rt.hold, bound).call(send, &mount_msg, ipc_buf)
+    {
+        Ok(reply) => reply,
+        Err(code) =>
         {
-            Ok(reply) => reply,
-            Err(code) =>
-            {
-                std::os::seraph::log!(
-                    warn: "fatfs FS_MOUNT probe not answered within {PROBE_TIMEOUT_MS} ms, \
-                     code={code}"
-                );
-                return None;
-            }
-        };
+            std::os::seraph::log!(
+                warn: "fatfs FS_MOUNT probe not answered within {PROBE_TIMEOUT_MS} ms, \
+                 code={code}"
+            );
+            return None;
+        }
+    };
     if let Err(fault) = ipc::reply::take::<0, 0>(&mount_reply, &fs_labels::MOUNT_REFUSALS)
     {
         std::os::seraph::log!(warn: "fatfs FS_MOUNT probe failed: {fault}");
@@ -596,7 +592,7 @@ fn driver_argv_env(mount_path: &[u8]) -> Option<ArgvEnvCap>
 /// cap, then hand the resulting file cap plus size hint to an active
 /// worker that issues `CREATE_FROM_FILE` and `START_PROCESS` from
 /// outside main. The walk runs on the calling thread (cross-thread to
-/// vfsd's own namespace dispatcher, so safe); the worker absorbs the
+/// one of vfsd's own namespace dispatchers, so safe); the worker absorbs the
 /// procmgr round so a re-entry into vfsd's OPEN does not deadlock the
 /// caller's MOUNT reply path.
 ///
@@ -604,26 +600,26 @@ fn driver_argv_env(mount_path: &[u8]) -> Option<ArgvEnvCap>
 /// caps. On `None` no cap of `bootstrap`, no `badged_creator` and no cap
 /// derived from `driver`'s death queue is left in vfsd's `CSpace`.
 fn spawn_via_vfs(
-    caps: &VfsdCaps,
-    pool: &WorkerPool,
+    rt: &VfsdRuntime,
     bootstrap: BootstrapOrder,
     badged_creator: u64,
     driver: &DriverCaps,
-    system_root_cap: u64,
 ) -> Option<u64>
 {
     // LOOKUP on each directory the walk passes, READ on the file.
     let rights = u64::from(namespace_protocol::rights::LOOKUP | namespace_protocol::rights::READ);
-    // SAFETY: the calling thread's registered IPC buffer.
-    let walked = unsafe {
-        ns_client::walk_to_file(
-            system_root_cap,
-            FATFS_PATH.trim_start_matches('/').as_bytes(),
-            rights,
-            crate::deadline::FALLTHROUGH_TIMEOUT_MS,
-            std::os::seraph::current_ipc_buf(),
-        )
-    };
+    let walked = Deadline::start(&rt.hold).walk(|| {
+        // SAFETY: the calling thread's registered IPC buffer.
+        unsafe {
+            ns_client::walk_to_file(
+                rt.system_root_cap,
+                FATFS_PATH.trim_start_matches('/').as_bytes(),
+                rights,
+                FALLTHROUGH_TIMEOUT_MS,
+                std::os::seraph::current_ipc_buf(),
+            )
+        }
+    });
     let walked = match walked
     {
         Ok(walked) => walked,
@@ -638,8 +634,8 @@ fn spawn_via_vfs(
 
     // A refused order has every cap it carries released by the pool, and
     // the worker releases them on each of its failure returns.
-    let handle = pool.submit_create_from_file(CreateFromFileOrder {
-        procmgr_ep: caps.procmgr_ep,
+    let handle = rt.pool.submit_create_from_file(CreateFromFileOrder {
+        procmgr_ep: rt.caps.procmgr_ep,
         file_cap: walked.file_cap,
         file_size: walked.size,
         badged_creator,

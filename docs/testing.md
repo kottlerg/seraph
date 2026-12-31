@@ -1213,6 +1213,17 @@ when it still ends in a marker or value, and its value is held against nothing. 
 as torn, and a block may lack as many lines as are torn in such spans between its markers ([crashd
 Block Format § Delivery](../services/crashd/docs/block-format.md#delivery) says which lines count).
 A line that is absent beyond those, or torn elsewhere, fails the check.
+
+A block may be incomplete when a line of svctest's names its id as not checked. On a host so slow
+that logd's restart outlasts crashd's bounds, crashd gives a report up, partway when the next logd
+came just before the bound, and `logd_restart` and `logd_crash_block` log that, with the id and the
+times they measured ([services/svctest/README.md](../services/svctest/README.md)). Each names one
+report at the most, and a log with a further such line fails. crashd sends a block's lines in order
+and stops at the first the log does not take, so the block is excused its last lines alone. It fails
+when it has an end marker, when a required field is absent before the last field it holds, beyond
+the lines torn as above, when a value is malformed, and when its copies differ. The run's report
+names each such report, whether the log holds lines of it or none.
+
 - `--crash-reports reports` reads an svctest boot of a set that stages crashd, whose `crashd_faults`
   phase runs the `crashme` fixture
   ([services/fixtures/crashme/README.md](../services/fixtures/crashme/README.md)): the log must also
@@ -1906,6 +1917,27 @@ riscv64 cell in CI, about 40 s each, in both profiles; at `shift=0` they took 28
 debug cell. On a 16-core host the whole wedge case took 109 s at `shift=3` and 204 s at `shift=0`
 in the release profile.
 
+### Machine checks (`machine-check` case)
+
+A machine check is an error the hardware raises, and no harness can cause one. On x86_64 QEMU's
+monitor can (`mce`), and it answers as a CPU does: it raises `#MC` only when the bank's control
+register and `IA32_MCG_CTL` turn the error's reporting on, and resets the machine when `CR4.MCE` is
+clear. `cargo xtask test machine-check` (x86_64 only: riscv64 has no machine check,
+[fault-handling.md](fault-handling.md) § Mechanism Overview) runs the production kernel:
+
+1. Boot the current sysroot's default boot with a QMP socket and, while the firmware runs, leave a
+   corrected error in bank 1 of the last application processor and of the boot CPU, as a machine
+   check before a warm reset leaves its own. Wait for the terminal's
+   `terminal: READY for injection` marker, and check that each of the two CPUs logged the error it
+   found (`machine check: from before`).
+2. Raise an uncorrected error in bank 1 of the last application processor, and wait for the
+   kernel's report: the `MACHINE CHECK:` line naming that CPU, the bank's line with the status,
+   address and miscellaneous words the host gave, and the `KERNEL EXCEPTION:` line of `#MC`.
+3. Do the same on the boot CPU, which still runs: a machine check halts only the CPU it arrives on.
+
+The host computes the verdict and kills QEMU, as for the `wedge` case. See [xtask/README.md § The
+`machine-check` case](../xtask/README.md#the-machine-check-case) for the command.
+
 ### CET shadow stacks (`cet` case)
 
 On x86_64 the kernel runs on CET supervisor shadow stacks when the CPU reports them and its
@@ -2247,17 +2279,18 @@ order ([xtask/README.md § Cells](../xtask/README.md#cells)): the `terminal` cas
 `pstore-logd` case's three boots, the `signing` case's sixteen boots, the `dma-confinement` case's
 two boots, the `rollback` case's three boots, the `enrolment` case's twenty-three boots, the
 `secureboot` case's five boots, the `wedge` case's boots (two on x86_64, four on riscv64), on x86_64
-the `vmgenid` case's save/restore boot pair, the `storage-roles` case's five boots, the `blk-stall`
-case's boot, the `launch-stall` case's boot, and the `shutdown` case's boots, eleven on x86_64 (the
-reboot, the power button, the seven core deaths and the two memmgr wedges) and ten on riscv64.
-The `ktest` cell's cases are the `kaslr` case's three boots, the `pstore` case's three, the
-`varstore` case's, five on x86_64 and one on riscv64, and on riscv64 the `zicfiss` case's two; the
-`svctest` cell has none. The terminal and wedge boots have *no* shutdown-invoking harness: the
-`terminal` and `wedge` cases compute the verdict host-side and kill QEMU themselves. The reboot
-boot's fixture invokes `REBOOT`, the host reads the reset over QMP, and QEMU exits on its own. Each
-core-death boot is powered off by the death it makes, read over QMP, and QEMU exits on its own. The
-power-button boot is powered off by its press: the host presses the button over QMP, reads the
-power-off there, and QEMU exits on its own.
+the `machine-check` case's boot and the `vmgenid` case's save/restore boot pair, the `storage-roles`
+case's five boots, the `blk-stall` case's boot, the `launch-stall` case's boot, and the `shutdown`
+case's boots, eleven on x86_64 (the reboot, the power button, the seven core deaths and the two
+memmgr wedges) and ten on riscv64. The `ktest` cell's cases are the `kaslr` case's three boots, the
+`pstore` case's three, the `varstore` case's, five on x86_64 and one on riscv64, and on riscv64 the
+`zicfiss` case's two; the `svctest` cell has none. The terminal, wedge and machine-check boots have
+*no* shutdown-invoking harness: the `terminal`, `wedge` and `machine-check` cases compute the
+verdict host-side and kill QEMU themselves. The reboot boot's fixture invokes `REBOOT`, the host
+reads the reset over QMP, and QEMU exits on its own. Each core-death boot is powered off by the
+death it makes, read over QMP, and QEMU exits on its own. The power-button boot is powered off by
+its press: the host presses the button over QMP, reads the power-off there, and QEMU exits on its
+own.
 
 A local run of a cell takes `--lanes` as CI does when the host allows it: each lane's boots are
 small boots of the host launch rules
@@ -2341,7 +2374,7 @@ registry runs it on (its `md-test-cells` rule).
 | Cell | Tier | Architectures | Launch | Cases | Covers |
 |---|---|---|---|---|---|
 | `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `initflood`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
-| `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `pstore-logd`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `blk-stall`, `launch-stall`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
+| `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `pstore-logd`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `machine-check` (x86_64), `vmgenid` (x86_64), `storage-roles`, `blk-stall`, `launch-stall`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
 | `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob, with `--suspend`; on riscv64 debug with `--idle-wait on`; and on x86_64 debug a second boot of the same image under KVM and a third, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore`, `varstore`, `zicfiss` (riscv64) | the kernel tests, on riscv64 on the kernel's shadow stacks and, in the case, a changed return address and the kernel without them ([Zicfiss shadow stacks](#zicfiss-shadow-stacks-zicfiss-case)), the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)), and on x86_64 debug the kernel on the runner's own CPU ([KVM boot](#kvm-boot-ktest-cell)) |
 | `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, judged at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--srcicountrs)) |
 | boundary | Local and release host runs | x86_64, riscv64; debug, and release at release runs | the ktest bundle at 16 and at 128 CPUs | none | the CPU-count surface in the crates the ktest bundle builds (Boundary surface below) |
@@ -3058,44 +3091,44 @@ disk at 8192-byte blocks (`--second-disk-block-size 8192`), above virtio-blk's `
 exercises ([storage.md](storage.md) § GPT Role-GUID Discovery,
 [device-management.md](device-management.md) § Relationship to Other Services and § Interrupt
 Delivery), and [xtask/README.md](../xtask/README.md#cargo-xtask-run) gives the options. svctest is
-staged as the canonical cells stage it, and its pass marker passes each boot. Each budget, 1200 s,
-is the larger of three times the slowest of these boots on the reference host (the riscv64 two-node
-boot, 390 s, the slowest of ten at ff19160d7, which took 326 s to 390 s beside other boots on the
-host) and that boot plus 100 s, rounded up to a minute, the rule the boundary budgets above follow;
-a change to these boots' times re-derives it. The boots make the four storage cells (Device
-surfaces above): in the commands below, 4kn is the first `run --runs` boot, second-disk the second,
-shared-line the third (and on riscv64 the fourth), and oversize-block the last, each after the
-`mkdisk` before it; a PR that owes some of the cells runs those boots, and the release host runs run
-every boot of the list. The riscv64 two-node boot also carries svctest's `memmgr_numa_refill`
-phase, which skips on one node and requires seven in eight of the pages of a demand region faulted
-on each node's CPU to be backed from that node, by memmgr's node-local chunk-cache refill and its
-node-ordered pool selection, and a superpage window faulted on the nodes' CPUs in turn to lie whole
-on one node
-([memory-pool.md](../services/memmgr/docs/memory-pool.md#per-cpu-caches) § Per-CPU caches), so
-that phase is gated by the release host runs and by the PRs that owe the shared-line cell, not by
-every PR that changes memmgr.
+staged as the canonical cells stage it, and its pass marker passes each boot. Each budget, 2460 s,
+is the larger of three times the slowest of these boots on the reference host (the riscv64
+shared-line boot, 803 s at 7bb26ee78, where the five riscv64 boots took 687 s to 803 s, the host
+keeping time on the acpi_pm clocksource) and that boot plus 100 s, rounded up to a minute, the rule
+the boundary budgets above follow; a change to these boots' times re-derives it. The boots make the
+four storage cells (Device surfaces above): in the commands below, 4kn is the first `run --runs`
+boot, second-disk the second, shared-line the third (and on riscv64 the fourth), and oversize-block
+the last, each after the `mkdisk` before it; a PR that owes some of the cells runs those boots, and
+the release host runs run every boot of the list. The riscv64 two-node boot also carries svctest's
+`memmgr_numa_refill` phase, which skips on one node and requires seven in eight of the pages of a
+demand region faulted on each node's CPU to be backed from that node, by memmgr's node-local
+chunk-cache refill and its node-ordered pool selection, and a superpage window faulted on the nodes'
+CPUs in turn to lie whole on one node
+([memory-pool.md](../services/memmgr/docs/memory-pool.md#per-cpu-caches) § Per-CPU caches), so that
+phase is gated by the release host runs and by the PRs that owe the shared-line cell, not by every
+PR that changes memmgr.
 
 ```sh
 # Disk variations, per architecture (clean between architectures):
 cargo xtask build --arch <arch>
 cargo xtask mkdisk --arch <arch> --repack-only --svctest ci --block-size 4096
-cargo xtask run --arch <arch> --runs 1 --timeout 1200 \
+cargo xtask run --arch <arch> --runs 1 --timeout 2460 \
     --test-devices
 cargo xtask mkdisk --arch <arch> --repack-only --split-data
-cargo xtask run --arch <arch> --runs 1 --timeout 1200 \
+cargo xtask run --arch <arch> --runs 1 --timeout 2460 \
     --second-disk disk-data.img --test-devices
-cargo xtask run --arch <arch> --runs 1 --timeout 1200 \
+cargo xtask run --arch <arch> --runs 1 --timeout 2460 \
     --second-disk disk-data.img --second-disk-shared-line --test-devices \
     --require '\[virtio-blk\] interrupt: first delivery on the wired line'
 # riscv64 only: the shared-line boot at two NUMA nodes, which also runs svctest's
 # memmgr_numa_refill phase
-cargo xtask run --arch riscv64 --runs 1 --timeout 1200 --cpus 4 --numa-nodes 2 --mem 1024 \
+cargo xtask run --arch riscv64 --runs 1 --timeout 2460 --cpus 4 --numa-nodes 2 --mem 1024 \
     --second-disk disk-data.img --second-disk-shared-line --test-devices \
     --require '\[virtio-blk\] interrupt: first delivery on the wired line' \
     --require '\[svctest\] numa refill nodes=2 local'
 cargo xtask mkdisk --arch <arch> --repack-only
 cp disk.img target/xtask/second-disk.img
-cargo xtask run --arch <arch> --runs 1 --timeout 1200 \
+cargo xtask run --arch <arch> --runs 1 --timeout 2460 \
     --second-disk target/xtask/second-disk.img --second-disk-block-size 8192 \
     --test-devices
 ```
@@ -3114,16 +3147,17 @@ same pattern beside their own (`build-test.yml`, [build-system.md](build-system.
 Integration), on every change that owes them. The framebuffer cell is still owed beside them, by a
 non-inert change to the framebuffer device surface (Device surfaces above) and at every release host
 run: it boots the debug profile, whose debug assertions and overflow checks the release boots
-compile out. Its budget, 960 s, is the larger of three times the slower of the two boots on
-the reference host (the riscv64 boot, 301 s) and that boot plus 100 s, rounded up to a minute, the
-rule the disk variations' budget follows; a change to these boots' times re-derives it. The boot
-is the framebuffer device cell (Device surfaces above).
+compile out. Its budget, 2520 s, is the larger of three times the slower of the two boots on the
+reference host (the riscv64 boot, 838 s at 7bb26ee78, the host keeping time on the acpi_pm
+clocksource) and that boot plus 100 s, rounded up to a minute, the rule the disk variations' budget
+follows; a change to these boots' times re-derives it. The boot is the framebuffer device cell
+(Device surfaces above).
 
 ```sh
 # Framebuffer cell, per architecture (clean between architectures):
 cargo xtask build --arch <arch>
 cargo xtask mkdisk --arch <arch> --repack-only --svctest ci
-cargo xtask run --arch <arch> --runs 1 --timeout 960 \
+cargo xtask run --arch <arch> --runs 1 --timeout 2520 \
     --display framebuffer --test-devices --fail-also 'framebuffer case skipped'
 ```
 
@@ -3209,15 +3243,15 @@ disk variations, the no-IOMMU variant, the framebuffer cell, the debug-port cell
 the CET cell, and the TPM cell). The no-IOMMU variant, the
 no-iommu device cell, boots svctest once on each architecture with the machine's IOMMU detached, so
 devmgr's unconfined path still serves every driver (svctest staged as `build-test.yml` stages it, on
-a debug-profile sysroot). Its budget, 840 s, is the larger of three times its riscv64 boot on the
-reference host (278 s) and that boot plus 100 s, rounded up to a minute, the rule the disk
-variations' budget follows; a change to that boot's time re-derives it. A run whose outcome is not
-a pass, as When the runs are owed classifies outcomes, blocks the release until its cause is fixed
-and that run alone has passed again.
+a debug-profile sysroot). Its budget, 2400 s, is the larger of three times its riscv64 boot on the
+reference host (786 s, run with `--alone` and the host's clock source at `acpi_pm`) and that boot
+plus 100 s, rounded up to a minute, the rule the disk variations' budget follows; a change to that
+boot's time re-derives it. A run whose outcome is not a pass, as When the runs are owed classifies
+outcomes, blocks the release until its cause is fixed and that run alone has passed again.
 
 ```sh
 # No-IOMMU variant, each architecture (svctest staged, debug profile):
-cargo xtask run --arch <arch> --iommu absent --runs 1 --timeout 840 \
+cargo xtask run --arch <arch> --iommu absent --runs 1 --timeout 2400 \
     --test-devices
 ```
 

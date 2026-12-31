@@ -87,16 +87,11 @@ fn main()
     // no authority, stay debuggable.
     let info = std::os::seraph::startup_info();
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-    let declared = unsafe {
-        ipc::ipc_call(
-            info.procmgr_endpoint,
-            &ipc::IpcMessage::new(ipc::procmgr_labels::DECLARE_NO_DEBUG),
-            std::os::seraph::current_ipc_buf(),
-        )
-    }
-    .expect("svctest: DECLARE_NO_DEBUG: ipc_call failed");
+    let declared =
+        unsafe { ipc::declare_no_debug(info.procmgr_endpoint, std::os::seraph::current_ipc_buf()) }
+            .expect("svctest: DECLARE_NO_DEBUG: ipc_call failed");
     assert_eq!(
-        declared.label,
+        declared,
         ipc::procmgr_errors::SUCCESS,
         "svctest: DECLARE_NO_DEBUG"
     );

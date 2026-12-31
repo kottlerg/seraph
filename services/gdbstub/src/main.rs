@@ -95,14 +95,8 @@ fn main()
     // its target: procmgr refuses an attach to a declared process
     // (`NOT_ATTACHABLE`), so a stub whose declaration failed does not serve.
     // SAFETY: ipc_buf is the registered IPC buffer.
-    let declared = unsafe {
-        ipc::ipc_call(
-            info.procmgr_endpoint,
-            &IpcMessage::new(procmgr_labels::DECLARE_NO_DEBUG),
-            ipc_buf,
-        )
-    }
-    .is_ok_and(|r| r.label == procmgr_errors::SUCCESS);
+    let declared = unsafe { ipc::declare_no_debug(info.procmgr_endpoint, ipc_buf) }
+        == Ok(procmgr_errors::SUCCESS);
     if !declared
     {
         std::os::seraph::log!(error: "DECLARE_NO_DEBUG refused");

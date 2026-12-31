@@ -551,8 +551,8 @@ pub(super) unsafe extern "C" fn common_exception_handler(
     // Check if the fault came from userspace (CPL 3) or kernel (CPL 0). A
     // hardware NMI, #DF, and #MC take the fatal path whatever ring they
     // interrupted: none is the interrupted thread's own fault to kill it for, a
-    // machine check leaves MCG_STATUS.MCIP set (nothing here reads or clears
-    // it, and a second one while it is set shuts the processor down), and each
+    // machine check leaves MCG_STATUS.MCIP set (nothing here clears it,
+    // and a second one while it is set shuts the processor down), and each
     // runs on an IST stack that the kill path's reschedule cannot leave.
     let is_userspace = (f.cs & 3) != 0 && !matches!(vector, 2 | 8 | 18);
 
@@ -683,6 +683,12 @@ pub(super) unsafe extern "C" fn common_exception_handler(
         crate::arch::current::cpu::halt_loop();
     }
     let cpu = super::cpu::current_cpu();
+    if vector == 18
+    {
+        // SAFETY: ring 0, interrupts disabled above; the read above needed the
+        // per-CPU pointer too.
+        unsafe { super::machine_check::report() };
+    }
     crate::kprintln_direct!(
         emergency: "KERNEL EXCEPTION: cpu={} cause={} (vec={} err={:#x})",
         cpu,

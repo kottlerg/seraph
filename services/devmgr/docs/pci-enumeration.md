@@ -206,8 +206,8 @@ For each matched device, devmgr:
    firmware left enabled is sent once the function is a bus master, and writes the Command register
    (Memory Space Enable on, Bus Master Enable on only for a DMA declaration, Interrupt Disable clear
    only for a driver given the line), and when it withdraws the driver it clears the function's Bus
-   Master Enable through it before it takes the BAR caps, and sets its Interrupt Disable after (see
-   [responsibilities.md](responsibilities.md#responsibilities) § Responsibilities). A function no
+   Master Enable and sets its Interrupt Disable through it before it takes the BAR caps (see
+   [responsibilities.md](responsibilities.md#withdrawal) § Withdrawal). A function no
    kept window decodes, or whose carve fails, refuses the device, logged, with its BAR caps
    released. For a DMA declaration devmgr then gives the device DMA. Where an IOMMU unit translates
    the device, it first attaches the device to an IOMMU domain of its own through the IOMMU driver
@@ -328,12 +328,12 @@ For each matched device, devmgr:
    the drivers' `QUERY_DEVICE_INFO` and `DRIVER_READY` calls on the private
    endpoint and takes their deaths until every driver has reported ready or
    died or the settle bound elapses, then takes every death still queued,
-   revokes the private endpoint, serves the drivers that reported ready and
+   ends the private endpoint, serves the drivers that reported ready and
    were not seen to die, at instance ordinals fixed from then on, and
    withdraws the rest, destroying any still pending. A served driver's later
    death withdraws it and leaves a tombstone at its ordinal (see
-   [responsibilities.md](responsibilities.md#responsibilities)
-   § Responsibilities).
+   [responsibilities.md](responsibilities.md#withdrawal)
+   § Withdrawal).
 
 ---
 

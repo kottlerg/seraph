@@ -6,7 +6,7 @@
 //! Client calls of devmgr's driver-facing protocol: the driver-ready report and
 //! the device-class calls (`devmgr_labels::DRIVER_READY`, `QUERY_DEVICE`,
 //! `WATCH_CLASS`, `DECLINE_RESTART`, `QUERY_DEVICE_LOCATION`,
-//! `MINT_CLASS_SEND`), re-exported at the crate root.
+//! `QUERY_DEVICE_PHASE`, `MINT_CLASS_SEND`), re-exported at the crate root.
 
 // Under `rustc-dep-of-std` the crate root is `no_core`, and a submodule needs
 // its own prelude import (see `recv_guard.rs`).
@@ -77,8 +77,8 @@ pub(crate) fn ready_reply(reply: &IpcMessage) -> Result<(), ReadyError>
 
 /// Why a [`query_device`], [`watch_class`], [`await_device`], or
 /// [`mint_class_send`] call returned no cap, a [`decline_restart`] call
-/// was not served, or a [`query_device_location`] call returned no
-/// location.
+/// was not served, or a [`query_device_location`] or
+/// [`query_device_phase`] call returned no location or no phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClassCallError
 {
@@ -282,6 +282,33 @@ pub unsafe fn query_device_location(
     let reply = unsafe { devmgr_busy::call(class_send, &request, ipc_buf, None) }
         .map_err(ClassCallError::Call)?;
     class_call_location(&reply)
+}
+
+/// Send [`devmgr_labels::QUERY_DEVICE_PHASE`] on the `block` class SEND
+/// `class_send`, bounded by `timeout_ms` milliseconds ([`ipc_call_timeout`]),
+/// and return what devmgr states of its device phases. A `timeout_ms` of 0 is
+/// a bound already passed: no call is made. Logs nothing.
+///
+/// # Safety
+/// `ipc_buf` must point to the calling thread's registered IPC buffer page.
+///
+/// # Errors
+/// [`ClassCallError`]: [`ClassCallError::Call`] with `WouldBlock` when the
+/// bound passes with no answer or `timeout_ms` is 0, and the refusals
+/// [`devmgr_labels::QUERY_DEVICE_PHASE`] names; a `SUCCESS` reply whose words
+/// state no phase reads as devmgr's `INVALID_REQUEST`.
+pub unsafe fn query_device_phase(
+    class_send: u64,
+    ipc_buf: *mut u64,
+    timeout_ms: u32,
+) -> Result<devmgr_labels::DevicePhase, ClassCallError>
+{
+    let timeout_ms = call_bound(Some(timeout_ms))?;
+    let request = IpcMessage::new(devmgr_labels::QUERY_DEVICE_PHASE);
+    // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
+    let reply = unsafe { ipc_call_timeout(class_send, &request, ipc_buf, timeout_ms) }
+        .map_err(ClassCallError::Call)?;
+    class_call_phase(&reply)
 }
 
 /// [`query_device`] bounded by `timeout_ms` milliseconds, its retries of a
@@ -707,6 +734,21 @@ pub(crate) fn class_call_location(
         .ok_or(ClassCallError::Refused(devmgr_errors::INVALID_REQUEST))
 }
 
+/// The phase of a [`devmgr_labels::QUERY_DEVICE_PHASE`] reply: its words when
+/// the reply is `SUCCESS`; devmgr's refusal otherwise, and `INVALID_REQUEST`
+/// for a `SUCCESS` whose words state no phase.
+pub(crate) fn class_call_phase(
+    reply: &IpcMessage,
+) -> Result<devmgr_labels::DevicePhase, ClassCallError>
+{
+    if reply.label != devmgr_errors::SUCCESS
+    {
+        return Err(ClassCallError::Refused(reply.label));
+    }
+    devmgr_labels::DevicePhase::from_words([reply.word(0), reply.word(1)])
+        .ok_or(ClassCallError::Refused(devmgr_errors::INVALID_REQUEST))
+}
+
 #[cfg(kani)]
 mod proofs
 {
@@ -816,6 +858,30 @@ mod tests
             .build();
         assert_eq!(
             class_call_location(&garbled),
+            Err(ClassCallError::Refused(devmgr_errors::INVALID_REQUEST))
+        );
+    }
+
+    #[test]
+    fn a_phase_reply_yields_its_phase_or_why_not()
+    {
+        let ended = devmgr_labels::DevicePhase::Ended { ago_ms: 42 };
+        let [state, ago] = ended.words();
+        let stated = IpcMessage::builder(devmgr_errors::SUCCESS)
+            .word(0, state)
+            .word(1, ago)
+            .build();
+        assert_eq!(class_call_phase(&stated), Ok(ended));
+        let refused = IpcMessage::new(devmgr_errors::INVALID_REQUEST);
+        assert_eq!(
+            class_call_phase(&refused),
+            Err(ClassCallError::Refused(devmgr_errors::INVALID_REQUEST))
+        );
+        let garbled = IpcMessage::builder(devmgr_errors::SUCCESS)
+            .word(0, 9)
+            .build();
+        assert_eq!(
+            class_call_phase(&garbled),
             Err(ClassCallError::Refused(devmgr_errors::INVALID_REQUEST))
         );
     }

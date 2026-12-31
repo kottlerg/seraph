@@ -417,22 +417,12 @@ pub fn logd_restart_phase(caps: &Caps)
         "logd_restart",
     );
     let killed_us = super::oom::elapsed_us();
-    let reported = super::crash_block::kill_logd(caps, killed, "logd_restart");
+    let report = super::crash_block::kill_logd(caps, killed, "logd_restart");
     await_restart(caps.logd_query, authority, killed, "logd_restart");
     let created_us = await_open_line(caps.logd_query, killed_us, "logd_restart");
     let took = created_us.saturating_sub(killed_us) / 1000;
     std::os::seraph::log!("logd_restart: logd restarted in {took} ms");
-    std::os::seraph::log!(
-        "logd_restart: the report of logd's fault {}",
-        if reported
-        {
-            "reached its next instance whole"
-        }
-        else
-        {
-            "is not checked: no crashd"
-        }
-    );
+    std::os::seraph::log!("logd_restart: the report of logd's fault {report}");
     await_sessions_reopened(caps.logd_query, killed_us, "logd_restart");
     check_first_line_named(caps.logd_query);
     check_wall_clock_notice(caps.logd_query);

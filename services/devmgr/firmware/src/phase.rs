@@ -10,12 +10,17 @@
 //! [`Phase`] holds the order and what became of each driver; what a step does
 //! to a driver, the configuration or the IOMMU is the caller's
 //! [`Machine`]. The caller that took the first step owns the phase. When it
-//! goes away, [`Phase::finish_alone`] takes the steps it left.
+//! goes away, [`Phase::finish_alone`] takes the steps it left. [`Record`] is
+//! what devmgr answers of its phases while one runs.
 
 extern crate alloc;
 
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
+
+use ipc::devmgr_labels::DevicePhase;
+
+use crate::withdrawal::Clear;
 
 /// The class of a kept driver, in the order the drivers are suspended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -98,12 +103,16 @@ pub trait Machine
     type Id: Copy;
 
     fn withdraw(&mut self, id: Self::Id);
-    fn suspend(&mut self, id: Self::Id) -> Suspended;
+    /// That no driver's withdrawal is under way, which what follows the
+    /// withdrawals before the sleep needs: a device not reset yet can still
+    /// be set going.
+    fn clear(&self) -> Option<Clear>;
+    fn suspend(&mut self, id: Self::Id, clear: &Clear) -> Suspended;
     /// Save the configuration and turn bus mastering off.
     ///
     /// # Errors
     /// Why it is not off everywhere.
-    fn quiet(&mut self) -> Result<(), NotQuiet>;
+    fn quiet(&mut self, clear: &Clear) -> Result<(), NotQuiet>;
     /// Give back the bus mastering `quiet` turned off.
     fn undo(&mut self);
     /// Restore the configuration without bus mastering.
@@ -125,6 +134,9 @@ pub enum Answer
 {
     /// Another step follows.
     More,
+    /// Nothing was done: a withdrawal is under way. The caller takes the step
+    /// again once it has ended, or gives it up ([`Phase::give_up`]).
+    Waits,
     /// The last step; `alarm` when a driver set an alarm that can wake the
     /// machine.
     Done
@@ -147,10 +159,61 @@ pub enum Refusal
     DriverMissed,
     /// A function's bus mastering stays on.
     StillMaster,
+    /// A withdrawn driver's device was not reset within the bound.
+    NotWithdrawn,
     /// The configuration could not be saved.
     NotSaved,
     /// The IOMMU is lost, and no interrupt has a route.
     NoInterruptRoute,
+}
+
+/// What `QUERY_DEVICE_PHASE` is answered from: whether a phase is open, and
+/// when the last one ended. The control thread, which runs the phase, writes
+/// it; a registry worker reads it, so the answer waits for no step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Record
+{
+    #[default]
+    Never,
+    Open,
+    /// On the clock the caller gives, in milliseconds.
+    Ended
+    {
+        at_ms: u64,
+    },
+}
+
+impl Record
+{
+    /// A phase opens; its drivers are untouched yet.
+    pub fn opened(&mut self)
+    {
+        *self = Self::Open;
+    }
+
+    /// The open phase ended at `now_ms`: no step of it follows. Without one
+    /// open nothing changes, so an end noted twice keeps its first time.
+    pub fn ended(&mut self, now_ms: u64)
+    {
+        if *self == Self::Open
+        {
+            *self = Self::Ended { at_ms: now_ms };
+        }
+    }
+
+    /// The answer at `now_ms`.
+    #[must_use]
+    pub fn answer(self, now_ms: u64) -> DevicePhase
+    {
+        match self
+        {
+            Self::Never => DevicePhase::Never,
+            Self::Open => DevicePhase::Open,
+            Self::Ended { at_ms } => DevicePhase::Ended {
+                ago_ms: now_ms.saturating_sub(at_ms),
+            },
+        }
+    }
 }
 
 struct KeptDriver<Id>
@@ -293,10 +356,12 @@ impl<Id: Copy> Phase<Id>
     }
 
     /// One step before the sleep: a driver withdrawn, one suspended, or every
-    /// function quiet. After a refused one only an abort follows.
+    /// function quiet; [`Answer::Waits`] in place of the last two while a
+    /// withdrawal is under way. After a refused one only an abort follows.
     ///
     /// # Errors
-    /// Any [`Refusal`] but [`Refusal::NoInterruptRoute`].
+    /// Any [`Refusal`] but [`Refusal::NoInterruptRoute`] and
+    /// [`Refusal::NotWithdrawn`].
     pub fn sleep_step(
         &mut self,
         badge: u64,
@@ -314,11 +379,16 @@ impl<Id: Copy> Phase<Id>
             self.withdrawn = self.withdrawn.saturating_add(1);
             return Ok(Answer::More);
         }
+        let Some(clear) = machine.clear()
+        else
+        {
+            return Ok(Answer::Waits);
+        };
         if let Some(driver) = self.kept.iter_mut().find(|driver| !driver.told)
         {
             // Told whatever it answers, so an abort resumes it too.
             driver.told = true;
-            let refusal = match machine.suspend(driver.id)
+            let refusal = match machine.suspend(driver.id, &clear)
             {
                 Suspended::Quiet { alarm } =>
                 {
@@ -332,7 +402,7 @@ impl<Id: Copy> Phase<Id>
             return Err(refusal);
         }
         self.quieted = true;
-        if let Err(why) = machine.quiet()
+        if let Err(why) = machine.quiet(&clear)
         {
             self.stage = Stage::Refused;
             return Err(match why
@@ -343,6 +413,14 @@ impl<Id: Copy> Phase<Id>
         }
         self.stage = Stage::Ready;
         Ok(Answer::Done { alarm: self.alarm })
+    }
+
+    /// Give up a step that waited too long ([`Answer::Waits`]): only an abort
+    /// follows, while the withdrawal goes on.
+    pub fn give_up(&mut self) -> Refusal
+    {
+        self.stage = Stage::Refused;
+        Refusal::NotWithdrawn
     }
 
     /// One step of the abort: the bus mastering back, or one driver resumed.
@@ -512,6 +590,8 @@ mod tests
         not_quiet: Option<NotQuiet>,
         iommu: Vec<Iommu>,
         lost: Vec<u8>,
+        /// A withdrawal is under way.
+        withdrawing: bool,
     }
 
     impl Machine for Fake
@@ -523,7 +603,12 @@ mod tests
             self.did.push(Did::Withdraw(id));
         }
 
-        fn suspend(&mut self, id: u8) -> Suspended
+        fn clear(&self) -> Option<Clear>
+        {
+            (!self.withdrawing).then(crate::withdrawal::clear)
+        }
+
+        fn suspend(&mut self, id: u8, _clear: &Clear) -> Suspended
         {
             self.did.push(Did::Suspend(id));
             self.suspended
@@ -531,7 +616,7 @@ mod tests
                 .map_or(Suspended::Quiet { alarm: id == 5 }, |(_, answer)| answer)
         }
 
-        fn quiet(&mut self) -> Result<(), NotQuiet>
+        fn quiet(&mut self, _clear: &Clear) -> Result<(), NotQuiet>
         {
             self.did.push(Did::Quiet);
             self.not_quiet.map_or(Ok(()), Err)
@@ -591,6 +676,26 @@ mod tests
                 end => return end,
             }
         }
+    }
+
+    // Defect caught: a client of a held disk told that no phase is open, or
+    // that the last one ended later than it did, so that it gives a healthy
+    // driver up or waits for one that nothing holds.
+    #[test]
+    fn a_record_answers_open_until_the_end_and_then_the_time_since()
+    {
+        let mut record = Record::default();
+        assert_eq!(record.answer(50), DevicePhase::Never);
+        record.ended(60);
+        assert_eq!(record.answer(70), DevicePhase::Never);
+        record.opened();
+        assert_eq!(record.answer(1_000_000), DevicePhase::Open);
+        record.ended(100);
+        record.ended(400);
+        assert_eq!(record.answer(500), DevicePhase::Ended { ago_ms: 400 });
+        assert_eq!(record.answer(90), DevicePhase::Ended { ago_ms: 0 });
+        record.opened();
+        assert_eq!(record.answer(501), DevicePhase::Open);
     }
 
     const ASLEEP: [Did; 7] = [
@@ -699,6 +804,46 @@ mod tests
             );
             // Driver 4 was sent nothing, and nothing was turned quiet.
             assert_eq!(fake.did, [Did::Resume(3), Did::Resume(6), Did::Resume(5)]);
+            assert!(phase.over());
+        }
+    }
+
+    // Defect caught: a driver suspended or the functions saved over a device a
+    // withdrawn driver's copies can still set going, a step lost while it
+    // waits, or a machine put to sleep after the wait was given up.
+    #[test]
+    fn what_follows_the_withdrawals_waits_for_their_end()
+    {
+        for steps in 0..ASLEEP.len()
+        {
+            let (mut phase, mut fake) = (phase(), Fake::default());
+            for _ in 0..steps
+            {
+                assert_eq!(phase.sleep_step(OWNER, &mut fake), Ok(Answer::More));
+            }
+            fake.withdrawing = true;
+            fake.did.clear();
+            if steps < phase.to_withdraw()
+            {
+                assert_eq!(phase.sleep_step(OWNER, &mut fake), Ok(Answer::More));
+                continue;
+            }
+            assert_eq!(phase.sleep_step(OWNER, &mut fake), Ok(Answer::Waits));
+            assert_eq!(phase.sleep_step(OWNER, &mut fake), Ok(Answer::Waits));
+            assert_eq!(fake.did, []);
+            fake.withdrawing = false;
+            phase.sleep_step(OWNER, &mut fake).unwrap();
+            assert_eq!(fake.did, ASLEEP[steps..=steps]);
+            if phase.asleep()
+            {
+                continue;
+            }
+            assert_eq!(phase.give_up(), Refusal::NotWithdrawn);
+            assert_eq!(phase.sleep_step(OWNER, &mut fake), Err(Refusal::OutOfOrder));
+            assert_eq!(phase.wake_step(OWNER, &mut fake), Err(Refusal::OutOfOrder));
+            // An abort waits for no withdrawal.
+            fake.withdrawing = true;
+            phase.finish_alone(&mut fake);
             assert!(phase.over());
         }
     }

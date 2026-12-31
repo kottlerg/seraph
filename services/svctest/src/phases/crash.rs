@@ -723,7 +723,7 @@ fn take_child_fault(
 
 /// The badge a debugger's binding carries in [`debugger_session`]: procmgr's
 /// debugger binding kind over identity 1, as procmgr requires of a debugger.
-const DEBUGGER_BADGE: u64 = ipc::badge::Badge::with_identity_bits(
+pub(super) const DEBUGGER_BADGE: u64 = ipc::badge::Badge::with_identity_bits(
     procmgr_labels::DEBUGGER_BINDING,
     ipc::badge::Rights::NONE,
     1,

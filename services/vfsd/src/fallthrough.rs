@@ -56,7 +56,7 @@ pub(crate) fn serve(
     rt: &'static VfsdRuntime,
     session: Option<SessionId>,
     request: &NodeRequest<'_>,
-    deadline: Deadline,
+    deadline: &Deadline<'_>,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 ) -> bool
@@ -84,10 +84,10 @@ pub(crate) fn serve(
 /// cap would: vfsd's rights would widen the rights it mints and reveal the
 /// entries the caller's hide (`shared/namespace-protocol/README.md`
 /// § `NS_FORWARD`).
-fn walk(
+fn walk<'a>(
     rt: &VfsdRuntime,
     request: &NodeRequest<'_>,
-    reach: impl FnOnce(u64) -> Reach,
+    reach: impl FnOnce(u64) -> Reach<'a>,
     reply: &mut Reply,
 ) -> bool
 {
@@ -134,10 +134,10 @@ fn walk(
 /// [`serve`] an `NS_READDIR` past the visible children of its node, when the
 /// node's names fall through. The children take the first indices, which the
 /// tree answers.
-fn listing(
+fn listing<'a>(
     rt: &VfsdRuntime,
     request: &NodeRequest<'_>,
-    reach: impl FnOnce(u64) -> Reach,
+    reach: impl FnOnce(u64) -> Reach<'a>,
     reply: &mut Reply,
 ) -> bool
 {
@@ -179,7 +179,7 @@ fn listing(
 
 /// The calls of one request to the root filesystem, for a session's walk on
 /// the session's own endpoint to its driver.
-struct Reach
+struct Reach<'a>
 {
     rt: &'static VfsdRuntime,
     session: Option<SessionId>,
@@ -187,11 +187,11 @@ struct Reach
     node: NodeId,
     /// The root mount's cap, which this never deletes.
     root: u64,
-    deadline: Deadline,
+    deadline: &'a Deadline<'a>,
     ipc_buf: *mut u64,
 }
 
-impl RootFs for Reach
+impl RootFs for Reach<'_>
 {
     fn enter(&mut self, through: &Fallthrough) -> Result<u64, NsError>
     {
@@ -215,7 +215,7 @@ impl RootFs for Reach
             std::os::seraph::log!(
                 warn: "root fs did not answer a request that falls through, err={code}"
             );
-            NsError::IoError
+            self.deadline.error()
         })
     }
 

@@ -312,14 +312,8 @@ fn registry_declare()
     let (main_before, thread_before) = (binding(main), binding(thread));
     let procmgr = std::os::seraph::startup_info().procmgr_endpoint;
     // SAFETY: the main thread's registered IPC buffer page.
-    let declared = unsafe {
-        ipc::ipc_call(
-            procmgr,
-            &IpcMessage::new(procmgr_labels::DECLARE_NO_DEBUG),
-            std::os::seraph::current_ipc_buf(),
-        )
-    }
-    .is_ok_and(|r| r.label == procmgr_errors::SUCCESS);
+    let declared = unsafe { ipc::declare_no_debug(procmgr, std::os::seraph::current_ipc_buf()) }
+        == Ok(procmgr_errors::SUCCESS);
     let (main_after, thread_after) = (binding(main), binding(thread));
     let _ = stop.send(());
     let _ = worker.join();
@@ -344,19 +338,13 @@ fn registry_declare()
 fn declare()
 {
     let procmgr = std::os::seraph::startup_info().procmgr_endpoint;
-    let label = |request: u64| {
-        // SAFETY: the main thread's registered IPC buffer page.
-        unsafe {
-            ipc::ipc_call(
-                procmgr,
-                &IpcMessage::new(request),
-                std::os::seraph::current_ipc_buf(),
-            )
-        }
-        .map_or(u64::MAX, |reply| reply.label)
-    };
-    let no_debug = label(procmgr_labels::DECLARE_NO_DEBUG);
-    let no_core = label(procmgr_labels::DECLARE_NO_CORE);
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: the main thread's registered IPC buffer page.
+    let no_debug = unsafe { ipc::declare_no_debug(procmgr, ipc_buf) }.unwrap_or(u64::MAX);
+    let request = IpcMessage::new(procmgr_labels::DECLARE_NO_CORE);
+    // SAFETY: as above.
+    let no_core =
+        unsafe { ipc::ipc_call(procmgr, &request, ipc_buf) }.map_or(u64::MAX, |r| r.label);
     println!("declare: no-debug={no_debug:#x} no-core={no_core:#x}");
     std::process::exit(0);
 }
@@ -411,13 +399,11 @@ fn debugger_tag()
     let main = std::os::seraph::thread::current_thread_cap();
     // SAFETY: the main thread's registered IPC buffer page.
     let declared = unsafe {
-        ipc::ipc_call(
+        ipc::declare_no_debug(
             std::os::seraph::startup_info().procmgr_endpoint,
-            &IpcMessage::new(procmgr_labels::DECLARE_NO_DEBUG),
             std::os::seraph::current_ipc_buf(),
         )
-    }
-    .is_ok_and(|r| r.label == procmgr_errors::SUCCESS);
+    } == Ok(procmgr_errors::SUCCESS);
     let unbound = declared
         && binding(main, FAULT_CLASS_EXCEPTION).is_none()
         && binding(main, FAULT_CLASS_UPCALL).is_none();

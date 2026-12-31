@@ -32,8 +32,15 @@ pub struct Reap<D, const N: usize>
     /// Each capability and how it goes; an entry of slot 0 names none.
     caps: [(u64, End); N],
     /// The first of `caps` still to go.
-    at: usize,
+    at: u16,
+    /// Whether a call failed, `Interrupted` aside.
+    failed: bool,
 }
+
+/// A call an end made failed for another reason than its bound: what was
+/// derived from the capability may be left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Incomplete;
 
 impl<D, const N: usize> Reap<D, N>
 {
@@ -41,32 +48,50 @@ impl<D, const N: usize> Reap<D, N>
     #[must_use]
     pub const fn new(what: D, caps: [(u64, End); N]) -> Self
     {
-        Self { what, caps, at: 0 }
+        const { assert!(N <= u16::MAX as usize) };
+        Self {
+            what,
+            caps,
+            at: 0,
+            failed: false,
+        }
     }
 
     /// Carry the end on with `revoke` and `delete` until every capability has
-    /// ended, `Ok` with what they were of, or until a call returns
-    /// `Interrupted` with its work unfinished, `Err` with the rest, for a later
-    /// turn. Any other error is passed over: the slot names nothing the server
-    /// still holds.
+    /// ended, `Ok` with what they were of and whether every call succeeded, or
+    /// until a call returns `Interrupted` with its work unfinished, `Err` with
+    /// the rest, for a later turn. Any other error ends its capability, since
+    /// the slot names nothing the server still holds.
     pub(crate) fn turn(
         mut self,
         revoke: &mut impl FnMut(u64) -> Result<(), i64>,
         delete: &mut impl FnMut(u64) -> Result<(), i64>,
-    ) -> Result<D, Self>
+    ) -> Result<(D, Result<(), Incomplete>), Self>
     {
-        let interrupted = Err(SyscallError::Interrupted as i64);
-        while let Some(&(cap, end)) = self.caps.get(self.at)
+        while let Some(&(cap, end)) = self.caps.get(usize::from(self.at))
         {
             if cap != 0
-                && ((end != End::Delete && revoke(cap) == interrupted)
-                    || (end != End::Descendants && delete(cap) == interrupted))
+                && ((end != End::Delete && self.cut_short(revoke(cap)))
+                    || (end != End::Descendants && self.cut_short(delete(cap))))
             {
                 return Err(self);
             }
             self.at = self.at.saturating_add(1);
         }
-        Ok(self.what)
+        let result = if self.failed { Err(Incomplete) } else { Ok(()) };
+        Ok((self.what, result))
+    }
+
+    /// Whether the call that returned `done` left work for a later turn; any
+    /// other error is noted.
+    fn cut_short(&mut self, done: Result<(), i64>) -> bool
+    {
+        if done == Err(SyscallError::Interrupted as i64)
+        {
+            return true;
+        }
+        self.failed |= done.is_err();
+        false
     }
 }
 
@@ -124,6 +149,10 @@ pub(crate) mod tests
                 trees.borrow_mut().delete(s);
                 Ok(())
             })
+            .map(|(what, result)| {
+                assert_eq!(result, Ok(()));
+                what
+            })
         }
     }
 
@@ -172,9 +201,9 @@ pub(crate) mod tests
     }
 
     // Defect caught: an end that stops for good, or never, at a slot that
-    // names nothing any more.
+    // names nothing any more, or one that says it left nothing.
     #[test]
-    fn an_error_other_than_interrupted_is_passed_over()
+    fn an_error_other_than_interrupted_ends_the_capability_and_is_told()
     {
         let refused = Err(SyscallError::InvalidCapability as i64);
         let mut deleted = Vec::new();
@@ -183,7 +212,27 @@ pub(crate) mod tests
             deleted.push(slot);
             refused
         });
-        assert_eq!(done, Ok(()));
+        assert_eq!(done, Ok(((), Err(Incomplete))));
         assert_eq!(deleted, [4, 5]);
+    }
+
+    // Defect caught: a failure forgotten when a later turn succeeds, or a
+    // revoke cut short told as one.
+    #[test]
+    fn a_failed_call_is_told_after_the_turns_that_follow_it()
+    {
+        let interrupted = Err(SyscallError::Interrupted as i64);
+        let mut answers = vec![
+            Ok(()),
+            interrupted,
+            Err(SyscallError::InvalidState as i64),
+            interrupted,
+        ];
+        let end = Reap::new((), [(4, End::Descendants), (5, End::Descendants)]);
+        let mut turn =
+            |end: Reap<(), 2>| end.turn(&mut |_| answers.pop().unwrap(), &mut |_| Ok(()));
+        let rest = turn(end).unwrap_err();
+        let rest = turn(rest).unwrap_err();
+        assert_eq!(turn(rest), Ok(((), Err(Incomplete))));
     }
 }

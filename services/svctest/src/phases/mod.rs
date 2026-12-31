@@ -176,6 +176,7 @@ pub mod job_control;
 mod job_leader;
 pub mod jobs;
 pub mod layout;
+pub mod lent_threads;
 pub mod log_client;
 pub mod logd_flood;
 pub mod logd_follow;
@@ -248,6 +249,7 @@ pub mod unmount;
 pub mod verified_read;
 pub mod vfsd;
 pub mod vfsd_caps;
+pub mod vfsd_held_disk;
 pub mod vfsd_sessions;
 
 /// Ordered phase list. Order encodes cross-module dependencies, and the
@@ -311,6 +313,16 @@ fn fs_driver_phases(out: &mut Vec<Phase>)
     out.extend_from_slice(fs_faults::phases());
 }
 
+/// The phases that open the device phase of a sleep, after every phase that
+/// reads a class at its first ordinal, or the console whole, and after the
+/// fixtures `devmgr_on_demand_bind` binds are gone: devmgr cannot start those
+/// again, so a live one refuses the phase.
+fn device_phases(out: &mut Vec<Phase>)
+{
+    out.extend_from_slice(devmgr_sleep::phases());
+    out.extend_from_slice(vfsd_held_disk::phases());
+}
+
 /// The phases of logd's session endpoints, in order: the test minter's
 /// sessions, their readers, and crash reports' senders on them.
 fn logd_session_phases(out: &mut Vec<Phase>)
@@ -335,6 +347,14 @@ fn pager_phases(out: &mut Vec<Phase>)
 {
     out.extend_from_slice(pager::phases());
     out.extend_from_slice(pager_declines::phases());
+}
+
+/// The phases of what a debugger does to threads and derives from their caps,
+/// in order.
+fn debugger_phases(out: &mut Vec<Phase>)
+{
+    out.extend_from_slice(debugger::phases());
+    out.extend_from_slice(lent_threads::phases());
 }
 
 /// The phases of a child's pipes and of std's use of them, in order.
@@ -370,7 +390,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(setup_failure::phases());
     out.extend_from_slice(crashd::faults_and_cores());
     out.extend_from_slice(deadline::phases());
-    out.extend_from_slice(debugger::phases());
+    debugger_phases(&mut out);
     out.extend_from_slice(threadchurn::phases());
     out.extend_from_slice(threadstack::phases());
     out.extend_from_slice(random::phases());
@@ -457,10 +477,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(logd_follow::phases());
     out.extend_from_slice(logdisk::phases());
     out.extend_from_slice(acpi::phases());
-    // After every phase that reads a class at its first ordinal, or the console
-    // whole, and after the fixtures `devmgr_on_demand_bind` binds are gone:
-    // devmgr cannot start those again, so a live one refuses the phase.
-    out.extend_from_slice(devmgr_sleep::phases());
+    device_phases(&mut out);
     out.extend_from_slice(vfsd::phases());
     out.extend_from_slice(session_minters::phases());
     logd_session_phases(&mut out);

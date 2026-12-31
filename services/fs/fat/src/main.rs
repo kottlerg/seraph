@@ -92,8 +92,9 @@
 //! copy of a liveness cap, so a dispatching thread makes at most
 //! `fs_session::ends::FIRST_CALLS` calls to end such caps for one request or
 //! sweep, and the reaper thread (`fs_session::ends`) ends the rest. fatfs does
-//! not start without it. No request waits for it, so its stack is not taken at
-//! its spawn: a page it has yet to end stays charged to its client's node.
+//! not start without it, and it too holds its stack pages once its start
+//! returns (`cap_reaper::Reaper::start`). No request waits for it: a page it
+//! has yet to end stays charged to its client's node.
 //!
 //! Session end: the donation-end thread (`fs_session::donation`) waits on a
 //! Notification registered with memmgr (`memmgr_labels::REGISTER_DONATION_END`), which memmgr

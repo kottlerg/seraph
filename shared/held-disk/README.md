@@ -12,11 +12,12 @@ held-disk/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    └── lib.rs              # Phase, judge, expired, Waiter, Asking, send, POLL, ANSWER_TIMEOUT_MS
+    ├── lib.rs              # Phase, judge, expired, Waiter, Asking, send, POLL, ANSWER_TIMEOUT_MS
+    └── sleeps.rs           # Sleeps, a client's questions to devmgr, and Wait, one request's wait
 ```
 
-`no_std`, no allocation, no syscall: the client asks devmgr, waits and sends. Host-tested
-(`cargo xtask test`).
+The rule in `lib.rs` allocates nothing and makes no call; `sleeps.rs` asks devmgr and waits, through
+`std`. Both are host-tested (`cargo xtask test`).
 
 ---
 
@@ -47,6 +48,14 @@ threads of one client share a question. `send` makes a request until it is answe
 tells each attempt whether an earlier one may have been carried out with its answer lost; what a
 second sending means is the client's to say.
 
+`Sleeps` is a client's question on its `PHASE_QUERY` SEND, asked once for all the threads that wait
+at a time; `is_open` says from the last answer, no older than `FRESH` (500 ms), whether one of them
+waits a phase out now. `Wait` is the wait of a request that no other waits behind: `left` is the
+time left, `goes_on` waits an open phase out and counts the bound again, and `run` makes the
+request's calls under the time left and makes them again after a failure that a phase overlapped.
+Only what may be done twice goes through `run`. A client given no SEND passes 0, and its servers
+are given up at their bounds.
+
 ---
 
 ## Consumers
@@ -54,10 +63,20 @@ second sending means is the client's to say.
 | Consumer | Waits |
 |---|---|
 | [`services/vfsd`](../../services/vfsd/README.md) | Its waits on filesystem drivers ([namespace-composition.md](../../services/vfsd/docs/namespace-composition.md#a-held-disk) § A held disk) |
+| [`services/procmgr`](../../services/procmgr/README.md) | Its reads of a binary, a seal or a file of an app on a sender's or its own file |
+| [`services/svcmgr`](../../services/svcmgr/README.md) | Its file operations: the walks to a binary, a configuration file and a service's directories ([restart-protocol.md](../../services/svcmgr/docs/restart-protocol.md) § Launch retry) |
+| [`services/sessiond`](../../services/sessiond/README.md) | Its reads of a session's files, its walks to the session's directories, and its calls to the view service that reads them ([README.md](../../services/sessiond/README.md) § A held disk) |
+| [`services/viewd`](../../services/viewd/README.md) | Its walks, forwards and reads of the stores ([view.md](../../services/viewd/docs/view.md) § A held disk) |
+| [`services/crashd`](../../services/crashd/README.md) | A core's file ([operation.md](../../services/crashd/docs/operation.md) § A sleep during a core) |
 
 ---
 
 ## Summarized By
 
 [Power Management](../../docs/power-management.md),
-[Synthetic Root and Namespace Composition](../../services/vfsd/docs/namespace-composition.md)
+[crashd Operation](../../services/crashd/docs/operation.md),
+[procmgr IPC Interface](../../services/procmgr/docs/ipc-interface.md),
+[services/sessiond/README.md](../../services/sessiond/README.md),
+[Restart Protocol](../../services/svcmgr/docs/restart-protocol.md),
+[Synthetic Root and Namespace Composition](../../services/vfsd/docs/namespace-composition.md),
+[viewd View](../../services/viewd/docs/view.md)

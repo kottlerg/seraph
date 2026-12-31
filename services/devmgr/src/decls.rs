@@ -704,7 +704,7 @@ pub fn walk_unread(error: NsError) -> IndexUnread
 {
     if matches!(
         error,
-        NsError::IoError | NsError::OutOfResources | NsError::Busy
+        NsError::IoError | NsError::OutOfResources | NsError::Busy | NsError::Held
     )
     {
         IndexUnread::Transient

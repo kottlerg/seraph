@@ -20,17 +20,25 @@
 //! been carried out with its answer lost. [`send`] tells an attempt whether it is
 //! such a second one.
 //!
-//! `no_std`, no allocation, no syscall.
+//! [`Sleeps`] is a client's question, shared by its threads, and [`Wait`] the wait
+//! of a request that no other waits behind. The rule itself allocates nothing and
+//! makes no call.
 
-#![cfg_attr(not(test), no_std)]
+mod sleeps;
 
 use core::time::Duration;
 
 use ipc::devmgr_labels::DevicePhase;
 
+pub use sleeps::{Ask, Sleeps, Wait, pause};
+
 /// The pause between two questions while a phase is open, and the age of an
 /// answer another thread may still use then.
 pub const POLL: Duration = Duration::from_millis(100);
+
+/// The age of an answer that still tells a thread which does not ask that a phase
+/// is open ([`Asking::is_open`]): a few questions of one that waits.
+pub const FRESH: Duration = Duration::from_millis(500);
 
 /// Bound on devmgr's answer to one question. A registry worker answers from a
 /// record, whatever the phase is at, so only a devmgr that serves nothing passes
@@ -170,6 +178,8 @@ pub struct Asking
     under_way: bool,
     /// The last answer, and when its question was asked.
     last: Option<(Duration, Phase)>,
+    /// The latest end of a phase an answer stated.
+    ended: Option<Duration>,
 }
 
 /// What a thread that needs an answer does.
@@ -192,6 +202,7 @@ impl Asking
         Self {
             under_way: false,
             last: None,
+            ended: None,
         }
     }
 
@@ -216,6 +227,25 @@ impl Asking
     {
         self.under_way = false;
         self.last = Some((asked, phase));
+        if let Phase::Ended { at } = phase
+        {
+            self.ended = self.ended.max(Some(at));
+        }
+    }
+
+    /// The latest end of a phase an answer stated.
+    #[must_use]
+    pub const fn ended(&self) -> Option<Duration>
+    {
+        self.ended
+    }
+
+    /// Whether a phase is open by an answer to a question asked no longer than
+    /// [`FRESH`] before `now`, as threads that wait one out ask.
+    #[must_use]
+    pub fn is_open(&self, now: Duration) -> bool
+    {
+        matches!(self.last, Some((asked, Phase::Open)) if now.saturating_sub(asked) <= FRESH)
     }
 }
 
@@ -461,6 +491,22 @@ mod tests
         // One that came after the question under way needs the next one.
         asking.answered(secs(6), Phase::Unknown);
         assert_eq!(asking.turn(secs(7)), Turn::Ask);
+    }
+
+    // Defect caught: a client told that a sleep holds the disks from an answer
+    // that no thread waits on any more, or after the phase's end.
+    #[test]
+    fn a_phase_is_open_while_a_thread_that_waits_has_heard_so()
+    {
+        let mut asking = Asking::new();
+        assert!(!asking.is_open(secs(5)));
+        asking.answered(secs(5), Phase::Open);
+        assert!(asking.is_open(secs(5)));
+        assert!(asking.is_open(secs(5) + FRESH));
+        assert!(!asking.is_open(secs(5) + FRESH + POLL));
+        asking.answered(secs(6), Phase::Open);
+        asking.answered(secs(7), Phase::Ended { at: secs(7) });
+        assert!(!asking.is_open(secs(7)));
     }
 
     // Defect caught: a request sent once more after it was given up, or a second

@@ -257,7 +257,7 @@ mod tests
         NsError::IoError,
         NsError::OutOfResources,
         NsError::PermissionDenied,
-        NsError::Busy,
+        NsError::Held,
     ];
 
     // Defect caught: a failure to reach the root filesystem's directory, or to
@@ -295,7 +295,7 @@ mod tests
         assert_eq!(answer.err(), Some(NsError::IoError));
         assert_eq!((fs.calls, fs.open), (1, 0));
         // It was: the answer is the driver's, a refusal's component with it.
-        for label in [0, NsError::NotFound.as_label(), NsError::Busy.as_label()]
+        for label in [0, NsError::NotFound.as_label(), NsError::Held.as_label()]
         {
             let mut fs = Fake {
                 replies: vec![IpcMessage::builder(label).word(0, 3).build()],

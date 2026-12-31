@@ -207,8 +207,11 @@ impl Driven
         self.buffer_word(MSG_CAP_HANDLES_WORD)
     }
 
-    /// Make `regs` those with which the thread issues syscall `nr` with
-    /// `args`, and stops at its return.
+    /// Make `regs`, those of the thread stopped at the breakpoint, the ones with
+    /// which it issues syscall `nr` with `args`, and stops at its return. A
+    /// thread still in the receive cannot be aimed: on riscv64 its registers
+    /// name that `ecall` already, so the kernel steps past it on resume
+    /// (docs/fault-handling.md § Delivery points).
     fn aim(&self, regs: &mut Regs, nr: u64, args: [u64; 4])
     {
         let at = self.after.wrapping_sub(SYSCALL_INSN.len() as u64);
@@ -366,21 +369,31 @@ fn relay_caps_phase(caps: &Caps)
     let own = endpoint(PHASE);
     let sent = derive(own, syscall::RIGHTS_EP_SEND_GRANT, PHASE);
     let upcalls = Suspender::new(PHASE);
+    // The upcall ends the receive. The thread is sent to the breakpoint, and
+    // goes on past that receive, which may be another than the breakpoint's,
+    // once svctest is done.
     let mut idle = [0u8; REGS_SIZE];
     upcalls.redirect(main, PHASE, |regs| {
+        let at = word(regs, IP_OFFSET).wrapping_sub(SYSCALL_INSN_BEFORE_IP);
+        let past = at.wrapping_add(SYSCALL_INSN.len() as u64);
+        set_word(regs, IP_OFFSET, past, PHASE);
         idle = *regs;
-        driven.aim(regs, SYS_IPC_RECV, [receive, u64::from(STEP_MS), 0, 0]);
+        set_word(regs, IP_OFFSET, driven.after, PHASE);
     });
-    driven.expect_caps();
     driven.plant();
     upcalls.resume(main, PHASE);
+    driven.stopped("its interrupted receive");
+    driven.expect_caps();
+    let mut step = idle;
+    driven.aim(&mut step, SYS_IPC_RECV, [receive, u64::from(STEP_MS), 0, 0]);
+    driven.go_on(&step);
     let asking = std::thread::spawn(move || {
         let request = IpcMessage::builder(fs_labels::FS_OPEN).cap(sent).build();
         call(root, &request, "a request with a cap on the /esp root").label
     });
     driven.stopped("a receive on the session's endpoint");
     let lent = driven.delivered(1, "the relayed request");
-    let mut step = idle;
+    step = idle;
     driven.aim(&mut step, SYS_CAP_DERIVE, [lent, syscall::RIGHTS_ALL, 0, 0]);
     driven.go_on(&step);
     let derived = word(&driven.stopped("a derive"), SYSCALL_RET_OFFSET);

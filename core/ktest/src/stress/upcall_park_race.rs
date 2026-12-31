@@ -65,12 +65,12 @@
 //!
 //! A peer that does not run in time looks the same whether the host held its
 //! CPU or the kernel left it unscheduled. So the bounds on the peer's
-//! announcement and its result count the time by the ticks that the peer's CPU
-//! and the controller's have taken ([`CpuWatch::settle`]): the case fails when
-//! the kernel loses a wake or leaves a thread unscheduled for that long, not when
-//! the host does not run a CPU. The ticks count from a mark that each round, and
-//! each announcement waited for asleep, sets again once it is old
-//! ([`CpuWatch::refresh`]).
+//! announcement and its result count the time the host ran the peer's CPU and
+//! the controller's, by their late ticks and their ticks
+//! ([`CpuWatch::settle`]): the case fails when the kernel loses a wake or
+//! leaves a thread unscheduled for that long, not when the host does not run a
+//! CPU. Both count from a mark that each round, and each announcement waited
+//! for asleep, sets again once it is old ([`CpuWatch::refresh`]).
 //!
 //! ## A failure's log
 //!

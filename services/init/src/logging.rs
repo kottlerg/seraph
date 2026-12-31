@@ -102,10 +102,10 @@ pub(crate) const LOG_THREAD_STACK_PAGES: u64 = 4;
 
 /// Maximum number of distinct sender badges the log receiver tracks at once.
 /// Every process that logs before real-logd takes over the endpoint holds a
-/// slot (32 in the largest boot measured, svctest's with its fixtures), and
-/// each registers its name once, so a table smaller than that count evicts
-/// named senders, which then log as `[?]` for the rest of the boot. Twice the
-/// observed peak leaves room for new boot-time services.
+/// slot (33 in the largest boot measured, svctest's with its fixtures at one
+/// CPU), and each registers its name once, so a table smaller than that count
+/// evicts named senders, which then log as `[?]` for the rest of the boot. The
+/// rest is room for new boot-time services.
 const MAX_SENDERS: usize = 64;
 
 /// Bytes of init-logd's captured history, in which entries are packed by

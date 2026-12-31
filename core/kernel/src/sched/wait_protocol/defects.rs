@@ -3,10 +3,10 @@
 
 // core/kernel/src/sched/wait_protocol/defects.rs
 
-//! The guarantees on what the protocol was before each fix.
+//! The past defects, each as the guarantee it broke.
 //!
 //! Every case is a scene that keeps the guarantees under all the rules, and
-//! breaks one without the rule its defects' fix brought, or counts on. The last
+//! breaks one without the rule that keeps its defects from coming back. The last
 //! cases say how a fault ends, which no scene of the kernel's code does.
 
 use super::model::{Broken, Model, Rule};
@@ -18,14 +18,14 @@ const TAKE: Act = Act::Take { for_ticks: 0 };
 const CALL: Act = Act::Call { for_ticks: 0 };
 const RECEIVE: Act = Act::Receive { for_ticks: 0 };
 
-pub struct Defect
+struct Defect
 {
     /// The Issues that report it.
     issues: &'static [u32],
-    pub without: Rule,
+    without: Rule,
     broken: Broken,
-    pub scene: Scene,
-    pub preempts: [u8; 3],
+    scene: Scene,
+    preempts: [u8; 3],
 }
 
 const fn scene(threads: &'static [Does]) -> Scene
@@ -91,7 +91,7 @@ const fn on(on: usize, acts: &'static [Act]) -> Does
     Does { on, acts }
 }
 
-pub const DEFECTS: &[Defect] = &[
+const DEFECTS: &[Defect] = &[
     defect(
         &[122],
         Rule::PriorityUnderLock,
@@ -121,8 +121,8 @@ pub const DEFECTS: &[Defect] = &[
     ),
     defect(
         &[289],
-        Rule::RebindUnderLock,
-        Broken::Stuck,
+        Rule::BindInHold,
+        Broken::Freed,
         &[on(0, &[RECEIVE]), on(1, &[CALL]), on(2, &[Act::Kill(1)])],
     ),
     defect(
@@ -159,7 +159,7 @@ pub const DEFECTS: &[Defect] = &[
             on(2, &[Act::Only(Only::Release(0))]),
         ],
     ),
-    // The caller claims the server in its own CPU's slot, under no lock.
+    // The caller takes the server from its own CPU's slot, under no lock.
     defect(
         &[],
         Rule::BinderFirst,
@@ -186,7 +186,7 @@ pub const DEFECTS: &[Defect] = &[
     ),
     defect(
         &[501],
-        Rule::TicketPinsSource,
+        Rule::SpareLeaving,
         Broken::Freed,
         &[
             on(0, &[WAIT]),
@@ -194,19 +194,6 @@ pub const DEFECTS: &[Defect] = &[
             on(2, &[Act::Drop(On::Notification)]),
         ],
     ),
-    // A set's thread, claimed but not yet woken, still names the set. No
-    // defect is known: the canceller's ticket of #501 counts on this rule.
-    defect(
-        &[],
-        Rule::WakeUnderMember,
-        Broken::Freed,
-        &[
-            on(0, &[Act::WaitAny { for_ticks: 0 }]),
-            on(1, &[Act::Send(1)]),
-            on(2, &[Act::Drop(On::WaitSet), Act::Upcall(0)]),
-        ],
-    )
-    .members(&[On::Notification]),
     defect(
         &[513],
         Rule::ClaimBeforeUse,
@@ -276,14 +263,14 @@ pub const DEFECTS: &[Defect] = &[
     ),
     defect(
         &[2231],
-        Rule::CarryInTurn,
+        Rule::TimerTakesNoLock,
         Broken::Unbounded,
         &[
             on(0, &[Act::Wait { for_ticks: 1 }]),
             on(1, &[Act::Only(Only::Hog)]),
         ],
     )
-    .ticks(&[1]),
+    .ticks(&[4]),
 ];
 
 /// The most states of a scene.

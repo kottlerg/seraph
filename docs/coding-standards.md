@@ -401,10 +401,9 @@ states the guarantee for each architecture.
   - a thread-control-block field whose owner
     [scheduling-internals.md § Cross-CPU TCB Ownership](../core/kernel/docs/scheduling-internals.md#cross-cpu-tcb-ownership)
     names (the TCB's own `sched_lock`, a CPU's `scheduler.lock`, the resident-CPU hold of a
-    lifecycle commit, a registry list lock, the lock of the source or wait set the thread is
-    parked on, the sleep-list lock of the thread's `sleep_cpu` for its sleep-list node, the timer
-    pop's batch for the expiry snapshot that batch takes, or, for a field that table assigns to it,
-    the claim on the thread's park episode);
+    lifecycle commit, a registry list lock, the lock of the source or wait set the thread waits
+    at, the sleep-list lock of the thread's `sleep_cpu` for its sleep-list node, or, for a field
+    that table assigns to it, whoever ended the thread's wait and owes its wake);
   - a field of an IPC object, a source or a wait set, that the object's own `lock` serialises, as
     the object's § Object Structure in [ipc-internals.md](../core/kernel/docs/ipc-internals.md)
     records;

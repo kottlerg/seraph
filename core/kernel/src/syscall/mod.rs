@@ -43,6 +43,8 @@ use crate::arch::current::trap_frame::TrapFrame;
 #[cfg(not(test))]
 use crate::mm::paging::UserAccess;
 #[cfg(not(test))]
+use crate::sched::thread::WaitResult;
+#[cfg(not(test))]
 use crate::uaccess::{RestartableError, UserCopyFault};
 #[cfg(not(test))]
 use syscall::SyscallError;
@@ -610,6 +612,11 @@ unsafe fn finish_syscall_work(exit: SyscallExit)
         || unsafe { crate::percpu::take_return_work(AT_SYSCALL) },
         |work| {
             deliveries_taken |= work & (RUN_LIMIT | UPCALL_SYSCALL | UPCALL_ANY);
+            // For a stopped thread too: the CPU owes it, not the thread. Before the
+            // preemption decision, which sees the threads it wakes here.
+            // SAFETY: a return to user mode on the thread's own kernel stack, with
+            // interrupts disabled and no lock held.
+            unsafe { crate::ipc::interrupt_signals::finish() };
             // Interrupts are disabled (a teardown in the drain re-enables them
             // only with preemption disabled), so this CPU and its `current` are
             // stable across both checks.
@@ -1083,8 +1090,8 @@ fn sys_aspace_exit(tf: UserFrame) -> Result<u64, SyscallError>
 
 /// `SYS_THREAD_SLEEP` (46): sleep the calling thread for `arg0` milliseconds.
 ///
-/// The thread is added to its CPU's sleep list and removed from the run queue.
-/// The timer tick handler wakes it when `current_tick() >= deadline`.
+/// The thread goes on its CPU's sleep list and blocks. The timer tick handler
+/// wakes it when `current_tick() >= deadline`.
 #[cfg(not(test))]
 fn sys_thread_sleep(tf: UserFrame) -> Result<u64, SyscallError>
 {
@@ -1103,88 +1110,37 @@ fn sys_thread_sleep(tf: UserFrame) -> Result<u64, SyscallError>
         return Err(SyscallError::InvalidCapability);
     }
 
-    // Open the park episode before the thread can become Blocked-claimable.
-    // SAFETY: tcb is the running caller, not yet claimable.
-    unsafe { crate::sched::thread::open_park_episode(tcb) };
-
-    // Set before the park commit: from the commit on, a cancellation
-    // (`cancel_ipc_block` under sched_lock) can clear it, and the add below
-    // then refuses.
-    // SAFETY: tcb validated non-null; it is this CPU's running thread, not
-    // yet claimable.
-    unsafe { crate::sched::arm_sleep_deadline(tcb, deadline) };
-
-    // Commit Running→Blocked under the per-TCB sched_lock (the authoritative
-    // serializer for the Scheduling field group). A sleep has no IPC source, so
-    // ipc_state stays None. A refusal means a concurrent exit won, a pending
-    // upcall refused the park, or a wake was deposited (refuse-to-park):
-    // abandon the sleep. SAFETY: tcb is this CPU's current (running) thread.
-    let committed = unsafe {
-        crate::sched::commit_blocked_under_local_lock(
+    // SAFETY: tcb is the running caller, whose last wait it has finished.
+    unsafe {
+        crate::sched::thread::begin_wait(tcb, crate::sched::wait_word::Named::Nowhere);
+    }
+    // SAFETY: tcb is the running caller and has begun a wait; no lock is held.
+    unsafe { crate::ipc::arm_timed_park(tcb, deadline) };
+    // SAFETY: as above; a sleep is at no object.
+    let _ = unsafe {
+        crate::sched::commit_wait(
             tcb,
             crate::sched::thread::IpcThreadState::None,
             core::ptr::null_mut(),
         )
     };
-    match committed
-    {
-        crate::sched::ParkCommit::Committed =>
-        {}
-        crate::sched::ParkCommit::RefusedWake =>
-        {
-            // Stray coalesced wake; no sleep-list entry was added and the
-            // thread stays runnable — report the (zero-length) sleep done.
-            // SAFETY: tcb valid; never parked, so no canceller targets it.
-            unsafe {
-                (*tcb)
-                    .sleep_deadline
-                    .store(0, core::sync::atomic::Ordering::Relaxed);
-            }
-            return Ok(0);
-        }
-        crate::sched::ParkCommit::RefusedCancel =>
-        {
-            // A teardown won against the park, or a pending upcall refused it.
-            // Deschedule in place (the requeue denylist drops an Exited
-            // thread; a thread the upcall left Running is requeued). Nothing
-            // rewrites the trap frame after the resume, so the direct error
-            // return survives to userspace, and the upcall is delivered at
-            // that return.
-            // SAFETY: tcb valid; no sleep-list entry was added.
-            unsafe {
-                (*tcb)
-                    .sleep_deadline
-                    .store(0, core::sync::atomic::Ordering::Relaxed);
-            }
-            // SAFETY: called from syscall context on a valid kernel stack.
-            unsafe { crate::sched::schedule(crate::sched::Requeue::IfRunnable) };
-            return Err(SyscallError::Interrupted);
-        }
-    }
-
-    // A refusal means a teardown cancelled the park between the commit and
-    // the add, stamped it INTERRUPTED, and commits Exited, or an upcall's
-    // cancel did, whose poster then wakes the thread
-    // Ready; schedule() below deschedules the thread (or finds it woken) and
-    // the resume takes that stamp. The list has no capacity, so no other
-    // refusal exists.
-    // SAFETY: tcb is this CPU's running thread.
-    let _ = unsafe { crate::sched::sleep_list_add(tcb) };
 
     // SAFETY: called from syscall handler on valid kernel stack.
     unsafe {
         crate::sched::schedule(crate::sched::Requeue::IfRunnable);
     }
 
-    // On resume, either timer_tick's sleep-list claim woke us (success) or a
-    // cancellation claim (`cancel_ipc_block`'s `sleep_list_remove` returning
-    // true) stamped the park INTERRUPTED.
-    // SAFETY: tcb still valid after resume.
-    if unsafe { crate::sched::thread::consume_park_interrupted(tcb) }
+    // SAFETY: tcb is the running thread, back from the yield of its wait; no lock is
+    // held.
+    match unsafe { crate::ipc::finish_wait(tcb) }
     {
-        return Err(SyscallError::Interrupted);
+        WaitResult::TimedOut => Ok(0),
+        // An upcall or a teardown ended the sleep early.
+        WaitResult::Interrupted
+        | WaitResult::Delivered
+        | WaitResult::Reply
+        | WaitResult::NoReceiver => Err(SyscallError::Interrupted),
     }
-    Ok(0)
 }
 
 // ── SYS_CAP_BIND_DEATH ───────────────────────────────────────────────────────

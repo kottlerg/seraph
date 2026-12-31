@@ -4,24 +4,23 @@
 // core/ktest/src/stress/reply_caller_delete.rs
 
 //! Stress: a server replies to its bound caller while another CPU deletes
-//! that caller's last Thread capability, so the reply's claim of the caller
+//! that caller's last Thread capability, so the reply's end of the caller's wait
 //! races the caller's `dealloc_object(Thread)`.
 //!
 //! ## The hazard
 //!
 //! `SYS_IPC_REPLY` reaches its caller only through the server's reply
 //! binding, `reply_tcb`, which holds no reference on the caller's TCB. A
-//! concurrent `dealloc_object(Thread)` of the caller claims the same binding
-//! (its `BlockedOnReply` / `BlockedOnFault` arm CASes `reply_tcb` to null) and
-//! then frees the TCB. The reply's claim (the `reply_tcb` CAS in
-//! `endpoint_reply`) is what keeps the caller live: once the reply wins it,
-//! the caller's `wake_in_flight` pin holds the dealloc off until the reply's
-//! wake. Before the fix `sys_ipc_reply` read the caller ahead of that claim
-//! at two sites: the fault-reply peek (`(*caller).ipc_state`) and the cap
-//! pre-allocation peek (`magic`, `cspace_id`, `cspace_epoch`), so a dealloc
-//! that won the binding in between let the reply read a freed, possibly
-//! reused TCB (#513). The reply now claims first and reads the caller only
-//! under its claim (core/kernel/src/syscall/ipc.rs `deposit_reply`;
+//! concurrent `dealloc_object(Thread)` of the caller ends its wait, takes the
+//! same binding back, and then frees the TCB. What keeps the caller live for the
+//! reply is its wait word (core/kernel/docs/wait-protocol.md): it says that a
+//! server has the caller, until the server or the dealloc took the caller out of
+//! `reply_tcb` and let it go, and that a wake is owed, from the reply's
+//! exchange to its wake. A reply that read the caller before it took it out of
+//! `reply_tcb`, as a fault reply's look at `(*caller).ipc_state` or the
+//! pre-allocation for a capability once did, could read a freed, possibly reused
+//! TCB (#513). The reply reads the caller only once the caller's wait is its own
+//! to end (core/kernel/src/syscall/ipc.rs `deposit_reply`;
 //! core/kernel/docs/ipc-internals.md § Reply Path).
 //!
 //! ## How this exercises it

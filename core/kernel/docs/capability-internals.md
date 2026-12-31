@@ -1793,16 +1793,16 @@ away. The same discipline applies to
 an `AddressSpace` reaching refcount zero. A syscall on another thread that still uses a `Thread`,
 `CSpace`, or `AddressSpace` it resolved holds a syscall pin on it, so the count cannot reach zero
 under that syscall (see [§ Storage: Hybrid Radix Directory](#storage-hybrid-radix-directory)); and
-the stops' cancellations, like a dying thread's own drain, reach the IPC source a stopped thread was
-parked on only through its binding, re-read under the thread's `sched_lock`, which proves the source
-not yet freed (see
+a stop, like a dying thread's own drain, touches the object the thread waited at only while the
+thread is linked in its queue, and the object's end waits until its queue links no thread (see
 [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol) §
-`dealloc_object(Thread)` Drain Protocol, step 10). A waker that claimed the thread holds the source
-live until its wake nulls the binding: device IRQ delivery through the reference its binding holds
-on the Notification, which a change gives up only after waiting out the CPU's delivery gate
-(`irq::DeliveryGate`), fault delivery through the reference it pins on the handler endpoint, and the
-death post through the observer binding's reference on its `EventQueue` (§ Kernel Object Reference
-Counting).
+`dealloc_object(Thread)` Drain Protocol, steps 7 and 10). An event that ends a wait holds the object
+live while it uses it: device IRQ delivery through the reference its binding holds on the
+Notification, which a change gives up only after waiting out the CPU's delivery gate
+(`irq::DeliveryGate`), and through one of its own while a CPU has the interrupt's signal to finish
+([wait-protocol.md](wait-protocol.md) § An Event in an Interrupt), fault delivery through the
+reference it pins on the handler endpoint, and the death post through the observer binding's
+reference on its `EventQueue` (§ Kernel Object Reference Counting).
 
 Every link of a live slot leads to a live slot that names it back: before a `CSpace`
 unregisters, its teardown drain takes every one of its slots out of the forest,
@@ -2220,7 +2220,7 @@ transfer_caps(sender_cspace, handles, receiver_cspace):
     // Each identity (cspace_id, cspace_epoch) is copied out of its thread
     // while the thread is known to be live: the running thread, a sender
     // under the endpoint lock before its reply binding is published, or a
-    // thread a won reply claim or a wake_in_flight pin keeps.
+    // thread whose owed wake keeps it.
     one hold (derivation lock), or two:
         resolve both CSpaces through the registry from the two identities;
             either gone or draining → refuse
@@ -2270,21 +2270,19 @@ are not tracked for revocation (see [docs/ipc-design.md](../../../docs/ipc-desig
 Call/Reply Model). A reply capability is not a `CapTag` variant; it is an implicit per-thread
 binding outside the process CSpace: the receiving thread's `reply_tcb` field, which the kernel
 points at the caller when a call and a receive rendezvous — in `SYS_IPC_CALL` when the server is
-already waiting, in `SYS_IPC_RECV` or `SYS_IPC_REPLY_RECV` when the caller is, or in
-kernel fault delivery (`core/kernel/src/ipc/fault.rs`), which takes the caller role. The kernel
-clears the binding when `SYS_IPC_REPLY` or `SYS_IPC_REPLY_RECV` claims it by compare-exchange in
+already waiting, in `SYS_IPC_RECV` or `SYS_IPC_REPLY_RECV` when the caller is, or in kernel fault
+delivery (`core/kernel/src/ipc/fault.rs`), which takes the caller role. The kernel clears the
+binding when `SYS_IPC_REPLY` or `SYS_IPC_REPLY_RECV` claims it by compare-exchange in
 `endpoint_reply`, before it reads the caller, validates the payload, or moves a capability (a
-failure after the claim wakes the caller with the transfer-failed reply), at the
-thread's next `SYS_IPC_RECV` that passes its capability check and cap-slot pre-allocation and
-either waits or finds a caller (a try-once that finds none leaves the binding), which releases the
-unreplied caller, when a teardown claims the bound caller (`cancel_ipc_block`), when a
-timed call's timeout expires (`cancel_for_timeout`), when a change of a fault-blocked caller's
-fault-handler binding claims it (`ipc::fault::claim_fault_park`), or when `endpoint_call` rolls the
-rendezvous back because the caller's park commit was refused (`rollback_uncommitted_call`); a
-refused receive rebind never publishes the binding (see
+failure after the claim wakes the caller with the transfer-failed reply), at the thread's next
+`SYS_IPC_RECV` that passes its capability check and cap-slot pre-allocation and either waits or
+finds a caller (a try-once that finds none leaves the binding), which releases the unreplied caller,
+when the server's teardown lets its client go (`release_bound_client`), or when another event ends
+the bound caller's wait and takes the caller back (`ipc::endpoint::take_caller_back`): its own end,
+an upcall posted to it, a timed call's timeout, or a change of its fault-handler binding (see
 [ipc-internals.md](ipc-internals.md) § Call Path (Sender), § Receive Path (Server), and § Reply
-Path, and
-[thread-lifecycle-and-sleep.md § BlockedOnReply Edge — Symmetry Rules](thread-lifecycle-and-sleep.md#blockedonreply-edge--symmetry-rules)).
+Path, and [thread-lifecycle-and-sleep.md § BlockedOnReply Edge — Symmetry
+Rules](thread-lifecycle-and-sleep.md#blockedonreply-edge--symmetry-rules)).
 
 ---
 

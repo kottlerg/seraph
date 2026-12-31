@@ -51,19 +51,23 @@ pub struct EndpointState
     /// receiver joining `recv` is recorded with the round it finds, and the
     /// receive of a queued receiver of an earlier round has ended.
     recv_round: u32,
+
+    /// The round for the events that go past threads whose waits are over, of
+    /// both queues. Protected by `lock`.
+    round: u32,
 }
 ```
 
-The endpoint's retype slot holds the 32-byte `EndpointObject` wrapper, the 48-byte state, and then
+The endpoint's retype slot holds the 32-byte `EndpointObject` wrapper, the 56-byte state, and then
 the endpoint's slot hints, two bits for each CPU of the boot (§ Wait Queues), so its retype debit is
-80 bytes and a byte for every four CPUs (`ipc::endpoint::retype_bytes`), fixed for a boot and
-reported by `SYS_SYSTEM_INFO` as `EndpointRetypeBytes`: the 128-byte bin up to 192 CPUs, the
-512-byte bin up to 1728, and whole pages above. `repr(C)` fixes the state's order, which
+88 bytes and a byte for every four CPUs (`ipc::endpoint::retype_bytes`), fixed for a boot and
+reported by `SYS_SYSTEM_INFO` as `EndpointRetypeBytes`: the 128-byte bin up to 160 CPUs, the
+512-byte bin up to 1696, and whole pages above. `repr(C)` fixes the state's order, which
 `ipc/endpoint.rs` asserts: the fields a call or a receive touches (the header, `send_nonempty`,
 `receivers`, and the receive queue) take bytes 32 to 63 of the slot's first 64-byte cache line, and
-the wait-set link, which a call reads only when it queues, and `recv_round`, which a call reads only
-when a receiver is queued and a receive only when it queues, end the state at byte 79. Every CPU's
-hint is at byte 80 or later, outside that line. `SYS_CAP_CREATE` zeroes the hints.
+the wait-set link, which a call reads only when it queues, and the two rounds, which a call reads
+only when a receiver is queued and a receive only when it queues, end the state at byte 87. Every
+CPU's hint is at byte 88 or later, outside that line. `SYS_CAP_CREATE` zeroes the hints.
 
 `receivers` is raised when a slot with the Receive right on the endpoint is filled and lowered when
 one is freed or buried or its dying CSpace releases it (`note_receiver_filled` and
@@ -97,23 +101,23 @@ endpoint's receivers (below).
 **Receiver order.** Callers on an endpoint's send queue are bound in arrival order. A call from a
 CPU that queues no thread but its idle thread first claims the receiver its own CPU's table holds
 for the endpoint, without the endpoint's lock. Any other call, and one that finds no such receiver,
-takes the lock, then the longest-waiting queued receiver (the newest, while the front of the queue
-holds receivers whose receives an interrupt drain has ended, below), else a receiver published in a
-CPU's table, scanning the CPUs in index order; on a machine of more than one NUMA node the CPUs of
-the caller's node are scanned first, in index order, then every other CPU, so a call goes to a
-receiver on its own node whenever one is published there (`RecvQueue::claim_parked_near`). Each CPU
-is scanned once either way, and on one node the locked path adds only the test of the node count. A
-call that finds no receiver queues as a sender, and the receiver that binds it is whichever comes to
-the endpoint first, of any node. A CPU's table holds at most one receiver of an endpoint, the first
-to park on it from that CPU; a later receiver of the endpoint parking from the same CPU joins the
-queue. The occupancy condition is the one under which the synchronous wake rule runs an RT receiver
-on the caller's CPU, a fair one being passed there whatever the CPU queues (scheduling-internals.md
-[§ Target CPU selection](scheduling-internals.md#target-cpu-selection-select_target_cpu)), so a
-receiver parked on the caller's CPU, or one hard-pinned there, is woken there with no wake IPI. A
-fault delivery takes its handler through the same call path, and a receive binds callers in arrival
-order. Receivers are not served in a fixed order among themselves: a receiver in a table can wait
-while queued receivers serve, which delays no caller, since a call finds a receiver whenever one is
-parked.
+takes the lock, then the longest-waiting queued receiver whose wait is live (the newest such, while
+the front of the queue holds receivers whose receives an interrupt drain has ended, below), else a
+receiver published in a CPU's table, scanning the CPUs in index order; on a machine of more than one
+NUMA node the CPUs of the caller's node are scanned first, in index order, then every other CPU, so
+a call goes to a receiver on its own node whenever one is published there
+(`RecvQueue::claim_parked_near`). Each CPU is scanned once either way, and on one node the locked
+path adds only the test of the node count. A call that finds no receiver queues as a sender, and the
+receiver that binds it is whichever comes to the endpoint first, of any node. A CPU's table holds at
+most one receiver of an endpoint, the first to park on it from that CPU; a later receiver of the
+endpoint parking from the same CPU joins the queue. The occupancy condition is the one under which
+the synchronous wake rule runs an RT receiver on the caller's CPU, a fair one being passed there
+whatever the CPU queues (scheduling-internals.md [§ Target CPU
+selection](scheduling-internals.md#target-cpu-selection-select_target_cpu)), so a receiver parked on
+the caller's CPU, or one hard-pinned there, is woken there with no wake IPI. A fault delivery takes
+its handler through the same call path, and a receive binds callers in arrival order. Receivers are
+not served in a fixed order among themselves: a receiver in a table can wait while queued receivers
+serve, which delays no caller, since a call finds a receiver whenever one is parked.
 
 **Parked-receiver table.** Each CPU's table holds `RECV_PARK_SLOTS` (4) slots of three atomic words:
 a receive queue's address, the receiver, and the record's stamp, a count of the CPU's parks whose
@@ -126,33 +130,35 @@ endpoint's queue. It writes the queue and receiver words, then publishes the sta
 settles it once it has read whether it may wait (Ordering below). The TCB keeps its slot's address
 in `recv_park_slot`, which a push onto the queue clears.
 
-A record is claimed by a compare-and-swap of its stamp: by the call that takes the receiver, by the
-receiver's own withdrawal, or under the endpoint's lock by the `release_waiters` drain and by a
-removal (a teardown, an upcall or a timed receive's expiry through `cancel_park`, and the Thread
-dealloc unlink), all through `RecvQueue`. The winner owns the receiver's park episode. A reader acts
-on the words it read only through a claim of the stamp it read, which fails once the slot holds
-another record, so a slot reused for another endpoint, or a receiver that parked again or whose TCB
-was freed and reused, is never claimed for the record read. A record is in one of five states:
+A record is claimed by a compare-and-swap of its stamp: by the call that takes the receiver, or
+under the endpoint's lock by the `release_waiters` drain and the interrupt drain, and by a removal
+(`RecvQueue::remove`: of a receiver that leaves after an upcall, a timeout or its end). Whoever wins
+the record then ends the receiver's wait by the exchange of its word
+([wait-protocol.md](wait-protocol.md) § The Wait Word), or finds it over: it then takes the receiver
+off all the same, or leaves the record as it was for whoever is already doing so. A reader acts on
+the words it read only through a claim of the stamp it read, which fails once the slot holds another
+record, so a slot reused for another endpoint, or a receiver that parked again or whose TCB was
+freed and reused, is never claimed for the record read. A record is in one of five states:
 
 - **tentative** (`PARK_TENTATIVE`): published, its receiver reading whether it may wait. No claim
   takes it: a holder of the endpoint's lock that meets one in its scan spins until it settles, live
   or empty. The spin is bounded as the pinning spin below is: the receiver runs with interrupts
   masked, takes no lock and makes a few loads and one store before it settles the record;
 - **live**: a count alone, claimable by any of the above, which empties the slot;
-- **pinning** (`PARK_PINNING`): a call on the owning CPU won it without the lock and is pinning the
-  receiver for its wake;
+- **pinning** (`PARK_PINNING`): a claimant won it, a call on the owning CPU without the lock or a
+  holder of the lock, and is ending the receiver's wait;
 - **in transit** (`PARK_TRANSIT`): the owning CPU is moving the receiver to its endpoint's queue;
 - **taken** (`PARK_TRANSIT | PARK_TAKEN`): a transit whose receiver the endpoint's side owns: a
   holder of the endpoint's lock took it, or the owning CPU linked it to the queue.
 
 **The local claim.** A call claims the receiver in its own CPU's slot by a compare-and-swap of the
-live stamp to the pinning one, stores the receiver's `wake_in_flight`, and empties the slot with a
-Release store (`RecvParkTable::take_local`): three accesses and no call between them, with
-interrupts masked, which a debug build checks, and no lock held. A removal holding the endpoint's
-lock and the receiver's `sched_lock` that meets the pinning record spins until the slot empties,
-then loses the claim and sees the pin, on which the dealloc's gate then waits. That spin and the one
-on a tentative record are the waits under an endpoint lock the tables add; it lasts at most the
-claimant's two stores.
+live stamp to the pinning one, ends the receiver's wait by an exchange of its word, and empties the
+slot with a Release store (`RecvParkTable::take_local`): three accesses and no call between them,
+with interrupts masked, which a debug build checks, and no lock held. A removal holding the
+endpoint's lock that meets the pinning record spins until the claimant has emptied the slot or put
+the record back, so nothing touches the receiver for this wait once the removal returns. That spin
+and the one on a tentative record are the waits under an endpoint lock the tables add; it lasts at
+most the claimant's two accesses.
 
 **Eviction.** The owning CPU, with interrupts masked, puts the oldest record in transit by a
 compare-and-swap (a claim that empties the slot first leaves it an empty slot), takes the evicted
@@ -165,17 +171,17 @@ scan, and one queued before it made the receiver retract its record (Ordering be
 holder of the lock took is not linked, and the calls that found no receiver after that take may be
 queued when the evicting CPU takes the lock. A holder of the evicted endpoint's lock that meets an
 untaken transit (a call's scan, a removal, the drain) takes it by a compare-and-swap to the taken
-state and owns the episode; no holder of an endpoint lock waits on a transit. The one wait on a
-transit is the release drain's, after its last release of the endpoint's lock
-(`RecvQueue::wait_transits`): an evicting CPU reaches the endpoint until its publish, so the drain
-waits for that before the endpoint's dealloc frees it. It decides on the stamp alone: it waits while
-the slot each CPU's hint names holds the transit it first read there, whatever queue that transit
-names, since the publish's `SeqCst` stamp store orders the evicting CPU's release of the lock before
-the free, and the queue word, which the publish writes before the stamp, orders nothing. The wait is
-bounded: the transit runs with interrupts masked, so it is never preempted, and it takes one lock,
-the evicted endpoint's ticket lock, holding no other, so it waits at most for the hold sections of
-the other CPUs queued before it (at most the boot's CPU count less one), none of which waits on a
-transit.
+state and takes the receiver off, or puts it back in the same hold when somebody else is about to;
+no holder of an endpoint lock waits on a transit. The one wait on a transit is the release drain's,
+after its last release of the endpoint's lock (`RecvQueue::wait_transits`): an evicting CPU reaches
+the endpoint until its publish, so the drain waits for that before the endpoint's dealloc frees it.
+It decides on the stamp alone: it waits while the slot each CPU's hint names holds the transit it
+first read there, whatever queue that transit names, since the publish's `SeqCst` stamp store orders
+the evicting CPU's release of the lock before the free, and the queue word, which the publish writes
+before the stamp, orders nothing. The wait is bounded: the transit runs with interrupts masked, so
+it is never preempted, and it takes one lock, the evicted endpoint's ticket lock, holding no other,
+so it waits at most for the hold sections of the other CPUs queued before it (at most the boot's CPU
+count less one), none of which waits on a transit.
 
 **Ordering.** A receiver's lock-free park and a call that finds no receiver meet as two stores and
 two loads: the receiver publishes its stamp, then loads `send_nonempty`, the endpoint's `receivers`
@@ -206,29 +212,23 @@ the same two writes in the same order, and the drain follows from whichever CPU 
 model in `ipc/recv_park/model.rs` runs every interleaving of a park, an eviction, a local and a
 locked call, a removal, the free of a receiver's capability with its interrupt drain, two such
 drains at once, and the last receiver's drain and dealloc, over the slots' real claim words, under
-x86-64's store buffering, and checks that each episode is claimed once and only for its endpoint,
+x86-64's store buffering, and checks that each wait is ended once and only for its endpoint,
 that no queued caller and parked receiver are left apart and no waiter is left on a drained
 endpoint, that no receive made through a freed capability takes a call or stays parked once the
 free's drain has returned, that such a drain loses no other receiver, that no receive made through
 the last capability is refused with `Interrupted`, that no claimed receiver is linked to a queue,
-that a removal that loses to a local claim returns only after the pin, that no step touches a freed
+that a removal that meets a local claim returns only after it, that no step touches a freed
 endpoint, and that no path waits on a transit holding a lock; each weakened variant of the protocol
 breaks one of these.
 
-**Commit after publish.** A receiver publishes and settles its record before its park commits, so a
-call can claim it, copy its message and wake it first; the wake coalesces, and the commit refuses
-with `RefusedWake`, which the receive reads as its delivery. On a commit refused for a teardown or
-an upcall the receiver withdraws its record and owns the refusal, stamping INTERRUPTED. When the
-withdrawal loses, a claimant owns the episode and may not have deposited yet, so the receiver stamps
-nothing, as a call's rollback leaves a won binding alone (`rollback_uncommitted_call`), and resumes
-only at the claimant's wake: it commits again with the upcall ignored (`commit_blocked_claimed`), as
-a call's park commits, and the upcall is delivered at the receive's return. An exit that wins that
-commit too leaves the receiver to its `schedule()`'s drain, which waits out the claimant's pin; a
-locked claimant sets the pin in the hold of the endpoint's lock that won the record, so the receiver
-passes through that lock first, and the one claim that takes no lock is a local call's, which
-finished on the receiver's CPU before it resumed. A timed receive stores its deadline before the
-publish and joins the sleep list after its commit; the add refuses when a claim has cleared the
-deadline.
+**Commit after publish.** A receiver publishes and settles its record before its wait commits, so a
+call can end the wait, copy its message and wake the receiver first; the commit then finds the wait
+over and its wake come, and the receiver runs on with the message. When the wait is over but its
+wake is still to come, the commit blocks for that wake. An exit or a pending upcall that the commit
+finds ends the wait there, with `Interrupted`, unless a call ended it first; the receiver then takes
+itself off its slot or queue (`ipc::finish_wait`) before it goes on. The upcall is delivered at the
+receive's return. A timed receive stores its deadline before the publish and joins the sleep list
+before its commit; the add lists nothing when a claim has cleared the deadline.
 
 **Slot hints.** An endpoint keeps, for each CPU of the boot, two bits naming the slot that CPU's
 table last took for its receive queue: CPU `c`'s are bits `2 * (c % 4)` and up of byte `c / 4` of
@@ -271,13 +271,18 @@ time. One free takes the count to zero, and it is the one that has every waiter 
 
 **Release when no receiver is left.** `release_waiters` releases the waiters of both queues,
 `DRAIN_BATCH_WAITERS` (16) per hold of `ep.lock` (`ipc::drain_in_batches`), with an interrupt window
-between batches; a waiter not yet released stays queued and unclaimed across the gap. For each it
+between batches; a waiter not yet released stays queued, its wait live, across the
+gap. For each it
 dequeues a queued caller, or claims a parked receiver (one published in a CPU's table, live or in an
 untaken transit, until a scan of the tables finds none, then a queued one, so that while a CPU's
 first receiver stays in its slot the receivers that queued behind it from that CPU follow it),
-stamps it `PARK_DISPOSITION_NO_RECEIVER` (a queued fault delivery `FAULT_OUTCOME_NO_RECEIVER`),
-removes a timed park's sleep-list entry, sets `wake_in_flight`, wakes it with `enqueue_and_wake`,
-and republishes `send_nonempty`. The Endpoint's dealloc runs the same drain. A call or receive that
+ends its wait, leaves it the result `NoReceiver` (a
+queued fault delivery `FAULT_OUTCOME_NO_RECEIVER`), removes a timed wait's sleep-list entry, wakes
+it with `enqueue_and_wake`,
+and republishes `send_nonempty`. A waiter whose wait is over is
+only taken off. One that is leaving, whose taker holds no lock yet, stays, and the drain opens an
+interrupt window and comes again until it is off, so a batch can answer that one is left when nobody
+waits. The Endpoint's dealloc runs the same drain. A call or receive that
 reads zero under `ep.lock` queues nothing, so the drain that follows the decrement to zero finds
 every earlier waiter: no waiter joins once the count is zero (a receiver that publishes after the
 drain's scan loads the count after its publish and retracts), so it returns with both queues and the
@@ -295,8 +300,8 @@ thread before it sends, while the capability is barred and still in its slot
 runs none: every thread bound to it is stopped before its slots are released, so no receive through
 one of its capabilities is left.
 
-The drain has two parts, each in batches as `release_waiters` runs, and stamps each receiver
-`PARK_DISPOSITION_INTERRUPTED`, or `PARK_DISPOSITION_NO_RECEIVER` when no Receive capability on the
+The drain has two parts, each in batches as `release_waiters` runs, and leaves each receiver the
+result `Interrupted`, or `NoReceiver` when no Receive capability on the
 endpoint is left, as a receive that begins then fails:
 
 1. The **cut** (`cut_receives`, `RecvQueue::next_cut`) ends the receives. It visits each CPU's slot
@@ -307,9 +312,11 @@ endpoint is left, as a receive that begins then fails:
    a receiver from a slot to the queue's tail with the round it finds, and one that did so before
    the cut visited its slot has an older round, since the round rises only after the last visit. The
    cut takes a time that grows with the CPUs and not with the receivers.
-2. The **wake** (`wake_ended`, `RecvQueue::take_ended`) takes the receivers at the queue's head
-   whose round is older than the one it read when it began, a batch at a time, and tells whether it
-   left one. The first receiver of that round or a later one ends it: a receiver that receives again
+2. The **wake** (`wake_ended`, `RecvQueue::take_ended`) ends the waits of the receivers at the
+   queue's head whose round is older than the one it read when it began, a batch at a time, and
+   tells whether it left one. A batch counts each receiver it looks at, one whose wait is over
+   already too: that one it only takes off, or leaves where it is when the thread is about to do so
+   itself. The first receiver of that round or a later one ends it: a receiver that receives again
    meanwhile joins behind it and is not ended twice, and receivers that keep joining do not prolong
    it. Who makes the batches after the first depends on the call, since the endpoint's holders
    choose how many wait. A delete makes one a step, with that round kept from one to the next. A
@@ -319,15 +326,15 @@ endpoint is left, as a receive that begins then fails:
    Reaper). The reaper begins with the round of the moment it takes the endpoint, so it wakes the
    receivers of every cut made before the hand-over. The rounds are compared modulo 2^32, so a
    queued receiver may not trail by half of that however long the reaper is kept from running: once
-   the first in the queue trails by 65,536 (`FAR_ROUNDS`), each cut has one receiver woken even when
+   the first in the queue trails by 65,536 (`FAR_ROUNDS`), each cut looks at one receiver even when
    the batch is used up.
 
 Between the two the ended receivers are the front of the queue. A call that comes then takes the
-newest queued receiver, unless that one's receive has ended too, so it finds one that may take it,
-or that there is none, in one step. A cancel, an expiry or a stop removes an ended receiver as any
-other. A path that frees such a capability holds a revoke back only for its cuts, and wakes after
-([capability-internals.md](capability-internals.md#what-a-leaving-capability-owes) § What a Leaving
-Capability Owes).
+newest queued receiver whose wait is live, unless that one's receive has ended too, so it walks past
+none of the ended receivers. An upcall, an expiry or a stop ends the wait of an ended receiver as
+any other. A path that frees such a capability holds a revoke back only for its cuts, and wakes
+after ([capability-internals.md](capability-internals.md#what-a-leaving-capability-owes) § What a
+Leaving Capability Owes).
 
 Two drains of one endpoint interleave freely, each wake stopping at its own round; what one takes
 the other need not. The drain leaves the send queue alone and waits for no transit, since nothing is
@@ -345,51 +352,52 @@ freed after it: the endpoint's dealloc waits for them.
    (above), and the cap handles; pre-validate the cap slots, and, when a
    receive came through a Receive capability among them, return NoReceiver
    if receivers == 0, then end the receives made through those capabilities
-   (end_carried_receives; § Wait Queues, Interrupt drain), open the park
-   episode (open_call_episode);
+   (end_carried_receives; § Wait Queues, Interrupt drain);
    a non-zero timeout_ms (arg 2's high half) gives the call's deadline
 3. With interrupts masked and no lock held, when receivers != 0 and this CPU
    queues no thread but its idle thread: claim the receiver this CPU's
-   parked-receiver table holds for the endpoint (the local claim, which pins
-   it: § Wait Queues); on a win, recv_tcb is that receiver, and the call
+   parked-receiver table holds for the endpoint and end its wait (the local
+   claim: § Wait Queues); on a win, recv_tcb is that receiver, and the call
    continues at b with no endpoint lock, skipping d
    Otherwise acquire endpoint lock; if receivers == 0, release it and return
    NoReceiver (endpoint_call returns CallRendezvous::NoReceiver before
    touching the caller or either queue)
 4. if a receiver is queued or published in a table:
    // Fast path: receiver is already waiting
-   a. recv_tcb = the head of the recv queue (dequeued), else a receiver
-      published for the endpoint in a CPU's table, the CPUs scanned in index
+   a. recv_tcb = the first of the recv queue whose wait is live (its wait
+      ended by the exchange of its word, and dequeued; those before it
+      whose wait is over are taken off), else a receiver published for
+      the endpoint in a CPU's table, the CPUs scanned in index
       order, those of the caller's NUMA node first on a machine of more than
       one node (claim_slot_receiver; claimed, live or in an untaken transit:
-      § Wait Queues); the claim owns its receive, so a timed receive's
-      sleep-list entry is removed (cancel_timed_entry)
-   b. Pin current_tcb for its eventual reply wake (wake_in_flight = 1),
-      store a timed call's sleep_deadline, publish the caller binding (the
-      server's reply capability): recv_tcb.reply_tcb = current_tcb (Release
-      store into an empty slot; the server's receive released any earlier
-      binding), then claim recv_tcb for its wake (recv_tcb.wake_in_flight = 1)
-   c. commit_blocked_under_local_lock(current_tcb, BlockedOnReply or
-      BlockedOnFault, recv_tcb); on a refusal, roll the binding back
-      (rollback_uncommitted_call, which clears the deadline on its win); on
-      a commit of a timed call, sleep_list_add, which refuses when a claim
-      of the binding since the publish already cleared the deadline
-      (thread-lifecycle-and-sleep.md § Sleep List Invariants, invariant 8)
+      § Wait Queues); this call ended its wait, so a timed receive's
+      sleep-list entry is removed (cancel_timed_entry) and recv_tcb is this
+      call's until its wake
+   b. Begin current_tcb's wait at the server (begin_wait, Named::ByServer),
+      publish the caller binding (the server's reply capability):
+      recv_tcb.reply_tcb = current_tcb (Release store into an empty slot;
+      the server's receive released any earlier binding), and arm a timed
+      call's sleep-list entry (arm_timed_park)
+   c. commit_wait(current_tcb, BlockedOnReply or BlockedOnFault, recv_tcb).
+      An exit or a pending upcall ends the wait there, with INTERRUPTED
+      (REDELIVER for a fault delivery), and takes current_tcb back from the
+      server; the thread then runs on, and the server gets the message all
+      the same
    d. Release endpoint lock
    e. Copy the staged message into recv_tcb.ipc_msg (copy_message), which
-      the dequeue claim (recv_tcb's wake_in_flight pin) owns until the wake:
+      this call owns from the end of recv_tcb's wait until the wake:
       the label, the badge, the counts, and the counted data words and
       handles (the receiver writes the words to its own message registers or
       page when it resumes)
    f. Transfer capability slots in the caller's context, replacing the
       handles in recv_tcb.ipc_msg with the delivered ones (deliver_call_caps;
       a refusal delivers zero caps; see capability-internals.md)
-   g. Wake recv_tcb on its selected CPU: a pass after a committed park
+   g. Wake recv_tcb on its selected CPU: a pass after a committed wait
       with wake_passing, which reserves it on this CPU instead of linking
       it; any other wake with enqueue_and_wake
-   h. Release the endpoint pin and call the scheduler whether the park
-      committed or was refused (a refused park that left the thread
-      runnable is requeued), in finish_call's order: the release is the
+   h. Release the endpoint pin and call the scheduler whether the thread
+      blocked or runs on (one that runs on is requeued), in finish_call's
+      order: the release is the
       decrement alone (PinnedCap::release); with a reservation and a
       release that was not the endpoint's last, schedule_passing, which
       switches to recv_tcb directly when it would be dispatched next and
@@ -398,29 +406,32 @@ freed after it: the endpoint's dealloc waits for them.
       then schedule(), so no interrupt window opens over an unsettled
       reservation; without one, the teardown if the release was last,
       then schedule() (scheduling-internals.md § Wake Protocol
-      Invariants, "The direct switch"); then return through the
-      disposition
+      Invariants, "The direct switch"); then return through the wait's
+      end (finish_wait, § Wait Results)
 
 5. else (no receiver yet):
    // Slow path, all under the endpoint lock until step e
-   a. Leave the message staged in current_tcb.ipc_msg, which the endpoint
-      lock owns from the append, for the receive that binds the caller
+   a. Leave the message staged in current_tcb.ipc_msg, which is not
+      written while current_tcb is queued, for the receive that binds it
    b. Append current_tcb to the endpoint's send queue (send_nonempty = 1,
       SeqCst), then scan the tables again: a receiver published meanwhile is
       claimed, current_tcb is unlinked from the send queue, and the call
       continues at 4b (§ Wait Queues, Ordering)
-   c. commit_blocked_under_local_lock(current_tcb, BlockedOnSend, ep);
-      on a refusal, unlink current_tcb from the send queue and stamp the
-      call cancelled (INTERRUPTED, or REDELIVER for a fault delivery); on a
-      commit of a timed call, arm its sleep-list entry (arm_timed_park),
-      which then bounds the reply park too
-   d. If the park committed, notify the endpoint's wait set (waitset_notify),
-      for every call queued, not only the first
-      (§ Wait Set, Readiness Notification)
+   c. Begin current_tcb's wait in the queue (begin_wait, Named::InQueue),
+      and arm a timed call's sleep-list entry (arm_timed_park), which then
+      bounds its wait for the reply too
+   d. Notify the endpoint's wait set, for every call queued, not only the
+      first (§ Wait Set, Readiness Notification). When the receive queue or
+      the set's queue holds more threads whose wait is over than one hold
+      passes, go on past them (QueuedCall::go_on), with an interrupt window
+      between two holds: a receiver found there takes the call as at 4b
+      (wait-protocol.md § Waits That Are Over). Then commit_wait(current_tcb,
+      BlockedOnSend, ep), which an exit or a pending upcall ends there
    e. Release endpoint lock
-   f. Call the scheduler whether the park committed or was refused (a
-      refused park that left the thread runnable is requeued), then
-      return through the disposition
+   f. Call the scheduler whether the thread blocked or runs on (one that
+      runs on is requeued), then return through the wait's end
+      (finish_wait), which first takes it off the queue when an event from
+      outside ended the wait
 ```
 
 **Message copy:** The label, counts, and badge travel in saved register state
@@ -459,27 +470,26 @@ no syscall on either side. Nothing is allocated on the path.
    its read section (capability-internals.md § Receives Through a
    Capability), and pre-allocate the worst-case cap-slot headroom in the
    server's CSpace (a failure returns here and leaves any earlier binding in
-   place); open the park episode
+   place)
 2. Release an unreplied caller (release_unreplied_caller, no lock held):
    swap current_tcb.reply_tcb to null; if it held a caller bound by an
-   earlier receive the server never replied to, stamp that caller's call
-   cancelled (INTERRUPTED, or KILL for a fault-blocked caller) and
-   enqueue_and_wake it. The binding published below therefore never
+   earlier receive the server never replied to, end that caller's wait with
+   INTERRUPTED (KILL for a fault delivery) and enqueue_and_wake it. The
+   binding published below therefore never
    overwrites another.
 3. When receivers != 0 and send_nonempty is 0, park in this CPU's
    parked-receiver table, with interrupts masked and no lock held (§ Wait
    Queues): choose a slot (a choice of the queue continues below), evict
-   its record if it holds another endpoint's, store context_saved = 0 and a
-   timed receive's sleep_deadline, publish the record as tentative, then load
+   its record if it holds another endpoint's, store context_saved = 0, begin the wait
+   (begin_wait), store a timed receive's sleep_deadline, publish the record
+   as tentative, then load
    send_nonempty, receivers and the header of endpoint_cap's slot (SeqCst);
    if a caller is queued, no receiver is left, or the slot no longer holds
-   the capability, used and not barred, retract the record and continue
-   below. Otherwise settle
-   it live and commit_blocked_under_local_lock(current_tcb, BlockedOnRecv,
-   ep): on a commit, a bounded receive's sleep_list_add, and
-   RecvMiss::NoSender; on a refusal, the withdrawal (a won one stamps
-   INTERRUPTED for a RefusedCancel; a lost one leaves the claimant's
-   deposit), and RecvMiss::ParkRefused; then step 5d
+   the capability, used and not barred, retract the record, take
+   the wait back (WaitWord::disarm) and continue below. Otherwise settle it
+   live, add a bounded receive to the sleep list (sleep_list_add, which
+   lists nothing when a claim since the publish cleared the deadline), and
+   commit_wait(current_tcb, BlockedOnRecv, ep); then step 5d
    Otherwise acquire endpoint lock and read the header of endpoint_cap's
    slot, then receivers, in that order (§ Wait Queues, Ordering); if
    receivers == 0, release the lock and return NoReceiver
@@ -487,26 +497,27 @@ no syscall on either side. Nothing is allocated on the path.
    and not barred, release it and return Interrupted (RecvMiss::Interrupted)
 4. if the send queue is non-empty (bind_next_sender):
    // Fast path: a sender is waiting
-   a. sender_tcb = head of the send queue (dequeued); copy its staged
+   a. sender_tcb = the first of the send queue; copy its staged
       message into current_tcb.ipc_msg (copy_message, as in the Call Path)
       and keep its CSpace identity (cspace_id, cspace_epoch)
-   b. if the send queue is now empty: send_nonempty = 0
-   c. Claim sender_tcb for the reply wake (wake_in_flight = 1)
-   d. commit_reply_rebind_under_local_lock(sender_tcb, BlockedOnReply or
-      BlockedOnFault, current_tcb): under sender_tcb's sched_lock, publish
+   b. bind_queued_caller(sender_tcb, BlockedOnReply or BlockedOnFault,
+      current_tcb): under sender_tcb's sched_lock, move its wait from the
+      queue to the server by an exchange of its word, dequeue it, publish
       the caller binding (the server's reply capability) by
       current_tcb.reply_tcb.swap(sender_tcb), the server taking the
-      sender's turn with it (turn::rebind_reply), and commit the transition; a
-      timed call keeps its sleep-list entry, which bounds the reply park
-      too. If the sender exited meanwhile, nothing is
-      published: the commit removes a timed call's entry, and the receive,
-      whose dequeue claimed the episode, stamps the sender cancelled,
-      clears its wake_in_flight, and retries from a with the next sender;
-      with none left, it empties current_tcb.ipc_msg, so no word of the
-      skipped sender's message stays in the server
-   e. Release endpoint lock. From here sender_tcb is not read: once the
-      binding is published, a timed call's expiry, or a teardown can
-      claim it and wake the sender, which can exit and be freed
+      sender's turn with it (turn::rebind_reply), and write the new
+      ipc_state and blocked_on_object; a timed call keeps its sleep-list
+      entry, which bounds its wait for the reply too. If the sender's wait
+      is over, nothing is published: the sender is taken off, unless
+      somebody else is about to do that, and the receive goes on from a with
+      the next sender; with none left, it empties current_tcb.ipc_msg, so no
+      word of the skipped sender's message stays in the server
+   c. if the send queue is now empty: send_nonempty = 0
+   d. After PAST_PER_HOLD senders whose waits are over the hold ends: the
+      server is queued as at 5a, takes interrupts, and goes on past them
+      (receive_past; wait-protocol.md § Waits That Are Over)
+   e. Release endpoint lock. From here sender_tcb is not read: an event from
+      outside can end its wait, and it can exit and be freed
    f. Deliver the message copied in a from current_tcb.ipc_msg
       (label/counts plus the data words read at call time) into the
       server's trap frame (its message registers within
@@ -517,29 +528,25 @@ no syscall on either side. Nothing is allocated on the path.
 
 5. else (no sender yet):
    // Slow path, all under the endpoint lock until step c
-   a. Append current_tcb to the endpoint's recv queue, recording recv_round
-      in it
-   b. commit_blocked_under_local_lock(current_tcb, BlockedOnRecv, ep); on a
-      refusal, unlink current_tcb from the recv queue, and stamp INTERRUPTED
-     if the refusal was a teardown or a pending upcall (RefusedCancel); on a
-      commit of a bounded receive, arm its sleep-list entry (arm_timed_park).
-      endpoint_recv reports a commit as RecvMiss::NoSender and a refusal as
-      RecvMiss::ParkRefused
+   a. Begin current_tcb's wait (begin_wait), append current_tcb to the
+      endpoint's recv queue, recording recv_round in it, and arm a bounded
+      receive's sleep-list entry (arm_timed_park)
+   b. commit_wait(current_tcb, BlockedOnRecv, ep), which an exit or a
+      pending upcall ends there. endpoint_recv reports a commit that blocks
+      as RecvMiss::NoSender and one that runs on as RecvMiss::WaitOver
    c. Release endpoint lock
-   d. Call the scheduler whether the park committed or was refused (a
-      refused park that left the thread runnable is requeued), then
-      return through the disposition (consume_park_cancel: TIMED_OUT
-      returns WouldBlock, INTERRUPTED returns Interrupted, NO_RECEIVER
-      returns NoReceiver)
+   d. Call the scheduler whether the thread blocked or runs on (one that
+      runs on is requeued), then return through the wait's end
+      (finish_wait): Delivered returns the message, TimedOut WouldBlock,
+      Interrupted Interrupted, NoReceiver NoReceiver
 ```
 
 **Try-once receive** (`timeout_ms == WAIT_TRY_ONCE`, `endpoint_try_recv`). Step 1 runs as above;
 step 2 does not. Under the endpoint lock the receive runs step 4 (`bind_next_sender`), and when no
 live sender is queued it returns `WouldBlock` without parking, leaving `reply_tcb` as it was, so a
 reply the server still owes reaches its caller. When it binds a sender, the rebind's swap returns
-the binding it displaced, a caller of an earlier unreplied receive whose episode the swap claimed,
-and the receive releases it as step 2 would (`release_displaced_caller`) once the endpoint lock is
-released.
+the binding it displaced, a caller of an earlier unreplied receive that the swap took off, and the
+receive releases it as step 2 would (`release_displaced_caller`) once the endpoint lock is released.
 
 ### Reply Path
 
@@ -549,13 +556,14 @@ released.
 1. Claim the binding before anything reads the caller (endpoint_reply):
    load current_tcb.reply_tcb (Acquire) and CAS it from the loaded caller
    to null (the reply capability is this caller binding, a per-thread field
-   outside the CSpace). The won claim keeps caller_tcb live: its
-   wake_in_flight pin, set when its park published the binding, waits for
-   this reply's wake, and the caller's dealloc_object(Thread) waits for
-   that pin. On the win, remove a timed call's sleep-list entry
-   (cancel_timed_entry). A null binding or a lost CAS (a concurrent
-   canceller, or the timer's expiry, owns the caller's wake) means no
-   caller: still read the data words and pre-validate the reply cap slots,
+   outside the CSpace). Then end the
+   caller's wait by the exchange of its word (end_call), and remove a timed
+   call's sleep-list entry (cancel_timed_entry). The word keeps caller_tcb
+   live from then until this reply's wake: the caller's
+   dealloc_object(Thread) waits until no server has it and no wake is owed.
+   A null binding, a lost CAS (the caller took itself, or was taken, back),
+   or a wait that another event ended first (end_call then lets the caller
+   go) means no caller: still read the data words and pre-validate the reply cap slots,
    return the first error they raise, else InvalidCapability
 2. If caller_tcb is BlockedOnFault (a fault reply, `reply_to_fault`,
    whose caps the kernel ignores but a REDIRECT reply's one): record
@@ -569,21 +577,22 @@ released.
    deposit the label and data word 0 (the decline reason or the redirect
    word, when sent and readable, by `deposit_reply_word`, from MR0 within
    MSG_REGS_DATA_MAX words), with the named
-   cap's badge for REDIRECTED, in caller_tcb's ipc_msg; stamp the episode,
-   and go to step 6, a REDIRECT_REFUSED reply with its error
-3. Stage the reply in caller_tcb.ipc_msg, which the won claim owns: its
-   label, its data words and its cap handles; pre-validate the reply cap
+   cap's badge for REDIRECTED, in caller_tcb's ipc_msg; and go to
+   step 6, a REDIRECT_REFUSED reply with its error
+3. Stage the reply in caller_tcb.ipc_msg, which this reply owns until the
+   wake: its label, its data words and its cap handles; pre-validate the reply cap
    slots; on a failure, deposit the IPC_REPLY_TRANSFER_FAILED reply
-   instead, stamp REPLY, and go to step 6 with the error (`reply_to_call`)
+   instead, leave the result Reply, and go to step 6 with the error
+   (`reply_to_call`)
 4. Transfer reply capability slots into the caller's CSpace (resolved
    through the registry from caller_tcb's cspace_id/epoch), which the
    transfer grows when it has too few free slots; if the transfer fails,
    the growth included, deposit the IPC_REPLY_TRANSFER_FAILED reply
-   instead, stamp REPLY, and go to step 6 with the error
+   instead, leave the result Reply, and go to step 6 with the error
 5. Replace the handles in caller_tcb.ipc_msg with the cap results (the
    label and count for the caller's return registers and the data words
    for it to write to its own message registers or IPC buffer page when it
-   resumes are already there) and stamp REPLY
+   resumes are already there) and leave the result Reply
 6. Move caller_tcb's turn back out of the server's word (return_turn),
    once, whatever steps 2 to 5 did (finish_reply); with an error from
    them, wake caller_tcb as step 7 does with WakeHint::None and return the
@@ -612,17 +621,16 @@ on").
 2. Reply Path steps 1 to 6 (deposit_reply): a failure returns here without
    receiving, its pending caller already given its turn back and woken
    with the IPC_REPLY_TRANSFER_FAILED reply, or a faulter whose REDIRECT
-   reply was refused with the unhandled outcome. On success the claimed
-   caller, a SYS_IPC_CALL caller or a faulter alike, stays pinned by the
-   won claim, its deposit stamped and its turn given back, and its wake is
-   owed
-3. Open the park episode and receive, as Receive Path steps 3 to 5
+   reply was refused with the unhandled outcome. On success the replied
+   caller, a SYS_IPC_CALL caller or a faulter alike, has its result and its
+   turn, and its wake is owed, which keeps it live
+3. Receive, as Receive Path steps 3 to 5
    (receive_on). Step 2 of the Receive Path is not run: the binding was
    consumed in step 2. The receive reports a bound sender (step 4), a
-   committed park, or a refused park (endpoint_recv's RecvMiss::ParkRefused),
-   or fails; drop the endpoint pin
+   committed wait, or a wait that was over by its commit (endpoint_recv's
+   RecvMiss::WaitOver), or fails; drop the endpoint pin
 4. Wake the owed caller (wake_replied): with WakeHint::Sync after a
-   committed park, through wake_passing when the wake is a pass
+   committed wait, through wake_passing when the wake is a pass
    (wake_replied_passing), the server then blocking in this syscall's
    schedule_passing, which switches to a caller passed on this CPU
    directly when it would be dispatched next;
@@ -639,9 +647,9 @@ on").
    server's levels are read before the wake, after which the caller may
    run and exit elsewhere
 5. Deliver as SYS_IPC_RECV does: a bound message at once (Receive Path
-   step 4f), a park's message through schedule() and the disposition
-   (step 5d), which also requeues a refused park's server at the tail of
-   its level
+   step 4f), a wait's message through schedule() and the wait's end
+   (step 5d), which also requeues a server that runs on at the tail of its
+   level
 6. When step 4's WakerRuns wake placed the caller at the tail of this CPU's
    queue and the server does not outrank it (run_queue::outranks; an RT
    caller in practice), yield before the return to user mode, after a
@@ -650,137 +658,72 @@ on").
    behind the caller
 ```
 
-Between steps 2 and 4 the caller is pinned and parked `BlockedOnReply`: its `wake_in_flight` pin
-holds off its `dealloc_object(Thread)`, whose wait spins without a lock, so the receive's endpoint
-lock and `sched_lock` holds cannot deadlock against it, and no canceller can claim it, the
-`reply_tcb` CAS having cleared the binding.
+Between steps 2 and 4 the caller is `BlockedOnReply` with its wait over and its wake owed: the owed
+wake holds off its `dealloc_object(Thread)`, whose wait spins without a lock, so the receive's
+endpoint lock and `sched_lock` holds cannot deadlock against it, and no other event finds its wait
+live.
 
-### Park Dispositions and Episodes
+### Wait Results
 
-Every park is an **episode**. The TCB carries `park_disposition`
-(`NONE`/`REPLY`/`INTERRUPTED`/`TIMED_OUT`/`NO_RECEIVER`, `TIMED_OUT` stamped only by the
-sleep-list timer's expiry of a timed IPC park, `NO_RECEIVER` (= 4) only by the
-endpoint's drain); debug builds add
-`park_episode`/`deposit_episode` counters for the call/fault protocol's
-tripwire. A `sys_ipc_call` episode has exactly one deposit (fail-closed,
-below); the non-call parking surfaces (`sys_notification_wait`,
-`sys_event_recv`, `sys_ipc_recv`, `sys_wait_set_wait`, `sys_thread_sleep`)
-use the disposition only as a cancellation channel (fail-open, below).
+Whoever ends a thread's wait leaves the wait's result in its TCB before it wakes the thread, and the
+thread reads it when it goes on. [wait-protocol.md](wait-protocol.md) § The Wait Word has the word
+by whose exchange one event ends the wait, so exactly one result is left, and the thread goes on
+only once nothing names it for that wait (`ipc::finish_wait`, `WaitWord::is_idle`).
 
-**Episode start (ownership window).** Every parking syscall resets `park_disposition = NONE`
-*before* its source-side registration publishes any claimable state (`reply_tcb`, a wait-queue link
-— an endpoint queue or a source's waiter queue — or the Blocked commit for a plain sleep) —
-`sys_ipc_call` via `open_call_episode` (which also bumps `park_episode`), the non-call surfaces via
-`open_park_episode` (no bump: their genuine wakers deliberately do not stamp, so the open/stamp
-counter pairing holds only for call/fault episodes). Until that publication the parking thread
-exclusively owns its wake fields, so the reset cannot race a deposit. Each fault delivery
-(`deliver_once` in `ipc::fault`) bumps the episode the same way, after its `fault_outcome =
-Pending` reset, which `pin_binding` makes under the thread's `sched_lock` with the binding read
-that opens the delivery.
+A wait of a system call has its result in `wait_result` (`WaitResult`):
 
-**Claim-then-stamp rule.** A site may stamp the episode only after winning
-the episode's exclusive wake claim. Per the DEPOSIT model
-([scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy) rule 8 /
-[sched-ipc-redesign.md](sched-ipc-redesign.md) § 2.1) every call/fault-episode deposit carries
-a disposition, while the non-call surfaces stamp only on cancellation (below);
-the resume remains deposit-read, never re-check. Stamps are Release-ordered after
-the payload write; the resume's Acquire load orders the payload reads after
-it. The wake chain (stamp → `enqueue_and_wake`'s `sched_lock`/run-queue
-Release → dispatch Acquire → resume) carries the stamp; for the
-wake-before-park refusal, `wake_pending` is written and consumed under the
-same `(*tcb).sched_lock`, which carries it to the refusing parker (see
-[scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy) rule 8).
-
-| Deposit site | Exclusive claim | Stamp |
+| Result | Left by | What the thread returns |
 |---|---|---|
-| `deposit_reply` normal arm (`SYS_IPC_REPLY`, `SYS_IPC_REPLY_RECV`) | `reply_tcb` CAS won in `endpoint_reply` | episode + REPLY (after cap-result writes) |
-| `deposit_reply` payload, cap-validation, or cap-transfer refusal arm (`reply_to_call`) | same CAS | episode + REPLY (the synthetic `IPC_REPLY_TRANSFER_FAILED` message, with no reply staged; the server receives the error) |
-| `deposit_reply` fault arm (`reply_to_fault`) | same CAS | episode only (`fault_outcome` carries RESUME, DECLINED, FORWARDED, REDIRECTED, or REDIRECT_REFUSED; a DECLINED, FORWARDED, or REDIRECTED reply's label and word go to `ipc_msg`) |
-| `release_unreplied_caller` (`SYS_IPC_RECV` entry, a caller bound by an earlier unreplied receive) | `reply_tcb.swap(null)` non-null | episode + INTERRUPTED (faulter: episode + KILL) |
-| `release_displaced_caller` after a try-once receive's rebind (`endpoint_try_recv`, a caller bound by an earlier unreplied receive) | the rebind's `reply_tcb.swap(sender)` returning non-null | episode + INTERRUPTED (faulter: episode + KILL) |
-| `cancel_for_timeout` (the sleep-list timer's expiry of a timed `SYS_IPC_CALL`, `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`, `SYS_WAIT_SET_WAIT`, `SYS_NOTIFICATION_WAIT`, or `SYS_EVENT_RECV` park): the `cancel_ipc_block` BlockedOnSend, BlockedOnReply, BlockedOnRecv, WaitSet, Notification, and EventQueue arms, never a fault park; the source lock is tried at most `TIMER_SOURCE_TRIES` times per tick, and a park whose source stays busy is carried and retried at a later tick, each tick's first retry waiting in the source lock's ticket queue | the claim of the same arm, gated on the popped park (`ipc_state` and `park_seq` unchanged; for a call, the same `call_episode` in its send or reply park) | episode + TIMED_OUT, with `wake_in_flight = 1` set in the claim's hold (kept, on the BlockedOnReply arm) for the timer's own `enqueue_and_wake`; the woken syscall returns `WouldBlock`, or for `SYS_NOTIFICATION_WAIT` success with no bits ([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Sleep List Invariants, invariant 6) |
-| `cancel_ipc_block` BlockedOnReply / BlockedOnFault arms | `reply_tcb` CAS | episode + INTERRUPTED / episode + REDELIVER |
-| `ipc::fault::claim_fault_park` (a fault-handler binding change, `redeliver_in_flight`), received arm | `reply_tcb` CAS under the faulter's `sched_lock` behind a `blocked_on_object` re-read | episode only (`fault_outcome` carries REDELIVER) |
-| `ipc::fault::claim_fault_park`, queued arm | send-queue unlink of the snapshotted park (`park_seq` equal to the binder's snapshot) under `ep.lock` | episode only (`fault_outcome` carries REDELIVER) |
-| `cancel_ipc_block` BlockedOnSend arm | send-queue unlink of the snapshotted park (`park_seq` equal to the cancel's snapshot) under `ep.lock` (a lost unlink hands the episode to the racing rebind chain, to the endpoint's drain, or to a concurrent cancel that already claimed it; or the thread's own `dealloc_object(Thread)` unlinked it, unstamped, as it dies) | episode + INTERRUPTED (faulter: episode + REDELIVER) |
-| `dealloc_object(Thread)` reply-bound wake | `reply_tcb` CAS after the off-CPU and wake-in-flight gates, under no lock | episode + INTERRUPTED (faulter: episode + KILL) |
-| `endpoint_call` rendezvous commit-fail teardown | teardown `reply_tcb` CAS win | episode + INTERRUPTED / REDELIVER |
-| `endpoint_call` send-queue commit-fail teardown | `ep.lock` held continuously from link to unlink | episode + INTERRUPTED / REDELIVER |
-| `bind_next_sender` refused-rebind teardown (`endpoint_recv`, `endpoint_try_recv`) | the send-queue dequeue under `ep.lock`; the refused rebind published nothing (stamped before the wake-in-flight release — a dying caller's dealloc may free the TCB after it) | episode + INTERRUPTED / REDELIVER |
-| `dealloc_object(Thread)` dying-client detach arms | `reply_tcb` CAS | **no stamp** — the claimed thread is the one being freed; it never resumes |
-| `cancel_ipc_block` BlockedOnRecv arm | recv-queue unlink of the snapshotted park (`park_seq` equal to the cancel's snapshot) under `ep.lock` (a lost unlink means one of: a caller already deposited into `ipc_msg` (its delivery stands); a drain of the endpoint stamped the park `NO_RECEIVER` or `INTERRUPTED`; a concurrent cancel already claimed it; or the thread's own `dealloc_object(Thread)` unlinked it, unstamped, as it dies) | INTERRUPTED |
-| `cancel_ipc_block` BlockedOnNotification / EventQueue / WaitSet arms | removal of the snapshotted park (`park_seq` equal to the cancel's snapshot) from the source's waiter queue under the source lock (every genuine waker claims under the same lock) | INTERRUPTED |
-| `cancel_ipc_block` plain-sleep cleanup | `sleep_list_remove` returning `true` under the target's `sched_lock` (the deadline was still pending; the timer pop clears it under the same sleep-list lock, its `sleep_cpu`'s, and a commit→add window cancel makes the later add refuse) | INTERRUPTED |
-| `cancel_for_upcall` (a posted upcall, `ipc::upcall::post`): the `cancel_ipc_block` arms but BlockedOnFault, BlockedOnSend and BlockedOnReply (a fault sender's or a call's park), which its snapshot refuses, as does a delivering thread | the claim of the same arm; the BlockedOnReply arm also refuses an upcall's claim in its own hold | episode + INTERRUPTED, with `wake_in_flight = 1` set in the claim's hold for the poster's own `enqueue_and_wake`; the woken syscall returns `Interrupted` ([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Upcall Cancel-and-Wake Protocol) |
-| `dealloc_object(Notification)` wake of every waiter (`interrupt_waiters_batch`) | removal from the waiter queue under `sig.lock` | INTERRUPTED |
-| `event_queue_drop` (`dealloc_object(EventQueue)`) wake of every waiter | removal from the waiter queue under `eq.lock` | INTERRUPTED |
-| `wait_set_drop` (`dealloc_object(WaitSet)`) wake of every waiter | removal from the waiter queue under `ws.lock` | INTERRUPTED |
-| the endpoint's send-queue drain (`release_waiters` and its batches, run, when the last capability with the Receive right left its slot, by the delete of a capability of the `CSpace`'s own, by the teardown of a `CSpace` that held it, and by the reaper otherwise, and by `dealloc_object(Endpoint)`) | dequeue under `ep.lock`, one batch per hold | episode + NO_RECEIVER (faulter: episode, `fault_outcome` = `FAULT_OUTCOME_NO_RECEIVER` (8)) |
-| the endpoint's recv-queue drain (`release_waiters`) | dequeue under `ep.lock`, one batch per hold | NO_RECEIVER |
-| the endpoint's interrupt drain (`cut_receives` and `wake_ended`, run when a capability that a receive came through left its slot, and by `end_carried_receives` before a call sends one) | the slot record's claim, or the dequeue, under `ep.lock`, one batch per hold | INTERRUPTED |
-| park-helper refused-commit rollbacks (`notification_wait`, `event_queue_recv`, `waitset_wait`, `endpoint_recv`'s recv-queue park) | source lock held continuously from publish to rollback — no waker ever saw the queued entry | INTERRUPTED on `ParkCommit::RefusedCancel` only; a `RefusedWake` rollback must leave the coalesced deposit deliverable |
-| `endpoint_recv`'s slot-park refused-commit rollback (`park_in_slot`, whose record is published without a lock) | the won withdrawal of its slot record; a lost withdrawal leaves the episode with the claimant: after a `RefusedCancel` the server commits again through `commit_blocked_claimed` for the claimant's wake, and after a `RefusedWake` the claimant's wake has already coalesced and the resume reads its deposit | INTERRUPTED on `ParkCommit::RefusedCancel` only, and only after a won withdrawal; a `RefusedWake` rollback must leave the coalesced deposit deliverable |
+| `Delivered` | the thread, when it begins the wait (`begin_wait`); an event that gives it what it waits for leaves this as it is and writes `wakeup_value` and `wakeup_tag`, or for a receive `ipc_msg` | the bits, the entry, the member's badge or the message. A call and a sleep never end with it |
+| `Reply` | the server's reply (`endpoint_reply`), after the reply is in `ipc_msg`; a payload, capability-validation or capability-transfer refusal leaves the synthetic `IPC_REPLY_TRANSFER_FAILED` message there (`reply_to_call`), and the server receives the error | the message in `ipc_msg` |
+| `Interrupted` | a posted upcall (`ipc::upcall::post`, or the commit of the wait that finds one pending); the end of the object waited at (`notification_drop`, the event queue's and the wait set's); a server that lets its caller go (`release_unreplied_caller`, `release_displaced_caller`) or is freed (`release_bound_client`); for a receive, the interrupt drain of its capability | `Interrupted` |
+| `TimedOut` | the sleep-list timer (`sleep_check_wakeups`), for a wait with a deadline | `WouldBlock`; for `SYS_NOTIFICATION_WAIT` success with no bits, and for `SYS_THREAD_SLEEP` success |
+| `NoReceiver` | the drain of an endpoint with no Receive capability left (`release_waiters`), and the interrupt drain when the endpoint has none left | `NoReceiver` |
 
-**Resume (call/fault episodes — fail-closed).** `sys_ipc_call` consumes the
-disposition: REPLY reads `ipc_msg`; INTERRUPTED returns `Interrupted`,
-TIMED_OUT returns `WouldBlock`, and NO_RECEIVER returns `NoReceiver`, none touching `ipc_msg`;
-NONE is a protocol violation: debug builds assert (naming tid/park-episode/deposit-episode — the
-#352-class spurious-resume tripwire, also checked in `fault_dispatch`'s
-resume), release builds fail closed with
-`Interrupted` rather than surfacing stale `ipc_msg` bytes as a success.
-`fault_dispatch`'s resume fails closed the same way: REDELIVER makes the delivery again under the
-binding current then, FORWARDED makes it again through the exception class (a decline for a
-kernel copy's fault), REDIRECTED makes it again to the endpoint in `fault_redirect`, and any other
-`fault_outcome` than RESUME, a PENDING left by an unstamped wake included, is the unhandled outcome
-(`FAULT_OUTCOME_NO_RECEIVER` takes the declined cause of a forwarded fault, else
-`KillCause::NoReceiver`): it kills the thread, or, for the fault of a restartable syscall's user
-copy (`copy_fault_dispatch`), fails that syscall with `InvalidAddress`, or, for an upcall
-delivery, drops the upcall and resumes the thread (the `fault_outcome` row of
-[scheduling-internals.md § Atomic Ordering Invariants](scheduling-internals.md#atomic-ordering-invariants)).
+With any result but `Delivered` and `Reply` the values in the TCB are left from an earlier wait, and
+the system call returns none of them. A thread whose end ends its wait never reads a result.
 
-**Resume (non-call parks — fail-open).** Each non-call parking syscall
-consumes the disposition before reading its wake deposit, via
-`consume_park_interrupted`, or `consume_park_cancel` for the parks the timer
-expires as a cancel (`sys_ipc_recv`, `sys_wait_set_wait`, `sys_notification_wait`,
-`sys_event_recv`): INTERRUPTED returns `Interrupted`, TIMED_OUT `WouldBlock` (for
-`sys_notification_wait`, success with no bits), and, for `sys_ipc_recv`, NO_RECEIVER `NoReceiver`,
-without reading
-`wakeup_value`/`ipc_msg` (it clears the per-surface leftovers instead);
-NONE proceeds on the normal deposit-read path. Fail-open is required, not a
-convenience: genuine wakers for these surfaces do not stamp, because a
-coalesced wake-before-park deposit (`ParkCommit::RefusedWake`) has no
-claimable episode to stamp, and a recv whose cancel lost the unlink race to a
-concurrent `endpoint_call` must still publish the already-deposited message —
-its caller is parked `BlockedOnReply` on it and would otherwise be stranded.
-A fail-closed consume here would turn every unstamped genuine wake into a
-lost wakeup. The cancellation claims are exclusive against all genuine wakers
-(same source lock / sleep-list lock), so INTERRUPTED-stamped episodes are
-exactly the cancelled ones, and TIMED_OUT-stamped ones exactly the expired
-ones. The pre-#363 trap-frame `Interrupted` pokes are gone: every resume
-rewrites the return registers, so a poke never survived — the disposition is
-the only cancellation channel.
+A fault or upcall delivery has its result in `fault_outcome` instead, which `fault_dispatch` sets to
+`PENDING` when it opens the delivery (`thread::leave_dropped`, `leave_abandoned` and
+`leave_no_receiver` choose the field by `in_fault_delivery`):
+
+| Outcome | Left by | What the delivery does |
+|---|---|---|
+| `RESUME` | a reply that resumes | the thread goes on |
+| `DECLINED` | a `FAULT_REPLY_KILL` reply | the unhandled outcome, with the handler's reason |
+| `FORWARDED` | a `FAULT_REPLY_FORWARD` reply to a virtual-memory delivery | it is made again through the exception class; a decline for a kernel copy's fault |
+| `REDIRECTED`, `REDIRECT_REFUSED` | a `FAULT_REPLY_REDIRECT` reply | it is made again to the endpoint in `fault_redirect`; the unhandled outcome |
+| `REDELIVER` | an event that ended the wait before any answer: a change of the fault handler (`ipc::fault::publish_bindings`), or the commit of the wait that finds the binding changed | it is made again under the binding current then |
+| `KILL` | a server that lets the thread go or is freed | the unhandled outcome |
+| `NO_RECEIVER` | the drain of an endpoint with no Receive capability left | the unhandled outcome, with the declined cause of a forwarded fault, else `KillCause::NoReceiver` |
+
+The unhandled outcome kills the thread, or, for the fault of a restartable syscall's user copy
+(`copy_fault_dispatch`), fails that syscall with `InvalidAddress`, or, for an upcall delivery, drops
+the upcall and resumes the thread. A `PENDING` that a delivery found after its wait would be the
+unhandled outcome too (the `fault_outcome` row of [scheduling-internals.md § Atomic Ordering
+Invariants](scheduling-internals.md#atomic-ordering-invariants)).
 
 ### Waking the Recipient
 
 Every call rendezvous and every reply wakes the recipient through
 `enqueue_and_wake_at` on the CPU `select_wake_target` chooses
 (`select_reply_target` for a reply), after the
-bind, outside any endpoint lock (call), or the `reply_tcb` claim is won (reply, which
-takes no endpoint lock); the run queue decides when it runs. A call rendezvous
-whose caller's park committed, and a `SYS_IPC_REPLY_RECV` whose receive parked,
+bind, outside any endpoint lock (call), or after the caller's wait is ended (reply, which takes no
+endpoint lock); the run queue decides when it runs. A call rendezvous whose caller's wait committed,
+and a `SYS_IPC_REPLY_RECV` whose receive parked,
 wake a pass through `wake_passing` instead, which reserves a pass on the waker's CPU
 for the waker's `schedule_passing`: that switches to the recipient directly
 when a pass linked there would be dispatched next, and links it otherwise
 ([scheduling-internals.md](scheduling-internals.md) § Wake Protocol Invariants,
-"The direct switch"). A call rendezvous whose caller's park committed
+"The direct switch"). A call rendezvous whose caller's wait committed
 (`CallRendezvous::Bound` with `hint: WakeHint::Sync`) asks for the caller's
 CPU, which the placement grants a fair receiver the caller does not
 outrank whatever that CPU queues (the pass), and an RT receiver when that
 CPU queues no thread but its idle thread and the receiver does not outrank
 the caller, or outranks it but last
 received through `SYS_IPC_REPLY_RECV` and the caller has no hard affinity
-([scheduling-internals.md](scheduling-internals.md) § Target CPU selection); a
-refused park passes `WakeHint::None`. A `SYS_IPC_REPLY` wakes its caller with
+([scheduling-internals.md](scheduling-internals.md) § Target CPU selection); one
+whose caller runs on passes `WakeHint::None`. A `SYS_IPC_REPLY` wakes its caller with
 `WakeHint::WakerRuns`, and a `SYS_IPC_REPLY_RECV` wakes its replied caller after its receive, with
 `WakeHint::Sync` when the receive parked and `WakeHint::WakerRuns` otherwise (§ Reply-and-Receive
 Path); a reply whose caller's turn ran out during the request passes `WakeHint::None`. The
@@ -835,25 +778,29 @@ pub struct NotificationState
 2. SeqCst fence (Dekker pair with notification_wait)
 3. if link.observed == 0: return None     // lock-free fast path
 4. Acquire sig.lock
-5. if waiters is non-empty:
-   a. delivered = bits.swap(0, Ordering::Relaxed)
-   b. if delivered == 0: release sig.lock; return None
-      (between steps 1 and 4 our bits were claimed, by a newly arriving
+5. a. if bits == 0: release sig.lock; return None
+      (between steps 1 and 4 our bits were taken, by a newly arriving
        notification_wait that found them pending and returned without
-       blocking, or by a concurrent send's step a; the queued waiters
+       blocking, or by a concurrent send's step c; the queued waiters
        were already waiting and none is touched, else one receives
        wakeup_value=0 — a spurious wake, since 0-bit sends are rejected
        before step 1)
-   c. tcb = waiters.pop() (the longest-waiting thread);
+   b. tcb = the first waiter whose wait is live, its wait ended by the
+      exchange of its word and itself dequeued; those before it whose wait
+      is over are taken off (end_next_wait);
       link.observed = (waiters non-empty || link names a wait set)
-   d. claim_waiter(tcb, delivered): wake_in_flight = 1,
-      tcb.wakeup_value = delivered, and if tcb.sleep_deadline != 0
-      sleep_list_remove(tcb) (clears the deadline with the entry)
-   e. Release sig.lock
-   f. enqueue_and_wake(tcb, target_cpu)        // outside the lock
+   c. if there is such a tcb: tcb.wakeup_value = bits.swap(0,
+      Ordering::Relaxed), and if tcb.sleep_deadline != 0
+      sleep_list_remove(tcb) (clears the deadline with the entry);
+      release sig.lock; enqueue_and_wake(tcb, target_cpu) outside the lock
 6. else if link names a wait set ws: waitset_notify(ws); release; return None
 7. else: release; return None                  // observer disappeared
 ```
+
+One hold goes past a fixed number of waits that are over; then the send releases the lock, takes
+interrupts, and goes on at step 5, its bits in place ([wait-protocol.md](wait-protocol.md) § Waits
+That Are Over). A send from an interrupt makes one hold and leaves the rest to its CPU (§ An Event
+in an Interrupt there).
 
 Steps 1-3 (the OR, the SeqCst fence, and the `link.observed` load) are the only
 operations on the hot path when no waiter or wait set is registered.
@@ -874,7 +821,7 @@ leaves its bindings in place until their Interrupt objects rebind or are freed.
 
 Every delivery runs under its CPU's delivery gate (`irq::DeliveryGate`, one per CPU): a count the
 delivery raises to odd before its first read of the slot's entry and drops to even after its last
-access to a binding, a state, and the waiter it woke (step f above). On x86-64 the CPU's
+access to a binding, a state, and the waiter it woke (step c above). On x86-64 the CPU's
 stuck-entry check of its level-triggered lines enters the gate too
 ([`core/kernel/src/arch/x86_64/ioapic.rs`](../src/arch/x86_64/ioapic.rs) module doc § Stuck
 entries), and a change waits it out as it does a delivery. A source is delivered only
@@ -899,35 +846,34 @@ interrupts disabled, so it is in no delivery itself, and a delivery takes no rou
 `SYS_NOTIFICATION_WAIT`:
 
 ```
-1. Open the park episode; acquire sig.lock; context_saved = 0
-2. waiters.push(current_tcb) (the tail); link.observed = 1
+1. Acquire sig.lock
+2. link.observed = 1
 3. SeqCst fence (Dekker pair with notification_send)
 4. acquired = bits.swap(0, Ordering::Relaxed)
 5. if acquired != 0:
-   // Bits were set; undo the registration and return without blocking
-   waiters.remove(current_tcb); recompute link.observed; context_saved = 1
-   Release sig.lock;
+   // Bits were set; return without blocking
+   Recompute link.observed; release sig.lock;
    tf.set_ipc_return(primary = 0, secondary = acquired); return Ok(0)
-6. commit_blocked_under_local_lock(tcb, BlockedOnNotification, sig)
-   (a refusal dequeues the caller again, under the same sig.lock hold);
-   on a committed timed wait, arm_timed_park(tcb, deadline): set
-   sleep_deadline and sleep_list_add, still under sig.lock (the list has
+6. ipc::wait_at, still under sig.lock: begin the wait (begin_wait);
+   waiters.push(current_tcb) (the tail); for a timed wait,
+   arm_timed_park(tcb, deadline): set sleep_deadline and sleep_list_add
+   (the list has
    no capacity to refuse it; thread-lifecycle-and-sleep.md § Sleep List
-   Invariants, invariant 4)
+   Invariants, invariant 4); commit_wait(tcb, BlockedOnNotification, sig),
+   which an exit or a pending upcall ends there
 7. Release sig.lock
 8. Block current thread; return when woken
-9. On wakeup (consume_park_cancel): if the park is INTERRUPTED (an upcall,
-   or the notification destroyed under the waiter), return
-   Interrupted; if it is TIMED_OUT (the timer's cancel_for_timeout), return
-   Ok with no bits. Otherwise the sender has already performed bits.swap(0)
-   and stored the result in current_tcb.wakeup_value;
+9. finish_wait: with Interrupted (an upcall, or the notification destroyed
+   under the waiter), return Interrupted; with TimedOut (the timer), return
+   Ok with no bits. Otherwise the sender has already performed
+   bits.swap(0) and stored the result in current_tcb.wakeup_value;
    tf.set_ipc_return(primary = 0, secondary = wakeup_value); return Ok(0)
 ```
 
 A try-once wait (`timeout_ms == WAIT_TRY_ONCE`, `notification_try_wait`) takes
 `bits.swap(0)` under `sig.lock` and returns the bits, or `WouldBlock` when they were
-0; it opens no park episode and joins neither the waiter queue nor the sleep list,
-so no waker or canceller can reach it.
+0; it begins no wait and joins neither the waiter queue nor the sleep list,
+so no event can reach it.
 
 The acquired bitmask is delivered in the secondary return register
 (rdx / a1), matching `SYS_EVENT_RECV`'s register layout, per
@@ -1028,15 +974,17 @@ at creation.
 
 ```
 1. Acquire eq.lock
-2. if waiters is non-empty:
-   // Deliver directly to the longest-waiting receiver, bypassing the ring
-   a. tcb = waiters.pop()
-   b. claim_waiter(tcb, entry.payload): wake_in_flight = 1,
-      tcb.wakeup_value = entry.payload, and if tcb.sleep_deadline != 0
-      sleep_list_remove(tcb) (clears the deadline with the entry);
-      tcb.wakeup_tag = entry.tag
-   c. Release eq.lock; return the woken tcb (ring untouched)
-   d. Syscall handler: select_target_cpu + enqueue_and_wake(tcb)
+2. tcb = the first waiter whose wait is live, its wait ended by the
+   exchange of its word and itself dequeued; those before it whose wait is
+   over are taken off (end_next_wait). If there is one:
+   // Deliver directly to the longest-waiting receiver
+   a. It gets the oldest entry: this one, bypassing the ring, when the
+      ring is empty, else the ring's head, this entry taking the room:
+      tcb.wakeup_value = the payload, tcb.wakeup_tag = the tag; and if
+      tcb.sleep_deadline != 0 sleep_list_remove(tcb) (clears the deadline
+      with the entry)
+   b. Release eq.lock; return the woken tcb
+   c. Syscall handler: select_target_cpu + enqueue_and_wake(tcb)
 3. if count >= capacity:
    Release eq.lock; return QueueFull
 4. ring[write_idx] = entry; write_idx = (write_idx + 1) % (capacity + 1)
@@ -1044,6 +992,10 @@ at creation.
    every entry rung, not only the 0 -> 1 transition)
 6. Release eq.lock
 ```
+
+One hold goes past a fixed number of waits that are over; then the post puts its entry in the ring,
+if there is room, releases the lock, takes interrupts, and goes on
+([wait-protocol.md](wait-protocol.md) § Waits That Are Over, *A full event queue* included).
 
 The ring has `capacity + 1` slots internally; full and empty are detected from
 `count`, not the index gap, and the user observes exactly N usable slots as
@@ -1066,32 +1018,29 @@ level-readiness witness.
    b. count -= 1 (Release)
    c. Release eq.lock; return entry
 4. else, still under eq.lock:
-   // Queue the caller at the tail of eq.waiters
-   a. context_saved = 0; waiters.push(current_tcb)
-   b. commit_blocked_under_local_lock(tcb, BlockedOnEventQueue)
-      (eq.lock outer -> sched_lock inner; a refusal dequeues the caller)
-   c. if committed and timeout_ms in 1..=MAX-1: arm_timed_park(tcb,
-      deadline): set sleep_deadline and sleep_list_add, still under eq.lock
+   // Queue the caller at the tail of eq.waiters (ipc::wait_at)
+   a. begin the wait (begin_wait); waiters.push(current_tcb)
+   b. if timeout_ms in 1..=MAX-1: arm_timed_park(tcb, deadline): set
+      sleep_deadline and sleep_list_add
+   c. commit_wait(tcb, BlockedOnEventQueue, eq) (eq.lock outer ->
+      sched_lock inner), which an exit or a pending upcall ends there
    d. Release eq.lock
-5. schedule(); on resume:
-   if the park is INTERRUPTED -> return Interrupted (an upcall, or the
-                                 queue destroyed under the waiter),
-   else if the park is TIMED_OUT -> return WouldBlock,
-   else                       -> return the entry from wakeup_value and
-                                 wakeup_tag
+5. schedule(); then finish_wait:
+   Interrupted -> return Interrupted (an upcall, or the queue destroyed
+                  under the waiter),
+   TimedOut    -> return WouldBlock,
+   Delivered   -> return the entry from wakeup_value and wakeup_tag
 ```
 
-The try-once mode never takes the park path, per
+The try-once mode never begins a wait, per
 [scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy) rule 8.
 
-The park disposition `PARK_DISPOSITION_TIMED_OUT` is the out-of-band timeout marker — required
-because event-queue entry words may be any `u64` (including 0), so an in-band sentinel on
-`wakeup_value` is unavailable. The timer's `cancel_for_timeout` stamps it when it wins against
-`event_queue_post`, and the resuming syscall consumes it with `consume_park_cancel` (protocol per
-[thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#sleep-list-invariants)).
+The result `TimedOut` (§ Wait Results) is the out-of-band timeout marker — required because
+event-queue entry words may be any `u64` (including 0), so an in-band sentinel on `wakeup_value` is
+unavailable. The timer leaves it when it ends the wait before `event_queue_post` does.
 
-Lock order: `eq.lock → sleep-list lock` (the post, the timed-recv arm, and the cancel and destroy
-claims), per
+Lock order: `eq.lock → sleep-list lock` (the post, the timed-recv arm, and the destroy
+drain), per
 [scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy) rule 3.
 A sleep-list lock is released before `eq.lock` is taken on the timer
 path — sequential, not nested, so no cycle.
@@ -1214,9 +1163,10 @@ waitset_notify(wait_set, member_idx):
     if members[member_idx] is occupied and not queued:
         ready_ring.push(member_idx)
         members[member_idx].queued = true
-    if waiters is non-empty:
-        tcb = waiters.pop()            // the longest-waiting thread
-        claim_waiter(tcb, members[member_idx].badge)
+    tcb = the first waiter whose wait is live, its wait ended and
+          itself dequeued (end_next_wait)
+    if there is one:
+        tcb.wakeup_value = members[member_idx].badge
         Release lock
         enqueue_and_wake(tcb)
     else:
@@ -1248,19 +1198,16 @@ rules keep.
    true), Release lock, and return its badge.
 4. else, still under the lock (a try-once instead releases the lock and
    returns WouldBlock):
-   a. context_saved = 0; waiters.push(current_tcb) (the tail, behind any
-      threads already waiting)
-   b. commit_blocked_under_local_lock(current_tcb, BlockedOnWaitSet, ws);
-      on a refusal, remove current_tcb from waiters, and stamp INTERRUPTED
-      if the refusal was a teardown or a pending upcall (RefusedCancel); on a
-      commit of a bounded wait, arm its sleep-list entry (arm_timed_park)
+   a. ipc::wait_at: begin the wait (begin_wait); waiters.push(current_tcb)
+      (the tail, behind any threads already waiting); arm a bounded wait's
+      sleep-list entry (arm_timed_park)
+   b. commit_wait(current_tcb, BlockedOnWaitSet, ws), which an exit or a
+      pending upcall ends there
    c. Release lock
-   d. Call the scheduler whether the park committed or was refused (a
-      refused park that left the thread runnable is requeued), then return
-      Interrupted if the park is INTERRUPTED (an upcall, or the wait set
-      destroyed under the waiter), WouldBlock if it is TIMED_OUT (the
-      timer's expiry, which removed it from waiters under the lock), else
-      wakeup_value
+   d. Call the scheduler whether the thread blocked or runs on (one that
+      runs on is requeued), then finish_wait: return Interrupted for
+      Interrupted (an upcall, or the wait set destroyed under the waiter),
+      WouldBlock for TimedOut (the timer), else wakeup_value
 ```
 
 A try-once wait (`timeout_ms == WAIT_TRY_ONCE`, `waitset_try_wait`) runs steps 1 to 3
@@ -1384,7 +1331,7 @@ member, under the source's lock and then the set's, the canonical order:
 Two invariants follow. **An occupied member, read under the set's lock, names a source not yet
 freed**: the source's arm removes it under that lock before the free, and the ticket the set's
 walk takes under that lock precedes the removal, so the source's free, which first waits out
-every ticket on its lock (`ipc::wait_out_bound_tickets`), waits for it. The lockless readiness
+every ticket on its lock (`ipc::wait_out_tickets`), waits for it. The lockless readiness
 reads of `waitset_wait` and `waitset_try_wait`, made under the set's lock, rely on it. **A
 back-pointer, read under the source's lock, names a set not yet freed**: the set's walk clears it
 under that lock before the set's free, and a source's detach that read it holds its turn on the
@@ -1402,8 +1349,8 @@ and each finds the member as the other left it. An exhaustive host model of the 
 beside a signaller, a waiter, an add and a remove, on any CPUs and on one cascade,
 checks both invariants and the absence of a deadlock (`ipc::wait_set_member_model`).
 
-Every waiter parked on the dropped wait set is woken with its park stamped
-INTERRUPTED (§ Park Dispositions and Episodes), so its `SYS_WAIT_SET_WAIT`
+The wait of every thread that waits on the dropped wait set is ended with `Interrupted` (§ Wait
+Results), so its `SYS_WAIT_SET_WAIT`
 returns `Interrupted`.
 
 ### Multiple Ready Sources
@@ -1550,16 +1497,16 @@ send path is therefore one atomic read-modify-write, one fence, and one load
 
 ## IPC Scheduling Interaction
 
-The IPC paths interact with the scheduler through its park and wake primitives:
-`commit_blocked_under_local_lock` to park, `commit_reply_rebind_under_local_lock` to rebind an
-already parked sender to its reply, `select_target_cpu` and `enqueue_and_wake` to wake, `schedule`
-to switch away, and `sleep_list_add` and `sleep_list_remove` for timed waits (see § Waking the
-Recipient). The IPC paths also use the `sched::thread` park-episode helpers `open_park_episode`,
-`stamp_park_deposit`, `stamp_cancelled_deposit`, `consume_park_interrupted` and
-`consume_park_cancel` (see § Park Dispositions and Episodes). The dependency is not one-way: the
-scheduler's timer path `sleep_check_wakeups` expires every timed IPC park through
-`syscall::thread::cancel_for_timeout`, which locks the source the park is bound to, and
-`post_one_death_event` posts death payloads through `event_queue_post`.
+The IPC paths interact with the scheduler through its wait and wake primitives: `commit_wait` and
+`commit_named` to block, `bind_queued_caller` to move a queued sender to the server that receives
+it, `select_target_cpu` and `enqueue_and_wake` to wake, `schedule` to switch away, and
+`sleep_list_add` and `sleep_list_remove` for timed waits (see § Waking the Recipient). The IPC paths
+also use the `sched::thread` helpers `begin_wait`, `leave_result`, `leave_dropped`,
+`leave_abandoned`, `leave_no_receiver` and `read_result` (see § Wait Results). The dependency is not
+one-way: the scheduler takes a queued caller off its endpoint's queue (`WaitQueue::remove`, in
+`bind_queued_caller`), takes a timed-out caller back from its server through
+`endpoint::take_caller_back`, and `post_one_death_event` posts death payloads through
+`event_queue_post`.
 
 The scheduler's preemption timer does not interrupt the IPC fast path. Syscall entry
 masks interrupts, and every IPC object lock is an IRQ-disabling
@@ -1583,4 +1530,3 @@ the "Lock primitive" and "Bare spin locks" paragraphs of
 [Syscall Interface Specification](syscalls.md),
 [Thread Lifecycle and Sleep List Invariants](thread-lifecycle-and-sleep.md),
 [Coding Standards](../../../docs/coding-standards.md), [IPC Design](../../../docs/ipc-design.md)
-

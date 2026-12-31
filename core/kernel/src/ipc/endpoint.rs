@@ -20,7 +20,9 @@
 //! The call, receive, and reply paths (`endpoint_call`, `endpoint_recv`,
 //! `endpoint_reply`) are specified in core/kernel/docs/ipc-internals.md
 //! § Call Path (Sender), § Receive Path (Server), and § Reply Path; the
-//! call/reply model is docs/ipc-design.md § The Call/Reply Model.
+//! call/reply model is docs/ipc-design.md § The Call/Reply Model. How a wait at an
+//! endpoint ends, and why a queue can hold a thread whose wait is over, is
+//! core/kernel/docs/wait-protocol.md.
 //!
 //! ## Reply capability
 //! The reply capability is the implicit, single-use caller binding that
@@ -34,32 +36,37 @@
 //! and a call's claim of a receiver in its own CPU's slot, which go through
 //! the slot's stamp word (`core/kernel/src/ipc/recv_park/mod.rs`); the lock
 //! serialises the send/recv queues and the rest of the call/recv rendezvous.
-//! `endpoint_reply` takes no lock and serialises through the `reply_tcb` claim.
-//! Every other access to a queue or a slot (a canceller's or a dying thread's
-//! removal, a drain) holds the owning endpoint's `ep.lock`. Callers enter with no scheduler lock held (lock order:
-//! core/kernel/docs/scheduling-internals.md § Lock Hierarchy). A server's `reply_tcb` is
-//! claimed by compare-exchange (`endpoint_reply`, cancel, teardown) or by an
+//! `endpoint_reply` takes no lock: it claims `reply_tcb`, and then ends the
+//! caller's wait by its word. Every other access to a queue or a slot (a thread
+//! that leaves, a drain) holds the owning endpoint's `ep.lock`. Callers enter with
+//! no scheduler lock held (lock order: core/kernel/docs/scheduling-internals.md
+//! § Lock Hierarchy). A server's `reply_tcb` is claimed by compare-exchange
+//! (`endpoint_reply`, `take_caller_back`, teardown) or by an
 //! atomic swap (the `SYS_IPC_REPLY` failure path, the release of an unreplied
 //! caller at receive entry, and the receive's rebind, which displaces the
 //! earlier binding as it publishes the next); the claim protocol is in
 //! core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership, and the swap claim
-//! in core/kernel/docs/ipc-internals.md § Park Dispositions and Episodes.
+//! in core/kernel/docs/ipc-internals.md § Receive Path (Server).
 
+use super::pass::{PAST_PER_HOLD, Pass, Past, pause, round_before};
 use super::recv_park::{Cut, Refusal};
 use super::recv_park::{ParkChoice, RecvQueue, Settle, recv_park_hint_bytes};
 use super::source::Source;
 use super::source::{LevelWidth, SourceHeader, SourceShape, WaitSetLink, WaitSource};
+use super::wait_set::SetPass;
 use crate::cap::cspace::NamedCap;
 use crate::cap::freed_ref::FreedRef;
-use crate::sched::thread::{IpcThreadState, ThreadControlBlock, ThreadState};
+use crate::sched::WaitCommit;
+use crate::sched::thread::{IpcThreadState, ThreadControlBlock, WaitResult};
+use crate::sched::wait_word::Named;
 
 // ── EndpointState ─────────────────────────────────────────────────────────────
 
 /// Kernel state backing an Endpoint capability.
 ///
 /// The send queue is a [`WaitQueue`] and the receive queue a [`RecvQueue`]
-/// over one: each O(1) to remove any thread from, which a canceller, a dying
-/// thread and a refused park's rollback do; a receiver published in its CPU's
+/// over one: each O(1) to remove any thread from, which a thread whose wait is
+/// over, or who ended it, does; a receiver published in its CPU's
 /// parked-receiver slot is removed by a claim of the slot. Callers are bound
 /// in arrival order; a call takes the receiver in its own CPU's slot when
 /// [`endpoint_call`]'s local claim finds one, and otherwise the longest-waiting
@@ -73,7 +80,7 @@ use crate::sched::thread::{IpcThreadState, ThreadControlBlock, ThreadState};
 /// call or a receive touches (the header, `send_nonempty`, `receivers`,
 /// and the receive queue) take bytes 32 to 63 of the slot, inside its first
 /// 64-byte cache line, and the wait-set link, which a call reads only when
-/// it queues, ends the state with `recv_round`.
+/// it queues, ends the state with the two rounds.
 #[repr(C)]
 pub struct EndpointState
 {
@@ -105,9 +112,14 @@ pub struct EndpointState
     /// The number of cuts that have ended this endpoint's receives
     /// ([`cut_receives`]), modulo 2^32: each receiver that joins the receive
     /// queue records it, so a queued receiver of an earlier round is one whose
-    /// receive has ended, which no call takes and [`wake_ended`] wakes. Guarded
-    /// by `lock`.
+    /// receive has ended, which no call takes and [`wake_ended`] wakes. A receiver
+    /// stays queued through no more of them than there are threads that wake ended
+    /// receivers at work, since each takes every receiver of a round before the one
+    /// it read. Guarded by `lock`.
     pub recv_round: u32,
+    /// The round for the events that go past threads whose waits are over
+    /// ([`pass`](super::pass)), of both queues. Guarded by `lock`.
+    pub round: u32,
 }
 
 #[expect(
@@ -133,7 +145,7 @@ const FIXED_BYTES: usize = core::mem::size_of::<crate::cap::object::EndpointObje
 // Pins the layout above: the wrapper is 32 bytes, the fields a call or a
 // receive touches end inside the slot's first cache line (a retype slot is
 // aligned to at least 128 bytes), and the wrapper and state fit BIN_128, so a
-// boot of up to 192 CPUs debits one 128-byte bin per endpoint.
+// boot of up to 160 CPUs debits one 128-byte bin per endpoint.
 const _: () = {
     use core::mem::{offset_of, size_of};
     assert!(size_of::<crate::cap::object::EndpointObject>() == 32);
@@ -145,7 +157,7 @@ const _: () = {
 /// The raw retype debit of one endpoint on a boot of `cpu_count` CPUs: the
 /// wrapper, the state, and the slot hints, two bits per CPU
 /// ([`recv_park_hint_bytes`]). Rounded to its size class by the retype, it is
-/// one 128-byte bin up to 192 CPUs, one 512-byte bin up to 1728, and whole
+/// one 128-byte bin up to 160 CPUs, one 512-byte bin up to 1696, and whole
 /// pages above.
 pub const fn retype_bytes_for(cpu_count: usize) -> u64
 {
@@ -214,7 +226,24 @@ impl EndpointState
             recv: RecvQueue::new(),
             link: WaitSetLink::new(),
             recv_round: 0,
+            round: 0,
             receivers: crate::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// The result of a receive that ends with its capability: `Interrupted`, or
+    /// `NoReceiver` once no Receive capability is left, as a receive that begins
+    /// then fails.
+    #[cfg(not(test))]
+    fn end_of_receives(&self) -> WaitResult
+    {
+        if self.has_receiver()
+        {
+            WaitResult::Interrupted
+        }
+        else
+        {
+            WaitResult::NoReceiver
         }
     }
 
@@ -272,66 +301,90 @@ impl EndpointState
 
 // ── Endpoint operations ───────────────────────────────────────────────────────
 
-/// Tear down a rendezvous reply linkage whose park commit was refused
-/// (`ParkCommit::RefusedCancel`: a concurrent exit, never a pending
-/// upcall, which a call's park waits out; or `ParkCommit::RefusedWake`: a
-/// coalesced wake; either refusal cancels the call): CAS the server's
-/// `reply_tcb` back to null (the caller's own dealloc may have beaten us; if
-/// so it owns the teardown). On the CAS win (the episode claim), stamp the
-/// abandoned disposition (`stamp_abandoned_deposit`) so the caller's resume takes
-/// the error path, or a fault delivery is made again, clear a timed call's
-/// deadline, which its sleep-list add then refuses, and release the
-/// wake-in-flight claim so its dealloc can proceed (#160). On a loss, another claimant owns the wake and the deadline,
-/// and will clear both. Either way, republish `context_saved` (the park never
-/// happened).
+/// End the wait of `caller`, which this thread has just taken off `server`'s reply
+/// slot, and remove its deadline. When this returns true, the thread owes the
+/// caller its result and its wake. False when another event had ended the wait: the
+/// caller has its turn back and is let go, and this thread touches it no more.
 ///
 /// # Safety
-/// `server` and `caller` must be valid TCBs: `caller` the running thread,
-/// and `server` the receiver its call claimed and pinned, not yet woken.
-/// The sleep-list lock is not held.
-unsafe fn rollback_uncommitted_call(
+/// `caller` is the TCB that this thread's claim of `server.reply_tcb` took off;
+/// `server` is live, as this thread or as the thread it tears down. No scheduler
+/// lock, no sleep-list lock and no thread's lock is held.
+pub(crate) unsafe fn end_call(
     server: *mut ThreadControlBlock,
     caller: *mut ThreadControlBlock,
-    parked_state: IpcThreadState,
-)
+) -> bool
 {
-    // SAFETY: server is a valid TCB per the caller contract.
-    let cleared = unsafe {
-        (*server)
-            .reply_tcb
-            .compare_exchange(
-                caller,
-                core::ptr::null_mut(),
-                core::sync::atomic::Ordering::AcqRel,
-                core::sync::atomic::Ordering::Acquire,
-            )
-            .is_ok()
-    };
-    if cleared
+    // SAFETY: the word names a server until this thread changes it, which keeps
+    // the caller live; the word is atomic.
+    if unsafe { (*caller).wait.end_bound() }
     {
-        // SAFETY: caller is a valid TCB per the caller contract, and the CAS
-        // win is its episode's exclusive claim.
-        unsafe {
-            crate::sched::thread::stamp_abandoned_deposit(
-                caller,
-                crate::sched::thread::ParkKind::of_blocked(parked_state),
-            );
-        }
-        // SAFETY: the CAS just claimed caller's park episode, which has not
-        // woken; the sleep-list lock is a leaf, not held (contract).
+        // SAFETY: this ended the caller's wait, and has not woken it; no
+        // sleep-list lock is held (contract).
         unsafe { crate::ipc::cancel_timed_entry(caller) };
-        // SAFETY: caller is a valid TCB per the caller contract.
-        unsafe {
-            (*caller)
-                .wake_in_flight
-                .store(0, core::sync::atomic::Ordering::Release);
-        }
+        return true;
     }
-    // SAFETY: caller is a valid TCB per the caller contract.
-    unsafe {
-        (*caller)
-            .context_saved
-            .store(1, core::sync::atomic::Ordering::Relaxed);
+    // SAFETY: the contract is this callee's, and the wait is over.
+    unsafe { let_caller_go(server, caller) };
+    false
+}
+
+/// Let go of `caller`, whose wait another event ended while this thread took it
+/// off `server`'s reply slot: give it its turn back, take `server`'s name off it
+/// under its lock, so that nobody takes the caller back from a server that is gone
+/// ([`take_caller_back`]), and then unbind it, the last touch of the caller.
+///
+/// # Safety
+/// As for [`end_call`], with the caller's wait over.
+#[cold]
+#[inline(never)]
+unsafe fn let_caller_go(server: *mut ThreadControlBlock, caller: *mut ThreadControlBlock)
+{
+    // SAFETY: both are live, the caller until it is unbound below, and this thread
+    // won server's binding of it (contract).
+    unsafe { crate::sched::turn::reclaim_turn(server, caller) };
+    // SAFETY: caller is live until it is unbound below.
+    let lock = unsafe { &(*caller).sched_lock };
+    // SAFETY: as above.
+    let wait = unsafe { &(*caller).wait };
+    // SAFETY: no thread's lock is held (contract); paired with the unlock below.
+    let saved = unsafe { lock.lock_raw() };
+    // SAFETY: caller is live; the binding is written under its held sched_lock.
+    unsafe { (*caller).blocked_on_object = core::ptr::null_mut() };
+    // SAFETY: paired with the lock_raw above.
+    unsafe { lock.unlock_raw(saved) };
+    wait.unbind();
+}
+
+/// Take `caller`, whose wait at its server is over, off that server's reply slot,
+/// with what is left of its turn. When the server has the caller in hand already,
+/// or has let it go, there is nothing to take: the server lets the caller go
+/// itself ([`end_call`]), which whoever needs the caller unbound waits for.
+///
+/// # Safety
+/// `caller` is a valid TCB whose `sched_lock` is held and whose wait is over. Its
+/// binding is that wait's: it is `Blocked`, or the caller of this is the thread
+/// itself, whose commit wrote it.
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "the binding of a thread a server has names the server's ThreadControlBlock, which \
+              its creator placed at an 8-aligned offset of its Thread retype slot"
+)]
+pub(crate) unsafe fn take_caller_back(caller: *mut ThreadControlBlock)
+{
+    // SAFETY: caller is valid (contract).
+    let wait = unsafe { &(*caller).wait };
+    // SAFETY: caller is valid; the binding is read under its held sched_lock.
+    let server = unsafe { (*caller).blocked_on_object }.cast::<ThreadControlBlock>();
+    if !wait.is_bound() || server.is_null()
+    {
+        return;
+    }
+    // SAFETY: the binding names a server that has yet to take its name off, which
+    // it does under the held lock before it lets the caller go, so it is live.
+    if unsafe { crate::sched::turn::claim_as_caller(server, caller) }
+    {
+        wait.unbind();
     }
 }
 
@@ -340,8 +393,8 @@ unsafe fn rollback_uncommitted_call(
 /// [`Message`](super::message::Message).
 ///
 /// # Safety
-/// `src` and `dst` must be distinct valid TCBs; the caller holds `dst`'s
-/// park claim, which owns its `ipc_msg`, and no thread writes `src`'s
+/// `src` and `dst` must be distinct valid TCBs; the caller owns `dst`'s
+/// `ipc_msg`, as `dst` itself or as who ended its wait, and no thread writes `src`'s
 /// `ipc_msg` during the copy.
 unsafe fn copy_message(src: *const ThreadControlBlock, dst: *mut ThreadControlBlock)
 {
@@ -376,18 +429,17 @@ unsafe fn local_receiver_table() -> Option<&'static super::recv_park::RecvParkTa
 /// What [`endpoint_call`] did with a call.
 pub enum CallRendezvous
 {
-    /// A receiver was waiting: it is dequeued and bound, and its wake is
-    /// claimed by `wake_in_flight`. The caller MUST wake it with
-    /// `enqueue_and_wake` after moving any caps, on the CPU
-    /// `select_target_cpu` chooses under `hint`.
+    /// A receiver was waiting: the call ended its wait and bound it. The caller
+    /// owes it the wake, and MUST make it with `enqueue_and_wake` after moving
+    /// any caps, on the CPU `select_target_cpu` chooses under `hint`.
     Bound
     {
         /// The bound receiver.
         server: *mut ThreadControlBlock,
         /// [`WakeHint::Sync`](crate::sched::WakeHint::Sync) when the caller's
-        /// park committed, so its `schedule()` follows before any return to
+        /// wait committed, so its `schedule()` follows before any return to
         /// user mode; [`WakeHint::None`](crate::sched::WakeHint::None) when
-        /// the park was refused and the caller runs on.
+        /// the wait was over by then and the caller runs on.
         hint: crate::sched::WakeHint,
     },
     /// No receiver was waiting: the call is queued on the send queue.
@@ -397,25 +449,26 @@ pub enum CallRendezvous
     NoReceiver,
 }
 
-/// Bind `server`, a receiver this call has claimed and pinned
-/// (`wake_in_flight = 1`), to `caller` for the reply: remove a timed
-/// receive's sleep-list entry, publish the reply binding with the caller's
-/// turn, and commit the caller's park as `parked_state`, rolling the binding
-/// back when the commit is refused. Returns the hint the server's wake takes:
-/// [`WakeHint::Sync`](crate::sched::WakeHint::Sync) when the caller's park
-/// committed, so its `schedule()` follows before any return to user mode, else
-/// [`WakeHint::None`](crate::sched::WakeHint::None). The message is copied
-/// after, once any endpoint lock is released ([`copy_message`]).
+/// Bind `server`, a receiver whose wait this call has ended, to `caller` for the
+/// reply: remove a timed receive's sleep-list entry, begin the caller's wait,
+/// publish the reply binding with the caller's turn, and commit the wait as
+/// `parked_state`, until `deadline` when that is not zero. Returns the hint the
+/// server's wake takes: [`WakeHint::Sync`](crate::sched::WakeHint::Sync) when the
+/// caller is blocked, so its `schedule()` follows before any return to user mode,
+/// else [`WakeHint::None`](crate::sched::WakeHint::None), in which case the
+/// commit has taken the caller off the server again
+/// ([`commit_wait`](crate::sched::commit_wait)). The message is copied after, once
+/// any endpoint lock is released ([`copy_message`]).
 ///
-/// The claim made the server the call's alone: it is off every queue and out
-/// of every slot, and its pin keeps it allocated until the caller's wake.
-/// It may not yet have committed its own park, when a call on another CPU
-/// claimed its record between its publish and its commit: the wake then
-/// coalesces and refuses that park (`ParkCommit::RefusedWake`).
+/// The end of its wait made the server the call's alone: it is off every queue and
+/// out of every slot, and the wake it is owed keeps it allocated. It may not yet
+/// have committed that wait, when a call on another CPU found its record between
+/// its publish and its commit: it then blocks for the wake all the same.
 ///
 /// # Safety
 /// `caller` is the running thread, its message staged in its `ipc_msg`, with
-/// interrupts off; `server` is the valid TCB the call claimed and pinned.
+/// interrupts off, and has finished its last wait; `server` is a valid TCB whose
+/// wait the call ended.
 unsafe fn bind_server(
     server: *mut ThreadControlBlock,
     caller: *mut ThreadControlBlock,
@@ -423,66 +476,28 @@ unsafe fn bind_server(
     deadline: u64,
 ) -> crate::sched::WakeHint
 {
-    // The claim took the server's receive, so a timed receive's entry goes
-    // with it.
-    // SAFETY: the claim made server's episode this call's, not yet woken; no
-    // sleep-list lock is held.
+    // SAFETY: the call ended server's wait, and has not woken it; no sleep-list
+    // lock is held.
     unsafe { crate::ipc::cancel_timed_entry(server) };
     debug_assert!(
-        // SAFETY: server is the claimed, pinned TCB (contract).
+        // SAFETY: server is a valid TCB (contract).
         unsafe { (*server).magic == crate::sched::thread::TCB_MAGIC },
         "endpoint_call: server TCB magic corrupt — use-after-free?"
     );
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "every access is to an atomic field of caller, the running thread's valid TCB \
-                  by this function's contract"
-    )]
-    // SAFETY: caller is the running thread's valid TCB (this function's
-    // contract), and each field written is an atomic.
-    unsafe {
-        // Clear context_saved BEFORE the caller becomes wakeable. Every
-        // reply-wake claimant reaches the caller through `reply_tcb`
-        // (endpoint_reply, dealloc's BlockedOnReply detach and server arm,
-        // cancel_ipc_block, the SYS_IPC_REPLY failure-path swap, and the
-        // receive-entry release_unreplied_caller swap), Acquire-loading it.
-        // Ordering this Relaxed clear before the `reply_tcb` Release makes
-        // the Release carry it, so no claimant can observe the stale
-        // context_saved==1 left by the caller's previous switch-in and
-        // dispatch it onto a stack its switch() has not yet vacated.
-        // Mirrors notification_wait's clear-before-register ordering (notification.rs).
-        (*caller)
-            .context_saved
-            .store(0, core::sync::atomic::Ordering::Relaxed);
-        // The caller is becoming `parked_state` (BlockedOnReply, or BlockedOnFault
-        // for fault delivery): claim it for the eventual reply wake BEFORE publishing
-        // reply_tcb. dealloc_object(Thread)'s BlockedOnReply / BlockedOnFault detach
-        // Acquire-loads reply_tcb, so this store is visible to it
-        // (release/acquire via reply_tcb), and it spins on
-        // the flag before retype_free. On reply, enqueue_and_wake clears
-        // it; on dealloc cancel, the detach clears it (#160). See
-        // core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership.
-        (*caller)
-            .wake_in_flight
-            .store(1, core::sync::atomic::Ordering::Release);
-        // A timed call's deadline, too, before reply_tcb is published:
-        // the Release carries it to every claimant, which clears it with
-        // its claim, and the sleep-list add after the commit below then
-        // refuses rather than list a claimed park.
-        crate::sched::arm_sleep_deadline(caller, deadline);
-    }
+    // The wait begins before the binding publishes, so whoever wins the binding
+    // finds the word of this wait.
+    // SAFETY: caller is the running thread, which waits for nothing (contract).
+    unsafe { crate::sched::thread::begin_wait(caller, Named::ByServer) };
     // The receiver serves this call on the caller's turn, taken before the
     // binding publishes, so a claimant that wins the binding finds it.
-    // SAFETY: server is claimed by this call; caller is the running thread,
-    // with interrupts masked.
-    let prior_turn = unsafe { crate::sched::turn::lend_and_take_turn(server, caller) };
+    // SAFETY: server is this call's; caller is the running thread, with interrupts
+    // masked.
+    unsafe { crate::sched::turn::lend_and_take_turn(server, caller) };
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
-        reason = "every access is to an atomic field of server, the TCB this call claimed and \
-                  pinned"
+        reason = "every access is to an atomic field of server, the TCB whose wait this call ended"
     )]
-    // SAFETY: server is the TCB this call claimed and pinned (contract); each
-    // field is an atomic.
+    // SAFETY: server is a valid TCB, this call's (contract); the field is atomic.
     unsafe {
         // The server reached its queue or slot through endpoint_recv, which
         // released any binding it still held, so the slot is empty.
@@ -497,47 +512,17 @@ unsafe fn bind_server(
             .reply_tcb
             .store(caller, core::sync::atomic::Ordering::Release);
     }
-    // SAFETY: caller is the current CPU's running thread (this fn's contract).
-    let committed = unsafe {
-        crate::sched::commit_blocked_under_local_lock(caller, parked_state, server.cast::<u8>())
-    };
-    if committed != crate::sched::ParkCommit::Committed
-    {
-        // The bind did not commit: the turn goes back.
-        // SAFETY: as for lend_and_take_turn above.
-        unsafe { crate::sched::turn::untake_turn(server, caller, prior_turn) };
-        // Refused park (a teardown won, or a stray coalesced wake; a pending
-        // upcall refuses neither a call's park nor a fault delivery's);
-        // tear down the reply linkage. Every refusal cancels the call.
-        // SAFETY: caller and server are valid; server is not yet woken.
-        unsafe { rollback_uncommitted_call(server, caller, parked_state) };
-        return crate::sched::WakeHint::None;
-    }
     if deadline != 0
     {
-        // A claimant may already have cleared the deadline (the server
-        // replied, or a teardown cancelled the reply park, since the commit);
-        // the add then refuses, and the claim owns the episode.
-        // SAFETY: caller is the running thread, committed Blocked;
-        // a sleep-list lock is a leaf.
-        let _ = unsafe { crate::sched::sleep_list_add(caller) };
+        // SAFETY: caller has begun its wait; no scheduler or sleep-list lock is
+        // held.
+        unsafe { crate::ipc::arm_timed_park(caller, deadline) };
     }
-    crate::sched::WakeHint::Sync
-}
-
-/// Pin `server`, a receiver a call just claimed, for its wake: dealloc's
-/// removal of a receiver it finds claimed waits on this flag, and only the
-/// call's `enqueue_and_wake` clears it.
-///
-/// # Safety
-/// `server` is a valid TCB whose park a call has just claimed.
-unsafe fn pin_claimed(server: *mut ThreadControlBlock)
-{
-    // SAFETY: server is valid (contract); wake_in_flight is an atomic.
-    unsafe {
-        (*server)
-            .wake_in_flight
-            .store(1, core::sync::atomic::Ordering::Release);
+    // SAFETY: caller is the running thread, and has begun the wait that this names.
+    match unsafe { crate::sched::commit_wait(caller, parked_state, server.cast::<u8>()) }
+    {
+        WaitCommit::Blocked => crate::sched::WakeHint::Sync,
+        WaitCommit::RunsOn => crate::sched::WakeHint::None,
     }
 }
 
@@ -546,23 +531,25 @@ unsafe fn pin_claimed(server: *mut ThreadControlBlock)
 ///
 /// Returns [`CallRendezvous::Bound`] if a receiver was waiting: the message is
 /// copied into the receiver's `ipc_msg` ([`copy_message`]), and the calling
-/// thread is committed to `parked_state`, unless the park is refused, in
-/// which case the reply linkage is rolled back ([`bind_server`]). Returns
+/// thread waits as `parked_state` ([`bind_server`]). Returns
 /// [`CallRendezvous::Queued`] if no receiver was waiting: the calling thread,
-/// its message left in its `ipc_msg` for the receive that binds it, is
-/// committed `BlockedOnSend` on the send queue, unless the park is refused,
-/// in which case it is unlinked and the call is stamped cancelled.
+/// its message left in its `ipc_msg` for the receive that binds it, waits as
+/// `BlockedOnSend` on the send queue. With either answer it goes to
+/// `schedule()`, and then finishes the wait
+/// ([`finish_wait`](crate::ipc::finish_wait)), which may be over by its commit.
 /// Returns [`CallRendezvous::NoReceiver`], before touching the caller or
 /// either queue, when no capability with the Receive right on the endpoint is
 /// left.
 ///
-/// A call from a CPU that queues no thread but its idle thread first claims
+/// A call from a CPU that queues no thread but its idle thread first takes
 /// the receiver its parked-receiver table holds for the endpoint, without the
 /// endpoint's lock. Any other call takes the lock, then the longest-waiting
 /// queued receiver, else a receiver published in any CPU's slot, its own NUMA
 /// node's CPUs first ([`claim_slot_receiver`]); with none,
 /// it queues as a sender, publishes `send_nonempty`, and scans the slots
-/// again, the rendezvous of core/kernel/docs/ipc-internals.md § Wait Queues.
+/// again, the rendezvous of core/kernel/docs/ipc-internals.md § Wait Queues. A
+/// receiver whose wait is over is passed, a bounded number in each hold of the
+/// lock (core/kernel/docs/wait-protocol.md).
 ///
 /// `parked_state` is the blocked state the caller commits when a receiver was
 /// waiting: [`IpcThreadState::BlockedOnReply`] for a normal `SYS_IPC_CALL`, or
@@ -580,8 +567,8 @@ unsafe fn pin_claimed(server: *mut ThreadControlBlock)
 /// # Safety
 /// `ep` must be a live endpoint's `EndpointObject::state` pointer, whose
 /// provenance covers the slot hints after the state ([`hints`]). `caller`
-/// must be valid and the running thread, its message staged in its `ipc_msg`. Call with no scheduler lock and no
-/// `ep.lock` held.
+/// must be the running thread's TCB, its message staged in its `ipc_msg` and its
+/// last wait finished. Call with no scheduler lock and no `ep.lock` held.
 pub unsafe fn endpoint_call(
     ep: *mut EndpointState,
     caller: *mut ThreadControlBlock,
@@ -596,9 +583,8 @@ pub unsafe fn endpoint_call(
     // SAFETY: ep_slot names the live endpoint (contract).
     let hints = unsafe { hints(ep_slot) };
 
-    // The local claim, without ep.lock: a receiver parked on this CPU,
-    // claimed in its slot. Interrupts stay off from the claim to the bind's
-    // end, so the CPU stays this one.
+    // Without ep.lock: a receiver parked on this CPU, taken from its slot.
+    // Interrupts stay off from there to the bind's end, so the CPU stays this one.
     // SAFETY: the kernel runs at ring 0 / S-mode; restored below.
     let irq = unsafe { crate::arch::current::cpu::save_and_disable_interrupts() };
     if ep.has_receiver()
@@ -609,15 +595,15 @@ pub unsafe fn endpoint_call(
         let server = unsafe { table.take_local(&raw const ep.recv, hints) };
         if !server.is_null()
         {
-            // SAFETY: caller is the running thread, interrupts are off, and
-            // server is claimed and pinned.
+            // SAFETY: caller is the running thread, interrupts are off, and this
+            // call ended server's wait.
             let hint = unsafe { bind_server(server, caller, parked_state, deadline) };
             // SAFETY: the flags saved above, on this CPU.
             unsafe { crate::arch::current::cpu::restore_interrupts(irq) };
             // SAFETY: caller is the running thread, whose staged ipc_msg only
-            // the server's reply writes, and the server cannot run before the
-            // caller's wake; server is the TCB the claim pinned, not the
-            // caller (a running thread is in no slot).
+            // the server's reply writes, and the server, which its owed wake
+            // keeps, cannot run before that; it is not the caller (a running
+            // thread is in no slot).
             unsafe { copy_message(caller, server) };
             return CallRendezvous::Bound { server, hint };
         }
@@ -641,23 +627,22 @@ pub unsafe fn endpoint_call(
     // Is a server waiting? The longest-waiting queued receiver, else one
     // published in any CPU's slot, this CPU's node's first
     // (core/kernel/docs/ipc-internals.md § Wait Queues).
-    // SAFETY: ep.lock is held.
-    let mut server = unsafe { ep.recv.pop(&ep.recv_round) };
-    if server.is_null()
+    let mut receivers = Pass::new();
+    // SAFETY: ep.lock is held, and no sleep-list lock.
+    let past = unsafe {
+        ep.recv
+            .end_wait(&mut receivers, &ep.recv_round, &mut ep.round)
+    };
+    let mut server = match past
     {
-        // SAFETY: ep.lock is held, with interrupts off, and hints are the
-        // endpoint's.
-        server = unsafe { claim_slot_receiver(&ep.recv, hints) };
-    }
-    else
-    {
-        debug_assert!(
-            // SAFETY: a queued receiver is a live TCB, its park committed
-            // under ep.lock or before its eviction.
-            unsafe { (*server).state == ThreadState::Blocked },
-            "endpoint_call: queued server not Blocked"
-        );
-    }
+        Past::Ended(server) => server,
+        Past::Nobody | Past::More =>
+        {
+            // SAFETY: ep.lock is held, with interrupts off, and hints are the
+            // endpoint's.
+            unsafe { claim_slot_receiver(&ep.recv, hints) }
+        }
+    };
     let queued = server.is_null();
     if queued
     {
@@ -666,18 +651,10 @@ pub unsafe fn endpoint_call(
         // SAFETY: caller is the running thread, published only by the push
         // below; ep.lock is held with interrupts masked.
         unsafe { crate::sched::turn::lend_turn_out(caller) };
-        // Clear context_saved before enqueuing on the send queue.
-        // See notification.rs notification_wait for the full rationale.
-        // SAFETY: caller validated by syscall layer; context_saved is AtomicU32.
-        unsafe {
-            (*caller)
-                .context_saved
-                .store(0, core::sync::atomic::Ordering::Relaxed);
-        }
         // The message stays in caller.ipc_msg, which the queue's ep.lock owns from
         // the push below, for the receive that binds it.
         // SAFETY: caller is the running thread, on no wait queue; ep.lock held.
-        unsafe { ep.header.waiters.push(caller) };
+        unsafe { ep.header.waiters.push(caller, ep.round) };
         // Publish the queued caller (SeqCst), then scan the slots again: a
         // receiver that published before reading send_nonempty and missed
         // this store is in its slot now.
@@ -696,92 +673,184 @@ pub unsafe fn endpoint_call(
     }
     if !server.is_null()
     {
-        // SAFETY: the pop or the slot claim under ep.lock just claimed server.
-        unsafe { pin_claimed(server) };
-        // SAFETY: caller is the running thread, with interrupts off under
-        // ep.lock; server is claimed and pinned.
+        // SAFETY: caller is the running thread, with interrupts off under ep.lock,
+        // and is on no queue; this call ended server's wait.
         let hint = unsafe { bind_server(server, caller, parked_state, deadline) };
         // SAFETY: paired with lock_raw above.
         unsafe { ep.header.lock.unlock_raw(saved) };
-        // The message goes to the server after the lock: the claim and the
-        // pin, which only the caller's enqueue_and_wake clears, own its
-        // ipc_msg until that wake.
+        // The message goes to the server after the lock: its ipc_msg is this
+        // call's until the wake that the call owes it.
         // SAFETY: caller is the running thread, whose staged ipc_msg only the
-        // server's reply writes, and the server cannot run before the wake;
-        // server is the TCB the claim pinned, not the caller (a running
-        // thread is on no receive queue and in no slot).
+        // server's reply writes, and the server, which its owed wake keeps, cannot
+        // run before that; it is not the caller (a running thread is on no receive
+        // queue and in no slot).
         unsafe { copy_message(caller, server) };
         return CallRendezvous::Bound { server, hint };
     }
 
-    let blocked_on = core::ptr::from_mut::<EndpointState>(ep).cast::<u8>();
-    // SAFETY: caller is the current CPU's running thread (this fn's contract);
-    // held ep.lock excludes send-queue writes.
-    let committed = unsafe {
-        crate::sched::commit_blocked_under_local_lock(
-            caller,
-            IpcThreadState::BlockedOnSend,
-            blocked_on,
-        )
-    };
-    if committed != crate::sched::ParkCommit::Committed
+    // The queue has linked the caller, but only holders of ep.lock read that, and
+    // the timer finds it once it is listed below.
+    // SAFETY: caller is the running thread, which waits for nothing (contract).
+    unsafe { crate::sched::thread::begin_wait(caller, Named::InQueue) };
+    if deadline != 0
     {
-        // Refused park (a teardown won, or a stray coalesced wake — each cancels
-        // the call; a pending upcall refuses neither a call's park nor a fault
-        // delivery's); unlink from the send queue.
-        // SAFETY: ep.lock held; caller is a valid TCB.
-        unsafe {
-            let _ = ep.header.waiters.remove(caller);
-        }
-        // SAFETY: ep.lock held.
-        unsafe { ep.refresh_send_ready() };
-        // ep.lock has been held continuously since the enqueue above, so
-        // this teardown is the episode's sole owner: stamp so the
-        // caller resumes via the disposition, unless it is exiting.
-        // SAFETY: caller is the running thread, which owns its own
-        // in_fault_delivery, and this teardown holds its park claim.
-        let kind = unsafe { crate::sched::thread::ParkKind::of_sender(caller) };
-        // SAFETY: as above, this teardown is the episode's exclusive claimant
-        // (a failed park commit's binding teardown under the held ep.lock).
-        unsafe { crate::sched::thread::stamp_abandoned_deposit(caller, kind) };
-        // SAFETY: caller is a valid TCB; context_saved is an atomic.
-        unsafe {
-            (*caller)
-                .context_saved
-                .store(1, core::sync::atomic::Ordering::Relaxed);
-        }
-    }
-    else if deadline != 0
-    {
-        // SAFETY: caller is the running thread, committed Blocked and queued
-        // under the ep.lock held since its push.
-        unsafe { crate::ipc::arm_timed_park(caller, deadline, "endpoint_call") };
+        // SAFETY: caller has begun its wait; no scheduler or sleep-list lock is
+        // held.
+        unsafe { crate::ipc::arm_timed_park(caller, deadline) };
     }
     // Notify a registered wait set of every call queued, not only the one
     // that made the send queue non-empty: each arrival wakes one of the
     // threads waiting on the set (core/kernel/docs/ipc-internals.md
     // § Readiness Notification).
-    if committed == crate::sched::ParkCommit::Committed
-        && let Some((set, member)) = ep.link.get()
+    let mut set = SetPass::new();
+    // SAFETY: ep.lock is held, and no lock ordered after it.
+    if past == Past::More || unsafe { set.hold(ep.link.get()) }
     {
-        // SAFETY: a link read under the held ep.lock names a live set.
-        unsafe { crate::ipc::wait_set::waitset_notify(set, member) };
+        let call = QueuedCall {
+            caller,
+            parked_state,
+            deadline,
+            receivers: (past == Past::More).then_some(receivers),
+            set,
+        };
+        // SAFETY: this queued the caller and began its wait in the hold with the
+        // flags `saved`; the endpoint is the contract's.
+        return unsafe { call.go_on(ep_slot, saved) };
     }
+    let blocked_on = core::ptr::from_mut::<EndpointState>(ep).cast::<u8>();
+    // SAFETY: caller is the running thread, and has begun the wait that this names.
+    // With either answer it goes to schedule().
+    let _ = unsafe { crate::sched::commit_wait(caller, IpcThreadState::BlockedOnSend, blocked_on) };
     // SAFETY: paired with lock_raw above.
     unsafe { ep.header.lock.unlock_raw(saved) };
     CallRendezvous::Queued
 }
 
+/// A call that has queued its caller and goes on past threads whose waits are over:
+/// receivers in the receive queue, or threads that wait at the endpoint's wait set.
+///
+/// The caller stays linked and has begun its wait, but has not committed it: it runs
+/// on, with interrupts taken between two holds of `ep.lock` and no switch, and
+/// blocks at the end. A server that comes meanwhile takes the caller off as it takes
+/// any (core/kernel/docs/wait-protocol.md § Waits That Are Over).
+struct QueuedCall
+{
+    caller: *mut ThreadControlBlock,
+    parked_state: IpcThreadState,
+    deadline: u64,
+    /// How far it has come with the receive queue, or `None` when no receiver there
+    /// that came before it waits.
+    receivers: Option<Pass>,
+    set: SetPass,
+}
+
+impl QueuedCall
+{
+    /// Go on until each thread that was there first has been met, or the caller's
+    /// wait is over or with a server, and commit the wait. A receiver found takes
+    /// the call as if it had been found at once.
+    ///
+    /// # Safety
+    /// As for [`endpoint_call`], but that `ep.lock` is held with the flags `saved`,
+    /// and the caller has begun its wait at the endpoint in this hold, linked in the
+    /// send queue. This releases the lock.
+    #[cold]
+    #[inline(never)]
+    unsafe fn go_on(mut self, ep: *mut EndpointState, mut saved: u64) -> CallRendezvous
+    {
+        // SAFETY: ep is live (contract).
+        let lock = unsafe { &(*ep).header.lock };
+        // SAFETY: caller is the running thread's (contract).
+        let wait = unsafe { &(*self.caller).wait };
+        // SAFETY: caller is the running thread, and has begun the wait that this
+        // names; no thread's lock is held.
+        unsafe { crate::sched::name_wait(self.caller, IpcThreadState::BlockedOnSend, ep.cast()) };
+        loop
+        {
+            // SAFETY: ep.lock is held with these flags, and no other lock; the
+            // caller's reference keeps the endpoint.
+            saved = unsafe { pause(lock, saved) };
+            // SAFETY: ep is live and its lock held.
+            let state = unsafe { &mut *ep };
+            // With no receiver left, the drain that follows that ends this wait.
+            if !wait.is_queued() || !state.has_receiver()
+            {
+                break;
+            }
+            if let Some(pass) = &mut self.receivers
+            {
+                // SAFETY: ep.lock is held, and no sleep-list lock.
+                match unsafe {
+                    state
+                        .recv
+                        .end_wait(pass, &state.recv_round, &mut state.round)
+                }
+                {
+                    // SAFETY: the contract; this ended the wait of server, in the
+                    // hold with the flags `saved`, in which the caller is queued.
+                    Past::Ended(server) => return unsafe { self.meet(state, server, saved) },
+                    Past::More => continue,
+                    Past::Nobody => self.receivers = None,
+                }
+            }
+            // SAFETY: ep.lock is held, and no lock ordered after it.
+            if !unsafe { self.set.hold(state.link.get()) }
+            {
+                break;
+            }
+        }
+        // SAFETY: caller is the running thread, whose wait this named. With either
+        // answer it goes to schedule().
+        let _ = unsafe { crate::sched::commit_named(self.caller) };
+        // SAFETY: this is the flags of the last hold.
+        unsafe { lock.unlock_raw(saved) };
+        CallRendezvous::Queued
+    }
+
+    /// Give the call to `server`, whose wait it has ended: the caller leaves the
+    /// send queue, and its wait there, for one at the server. When the timer has
+    /// ended the first wait in this same hold, the call goes to the server all the
+    /// same, and its deadline, which has passed, ends the second.
+    ///
+    /// # Safety
+    /// As for [`Self::go_on`], with `state` the endpoint's.
+    unsafe fn meet(
+        self,
+        state: &mut EndpointState,
+        server: *mut ThreadControlBlock,
+        saved: u64,
+    ) -> CallRendezvous
+    {
+        let caller = self.caller;
+        // SAFETY: caller is the running thread, queued under the held ep.lock.
+        unsafe { state.header.waiters.take_back(caller) };
+        // SAFETY: ep.lock is held.
+        unsafe { state.refresh_send_ready() };
+        // SAFETY: the flags of this hold (contract).
+        unsafe { state.header.lock.unlock_raw(saved) };
+        // SAFETY: the kernel runs at ring 0 / S-mode; restored below.
+        let irq = unsafe { crate::arch::current::cpu::save_and_disable_interrupts() };
+        // SAFETY: caller is the running thread, interrupts are masked, and no lock
+        // is held. The result is of a wait that the call goes on without.
+        let _ = unsafe { crate::ipc::finish_wait(caller) };
+        // SAFETY: caller is the running thread, on no queue and with its wait
+        // finished, interrupts are off, and this call ended server's wait.
+        let hint = unsafe { bind_server(server, caller, self.parked_state, self.deadline) };
+        // SAFETY: the flags saved above, on this CPU.
+        unsafe { crate::arch::current::cpu::restore_interrupts(irq) };
+        // SAFETY: as in endpoint_call.
+        unsafe { copy_message(caller, server) };
+        CallRendezvous::Bound { server, hint }
+    }
+}
+
 /// Release the caller still bound to `server` by an earlier receive that was
 /// never replied to.
 ///
-/// The swap of `reply_tcb` to null is the episode claim, competing as any
-/// reply-slot claim does with `cancel_ipc_block`, a timed call's expiry, and
-/// the `dealloc_object(Thread)` client and server arms. The other claimants
-/// cannot run meanwhile: `endpoint_reply`, the `SYS_IPC_REPLY` failure-path
-/// swap and the receive's rebind run on this thread, and `endpoint_call`'s
-/// rollback only while this server is parked. On a win the caller is
-/// released as [`release_displaced_caller`] describes.
+/// The swap of `reply_tcb` to null takes the caller off, unless an event from
+/// outside that ended its wait took it back first ([`take_caller_back`]). Every
+/// other claim of the slot runs on this thread. The caller is then released as
+/// [`release_displaced_caller`] describes.
 ///
 /// # Safety
 /// `server` must be the running thread's valid TCB. Call with no scheduler
@@ -796,126 +865,144 @@ unsafe fn release_unreplied_caller(server: *mut ThreadControlBlock)
     };
     if !caller.is_null()
     {
-        // The unanswered caller gets its turn back.
-        // SAFETY: server is the running thread; the swap claimed caller.
-        unsafe { crate::sched::turn::reclaim_turn(server, caller) };
+        // SAFETY: server is the running thread; the swap claimed caller; no lock held.
+        unsafe { release_unanswered(server, caller) };
     }
-    // SAFETY: a non-null caller is the binding the swap claimed; no lock held.
-    unsafe { release_displaced_caller(caller) };
 }
 
-/// Release `caller`, a reply binding whose episode a swap of the server's
-/// `reply_tcb` just claimed (at receive entry, or by the rebind of the next
-/// caller); a null `caller` is no binding. The caller's call fails with
-/// `Interrupted`, a fault-blocked caller is killed (one blocked on its
-/// restartable syscall's user copy has that syscall fail with
-/// `InvalidAddress`), or a caller blocked in an upcall delivery has the upcall
-/// dropped and resumes; a timed call's sleep-list entry is removed; and the
-/// caller is woken. The `wake_in_flight` pin set at bind keeps it alive until
-/// that wake clears it.
+/// [`release_unreplied_caller`] when `server` had a caller.
 ///
 /// # Safety
-/// `caller` is null, or the valid TCB of a binding the caller's swap claimed.
-/// Call with no scheduler or endpoint lock held.
-unsafe fn release_displaced_caller(caller: *mut ThreadControlBlock)
+/// `server` is the running thread, which has just taken `caller` out of its
+/// `reply_tcb`; no lock is held.
+#[cold]
+#[inline(never)]
+unsafe fn release_unanswered(server: *mut ThreadControlBlock, caller: *mut ThreadControlBlock)
 {
-    if caller.is_null()
+    // The unanswered caller gets its turn back.
+    // SAFETY: server is the running thread, and took caller (contract).
+    unsafe { crate::sched::turn::reclaim_turn(server, caller) };
+    // SAFETY: as above; no lock held.
+    unsafe { release_displaced_caller(server, caller) };
+}
+
+/// Release `caller`, which a swap of `server`'s `reply_tcb` just took off (at
+/// receive entry, or by the rebind of the next caller); a null `caller` is no
+/// binding. The caller's call fails with `Interrupted`, a fault-blocked caller is
+/// killed (one blocked on its restartable syscall's user copy has that syscall fail
+/// with `InvalidAddress`), or a caller blocked in an upcall delivery has the upcall
+/// dropped and resumes; a timed call's sleep-list entry is removed; and the caller
+/// is woken. A caller whose wait another event has ended is only let go
+/// ([`end_call`]).
+///
+/// # Safety
+/// `caller` is null, or the valid TCB of a binding of `server`, the running
+/// thread, that the caller's swap claimed. Call with no scheduler or endpoint lock
+/// held.
+unsafe fn release_displaced_caller(server: *mut ThreadControlBlock, caller: *mut ThreadControlBlock)
+{
+    // SAFETY: a non-null caller is the one the swap took off server (contract).
+    if caller.is_null() || !unsafe { end_call(server, caller) }
     {
         return;
     }
-    // SAFETY: the swap won the caller's episode, so this thread holds its park
-    // claim, and its wake_in_flight pin keeps the TCB allocated until
-    // enqueue_and_wake clears it.
-    let kind = unsafe { crate::sched::thread::ParkKind::of_sender(caller) };
-    // SAFETY: the swap is the episode's exclusive claim; the pin keeps caller
+    // SAFETY: this ended the caller's wait, and the wake it is owed keeps it
     // allocated.
-    unsafe { crate::sched::thread::stamp_cancelled_deposit(caller, kind) };
-    // SAFETY: the swap just claimed caller's park episode, which has not
-    // woken; no sleep-list lock is held (contract).
-    unsafe { crate::ipc::cancel_timed_entry(caller) };
-    // SAFETY: the wake_in_flight pin keeps caller a valid TCB.
+    unsafe { crate::sched::thread::leave_dropped(caller) };
+    // SAFETY: as above.
     let target_cpu = unsafe { crate::sched::select_target_cpu(caller) };
-    // SAFETY: caller is valid (pinned), target_cpu came from
-    // select_target_cpu, and no scheduler lock is held (contract).
+    // SAFETY: as above, target_cpu came from select_target_cpu, and no scheduler
+    // lock is held (contract).
     unsafe { crate::sched::enqueue_and_wake(caller, target_cpu) };
 }
 
-/// What a receive keeps of a sender it bound for its reply
-/// (`bind_next_sender`): `cspace`, its `CSpace` identity, copied under
-/// `ep.lock` as its message is copied into the receiver's `ipc_msg`. It
-/// carries no pointer to the sender: once the receive drops the lock, a
-/// canceller can claim the reply binding and wake the sender, which can exit
-/// and be freed. The capability transfer resolves the source `CSpace` from
+/// What a receive keeps of a sender it bound for its reply (`bind_next_sender`):
+/// `cspace`, its `CSpace` identity, copied under `ep.lock` as its message is copied
+/// into the receiver's `ipc_msg`. It carries no pointer to the sender: from the bind
+/// on, an event from outside can end the sender's wait and take it back, and it can
+/// exit and be freed. The capability transfer resolves the source `CSpace` from
 /// `cspace`.
 pub struct BoundSender
 {
     pub cspace: crate::cap::CSpaceIdentity,
 }
 
-/// Dequeue the first live sender on `ep` and bind it to `server` for the
-/// reply, under `ep.lock`, which the caller holds, copying its message into
-/// `server`'s `ipc_msg`.
+/// What one hold of `ep.lock` found a receive.
+enum Sought
+{
+    /// It bound this sender. The second is the binding that the rebind's swap
+    /// displaced (null when the slot was empty), which the receive MUST release with
+    /// [`release_displaced_caller`] once it has dropped `ep.lock`.
+    Bound(BoundSender, *mut ThreadControlBlock),
+    /// No sender that was there when the receive came waits.
+    Nobody,
+    /// It met as many senders whose waits are over as one hold may, and there are
+    /// more to look at.
+    More,
+}
+
+/// Take the first sender on `ep` that waits, and was there when the receive of
+/// `pass` came, off the send queue and bind it to `server` for the reply, under
+/// `ep.lock`, which the caller holds, copying its message into `server`'s
+/// `ipc_msg`. The senders before it whose wait is over are taken off, but for those
+/// that somebody else is about to take off; one hold looks at [`PAST_PER_HOLD`] of
+/// them. When none is bound, `server`'s binding is unchanged and its `ipc_msg` holds
+/// no word of a skipped sender's message.
 ///
-/// Returns `Some((bound, displaced))` when a sender was bound: `displaced` is
-/// the binding the rebind's swap displaced (null when the slot was empty),
-/// which the caller MUST release with [`release_displaced_caller`] once it has
-/// dropped `ep.lock`. Returns `None` when the send queue holds no live sender,
-/// and `server`'s binding is then unchanged and its `ipc_msg` holds no word of
-/// a skipped sender's message.
+/// The sender's wait goes on, from the queue to the server, in one hold of its own
+/// lock ([`bind_queued_caller`](crate::sched::bind_queued_caller)), so whoever ends
+/// it finds the one or the other. A timed call keeps its sleep-list entry: the
+/// timeout bounds its wait for the reply too.
 ///
 /// # Safety
-/// `server` must be the running thread's valid TCB, and `ep.lock` held.
+/// `server` must be the running thread's valid TCB, whose `ipc_msg` no other thread
+/// writes in this hold, and `ep.lock` held.
 unsafe fn bind_next_sender(
     ep: &mut EndpointState,
     server: *mut ThreadControlBlock,
-) -> Option<(BoundSender, *mut ThreadControlBlock)>
+    pass: &mut Pass,
+) -> Sought
 {
-    // Dequeue successive senders, skipping any that exited
-    // mid-rebind. The BlockedOnSend → BlockedOnReply transition publishes the
-    // reply binding (`server.reply_tcb`, the caller's `ipc_state` /
-    // `blocked_on_object`), and `dealloc_object(Thread)` uses the caller's
-    // `(ipc_state, blocked_on_object)` to find and clear that binding when the
-    // caller dies. `endpoint_call` keeps the two consistent by committing the
-    // transition under the scheduler lock (`commit_blocked_under_local_lock`);
-    // this path does the same via `commit_reply_rebind_under_local_lock`, which
-    // publishes `reply_tcb` inside that hold. If the caller exited
-    // concurrently the commit refuses and publishes nothing, so no stale
-    // `reply_tcb` survives to fire against the freed/reused slot (#289
-    // use-after-free / double-enqueue; #284 TCB-field corruption); this path
-    // then retires the dequeued sender's episode and skips to the next.
-    loop
+    // SAFETY: ep.lock is held.
+    let mut at = unsafe { ep.header.waiters.head() };
+    if at.is_null()
     {
-        // SAFETY: ep.lock is held.
-        let caller = unsafe { ep.header.waiters.pop() };
-        // Republish the send-queue level after each dequeue (the queue may now be
-        // empty) for the lockless wait-set level self-heal (#285).
-        // SAFETY: ep.lock held.
-        unsafe { ep.refresh_send_ready() };
-        if caller.is_null()
+        return Sought::Nobody;
+    }
+    let mut sought = Sought::Nobody;
+    let mut met = 0;
+    while !at.is_null()
+    {
+        let caller = at;
+        // SAFETY: caller is on the send queue, whose lock is held.
+        if pass.leaves(unsafe { (*caller).wait_round }, ep.round)
         {
-            return None;
+            break;
         }
-        // The message is copied now, before the commit publishes the binding,
-        // as the CSpace identity below is.
-        // SAFETY: caller was dequeued under the held ep.lock, which owns its
-        // queued ipc_msg; server is the running thread, which owns its own and
-        // is on no send queue, so it is not caller.
+        if met == PAST_PER_HOLD
+        {
+            pass.goes_on(&mut ep.round);
+            sought = Sought::More;
+            break;
+        }
+        met = met.saturating_add(1);
+        // SAFETY: caller is on the send queue, whose lock is held.
+        at = unsafe { ep.header.waiters.after(caller) };
+        // The message and the CSpace identity are copied before the bind: from
+        // then on an event from outside can end the wait, and the caller can go on
+        // and exit while the receive's capability transfer is still to run.
+        // SAFETY: caller is queued under the held ep.lock, and writes its ipc_msg
+        // only once it is off the queue; server is the running thread, which owns
+        // its own and is on no send queue, so it is not caller.
         unsafe { copy_message(caller, server) };
-        // The sender's CSpace identity is copied now, before the commit
-        // publishes the binding: from that publication a canceller (a
-        // timed call's expiry, a teardown) can claim the binding and wake
-        // the caller, which can then exit and be freed while the receive's
-        // capability transfer is still to run.
-        // SAFETY: caller dequeued from the send queue under ep.lock, which the
-        // dealloc of a BlockedOnSend thread takes to unlink it, so it is
-        // live.
+        // SAFETY: a queue links only live TCBs, and ep.lock is held.
         let cspace = unsafe { crate::cap::CSpaceIdentity::of_thread(caller) };
         // A fault sender (kernel-synthesized delivery) parks as BlockedOnFault
         // so its reply and its cancellation take the fault outcomes
         // (docs/fault-handling.md § Delivery, Resume, and Kill, § Kernel
         // Copies, § Asynchronous Upcalls); a normal call sender parks as
         // BlockedOnReply.
-        // SAFETY: caller dequeued from the send queue; in_fault_delivery always valid.
+        // SAFETY: as above; a delivery holds the flag for all of its wait.
         let parked = if unsafe { (*caller).in_fault_delivery }
         {
             IpcThreadState::BlockedOnFault
@@ -924,68 +1011,39 @@ unsafe fn bind_next_sender(
         {
             IpcThreadState::BlockedOnReply
         };
-        // Caller transitions BlockedOnSend → `parked` (BlockedOnReply, or
-        // BlockedOnFault for a fault sender): claim it for the eventual reply
-        // wake BEFORE the rebind publishes reply_tcb, so dealloc's
-        // BlockedOnReply / BlockedOnFault detach (which Acquire-loads
-        // reply_tcb) sees the flag and gates on it before retype_free (#160).
-        // SAFETY: caller dequeued from the send queue under ep.lock.
-        unsafe {
-            (*caller)
-                .wake_in_flight
-                .store(1, core::sync::atomic::Ordering::Release);
-        }
-        // Commit the rebind under the caller's scheduler lock so the
-        // (ipc_state, blocked_on_object) publication is serialised with
-        // dealloc_object(Thread)'s Exited mark.
-        // A timed call keeps its sleep-list entry: the timeout bounds the
-        // reply park too.
-        // SAFETY: caller is a valid Blocked TCB dequeued from the send queue;
-        // server is the running thread.
-        let committed =
-            unsafe { crate::sched::commit_reply_rebind_under_local_lock(caller, parked, server) };
-        if let Some(displaced) = committed
+        // SAFETY: the send queue links caller, and its lock is held; server is the
+        // running thread, and no thread's lock is held.
+        let bound = unsafe {
+            crate::sched::bind_queued_caller(&mut ep.header.waiters, caller, parked, server)
+        };
+        if let Some(displaced) = bound
         {
-            return Some((BoundSender { cspace }, displaced));
+            sought = Sought::Bound(BoundSender { cspace }, displaced);
+            break;
         }
-        // Refused: the caller is dying, and nothing was published. The
-        // send-queue dequeue above is the episode claim (and why a concurrent
-        // cancel_ipc_block's unlink lost and did not stamp), so stamp it as
-        // every claimant does, before releasing the wake-in-flight gate:
-        // after the release the dying caller's dealloc may free the TCB. The
-        // refusal already removed a timed call's entry. Then skip this dead
-        // sender.
-        // SAFETY: caller validated; ep.lock held, and the send-queue dequeue
-        // is the episode's exclusive claim.
-        unsafe {
-            crate::sched::thread::stamp_abandoned_deposit(
-                caller,
-                crate::sched::thread::ParkKind::of_blocked(parked),
-            );
-        }
-        // SAFETY: caller is a valid TCB dequeued under ep.lock;
-        // wake_in_flight is an atomic.
-        unsafe {
-            (*caller)
-                .wake_in_flight
-                .store(0, core::sync::atomic::Ordering::Release);
-        }
-        // The skipped sender's message leaves the receiver, whose resume
+        // The caller's wait is over. Its message leaves the receiver, whose resume
         // could otherwise publish it on a fail-open path.
         // SAFETY: server is the running thread, which owns its ipc_msg.
         unsafe { (*server).ipc_msg.begin(0, 0) };
+        // SAFETY: caller is on the send queue, whose lock is held.
+        unsafe { ep.header.waiters.pass_over(caller) };
     }
+    // Republish the send-queue level, for the lockless wait-set level self-heal
+    // (#285).
+    // SAFETY: ep.lock held.
+    unsafe { ep.refresh_send_ready() };
+    sought
 }
 
 /// Why a receive bound no sender.
 pub enum RecvMiss
 {
-    /// No sender was waiting. From [`endpoint_recv`], the server's park
-    /// committed: it blocks at its `schedule()`.
+    /// No sender was waiting. From [`endpoint_recv`], the server waits: it blocks
+    /// at its `schedule()`.
     NoSender,
-    /// No sender was waiting and [`endpoint_recv`]'s park was refused: the
-    /// server is off the recv queue and runs on past its `schedule()`.
-    ParkRefused,
+    /// No sender was waiting, and the wait [`endpoint_recv`] began was over at its
+    /// commit: the server runs on past its `schedule()`.
+    WaitOver,
     /// The endpoint has no receiver left ([`EndpointState::receivers`]): the
     /// receive's own capability was freed after its lookup. Nothing of the
     /// server changed under `ep.lock`.
@@ -998,6 +1056,19 @@ pub enum RecvMiss
     Interrupted,
 }
 
+impl RecvMiss
+{
+    /// The miss of a receive that waits, whose commit answered `commit`.
+    const fn of_wait(commit: WaitCommit) -> Self
+    {
+        match commit
+        {
+            WaitCommit::Blocked => Self::NoSender,
+            WaitCommit::RunsOn => Self::WaitOver,
+        }
+    }
+}
+
 /// Attempt to receive on `ep` as `server`.
 ///
 /// First releases a caller still bound from an earlier unreplied receive
@@ -1006,13 +1077,10 @@ pub enum RecvMiss
 /// sender remains blocked on reply, and [`BoundSender`] holds what the
 /// receive keeps of it).
 /// Returns [`RecvMiss::NoSender`] if no sender was available and the server is
-/// committed `BlockedOnRecv`, published in its CPU's parked-receiver slot or
-/// on the receive queue, and [`RecvMiss::ParkRefused`] if none was and the
-/// park was refused, in which case the server is withdrawn and, on a teardown
-/// or upcall refusal that won its withdrawal, its park is stamped INTERRUPTED;
-/// a refusal that lost the withdrawal leaves the claimant's deposit standing,
-/// and one for an upcall commits the park again for the claimant's wake
-/// ([`RecvMiss::NoSender`]).
+/// `BlockedOnRecv`, published in its CPU's parked-receiver slot or on the receive
+/// queue, and [`RecvMiss::WaitOver`] if none was and that wait was over when it
+/// came to block. After either it goes to `schedule()` and finishes the wait
+/// ([`finish_wait`](crate::ipc::finish_wait)).
 /// Returns, without parking or binding a sender, [`RecvMiss::NoReceiver`] when
 /// no capability with the Receive right on the endpoint is left, and
 /// [`RecvMiss::Interrupted`] when another is but `cap`, the one this receive
@@ -1023,11 +1091,13 @@ pub enum RecvMiss
 ///
 /// A receive that finds no caller queued publishes the server in its CPU's
 /// slot for the endpoint without the endpoint's lock, then reads
-/// `send_nonempty`, the receive rights and `cap` again (`SeqCst`) and withdraws
-/// to the locked path if any changed (core/kernel/docs/ipc-internals.md § Wait
-/// Queues). A receive that finds a caller queued, or its CPU's slot for the
-/// endpoint already holding a receiver, takes `ep.lock` and binds the
-/// longest-waiting caller or joins the receive queue.
+/// `send_nonempty`, the receive rights and `cap` again (`SeqCst`), and takes the
+/// slot back if any changed (core/kernel/docs/ipc-internals.md § Wait Queues).
+/// Then, as when it found a caller queued or its CPU's slot for the endpoint
+/// already holding a receiver, it takes `ep.lock` and binds the longest-waiting
+/// caller or joins the receive queue. Past callers whose wait is over it goes in
+/// holds of at most [`PAST_PER_HOLD`](super::pass::PAST_PER_HOLD) of them, queued
+/// as a receiver meanwhile (`receive_past`).
 ///
 /// `deadline` is the tick at which a timed receive's park expires, or `0` for
 /// an untimed one.
@@ -1036,8 +1106,8 @@ pub enum RecvMiss
 /// `ep` must be a live endpoint's `EndpointObject::state` pointer, whose
 /// provenance covers the slot hints after the state ([`hints`]), and the
 /// caller holds a reference to it. `cap` is the capability with the Receive
-/// right on it that the caller resolved. `server` must be valid and the
-/// running thread. Call with no scheduler lock and no `ep.lock` held.
+/// right on it that the caller resolved. `server` must be the running thread's
+/// TCB, its last wait finished. Call with no scheduler lock and no `ep.lock` held.
 #[expect(
     clippy::inline_always,
     reason = "the receive of SYS_IPC_RECV and SYS_IPC_REPLY_RECV is the one caller; out of \
@@ -1094,8 +1164,10 @@ pub unsafe fn endpoint_recv(
         return Err(gone);
     }
 
-    // SAFETY: server is the running thread; ep.lock held.
-    if let Some((bound, displaced)) = unsafe { bind_next_sender(ep, server) }
+    let mut callers = Pass::new();
+    // SAFETY: server is the running thread, which no queue links yet; ep.lock held.
+    let sought = unsafe { bind_next_sender(ep, server, &mut callers) };
+    if let Sought::Bound(bound, displaced) = sought
     {
         // Entry released any earlier binding, and only this thread binds.
         debug_assert!(
@@ -1108,103 +1180,126 @@ pub unsafe fn endpoint_recv(
     }
 
     // No sender — block server on recv queue.
-    // Clear context_saved before enqueuing on the recv queue.
-    // See notification.rs notification_wait for the full rationale.
-    // SAFETY: server validated by syscall layer; context_saved is AtomicU32.
-    unsafe {
-        (*server)
-            .context_saved
-            .store(0, core::sync::atomic::Ordering::Relaxed);
+    // SAFETY: server is the running thread, which waits for nothing (contract, and
+    // park_in_slot took its wait back).
+    unsafe { crate::sched::thread::begin_wait(server, Named::InQueue) };
+    // SAFETY: server is on no wait queue and in no live slot; ep.lock is held.
+    unsafe { ep.recv.push(server, ep.recv_round, ep.round) };
+    if deadline != 0
+    {
+        // SAFETY: server has begun its wait; no scheduler or sleep-list lock is
+        // held.
+        unsafe { crate::ipc::arm_timed_park(server, deadline) };
     }
-    // SAFETY: server is the running thread, on no wait queue and in no live
-    // slot; ep.lock is held.
-    unsafe { ep.recv.push(server, ep.recv_round) };
+    if matches!(sought, Sought::More)
+    {
+        // SAFETY: this queued the server and began its wait in the hold with the
+        // flags `saved`; the endpoint is the contract's.
+        return unsafe { receive_past(ep_slot, server, callers, saved) };
+    }
     let blocked_on = core::ptr::from_mut::<EndpointState>(ep).cast::<u8>();
-    // SAFETY: server is the current CPU's running thread (this fn's contract);
-    // held ep.lock excludes recv-queue writes.
-    let committed = unsafe {
-        crate::sched::commit_blocked_under_local_lock(
-            server,
-            IpcThreadState::BlockedOnRecv,
-            blocked_on,
-        )
-    };
-    let parked = committed == crate::sched::ParkCommit::Committed;
-    if !parked
-    {
-        // Refused park; unlink from the recv queue. ep.lock has been held
-        // across enqueue/commit/rollback, so the rollback owns the episode.
-        // A teardown or upcall refusal stamps INTERRUPTED so the server's
-        // resume reports the cancellation instead of publishing a stale
-        // ipc_msg; a coalesced-wake refusal leaves the deposit standing.
-        // SAFETY: ep.lock held; server is a valid TCB, its slot pointer null.
-        unsafe {
-            let _ = ep.recv.remove(server);
-        }
-        if committed == crate::sched::ParkCommit::RefusedCancel
-        {
-            // SAFETY: the rollback under the continuously held ep.lock is
-            // the episode's exclusive claimant.
-            unsafe {
-                crate::sched::thread::stamp_park_deposit(
-                    server,
-                    crate::sched::thread::PARK_DISPOSITION_INTERRUPTED,
-                );
-            }
-        }
-        // SAFETY: server is a valid TCB; context_saved is an atomic.
-        unsafe {
-            (*server)
-                .context_saved
-                .store(1, core::sync::atomic::Ordering::Relaxed);
-        }
-    }
-    else if deadline != 0
-    {
-        // SAFETY: server is the running thread, committed Blocked and queued
-        // under the ep.lock held since its push.
-        unsafe { crate::ipc::arm_timed_park(server, deadline, "endpoint_recv") };
-    }
+    // SAFETY: server is the running thread, and has begun the wait that this names.
+    let commit =
+        unsafe { crate::sched::commit_wait(server, IpcThreadState::BlockedOnRecv, blocked_on) };
     // SAFETY: paired with lock_raw above.
     unsafe { ep.header.lock.unlock_raw(saved) };
-    Err(
-        if parked
+    Err(RecvMiss::of_wait(commit))
+}
+
+/// Go on with a receive that has queued `server` and has more callers to look at
+/// whose waits are over: until each that was there first has been met, or the
+/// server's wait is over or its receive has been cut, and then commit the wait. A
+/// caller found is received as if it had been found at once. The server stays linked
+/// and runs on, as a call's caller does ([`QueuedCall`]).
+///
+/// # Safety
+/// As for [`endpoint_recv`], but that `ep.lock` is held with the flags `saved`, and
+/// the server has begun its wait at the endpoint in this hold, linked in the receive
+/// queue. This releases the lock.
+#[cold]
+#[inline(never)]
+unsafe fn receive_past(
+    ep: *mut EndpointState,
+    server: *mut ThreadControlBlock,
+    mut callers: Pass,
+    mut saved: u64,
+) -> Result<BoundSender, RecvMiss>
+{
+    // SAFETY: ep is live (contract).
+    let lock = unsafe { &(*ep).header.lock };
+    // SAFETY: server is the running thread's (contract).
+    let wait = unsafe { &(*server).wait };
+    // SAFETY: server is the running thread, and has begun the wait that this names;
+    // no thread's lock is held.
+    unsafe { crate::sched::name_wait(server, IpcThreadState::BlockedOnRecv, ep.cast()) };
+    loop
+    {
+        // SAFETY: ep.lock is held with these flags, and no other lock; the server's
+        // reference keeps the endpoint.
+        saved = unsafe { pause(lock, saved) };
+        // SAFETY: ep is live and its lock held.
+        let state = unsafe { &mut *ep };
+        // SAFETY: server is valid, and its round is written under the held lock.
+        let joined = unsafe { (*server).recv_round };
+        // A receive that a cut has ended takes no call, and whoever made the cut, or
+        // the drain that follows the end of the last capability, ends this wait.
+        if !wait.is_queued() || !state.has_receiver() || round_before(joined, state.recv_round)
         {
-            RecvMiss::NoSender
+            break;
         }
-        else
+        // SAFETY: server is the running thread, and waits in the receive queue, so
+        // only a holder of ep.lock gives it a message; ep.lock is held.
+        match unsafe { bind_next_sender(state, server, &mut callers) }
         {
-            RecvMiss::ParkRefused
-        },
-    )
+            Sought::Bound(bound, displaced) =>
+            {
+                debug_assert!(
+                    displaced.is_null(),
+                    "receive_past: server already held a reply binding"
+                );
+                // SAFETY: server is the running thread, queued under the held lock.
+                unsafe { state.recv.take_back(server) };
+                // SAFETY: the flags of the last hold.
+                unsafe { lock.unlock_raw(saved) };
+                // SAFETY: server is the running thread, in a syscall, whose
+                // interrupts are masked, and no lock is held. The result is of a
+                // wait that the receive goes on without.
+                let _ = unsafe { crate::ipc::finish_wait(server) };
+                return Ok(bound);
+            }
+            Sought::Nobody => break,
+            Sought::More =>
+            {}
+        }
+    }
+    // SAFETY: server is the running thread, whose wait this named.
+    let commit = unsafe { crate::sched::commit_named(server) };
+    // SAFETY: the flags of the last hold.
+    unsafe { lock.unlock_raw(saved) };
+    Err(RecvMiss::of_wait(commit))
 }
 
 /// The lock-free park of [`endpoint_recv`]: publish `server` in this CPU's
 /// slot for the endpoint, evicting the slot's older receiver of another
 /// endpoint to that endpoint's receive queue when the table is full, read
 /// `send_nonempty`, the receive rights and the receive's own capability `cap`
-/// again, and commit the park. Returns the receive's outcome, or `None` when
+/// again, and commit the wait. Returns the receive's outcome, or `None` when
 /// the receive takes the locked path: this CPU's slot for the endpoint holds a
 /// receiver already, or the reads after the publish found a caller queued, no
 /// receive right left, or `cap` gone from its slot or its receives ended by a
 /// call that carries it ([`NamedCap::receivable`]).
 ///
 /// The server's record is tentative until those reads pass, so no call takes a
-/// receive that its capability no longer covers; then it is claimable, by a
-/// call on another CPU or a drain, before its park commits: such a claim
-/// deposits and wakes, the wake coalesces, and the commit refuses
-/// (`ParkCommit::RefusedWake`), so the resume reads the deposit. A commit
-/// refused for a teardown or an upcall withdraws the record; when a claimant
-/// won it first, the server commits again with the upcall ignored
-/// ([`crate::sched::commit_blocked_claimed`]), so that it resumes only at the
-/// claimant's wake, after the deposit. A timed receive's deadline is stored
-/// before the publish, so a claim clears it and the sleep-list add after the
-/// commit refuses.
+/// receive that its capability no longer covers; then a call on another CPU or a
+/// drain can end the receive before its wait commits, and the commit blocks for
+/// the wake that is to come. A timed receive's deadline is stored before the
+/// publish, so whoever takes the record clears it, and the sleep-list add that
+/// follows the settle then lists nothing.
 ///
 /// # Safety
 /// `ep` is a live endpoint's state pointer with provenance over its retype
 /// slot, kept live by the caller's reference; `hints` are its slot hints;
-/// `server` is the running thread; interrupts are off.
+/// `server` is the running thread, which waits for nothing; interrupts are off.
 unsafe fn park_in_slot(
     ep: *mut EndpointState,
     hints: &[crate::sync::atomic::AtomicU8],
@@ -1213,7 +1308,7 @@ unsafe fn park_in_slot(
     deadline: u64,
 ) -> Option<RecvMiss>
 {
-    use core::sync::atomic::Ordering::{Relaxed, SeqCst};
+    use core::sync::atomic::Ordering::SeqCst;
 
     // SAFETY: interrupts are off, so the CPU stays this one.
     let table = unsafe { crate::percpu::this_cpu_recv_parked() };
@@ -1235,20 +1330,14 @@ unsafe fn park_in_slot(
             index
         }
     };
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "a store to an atomic field of server, the running thread's valid TCB, and the \
-                  arm of its deadline"
-    )]
-    // SAFETY: server is the running thread (contract), not yet claimable;
-    // context_saved is atomic.
-    unsafe {
-        // Clear context_saved before the server becomes claimable.
-        // See notification.rs notification_wait for the full rationale.
-        (*server).context_saved.store(0, Relaxed);
-        // A timed receive's deadline, before the publish carries it to every
-        // claimant, which clears it with its claim.
-        crate::sched::arm_sleep_deadline(server, deadline);
+    // SAFETY: server is the running thread, which waits for nothing (contract).
+    unsafe { crate::sched::thread::begin_wait(server, Named::InQueue) };
+    if deadline != 0
+    {
+        // The deadline goes before the publish, which carries it to whoever takes
+        // the record.
+        // SAFETY: server is this CPU's running thread, in no sleep list.
+        unsafe { crate::sched::arm_sleep_deadline(server, deadline) };
     }
     let key = park_key(ep);
     // SAFETY: interrupts are off and server is this CPU's running thread; the
@@ -1264,143 +1353,31 @@ unsafe fn park_in_slot(
     table.settle(index, stamp, settled);
     if settled == Settle::Retracted
     {
-        // SAFETY: server is the running thread; both fields are atomics.
-        unsafe { undo_slot_park(server) };
-        return None;
-    }
-    // SAFETY: server is the current CPU's running thread (contract).
-    let committed = unsafe {
-        crate::sched::commit_blocked_under_local_lock(
-            server,
-            IpcThreadState::BlockedOnRecv,
-            ep.cast::<u8>(),
-        )
-    };
-    if committed == crate::sched::ParkCommit::Committed
-    {
-        if deadline != 0
-        {
-            // A claimant may already have cleared the deadline; the add then
-            // refuses, and the claim owns the episode.
-            // SAFETY: server is the running thread, committed Blocked;
-            // a sleep-list lock is a leaf.
-            let _ = unsafe { crate::sched::sleep_list_add(server) };
-        }
-        return Some(RecvMiss::NoSender);
-    }
-    // Refused. A won withdrawal makes the refusal the episode's owner: a
-    // cancelled or upcall refusal stamps INTERRUPTED; a coalesced-wake refusal
-    // leaves the deposit standing.
-    if table.withdraw(index, stamp)
-    {
-        // SAFETY: server is the running thread; both fields are atomics.
-        unsafe { undo_slot_park(server) };
-        if committed == crate::sched::ParkCommit::RefusedCancel
-        {
-            // SAFETY: the won withdrawal is the episode's exclusive claim.
-            unsafe {
-                crate::sched::thread::stamp_park_deposit(
-                    server,
-                    crate::sched::thread::PARK_DISPOSITION_INTERRUPTED,
-                );
-            }
-        }
-        return Some(RecvMiss::ParkRefused);
-    }
-    // A lost withdrawal: a claimant owns the episode. A coalesced-wake refusal
-    // follows its deposit; a teardown or an upcall refusal may come before it, so
-    // the server parks for the claimant's wake.
-    // SAFETY: as for the commit above; ep is live (contract).
-    Some(unsafe { settle_lost_withdrawal(ep, server, committed) })
-}
-
-/// The end of a [`park_in_slot`] whose commit was refused (`committed`) and
-/// whose withdrawal lost: a claimant owns `server`'s episode and resumes it
-/// with its wake, after its deposit. A refusal for a teardown or an upcall came
-/// before that wake, so the server commits again with the upcall ignored and,
-/// once committed, waits for the wake. A teardown that won leaves the server to
-/// its `schedule()`'s drain, which waits out the claimant's pin: the claimant
-/// set it under the endpoint's lock in the hold that won the record, so one
-/// pass through that lock orders the pin before the drain reads it. A claim
-/// that took no lock is a local call's, which runs on this CPU and so
-/// finished before the server resumed.
-///
-/// # Safety
-/// `ep` is live, kept so by the caller's reference; `server` is the running
-/// thread; interrupts are off and no lock is held.
-unsafe fn settle_lost_withdrawal(
-    ep: *mut EndpointState,
-    server: *mut ThreadControlBlock,
-    committed: crate::sched::ParkCommit,
-) -> RecvMiss
-{
-    use crate::sched::ParkCommit;
-
-    let committed = if committed == ParkCommit::RefusedCancel
-    {
-        // SAFETY: server is the current CPU's running thread (contract).
-        unsafe {
-            crate::sched::commit_blocked_claimed(
-                server,
-                IpcThreadState::BlockedOnRecv,
-                ep.cast::<u8>(),
-            )
-        }
-    }
-    else
-    {
-        committed
-    };
-    if committed == ParkCommit::Committed
-    {
-        // The claim cleared any deadline, so no sleep-list add is owed.
-        return RecvMiss::NoSender;
-    }
-    if committed == ParkCommit::RefusedCancel
-    {
         #[expect(
             clippy::multiple_unsafe_ops_per_block,
-            reason = "one pass through the live endpoint's lock: its lock and its unlock"
+            reason = "both accesses are to atomic fields of server, the running thread's valid TCB"
         )]
-        // SAFETY: ep is live (contract); lock_raw is paired at once, and this
-        // CPU holds no lock.
+        // SAFETY: server is the running thread, and no claim took its tentative
+        // record, so nothing names it.
         unsafe {
-            let saved = (*ep).header.lock.lock_raw();
-            (*ep).header.lock.unlock_raw(saved);
+            (*server)
+                .sleep_deadline
+                .store(0, core::sync::atomic::Ordering::Relaxed);
+            (*server).wait.disarm();
         }
+        return None;
     }
-    // The server's context is its own again, and the resume reads the
-    // claimant's deposit.
-    // SAFETY: server is the running thread (contract); context_saved is an
-    // atomic.
-    unsafe {
-        (*server)
-            .context_saved
-            .store(1, core::sync::atomic::Ordering::Relaxed);
+    if deadline != 0
+    {
+        // SAFETY: server is the running thread's own live TCB; a sleep-list lock
+        // is a leaf.
+        let _ = unsafe { crate::sched::sleep_list_add(server) };
     }
-    RecvMiss::ParkRefused
-}
-
-/// Undo what [`park_in_slot`] set before its publish, once the server won its
-/// record back: its save flag and its deadline.
-///
-/// # Safety
-/// `server` is the running thread.
-unsafe fn undo_slot_park(server: *mut ThreadControlBlock)
-{
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "both accesses are to atomic fields of server, the running thread's valid TCB"
-    )]
-    // SAFETY: server is the running thread (contract); both are atomics.
-    unsafe {
-        (*server)
-            .context_saved
-            .store(1, core::sync::atomic::Ordering::Relaxed);
-        (*server)
-            .sleep_deadline
-            .store(0, core::sync::atomic::Ordering::Relaxed);
-    }
+    // SAFETY: server is the running thread, and has begun the wait that this names.
+    let commit = unsafe {
+        crate::sched::commit_wait(server, IpcThreadState::BlockedOnRecv, ep.cast::<u8>())
+    };
+    Some(RecvMiss::of_wait(commit))
 }
 
 /// Move `evicted`, the receiver of the record `stamp` this CPU's `table` put
@@ -1436,10 +1413,12 @@ unsafe fn link_evicted(
     // SAFETY: as above; the field is disjoint from recv.
     let send = unsafe { &(*ep).header.waiters };
     // SAFETY: as above.
-    let round = unsafe { (*ep).recv_round };
+    let cut = unsafe { (*ep).recv_round };
+    // SAFETY: as above.
+    let round = unsafe { (*ep).round };
     // SAFETY: this CPU put the record in transit, and holds the endpoint's
     // lock.
-    let _ = unsafe { recv.link_evicted(table, index, stamp, evicted, send, round) };
+    let _ = unsafe { recv.link_evicted(table, index, stamp, evicted, send, (cut, round)) };
     // SAFETY: paired with lock_raw above.
     unsafe { lock.unlock_raw(saved) };
 }
@@ -1565,37 +1544,41 @@ pub unsafe fn endpoint_try_recv(
     // SAFETY: ep validated by caller.
     let ep = unsafe { &mut *ep };
     // SAFETY: paired with unlock_raw below.
-    let saved = unsafe { ep.header.lock.lock_raw() };
-    let bound = if let Some(gone) = receive_refused(ep, cap)
+    let mut saved = unsafe { ep.header.lock.lock_raw() };
+    let mut callers = Pass::new();
+    let bound = loop
     {
-        Err(gone)
-    }
-    else
-    {
-        // SAFETY: server is the running thread; ep.lock held.
-        unsafe { bind_next_sender(ep, server) }.ok_or(RecvMiss::NoSender)
+        if let Some(gone) = receive_refused(ep, cap)
+        {
+            break Err(gone);
+        }
+        // SAFETY: server is the running thread, which no queue links; ep.lock held.
+        match unsafe { bind_next_sender(ep, server, &mut callers) }
+        {
+            Sought::Bound(bound, displaced) => break Ok((bound, displaced)),
+            Sought::Nobody => break Err(RecvMiss::NoSender),
+            // SAFETY: ep.lock is held with the flags `saved`, and no other lock; the
+            // caller's reference keeps the endpoint.
+            Sought::More => saved = unsafe { pause(&ep.header.lock, saved) },
+        }
     };
     // SAFETY: paired with lock_raw above.
     unsafe { ep.header.lock.unlock_raw(saved) };
     let (bound, displaced) = bound?;
     // SAFETY: the rebind's swap claimed `displaced`; no lock held.
-    unsafe { release_displaced_caller(displaced) };
+    unsafe { release_displaced_caller(server, displaced) };
     Ok(bound)
 }
 
-/// Claim the caller bound in `server.reply_tcb` for a reply.
+/// Take the caller bound in `server.reply_tcb` for a reply, and end its wait.
 ///
 /// Claims the reply binding (CAS `server.reply_tcb` from the bound caller to
-/// null) and returns the claimed caller, before anything reads it: the claim
-/// is what keeps the caller live, because its `wake_in_flight` pin, set when
-/// its park published the binding, now waits for this claimant's wake, and a
-/// `dealloc_object(Thread)` of the caller waits for that pin before it frees
-/// the TCB. The CAS win makes the syscall layer the episode's sole depositor,
-/// so it MUST stage the reply (or the `IPC_REPLY_TRANSFER_FAILED` sentinel)
-/// in the caller's `ipc_msg`, stamp the disposition (REPLY, or
-/// `fault_outcome` and the episode for a `BlockedOnFault` caller), and then
-/// wake it with `enqueue_and_wake`. Returns `None` if no binding exists or a
-/// concurrent claimant won.
+/// null), ends the caller's wait by its word ([`end_call`]), and returns the
+/// caller. The syscall layer then owes it the reply: it MUST stage it (or the
+/// `IPC_REPLY_TRANSFER_FAILED` sentinel) in the caller's `ipc_msg`, leave the
+/// result (`Reply`, or `fault_outcome` for a `BlockedOnFault` caller), and then
+/// wake it with `enqueue_and_wake`. Returns `None` if no binding exists or
+/// another event has ended the caller's wait.
 ///
 /// # Safety
 /// `server` must be the calling thread's valid TCB. Call with no scheduler or
@@ -1612,12 +1595,9 @@ pub unsafe fn endpoint_reply(server: *mut ThreadControlBlock) -> Option<*mut Thr
     {
         return None;
     }
-    // CAS-claim the reply slot: `cancel_ipc_block` and the
-    // `dealloc_object(Thread)` client and server arms CAS this slot
-    // independently of `ep.lock`. A plain load+store would let one of
-    // them clear `reply_tcb` between our load and store while we still
-    // proceed to wake `caller` — yielding two `enqueue_and_wake` calls
-    // on the same client and a double-enqueue. See issue #117.
+    // An event from outside takes the caller back by the same exchange of the slot
+    // (`take_caller_back`), and may then free it, so nothing of the caller is read
+    // before this wins.
     // SAFETY: server validated.
     if unsafe {
         (*server)
@@ -1631,24 +1611,11 @@ pub unsafe fn endpoint_reply(server: *mut ThreadControlBlock) -> Option<*mut Thr
             .is_err()
     }
     {
-        // A concurrent `cancel_ipc_block`, timed call's expiry, or dealloc
-        // arm already cleared the slot; it owns the wake (and the client may
-        // already be Stopped or Exited).
         return None;
     }
-    // The CAS win ends the call's episode, so a timed call's entry goes now,
-    // before the wake: a later timed park of the caller arms a new one.
-    // SAFETY: the CAS claimed caller, whose wake_in_flight pin keeps it live.
-    unsafe { crate::ipc::cancel_timed_entry(caller) };
-
-    // `caller.wake_in_flight` was set to 1 when the caller became
-    // BlockedOnReply or BlockedOnFault (in endpoint_call / endpoint_recv,
-    // before publishing `reply_tcb`); the claimant's enqueue_and_wake clears
-    // it once the wake commits. We won the reply_tcb CAS above, so no other
-    // claimant (dealloc / cancel) touches the caller, and its dealloc waits
-    // for that wake. See core/kernel/docs/scheduling-internals.md § Cross-CPU
-    // TCB Ownership.
-    Some(caller)
+    // SAFETY: the exchange took caller off server, the running thread; no lock is
+    // held (contract).
+    unsafe { end_call(server, caller) }.then_some(caller)
 }
 
 // ── The end of the receives when a Receive capability goes ───────────────────
@@ -1875,7 +1842,7 @@ unsafe fn wake_or_leave(
 /// End every receive that waited on `ep` before the caller freed a Receive
 /// capability on it, or barred one it is about to send: once this returns, no
 /// call is given to one of them. The receivers parked in the CPUs' slots, at
-/// most one a CPU, are claimed and woken; the queued ones are ended all at
+/// most one a CPU, are taken and woken; the queued ones are ended all at
 /// once, by the round, and are [`wake_ended`]'s to wake
 /// ([`RecvQueue::next_cut`], which says which receives that is). So this takes
 /// a time that no holder of the endpoint chooses, and the caller has those woken
@@ -1894,7 +1861,7 @@ unsafe fn cut_receives(ep: *mut EndpointState)
     // The free's or the bar's change of the slot's header, a read-modify-write
     // that came before, is ordered by this fence before the cut's reads of the
     // hints and the slots: a receiver those miss reads the change after its
-    // publish and withdraws (recv_park § Ordering).
+    // publish and takes its record back (recv_park § Ordering).
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     // SAFETY: ep names the live endpoint with provenance over its slot
     // (contract).
@@ -1913,15 +1880,16 @@ unsafe fn cut_receives(ep: *mut EndpointState)
             )
         }
     };
-    // SAFETY: contract; a claimed receiver's episode is the claimant's.
+    // SAFETY: contract; next_cut returns a receiver whose wait it ended.
     unsafe { wake_claimed(ep, claim) };
 }
 
 /// Wake receivers whose receives a cut ended ([`cut_receives`]) and that no other
-/// thread has woken, `room` at most, which is lowered by their number, in one hold
-/// of `ep.lock`; returns whether one is left. `room` is
-/// [`super::DRAIN_BATCH_WAITERS`] at most, and at 0 one is woken still when it has
-/// waited through very many cuts ([`RecvQueue::take_ended`]).
+/// thread has woken, in one hold of `ep.lock`; returns whether one is left. It looks
+/// at `room` of them at most, those whose waits are over already included, and lowers
+/// `room` by their number. `room` is [`super::DRAIN_BATCH_WAITERS`] at most, and at 0
+/// it looks at one still when that one has waited through very many cuts
+/// ([`RecvQueue::take_ended`]).
 ///
 /// `at` is 0 at the first call of a walk and only this function's between two; it
 /// is 0 again once none is left. It holds which cuts had been made when the walk
@@ -1944,12 +1912,13 @@ pub unsafe fn wake_ended(ep: *mut EndpointState, at: &mut u64, room: &mut u32) -
         .checked_sub(1)
         .and_then(|round| u32::try_from(round).ok())
         .unwrap_or(state.recv_round);
-    let disposition = ended_disposition(state);
+    let result = state.end_of_receives();
     let wake = |tcb| {
-        // SAFETY: claimed under ep.lock, which is held.
-        unsafe { wake_claimed_one(disposition, tcb) };
+        // SAFETY: the queue gave tcb with its wait ended, under the held lock, and
+        // it is not yet woken.
+        unsafe { wake_with(tcb, result) };
     };
-    // SAFETY: ep.lock is held.
+    // SAFETY: ep.lock is held, and no sleep-list lock.
     let left = unsafe { state.recv.take_ended(before, room, wake) };
     *at = if left
     {
@@ -1964,49 +1933,32 @@ pub unsafe fn wake_ended(ep: *mut EndpointState, at: &mut u64, room: &mut u32) -
     left
 }
 
-/// What a receive that a cut ended returns with: `INTERRUPTED`, or `NO_RECEIVER`
-/// once no Receive capability on the endpoint is left, as a receive that begins
-/// then fails.
-#[cfg(not(test))]
-fn ended_disposition(state: &EndpointState) -> u8
-{
-    if state.has_receiver()
-    {
-        crate::sched::thread::PARK_DISPOSITION_INTERRUPTED
-    }
-    else
-    {
-        crate::sched::thread::PARK_DISPOSITION_NO_RECEIVER
-    }
-}
-
-/// Wake `tcb`, a receiver whose receive a cut ended: its park is stamped
-/// `disposition` ([`ended_disposition`]), and a timed park's sleep-list entry goes
-/// with it. It is pinned and woken as [`release_waiters`] does.
+/// Leave `tcb`, a receiver whose wait was ended with its receive, `result`, and wake
+/// it; a timed wait's sleep-list entry goes with it.
 ///
 /// # Safety
-/// The caller claimed the park episode of `tcb` under the lock of the endpoint it
-/// waited on, which it holds. No scheduler or sleep-list lock is held.
+/// As for [`wake_drained`], but that no result is left yet.
 #[cfg(not(test))]
-unsafe fn wake_claimed_one(disposition: u8, tcb: *mut ThreadControlBlock)
+unsafe fn wake_with(tcb: *mut ThreadControlBlock, result: WaitResult)
 {
-    // SAFETY: tcb is a valid TCB whose park episode the caller claimed under
-    // ep.lock (contract); this is its one stamp.
-    unsafe { crate::sched::thread::stamp_park_deposit(tcb, disposition) };
-    // SAFETY: as above, its deposit stamped; ep.lock is held.
+    // SAFETY: the caller ended the wait of tcb, a valid TCB (contract).
+    unsafe { crate::sched::thread::leave_result(tcb, result) };
+    // SAFETY: as above, its result left; the lock is held.
     unsafe { wake_drained(tcb) };
 }
 
-/// Wake each receiver `claim` claims under `ep.lock`, until it claims none, as
-/// [`wake_claimed_one`] does.
+/// Wake each receiver whose wait `claim` ends under `ep.lock`, until it ends none:
+/// its result is `Interrupted`, or `NoReceiver` once no Receive capability on `ep`
+/// is left, as a receive that begins then fails, and a timed wait's sleep-list
+/// entry goes with it.
 ///
 /// The lock is held for [`super::DRAIN_BATCH_WAITERS`] receivers at a time
-/// ([`super::drain_in_batches`]). No transit is waited for, since nothing is
-/// freed after it: the endpoint's dealloc does ([`release_waiters`]).
+/// ([`super::drain_in_batches`]). No transit is waited for, since nothing is freed
+/// after it: the endpoint's dealloc does ([`release_waiters`]).
 ///
 /// # Safety
-/// As for [`cut_receives`]; `claim` returns a receiver whose park episode it
-/// claimed under the lock, or null once it has no more.
+/// As for [`cut_receives`]; `claim` returns a receiver whose wait it ended under
+/// the lock, or null once it has no more.
 #[cfg(not(test))]
 unsafe fn wake_claimed(
     ep: *mut EndpointState,
@@ -2025,9 +1977,9 @@ unsafe fn wake_claimed(
             ended.set(true);
             return;
         }
-        // SAFETY: the claim just took its park episode under ep.lock (contract),
-        // which is held.
-        unsafe { wake_claimed_one(ended_disposition(state), tcb) };
+        // SAFETY: the claim just ended the wait of tcb, a valid TCB (contract), and
+        // ep.lock is held.
+        unsafe { wake_with(tcb, state.end_of_receives()) };
     };
     // SAFETY: paired with unlock_raw below; no other lock is held (contract).
     let mut saved = unsafe { lock.lock_raw() };
@@ -2039,34 +1991,27 @@ unsafe fn wake_claimed(
     unsafe { lock.unlock_raw(saved) };
 }
 
-/// Wake `tcb`, a waiter a drain claimed and stamped: end a timed park's
-/// sleep-list entry with its episode, pin the thread for the wake (#160;
-/// cleared by `enqueue_and_wake`), and wake it.
+/// Wake `tcb`, a waiter whose wait a drain ended: remove a timed wait's sleep-list
+/// entry first.
 ///
 /// # Safety
-/// `tcb` is a valid TCB whose park episode the caller claimed under
-/// `ep.lock`, which it holds, and stamped, and has not woken; no scheduler or
-/// sleep-list lock is held.
+/// `tcb` is a valid TCB whose wait the caller ended under `ep.lock`, which it
+/// holds, and has not woken, its result left; no scheduler or sleep-list lock is
+/// held.
 unsafe fn wake_drained(tcb: *mut ThreadControlBlock)
 {
-    // SAFETY: tcb's park episode is the caller's claim, not yet woken; no
-    // sleep-list lock is held.
+    // SAFETY: the caller ended the wait of tcb, not yet woken; no sleep-list lock
+    // is held.
     unsafe { crate::ipc::cancel_timed_entry(tcb) };
-    // SAFETY: tcb is a valid TCB; ep.lock held.
-    unsafe {
-        (*tcb)
-            .wake_in_flight
-            .store(1, core::sync::atomic::Ordering::Release);
-    }
-    // SAFETY: tcb is a valid, initialised TCB.
+    // SAFETY: tcb is a valid, initialised TCB, which its owed wake keeps.
     let target_cpu = unsafe { crate::sched::select_target_cpu(tcb) };
-    // SAFETY: tcb is a valid TCB; target_cpu came from select_target_cpu.
+    // SAFETY: as above; target_cpu came from select_target_cpu.
     unsafe { crate::sched::enqueue_and_wake(tcb, target_cpu) };
 }
 
 /// Whether `ep`, which has no receiver left, has a waiter: read under
-/// `ep.lock`, after which none joins ([`release_waiters`]). One that a
-/// concurrent claim or withdrawal takes meanwhile may be counted.
+/// `ep.lock`, after which none joins ([`release_waiters`]). One that another CPU
+/// takes off meanwhile, or whose wait is over, may be counted.
 ///
 /// # Safety
 /// As for [`release_waiters`].
@@ -2104,15 +2049,15 @@ unsafe fn has_waiter_locked(ep: *mut EndpointState) -> bool
 }
 
 /// Release every thread queued on `ep`, which no thread can receive on
-/// again: each queued caller with its park stamped
-/// [`PARK_DISPOSITION_NO_RECEIVER`](crate::sched::thread::PARK_DISPOSITION_NO_RECEIVER)
-/// (a queued fault delivery with `FAULT_OUTCOME_NO_RECEIVER`, so the fault is
-/// unhandled), and each parked receiver the same way; a timed park's sleep-list
-/// entry goes with it, and `send_nonempty` is republished. The senders go
-/// first, then the receivers published in the CPUs' parked-receiver slots,
-/// live or in transit ([`RecvQueue::claim_parked`]), until a scan of the
-/// tables finds none, then the queued receivers in their order. Once it holds
-/// no lock, the drain waits for
+/// again: each queued caller with the result
+/// [`NoReceiver`](crate::sched::thread::WaitResult::NoReceiver) (a queued fault
+/// delivery with `FAULT_OUTCOME_NO_RECEIVER`, so the fault is unhandled), and each
+/// parked receiver the same way; a timed wait's sleep-list entry goes with it, and
+/// `send_nonempty` is republished. A thread whose wait is over is only taken off,
+/// and one that is leaving is waited for. The senders go first, then the
+/// receivers published in the CPUs' parked-receiver slots, live or in transit
+/// ([`RecvQueue::claim_parked`]), until a scan of the tables finds none, then the
+/// queued receivers in their order. Once it holds no lock, the drain waits for
 /// every transit of a receiver to this endpoint to end
 /// ([`RecvQueue::wait_transits`]), so the endpoint's dealloc frees nothing an
 /// evicting CPU still reaches.
@@ -2123,23 +2068,17 @@ unsafe fn has_waiter_locked(ep: *mut EndpointState) -> bool
 /// ([`end_receives`]), and a dying `CSpace`'s release of its slots make the
 /// batches themselves (`kernel_teardown`).
 ///
-/// Each waiter is popped from its queue under `ep.lock` (its episode claim),
-/// pinned (`wake_in_flight = 1`, the #160 discipline, so a
-/// `dealloc_object(Thread)` that finds it gone from the queue waits at its
-/// wake-in-flight gate for this drain's `enqueue_and_wake` rather than free
-/// the TCB under it), stamped, and woken, all in one hold of the lock, as
-/// core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5 allows.
-/// The drain holds the lock for [`super::DRAIN_BATCH_WAITERS`] waiters at a
-/// time ([`release_waiters_batch`]) and opens an interrupt window between
-/// batches: the waiters it has not reached stay queued
-/// and unclaimed meanwhile, so a canceller, a timed park's expiry or the
-/// waiter's own dealloc claims one by its usual removal under `ep.lock`, and
-/// no thread joins either queue, since a call or a receive reads
-/// [`EndpointState::receivers`] under the lock and that count's zero is
-/// final. A receiver that publishes in its slot after the drain's scan reads
-/// that zero after its publish and withdraws (core/kernel/docs/ipc-internals.md
-/// § Wait Queues). Two drains of one endpoint (two releases that each read
-/// zero) take turns at the queues; each pop or slot claim is one claim.
+/// Each waiter's wait is ended, and the waiter woken, in one hold of the lock, as
+/// core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5 allows. The drain
+/// holds the lock for [`super::DRAIN_BATCH_WAITERS`] waiters at a time
+/// ([`release_waiters_batch`]) and opens an interrupt window between batches: the
+/// waiters it has not reached stay queued meanwhile, so another event can end their
+/// wait as at any time, and no thread joins either queue, since a call or a receive
+/// reads [`EndpointState::receivers`] under the lock and that count's zero is final.
+/// A receiver that publishes in its slot after the drain's scan reads that zero after
+/// its publish and takes its record back (core/kernel/docs/ipc-internals.md § Wait
+/// Queues). Two drains of one endpoint (two releases that each read zero) take turns
+/// at the queues, and one of them ends each wait.
 ///
 /// # Safety
 /// `ep` must be a live endpoint's `EndpointObject::state` pointer, whose
@@ -2157,8 +2096,10 @@ pub unsafe fn release_waiters(ep: *mut EndpointState)
 }
 
 /// Release one batch of the waiters of `ep`, as [`release_waiters`] says, in
-/// one hold of `ep.lock`; returns whether one may be left. The batch that
-/// leaves none waits out the transits.
+/// one hold of `ep.lock`; returns whether one may be left. That can be so with
+/// nobody waiting: a thread whose wait another event ended may be about to leave,
+/// and takes itself off under the lock, so the caller takes interrupts and comes
+/// again. The batch that leaves none waits out the transits.
 ///
 /// # Safety
 /// As for [`release_waiters`], but that interrupts need not be taken.
@@ -2176,23 +2117,44 @@ pub unsafe fn release_waiters_batch(ep: *mut EndpointState) -> bool
     let hints = unsafe { hints(ep) };
     // SAFETY: paired with the unlock_raw below; no other lock is held.
     let saved = unsafe { lock.lock_raw() };
-    // The receivers parked in the CPUs' tables go before the queued ones:
-    // while a CPU's first receiver of the endpoint stays in its slot, the
-    // receivers that queued behind it from that CPU follow it. Once a scan
-    // finds none in the tables, the queue goes first.
-    let mut tables_drained = false;
-    let mut left = true;
-    for _ in 0..super::DRAIN_BATCH_WAITERS
+    // SAFETY: ep is live and ep.lock is held.
+    let state = unsafe { &mut *ep };
+    // A queued fault sender (its handler never received) is killed when woken (its
+    // copy fault fails the syscall, its upcall is dropped), and a call or a receive
+    // returns the error instead of reading the deposit.
+    let release = |tcb| {
+        // SAFETY: the queue or the slot gave tcb with its wait ended, under ep.lock.
+        unsafe { crate::sched::thread::leave_no_receiver(tcb) };
+        // SAFETY: as above, its result left and the lock held; it is not yet woken.
+        unsafe { wake_drained(tcb) };
+    };
+    let most = super::DRAIN_BATCH_WAITERS;
+    // SAFETY: ep.lock is held, and no sleep-list lock.
+    let mut met = unsafe { state.header.waiters.end_waits(most, |_| true, release) };
+    // SAFETY: ep.lock is held.
+    unsafe { state.refresh_send_ready() };
+    // The receivers parked in the CPUs' tables go before the queued ones: while a
+    // CPU's first receiver of the endpoint stays in its slot, the receivers that
+    // queued behind it from that CPU follow it.
+    while met < most
     {
-        // SAFETY: ep is live and ep.lock is held.
-        left = unsafe { has_waiter_locked(ep) };
-        if !left
+        // SAFETY: ep.lock is held; hints are the endpoint's.
+        let tcb = unsafe {
+            state
+                .recv
+                .claim_parked(hints, boot_cpu_count(), recv_parked_of)
+        };
+        if tcb.is_null()
         {
             break;
         }
-        // SAFETY: as above, and a waiter is there.
-        unsafe { release_waiter(ep, hints, &mut tables_drained) };
+        release(tcb);
+        met = met.saturating_add(1);
     }
+    // SAFETY: ep.lock is held, and no sleep-list lock.
+    unsafe { state.recv.end_all(most.saturating_sub(met), release) };
+    // SAFETY: ep is live and ep.lock is held.
+    let left = unsafe { has_waiter_locked(ep) };
     // SAFETY: `saved` is this hold's flags.
     unsafe { lock.unlock_raw(saved) };
     if !left
@@ -2201,89 +2163,6 @@ pub unsafe fn release_waiters_batch(ep: *mut EndpointState) -> bool
         RecvQueue::wait_transits(hints, boot_cpu_count(), recv_parked_of);
     }
     left
-}
-
-/// Claim, stamp and wake the next waiter of `ep` for [`release_waiters_batch`]:
-/// a sender, then a receiver parked in a CPU's table until a scan of them has
-/// found none (`tables_drained`), then a queued one.
-///
-/// # Safety
-/// As for [`release_waiters_batch`], with `ep.lock` held and a waiter there;
-/// `hints` are the endpoint's.
-unsafe fn release_waiter(
-    ep: *mut EndpointState,
-    hints: &[crate::sync::atomic::AtomicU8],
-    tables_drained: &mut bool,
-)
-{
-    // SAFETY: ep is live and its lock held (contract).
-    let state = unsafe { &mut *ep };
-    let sender = !state.header.waiters.is_empty();
-    let tcb = if sender
-    {
-        // SAFETY: as above.
-        let tcb = unsafe { state.header.waiters.pop() };
-        // SAFETY: as above; ep.lock serialises every send-queue writer.
-        unsafe { state.refresh_send_ready() };
-        tcb
-    }
-    else
-    {
-        let mut tcb = core::ptr::null_mut();
-        if !*tables_drained
-        {
-            // SAFETY: as above; hints are the endpoint's.
-            tcb = unsafe {
-                state
-                    .recv
-                    .claim_parked(hints, boot_cpu_count(), recv_parked_of)
-            };
-            *tables_drained = tcb.is_null();
-        }
-        if tcb.is_null()
-        {
-            // SAFETY: as above.
-            tcb = unsafe { state.recv.pop_any() };
-        }
-        if tcb.is_null()
-        {
-            // A receiver has_waiter_locked saw published after the tables' scan.
-            // SAFETY: as above; hints are the endpoint's.
-            tcb = unsafe {
-                state
-                    .recv
-                    .claim_parked(hints, boot_cpu_count(), recv_parked_of)
-            };
-        }
-        tcb
-    };
-    if tcb.is_null()
-    {
-        // The receiver has_waiter_locked saw in a slot withdrew, or a lock-free
-        // call claimed it, meanwhile.
-        return;
-    }
-    // A queued fault sender (its handler never received) takes the
-    // no-receiver kill outcome when woken (its copy fault fails the syscall,
-    // its upcall is dropped): its resume runs the fault helper, which reads
-    // `fault_outcome`. A caller or a receiver gets NO_RECEIVER, so its
-    // syscall's resume returns the error instead of reading the deposit.
-    let kind = if sender
-    {
-        // SAFETY: tcb is a valid TCB whose park this drain has claimed by
-        // popping it under ep.lock.
-        unsafe { crate::sched::thread::ParkKind::of_sender(tcb) }
-    }
-    else
-    {
-        crate::sched::thread::ParkKind::Call
-    };
-    // SAFETY: tcb is a valid TCB whose park episode this drain has
-    // claimed under ep.lock; exactly one stamp per episode.
-    unsafe { crate::sched::thread::stamp_no_receiver_deposit(tcb, kind) };
-    // SAFETY: tcb's park episode was just claimed under ep.lock, which is
-    // held, and stamped; it is not yet woken.
-    unsafe { wake_drained(tcb) };
 }
 
 /// Tear down `ep`, whose last reference is gone: detach it from the wait set

@@ -276,6 +276,10 @@ pub(super) unsafe fn hand_over_rest(rest: Rest)
 /// teardowns left to it ([`super::hosted`]) or the buried slots
 /// ([`super::unfinished`]) were none.
 ///
+/// The reaper alone waits at the bell, and no wait of it ends but by a ring, so
+/// this never meets the waits that are over which a hold may go past only so many
+/// of ([`crate::ipc::pass`]).
+///
 /// # Safety
 /// No lock is held, and the caller runs in kernel context with interrupts
 /// disabled or preemption disabled, or is the idle thread.
@@ -382,7 +386,7 @@ unsafe fn free_buried() -> bool
     true
 }
 
-/// Park until [`ring`] has been called, or return at once when it has since the
+/// Wait until [`ring`] has been called, or return at once when it has since the
 /// last wait.
 ///
 /// # Safety
@@ -390,8 +394,6 @@ unsafe fn free_buried() -> bool
 #[cfg(not(test))]
 unsafe fn wait_for_bell(tcb: *mut crate::sched::thread::ThreadControlBlock)
 {
-    // SAFETY: the running thread, not yet claimable.
-    unsafe { crate::sched::thread::open_park_episode(tcb) };
     // SAFETY: BELL is a static; `tcb` is the running thread; no lock is held.
     if unsafe { crate::ipc::notification::notification_wait(BELL.0.get(), tcb, 0) }.is_ok()
     {
@@ -399,16 +401,15 @@ unsafe fn wait_for_bell(tcb: *mut crate::sched::thread::ThreadControlBlock)
     }
     // SAFETY: kernel context on this thread's stack with no lock held.
     unsafe { crate::sched::schedule(crate::sched::Requeue::IfRunnable) };
-    // Nothing cancels this park: no capability names the thread, and it is
-    // bound to no object whose teardown would stop it.
-    // SAFETY: tcb is the running thread again.
-    let cancel = unsafe { crate::sched::thread::consume_park_cancel(tcb) };
+    // Nothing else ends this wait: no capability names the thread, and it is bound
+    // to no object whose teardown would stop it.
+    // SAFETY: tcb is the running thread again; no lock is held.
+    let result = unsafe { crate::ipc::finish_wait(tcb) };
     debug_assert!(
-        cancel == crate::sched::thread::ParkCancel::None,
-        "reaper: its park was cancelled"
+        result == crate::sched::thread::WaitResult::Delivered,
+        "reaper: its wait ended with {result:?}"
     );
-    // SAFETY: the waker claimed the park before it linked the thread, so the
-    // field is this thread's again.
+    // SAFETY: the wait is finished, so the field is this thread's again.
     unsafe { (*tcb).wakeup_value = 0 };
 }
 

@@ -1684,26 +1684,21 @@ unsafe fn kernel_entry_post_rebase(
                         #[cfg(debug_assertions)]
                         last_enqueue: None,
                         sched_lock: crate::sync::Spinlock::new(),
-                        wake_pending: false,
                         park_started_clock: 0,
-                        park_seq: core::sync::atomic::AtomicU32::new(0),
                         start_seq: 0,
                         hold: crate::sched::hold::HoldMark::None,
                         ipc_state: sched::thread::IpcThreadState::None,
                         ipc_msg: ipc::message::Message::default(),
                         reply_tcb: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-                        park_disposition: core::sync::atomic::AtomicU8::new(
-                            sched::thread::PARK_DISPOSITION_NONE,
+                        wait_result: crate::sync::atomic::AtomicU8::new(
+                            sched::thread::WaitResult::Delivered as u8,
                         ),
-                        #[cfg(debug_assertions)]
-                        park_episode: core::sync::atomic::AtomicU32::new(0),
-                        #[cfg(debug_assertions)]
-                        deposit_episode: core::sync::atomic::AtomicU32::new(0),
                         ipc_wait_next: None,
                         ipc_wait_prev: core::ptr::null_mut(),
                         ipc_wait_queue: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                         recv_park_slot: core::ptr::null(),
                         recv_round: 0,
+                        wait_round: 0,
                         fault_handlers: [const {
                             core::sync::atomic::AtomicPtr::new(core::ptr::null_mut())
                         };
@@ -1744,14 +1739,12 @@ unsafe fn kernel_entry_post_rebase(
                         // random tid via `alloc_thread_id`.
                         thread_id: 1,
                         context_saved: core::sync::atomic::AtomicU32::new(1),
-                        wake_in_flight: core::sync::atomic::AtomicU32::new(0),
+                        wait: sched::wait_word::WaitWord::new(),
                         death_observers: sched::thread::DeathObserverChain::new(),
                         exit_reason: 0,
                         sleep_cpu: core::sync::atomic::AtomicU32::new(sched::thread::NO_SLEEP_CPU),
                         sleep_deadline: core::sync::atomic::AtomicU64::new(0),
                         sleep_node: crate::sched::deadline_heap::DeadlineNode::new(),
-                        expiry_pins: core::sync::atomic::AtomicU32::new(0),
-                        expiry_carry: crate::sched::thread::ExpiryCarry::new(),
                         extended: sched::thread::ExtendedState::from_raw(init_extended_area),
                         registry_cpu: 0,
                         registry: crate::sched::registry_list::RegistryLinks::new(),

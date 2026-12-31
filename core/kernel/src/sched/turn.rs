@@ -339,8 +339,8 @@ fn cut_given(word: &AtomicU64, level: u8)
 /// `caller` is the thread running on this CPU, with interrupts masked, so no
 /// tick of this CPU, the slice's only other writer, runs meanwhile. Its call has
 /// not published it yet, on a send queue or in a reply binding, or has taken it
-/// back off the send queue under the `ep.lock` hold that queued it, so no other
-/// CPU writes a word of its that holds no caller's turn.
+/// back off the send queue, so no other CPU writes a word of its that holds no
+/// caller's turn.
 pub unsafe fn lend_turn_out(caller: *mut ThreadControlBlock)
 {
     // The level is read as a hint, without the sched_lock its writer on
@@ -412,16 +412,15 @@ pub unsafe fn keep_own_turn(server: *mut ThreadControlBlock)
     unsafe { (*server).slice_remaining = u32::try_from(own).unwrap_or(u32::MAX) };
 }
 
-/// The fair `server` takes the turn of the fair `caller` whose call it binds,
-/// before any claimant can win the binding: before it publishes, or, in a
-/// rebind, under the lock that keeps them out ([`rebind_reply`]). So a claimant
-/// finds the turn under the caller's tag. The caller keeps its own word's tag,
-/// so a turn it serves on that is given back to it goes on to its own caller.
-/// Returns the server's word before the take, for [`untake_turn`] and
-/// [`give_displaced_turn`], or `None` when the pair is not both fair and
-/// no turn moved. The word holds no turn of the server's own, which its
-/// receive moved back into its slice ([`keep_own_turn`]). A pair that is not both fair drops a [spent](SPENT)
-/// mark from the server's word ([`drop_spent`]).
+/// The fair `server` takes the turn of the fair `caller` whose call it binds, before
+/// any claimant can win the binding: before it publishes, or, in a rebind, under the
+/// lock that keeps them out ([`rebind_reply`]). So a claimant finds the turn under
+/// the caller's tag. The caller keeps its own word's tag, so a turn it serves on that
+/// is given back to it goes on to its own caller. Returns the server's word before
+/// the take, for [`give_displaced_turn`], or `None` when the pair is not both fair
+/// and no turn moved. The word holds no turn of the server's own, which its receive
+/// moved back into its slice ([`keep_own_turn`]). A pair that is not both fair drops
+/// a [spent](SPENT) mark from the server's word ([`drop_spent`]).
 ///
 /// # Safety
 /// Both are valid TCBs and `caller` is pinned. `server` is the running
@@ -474,16 +473,13 @@ unsafe fn take_fair_turn(server: *mut ThreadControlBlock, caller: *mut ThreadCon
 /// waiting server: the running fair `caller`'s turn goes straight to the
 /// fair `server`, and a pair that is not both fair moves no turn, the
 /// caller's slice left as it is and a [spent](SPENT) mark dropped from the
-/// server's word ([`drop_spent`]). Returns what `take_turn` returns.
+/// server's word ([`drop_spent`]).
 ///
 /// # Safety
 /// As for both: `caller` is the running thread, pinned, with interrupts
 /// masked; `server` is a receiver the bind claimed, with or without the
 /// endpoint's lock.
-pub unsafe fn lend_and_take_turn(
-    server: *mut ThreadControlBlock,
-    caller: *mut ThreadControlBlock,
-) -> Option<u64>
+pub unsafe fn lend_and_take_turn(server: *mut ThreadControlBlock, caller: *mut ThreadControlBlock)
 {
     // Each level is read once, so the lend and the take judge the pair alike
     // whatever a write does meanwhile.
@@ -495,13 +491,13 @@ pub unsafe fn lend_and_take_turn(
     {
         // SAFETY: server valid (contract).
         unsafe { drop_spent(server) };
-        return None;
+        return;
     }
     // SAFETY: the contract, which is lend_turn_out's and take_turn's; the pair
     // is fair by the reads above.
     unsafe { lend_fair_turn_out(caller) };
     // SAFETY: as above.
-    Some(unsafe { take_fair_turn(server, caller) })
+    let _ = unsafe { take_fair_turn(server, caller) };
 }
 
 /// Drop a [spent](SPENT) mark from `server`'s word, for a bind that moves no
@@ -526,45 +522,10 @@ unsafe fn drop_spent(server: *mut ThreadControlBlock)
     }
 }
 
-/// Undo [`lend_and_take_turn`] for a call whose park did not commit: the
-/// parked `server`, whose receive left it bound to no caller, gets back the
-/// word `prior` and `caller` what is left of its turn, unless a claimant
-/// already took the turn back.
-///
-/// # Safety
-/// As for [`lend_and_take_turn`]; `prior` is what it returned for this pair.
-pub unsafe fn untake_turn(
-    server: *mut ThreadControlBlock,
-    caller: *mut ThreadControlBlock,
-    prior: Option<u64>,
-)
-{
-    let Some(prior) = prior
-    else
-    {
-        return;
-    };
-    // SAFETY: caller valid (contract).
-    let held = unsafe { caller_tag(caller) };
-    // SAFETY: server valid (contract); lent_turn is atomic.
-    let took = unsafe {
-        (*server)
-            .lent_turn
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
-                (tag(w) == held).then_some(prior)
-            })
-    };
-    if let Ok(word) = took
-    {
-        // SAFETY: caller valid and pinned (contract).
-        unsafe { give_ticks(caller, ticks(word)) };
-    }
-}
-
 /// Rebind the running `server`'s reply slot to `caller`, whose call its
-/// receive takes: the swap of `reply_tcb` publishes the binding (Release: the
-/// caller's wake-in-flight pin, set before, is visible to a claimant that
-/// Acquires it) and claims the binding it displaces, the server takes the
+/// receive takes: the swap of `reply_tcb` publishes the binding (Release: who
+/// Acquires it finds the caller's wait word say that a server has the caller)
+/// and claims the binding it displaces, the server takes the
 /// caller's turn ([`take_turn`]), and the displaced caller gets back what is
 /// left of its own ([`give_displaced_turn`]). Returns the displaced caller, null
 /// for none.
@@ -752,7 +713,7 @@ pub unsafe fn return_turn(
 }
 
 /// A claimant that ends `caller`'s call to `server` unanswered (the server's
-/// next receive, a cancel, a timed call's expiry, a dealloc, a fault
+/// next receive, an upcall, a timed call's expiry, a dealloc, a fault
 /// redelivery) gives the caller back what is left of its turn. A turn that
 /// holds no tick may be lent on to a call the server made in turn, whose reply
 /// would give its rest back to the server: the claimant leaves the server's
@@ -760,7 +721,7 @@ pub unsafe fn return_turn(
 /// the server gains no turn by the ended call.
 ///
 /// A claimant on the server's side (its receive, its dealloc) calls this after
-/// it wins the binding. A claimant on the caller's side (a cancel, a timed
+/// it wins the binding. A claimant on the caller's side (an upcall, a timed
 /// call's expiry, a fault redelivery, the caller's dealloc) calls it before its
 /// claim, inside the hold of the caller's `sched_lock` in which it re-read the
 /// binding: after its claim nothing keeps the server from being freed, and it
@@ -790,7 +751,7 @@ pub enum ClaimPoint
     Claimed,
 }
 
-/// A claimant on the caller's side (a cancel, a timed call's expiry, a fault
+/// A claimant on the caller's side (an upcall, a timed call's expiry, a fault
 /// redelivery, the caller's dealloc) takes `caller`'s turn back from `server`
 /// ([`reclaim_turn`]) and then claims `server`'s reply binding of it.
 /// Returns whether it won the claim. The claim is the last touch of
@@ -1007,12 +968,6 @@ mod tests
     {
         // SAFETY: as above.
         unsafe { take_turn(s, c) }
-    }
-
-    fn untake(s: *mut ThreadControlBlock, c: *mut ThreadControlBlock, prior: Option<u64>)
-    {
-        // SAFETY: as above.
-        unsafe { untake_turn(s, c, prior) }
     }
 
     fn displaced(s: *mut ThreadControlBlock, d: *mut ThreadControlBlock, prior: Option<u64>)
@@ -1372,7 +1327,7 @@ mod tests
         // SAFETY: server is a live TCB of this test.
         unsafe { (*server).priority.store(rt, Ordering::Relaxed) };
         // SAFETY: as for take.
-        assert_eq!(unsafe { lend_and_take_turn(server, caller) }, None);
+        unsafe { lend_and_take_turn(server, caller) };
         assert_eq!(word(server), 0);
         assert_eq!(back(server, caller), Returned::NotHeld);
 
@@ -1410,10 +1365,9 @@ mod tests
         assert_eq!(word(caller), 5);
     }
 
-    // Defect caught (#1732): a claimant that lost the binding to a later bind
-    // moving the later caller's turn; a refused bind keeping the turn it took;
-    // a rebind's displaced caller losing what was left of its turn; or a pair
-    // not both fair moving a turn at all.
+    // Defect caught (#1732): a claimant that lost the binding to a later bind moving
+    // the later caller's turn; a rebind's displaced caller losing what was left of
+    // its turn; or a pair not both fair moving a turn at all.
     #[test]
     fn only_the_holder_of_the_callers_tag_moves_its_turn()
     {
@@ -1428,9 +1382,8 @@ mod tests
         assert_eq!(word(server), lender_tag(CALLER + 1) | 3);
         displaced(server, early, rebind);
         assert_eq!(word(early), 5);
-        untake(server, late, rebind);
+        assert_eq!(back(server, late), Returned::InTime);
         assert_eq!(word(late), 3);
-        assert_eq!(word(server), lender_tag(CALLER) | 5);
 
         let rt = tcb(CALLER + 2, super::super::RT_PRIORITY_MIN, 10);
         lend(rt);

@@ -304,15 +304,27 @@ pub mod return_work
     /// (`sched::set_priority`): the return applies the priority
     /// (`sched::fair::apply_level`) before its preemption decision.
     pub const LEVEL: u32 = 1 << 7;
+    /// An interrupt on this CPU left a signal for it to finish
+    /// (`ipc::interrupt_signals::finish`).
+    pub const SIGNAL: u32 = 1 << 8;
 
     /// The bits a syscall's return handles: every kind.
-    pub const AT_SYSCALL: u32 =
-        STOPPED | SOLE_REF | UPCALL_SYSCALL | UPCALL_ANY | PREEMPT | RUN_LIMIT | PMU_GRANT | LEVEL;
+    pub const AT_SYSCALL: u32 = STOPPED
+        | SOLE_REF
+        | UPCALL_SYSCALL
+        | UPCALL_ANY
+        | PREEMPT
+        | RUN_LIMIT
+        | PMU_GRANT
+        | LEVEL
+        | SIGNAL;
     /// The bits the return from an interrupt taken in user mode handles: the
-    /// sole-reference pass, the delivery of a run-limit fault, the interrupt
-    /// delivery point, the counter-read grant, a changed priority and the wake
-    /// preemption. The others wait for the thread's next syscall.
-    pub const AT_INTERRUPT: u32 = SOLE_REF | RUN_LIMIT | UPCALL_ANY | PMU_GRANT | LEVEL | PREEMPT;
+    /// sole-reference pass, the signals to finish, the delivery of a run-limit
+    /// fault, the interrupt delivery point, the counter-read grant, a changed
+    /// priority and the wake preemption. The others wait for the thread's next
+    /// syscall.
+    pub const AT_INTERRUPT: u32 =
+        SOLE_REF | RUN_LIMIT | UPCALL_ANY | PMU_GRANT | LEVEL | PREEMPT | SIGNAL;
     /// The bits the return from an exception taken in user mode handles: the
     /// counter-read grant, a changed priority and the wake preemption, which
     /// leads to the interrupt return's work when it reschedules.
@@ -444,6 +456,9 @@ pub struct PerCpuData
     /// on it (`perfmon`). Read and written only by this CPU, with interrupts
     /// disabled; described once by `perfmon::init_this_cpu`.
     pub pmu: crate::perfmon::CpuPmu,
+    /// The notifications whose signals this CPU's interrupts left it to finish
+    /// (`ipc::interrupt_signals`). Used only by this CPU.
+    pub signals: crate::ipc::interrupt_signals::SignalList,
 }
 
 impl PerCpuData
@@ -472,6 +487,7 @@ impl PerCpuData
             user_resume_pc: AtomicU32::new(0),
             recv_parked: crate::ipc::recv_park::RecvParkTable::new(),
             pmu: crate::perfmon::CpuPmu::new(),
+            signals: crate::ipc::interrupt_signals::SignalList::new(),
         }
     }
 }
@@ -1100,7 +1116,7 @@ mod tests
     // `cpu::current_cpu`, `gdt::set_rsp0`, `gdt::load_iopb`) reads PerCpuData fields at the
     // literal offsets the PERCPU_*_OFFSET constants mirror. The struct layout and the
     // constants MUST agree or the asm touches the wrong field. Size is pinned because the
-    // tagged-TLB counters and the PMU state are appended after the asm-referenced fields; a
+    // tagged-TLB counters, the PMU state and the signal list are appended after the asm-referenced fields; a
     // size change would mean something was inserted ahead of them.
     #[test]
     fn percpu_offsets_match_asm_constants()
@@ -1115,6 +1131,6 @@ mod tests
             PERCPU_PREEMPT_COUNT_OFFSET
         );
         assert_eq!(offset_of!(PerCpuData, fpu_owner), PERCPU_FPU_OWNER_OFFSET);
-        assert_eq!(core::mem::size_of::<PerCpuData>(), 280);
+        assert_eq!(core::mem::size_of::<PerCpuData>(), 296);
     }
 }

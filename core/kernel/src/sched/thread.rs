@@ -17,9 +17,10 @@
 //! - `trap_frame`: pointer to the user register snapshot on the kernel stack.
 //! - `is_user`: true for user-mode threads.
 //! - `ipc_buffer`: the per-thread IPC buffer page, checked at creation.
-//! - `wakeup_value`: value deposited by the waker that claims this thread's IPC
-//!   wait (notification bits, event payload, wait-set badge, or 0 for a timeout
-//!   or drain); `wakeup_tag` carries an event entry's second word beside it.
+//! - `wait`: whether the thread's wait is live, and what still names it for it.
+//! - `wakeup_value`: what the event that ended the thread's wait delivers
+//!   (notification bits, event payload, wait-set badge); `wakeup_tag` carries an
+//!   event entry's second word beside it.
 //!
 //! Each field that is neither atomic nor a lock names its owner in its rustdoc,
 //! as the bare-field exception of docs/coding-standards.md § Concurrency
@@ -252,13 +253,11 @@ pub enum IpcThreadState
     /// Distinct from [`Self::BlockedOnReply`] because resume semantics differ:
     /// a fault-blocked thread resumes by re-executing its faulting instruction
     /// (or continuing from a handler-modified PC), not by returning a syscall
-    /// value. Cancellation returns no `Interrupted`. A cancellation by a
-    /// change of the binding delivers the fault again when the thread next runs.
-    /// A cancellation from
-    /// the handler's side kills the thread, or, for the fault of a restartable
-    /// syscall's user copy, fails that syscall with `InvalidAddress`, or, for an
-    /// upcall delivery, drops the upcall and resumes the thread. The
-    /// disposition is carried in `ThreadControlBlock::fault_outcome`. See
+    /// value. A change of the binding ends the wait, and the thread delivers the
+    /// fault again when it next runs. An end from the handler's side kills the
+    /// thread, or, for the fault of a restartable syscall's user copy, fails that
+    /// syscall with `InvalidAddress`, or, for an upcall delivery, drops the upcall
+    /// and resumes the thread. `ThreadControlBlock::fault_outcome` says which. See
     /// `docs/fault-handling.md`.
     BlockedOnFault,
     /// Blocked waiting for a notification bitmask to become non-zero.
@@ -285,39 +284,6 @@ impl IpcThreadState
             | Self::BlockedOnEventQueue
             | Self::BlockedOnWaitSet => true,
             Self::None | Self::BlockedOnReply | Self::BlockedOnFault => false,
-        }
-    }
-
-    /// This state's code in a carry word (`sched::sleep_home::CarrySnap`).
-    pub const fn carry_code(self) -> u8
-    {
-        match self
-        {
-            Self::None => 0,
-            Self::BlockedOnSend => 1,
-            Self::BlockedOnRecv => 2,
-            Self::BlockedOnReply => 3,
-            Self::BlockedOnFault => 4,
-            Self::BlockedOnNotification => 5,
-            Self::BlockedOnEventQueue => 6,
-            Self::BlockedOnWaitSet => 7,
-        }
-    }
-
-    /// The state whose [`carry_code`](Self::carry_code) is `code`, if any.
-    pub const fn from_carry_code(code: u8) -> Option<Self>
-    {
-        match code
-        {
-            0 => Some(Self::None),
-            1 => Some(Self::BlockedOnSend),
-            2 => Some(Self::BlockedOnRecv),
-            3 => Some(Self::BlockedOnReply),
-            4 => Some(Self::BlockedOnFault),
-            5 => Some(Self::BlockedOnNotification),
-            6 => Some(Self::BlockedOnEventQueue),
-            7 => Some(Self::BlockedOnWaitSet),
-            _ => None,
         }
     }
 }
@@ -444,196 +410,135 @@ impl PlacementCounts
     }
 }
 
-// ── Park disposition ──────────────────────────────────────────────────────────
+// ── The result of a wait ──────────────────────────────────────────────────────
 
-/// No deposit yet for the current park episode. A `sys_ipc_call` resume
-/// observing this was woken by nothing that owed it a wake (spurious,
-/// fail-closed); a non-call park resume observing this took a genuine wake
-/// whose deposit it reads normally (fail-open).
-pub const PARK_DISPOSITION_NONE: u8 = 0;
-
-/// A reply message was deposited into `ipc_msg` (`reply_to_call`'s reply or
-/// its synthetic failure reply). Stamped only
-/// for reply-bound (`sys_ipc_call`) episodes.
-pub const PARK_DISPOSITION_REPLY: u8 = 1;
-
-/// The park was cancelled (an upcall, the thread's teardown, the dealloc of its
-/// notification, event queue, wait set, or server thread, a refusal of the
-/// park commit, or, for a receive, the endpoint's interrupt drain, when a
-/// capability with the Receive right that a receive was made through left its
-/// slot or was sent in a call, and others are left); the resume returns
-/// `Interrupted` and must not read the wake deposit
-/// (`ipc_msg`/`wakeup_value`/`wakeup_tag`).
-pub const PARK_DISPOSITION_INTERRUPTED: u8 = 2;
-
-/// The park's timeout expired: the sleep-list timer claimed it through
-/// `syscall::thread::cancel_for_timeout`. Stamped on every timed IPC park
-/// (`SYS_IPC_CALL`, `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`, `SYS_WAIT_SET_WAIT`,
-/// `SYS_NOTIFICATION_WAIT`, `SYS_EVENT_RECV`); the resume returns what its
-/// timeout returns and must not read the wake deposit.
-pub const PARK_DISPOSITION_TIMED_OUT: u8 = 3;
-
-/// The park's endpoint has no receiver left: the last capability with the
-/// Receive right on it went while the thread was queued in `SYS_IPC_CALL` or
-/// parked in `SYS_IPC_RECV` or `SYS_IPC_REPLY_RECV`, and the endpoint's drain
-/// claimed the park (`ipc::endpoint::release_waiters`). The resume returns
-/// `NoReceiver` and must not read the wake deposit.
-pub const PARK_DISPOSITION_NO_RECEIVER: u8 = 4;
-
-/// The call episode a `park_seq` value belongs to. A park commit
-/// (`commit_blocked_under_local_lock`) advances `park_seq` to the next even
-/// value and a reply rebind (`commit_reply_rebind_under_local_lock`) sets its
-/// low bit, so the two parks of one `SYS_IPC_CALL` (send queue, then reply)
-/// share an episode while every other commit starts a new one.
-#[inline]
-pub const fn call_episode(park_seq: u32) -> u32
+/// What the event that ended a thread's wait left for it, in
+/// `ThreadControlBlock::wait_result`. A fault delivery has its result in
+/// `fault_outcome` instead. See core/kernel/docs/wait-protocol.md § Events.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum WaitResult
 {
-    park_seq >> 1
+    /// What the thread waited for: the bits, the entry, the ready member or the
+    /// call, which it reads from `wakeup_value`, `wakeup_tag` or `ipc_msg`. What
+    /// a wait begins with. A call never ends with it.
+    Delivered = 0,
+    /// The reply to a call, or the failure that stands in for one, is in
+    /// `ipc_msg`.
+    Reply = 1,
+    /// An upcall ended the wait, or the object or the server it was for has
+    /// gone, or, for a receive, the capability it was made through. The deposit
+    /// is stale.
+    Interrupted = 2,
+    /// The wait's deadline passed. The deposit is stale.
+    TimedOut = 3,
+    /// The endpoint has no receiver left. The deposit is stale.
+    NoReceiver = 4,
 }
 
-/// Whether the timer's expiry of a popped park (`popped`, `popped_seq`, its
-/// sleep-list snapshot) may claim the thread's current park (`live`,
-/// `live_seq`), outside a fault delivery: a call's send or reply park of the
-/// same call episode ([`call_episode`]), or the same receive, wait-set,
-/// notification or event-queue park, `park_seq` and all. A later park of the
-/// thread, on the same source or another, has a later `park_seq` (every park
-/// commit advances it), so an expiry carried past the thread's wake never
-/// claims the wait the thread parked in next
-/// (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants,
-/// invariant 6).
-#[inline]
-#[must_use]
-pub fn timeout_may_claim(
-    popped: IpcThreadState,
-    popped_seq: u32,
-    live: IpcThreadState,
-    live_seq: u32,
-) -> bool
+impl WaitResult
 {
-    use IpcThreadState::{
-        BlockedOnEventQueue, BlockedOnFault, BlockedOnNotification, BlockedOnRecv, BlockedOnReply,
-        BlockedOnSend, BlockedOnWaitSet, None,
-    };
-    match popped
+    /// The result whose value a `wait_result` holds.
+    const fn of(value: u8) -> Self
     {
-        BlockedOnSend | BlockedOnReply =>
+        match value
         {
-            matches!(live, BlockedOnSend | BlockedOnReply)
-                && call_episode(live_seq) == call_episode(popped_seq)
+            0 => Self::Delivered,
+            1 => Self::Reply,
+            _ => Self::of_failure(value),
         }
-        BlockedOnRecv | BlockedOnWaitSet | BlockedOnNotification | BlockedOnEventQueue =>
+    }
+
+    /// [`Self::of`] for a wait that ended without what it was for.
+    #[cold]
+    const fn of_failure(value: u8) -> Self
+    {
+        match value
         {
-            live == popped && live_seq == popped_seq
+            3 => Self::TimedOut,
+            4 => Self::NoReceiver,
+            _ => Self::Interrupted,
         }
-        None | BlockedOnFault => false,
     }
 }
 
-/// Stamp `tcb`'s current park episode with `disposition`.
-///
-/// The Release store pairs with the resume side's Acquire load, ordering the
-/// deposit payload (e.g. the `ipc_msg` write) before the resume's reads; the
-/// debug episode stamp is written first so the resume's tripwire observes it
-/// alongside the disposition.
+/// What the last wait of `tcb` is at: the state and the object its commit wrote.
 ///
 /// # Safety
-/// `tcb` must be a valid TCB whose park-episode wake claim the caller has
-/// exclusively won (`reply_tcb` CAS/swap, a wait-queue unlink or waiter-slot
-/// clear under the source lock, a plain sleeper's `Blocked` + `ipc_state ==
-/// None` snapshot in `cancel_ipc_block`, or a failed park commit's binding
-/// teardown under the continuously-held source lock; see
-/// core/kernel/docs/ipc-internals.md § Park Dispositions and Episodes).
-/// Exactly one stamp per episode.
+/// `tcb` is a valid TCB whose `sched_lock` is held.
 #[inline]
-pub unsafe fn stamp_park_deposit(tcb: *mut ThreadControlBlock, disposition: u8)
+pub unsafe fn binding_of(tcb: *const ThreadControlBlock) -> (IpcThreadState, *mut u8)
 {
-    #[cfg(debug_assertions)]
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "both accesses are to atomic fields of `tcb`, valid by the caller's contract"
-    )]
-    // SAFETY: tcb valid per caller contract; the exclusive claim makes this
-    // the episode's only deposit-side episode write.
-    unsafe {
-        (*tcb).deposit_episode.store(
-            (*tcb)
-                .park_episode
-                .load(core::sync::atomic::Ordering::Relaxed),
-            core::sync::atomic::Ordering::Relaxed,
-        );
-    }
-    // SAFETY: tcb valid per caller contract; the exclusive claim makes this
-    // the episode's only disposition write.
-    unsafe {
-        (*tcb)
-            .park_disposition
-            .store(disposition, core::sync::atomic::Ordering::Release);
-    }
+    // SAFETY: tcb is valid; the field is written under its held sched_lock.
+    let ipc = unsafe { (*tcb).ipc_state };
+    // SAFETY: as above.
+    (ipc, unsafe { (*tcb).blocked_on_object })
 }
 
-/// Stamp `tcb`'s current park episode without touching `park_disposition` —
-/// the fault-protocol arms, whose disposition lives in `fault_outcome`.
+/// Begin a wait of the running thread `tcb` at what `named` says: before the
+/// queue, the slot, the server or the sleep list names it.
 ///
 /// # Safety
-/// Same exclusive-claim contract as [`stamp_park_deposit`].
+/// `tcb` is the TCB of the running thread, whose last wait it has finished
+/// (`ipc::finish_wait`).
 #[inline]
-pub unsafe fn stamp_deposit_episode(tcb: *mut ThreadControlBlock)
+pub unsafe fn begin_wait(tcb: *mut ThreadControlBlock, named: super::wait_word::Named)
 {
-    #[cfg(debug_assertions)]
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "both accesses are to atomic fields of `tcb`, valid by the caller's contract"
-    )]
-    // SAFETY: tcb valid per caller contract.
-    unsafe {
-        (*tcb).deposit_episode.store(
-            (*tcb)
-                .park_episode
-                .load(core::sync::atomic::Ordering::Relaxed),
-            core::sync::atomic::Ordering::Relaxed,
-        );
-    }
-    #[cfg(not(debug_assertions))]
-    let _ = tcb;
+    // SAFETY: the caller is the thread itself (contract).
+    unsafe { leave_result(tcb, WaitResult::Delivered) };
+    // SAFETY: tcb is valid (contract); the word is atomic.
+    unsafe { &(*tcb).wait }.arm(named);
 }
 
-/// The kind of park episode a cancellation tears down, which selects what
-/// [`stamp_cancelled_deposit`] and [`stamp_no_receiver_deposit`] stamp.
+/// Leave `result` for `tcb`, whose wait the caller has ended.
+///
+/// The store needs no ordering: the thread reads it after the wake, which takes
+/// the thread's `sched_lock` after it.
+///
+/// # Safety
+/// `tcb` is a valid TCB whose wait this caller ended by the exchange of its word
+/// (`sched::wait_word`), and which it has not yet woken; or the caller is the
+/// thread itself.
+#[inline]
+pub unsafe fn leave_result(tcb: *mut ThreadControlBlock, result: WaitResult)
+{
+    // SAFETY: tcb is valid (contract); the field is atomic.
+    unsafe { &(*tcb).wait_result }.store(result as u8, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The result left for the running thread `tcb`.
+///
+/// # Safety
+/// `tcb` is the TCB of the running thread, which has come back from a wait.
+#[inline]
+pub unsafe fn read_result(tcb: *mut ThreadControlBlock) -> WaitResult
+{
+    // SAFETY: tcb is valid (contract); the field is atomic.
+    WaitResult::of(unsafe { &(*tcb).wait_result }.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// What kind of wait ended, which selects where its result goes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ParkKind
 {
-    /// A `sys_ipc_call` (or other non-fault) park: its resume reads
-    /// `park_disposition`.
+    /// The wait of a system call: its result is in `wait_result`.
     Call,
-    /// A fault-delivery park (`fault_dispatch`): its resume reads
+    /// The delivery of a fault or an upcall (`fault_dispatch`): its result is in
     /// `fault_outcome`.
     Fault,
 }
 
 impl ParkKind
 {
-    /// The kind of a park whose blocking reason was `state`: a
-    /// `BlockedOnFault` park is a fault episode, any other a call episode.
-    pub fn of_blocked(state: IpcThreadState) -> Self
-    {
-        if state == IpcThreadState::BlockedOnFault
-        {
-            Self::Fault
-        }
-        else
-        {
-            Self::Call
-        }
-    }
-
-    /// The kind of `tcb`'s current park, read from its `in_fault_delivery`
-    /// flag: set for the whole of a fault-delivery park.
+    /// The kind of the wait of `tcb`, read from its `in_fault_delivery` flag: set
+    /// for the whole of a delivery.
     ///
     /// # Safety
-    /// `tcb` is a valid TCB whose park claim the caller holds, the owner of
+    /// `tcb` is a valid TCB whose wait the caller has ended, which owns
     /// `in_fault_delivery` for a reader on another thread
-    /// (core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership).
-    pub unsafe fn of_sender(tcb: *const ThreadControlBlock) -> Self
+    /// (core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership), or
+    /// the caller is the thread itself.
+    pub unsafe fn of(tcb: *const ThreadControlBlock) -> Self
     {
         // SAFETY: caller contract.
         if unsafe { (*tcb).in_fault_delivery }
@@ -647,251 +552,84 @@ impl ParkKind
     }
 }
 
-/// Stamp a park episode a cancellation from the handler's side ended (a later
-/// receive of the server released the caller): a fault episode gets an
-/// explicit `FAULT_OUTCOME_KILL` plus the episode stamp (its disposition
-/// lives in `fault_outcome`), so the fault is unhandled; a call episode gets
-/// [`PARK_DISPOSITION_INTERRUPTED`] so the caller resumes via the error path.
+/// Leave the result of a call that its server's side ended with no reply: a
+/// delivery gets `FAULT_OUTCOME_KILL`, so the fault is unhandled, and a call
+/// [`WaitResult::Interrupted`].
 ///
 /// # Safety
-/// Same exclusive-claim contract as [`stamp_park_deposit`].
+/// As for [`leave_result`].
 #[inline]
-pub unsafe fn stamp_cancelled_deposit(tcb: *mut ThreadControlBlock, kind: ParkKind)
+pub unsafe fn leave_dropped(tcb: *mut ThreadControlBlock)
 {
-    // SAFETY: the caller's exclusive-claim contract is this callee's.
+    // SAFETY: the caller's contract is this callee's.
     unsafe {
-        stamp_ended_deposit(
+        leave_ended(
             tcb,
-            kind,
             crate::ipc::fault::FAULT_OUTCOME_KILL,
-            PARK_DISPOSITION_INTERRUPTED,
+            WaitResult::Interrupted,
         );
     }
 }
 
-/// Stamp a park episode its own thread's side ended before any reply: a
-/// teardown's cancel, a park commit refused (a teardown, or a stray coalesced
-/// wake), or a receive's rebind refused because the caller is dying. A fault
-/// episode gets `FAULT_OUTCOME_REDELIVER` plus the episode stamp, so the
-/// fault, or the upcall, is delivered again under the binding current when the
-/// thread next runs (docs/fault-handling.md § Delivery, Resume, and Kill); a
-/// call episode gets [`PARK_DISPOSITION_INTERRUPTED`] so the caller resumes
-/// via the error path. A thread that dies instead never reads either.
+/// Leave the result of a wait that ended before any answer: a delivery gets
+/// `FAULT_OUTCOME_REDELIVER`, so the fault, or the upcall, is delivered again
+/// under the binding current when the thread next runs (docs/fault-handling.md
+/// § Delivery, Resume, and Kill), and any other wait [`WaitResult::Interrupted`].
 ///
 /// # Safety
-/// Same exclusive-claim contract as [`stamp_park_deposit`].
+/// As for [`leave_result`].
 #[inline]
-pub unsafe fn stamp_abandoned_deposit(tcb: *mut ThreadControlBlock, kind: ParkKind)
+pub unsafe fn leave_abandoned(tcb: *mut ThreadControlBlock)
 {
-    // SAFETY: the caller's exclusive-claim contract is this callee's.
+    // SAFETY: the caller's contract is this callee's.
     unsafe {
-        stamp_ended_deposit(
+        leave_ended(
             tcb,
-            kind,
             crate::ipc::fault::FAULT_OUTCOME_REDELIVER,
-            PARK_DISPOSITION_INTERRUPTED,
+            WaitResult::Interrupted,
         );
     }
 }
 
-/// Stamp a park episode on an endpoint that has no receiver left, claimed by
-/// the endpoint's drain (`ipc::endpoint::release_waiters`): a fault episode
-/// gets `FAULT_OUTCOME_NO_RECEIVER` plus the episode stamp, so the fault is
-/// unhandled; any other park gets [`PARK_DISPOSITION_NO_RECEIVER`].
+/// Leave the result of a wait at an endpoint that has no receiver left: a
+/// delivery gets `FAULT_OUTCOME_NO_RECEIVER`, so the fault is unhandled, and any
+/// other wait [`WaitResult::NoReceiver`].
 ///
 /// # Safety
-/// Same exclusive-claim contract as [`stamp_park_deposit`].
+/// As for [`leave_result`].
 #[inline]
-pub unsafe fn stamp_no_receiver_deposit(tcb: *mut ThreadControlBlock, kind: ParkKind)
+pub unsafe fn leave_no_receiver(tcb: *mut ThreadControlBlock)
 {
-    // SAFETY: the caller's exclusive-claim contract is this callee's.
+    // SAFETY: the caller's contract is this callee's.
     unsafe {
-        stamp_ended_deposit(
+        leave_ended(
             tcb,
-            kind,
             crate::ipc::fault::FAULT_OUTCOME_NO_RECEIVER,
-            PARK_DISPOSITION_NO_RECEIVER,
+            WaitResult::NoReceiver,
         );
     }
 }
 
-/// Stamp an episode that ended without a reply: `fault_outcome` and the
-/// episode stamp for a fault episode, `disposition` for any other.
+/// Leave `fault_outcome` for a delivery, and `result` for any other wait.
 ///
 /// # Safety
-/// Same exclusive-claim contract as [`stamp_park_deposit`].
+/// As for [`leave_result`].
 #[inline]
-unsafe fn stamp_ended_deposit(
-    tcb: *mut ThreadControlBlock,
-    kind: ParkKind,
-    fault_outcome: u8,
-    disposition: u8,
-)
+unsafe fn leave_ended(tcb: *mut ThreadControlBlock, fault_outcome: u8, result: WaitResult)
 {
-    match kind
+    // SAFETY: the caller has ended the wait (contract).
+    match unsafe { ParkKind::of(tcb) }
     {
         ParkKind::Fault =>
         {
-            // SAFETY: tcb valid and claim won per caller contract.
-            unsafe {
-                (*tcb)
-                    .fault_outcome
-                    .store(fault_outcome, core::sync::atomic::Ordering::Release);
-            }
-            // SAFETY: the caller's exclusive-claim contract is this callee's.
-            unsafe { stamp_deposit_episode(tcb) };
+            // SAFETY: tcb is valid (contract); the field is atomic.
+            unsafe { &(*tcb).fault_outcome }
+                .store(fault_outcome, core::sync::atomic::Ordering::Release);
         }
         ParkKind::Call =>
         {
-            // SAFETY: the caller's exclusive-claim contract is this callee's.
-            unsafe { stamp_park_deposit(tcb, disposition) }
-        }
-    }
-}
-
-/// Open a non-call park episode: reset the disposition so a stale
-/// `INTERRUPTED` from an earlier cancelled park cannot poison this one.
-/// Must run while the thread still owns its wake fields — claimability
-/// begins only when the source-side waiter registration is published.
-///
-/// Unlike `open_call_episode`, this does NOT advance the debug episode
-/// counter: the open/stamp tripwire pairing holds only for call/fault
-/// episodes, whose every legitimate wake stamps. The non-call surfaces'
-/// genuine wakers deliberately leave the disposition `NONE` (fail-open) —
-/// only cancellation claims stamp. See core/kernel/docs/ipc-internals.md
-/// § Park Dispositions and Episodes.
-///
-/// # Safety
-/// `tcb` must be the current thread's valid TCB, about to register as a
-/// source waiter / sleeper.
-#[inline]
-pub unsafe fn open_park_episode(tcb: *mut ThreadControlBlock)
-{
-    // SAFETY: tcb is the running caller; the field is unclaimable until the
-    // source-side registration publishes.
-    unsafe {
-        (*tcb)
-            .park_disposition
-            .store(PARK_DISPOSITION_NONE, core::sync::atomic::Ordering::Release);
-    }
-}
-
-/// Consume a non-call park episode's disposition on resume: `true` means a
-/// cancellation claim stamped `INTERRUPTED` and the caller must return
-/// `Interrupted` without touching the (stale) wake deposit. `NONE` means a
-/// genuine wake (or a refused park whose coalesced deposit stands) — the
-/// caller proceeds on its normal deposit-read path (fail-open). The Acquire
-/// pairs with the stamp's Release.
-///
-/// # Safety
-/// `tcb` must be the current thread's valid TCB, resuming from a non-call
-/// park.
-#[inline]
-pub unsafe fn consume_park_interrupted(tcb: *mut ThreadControlBlock) -> bool
-{
-    // SAFETY: tcb valid per caller contract.
-    let disposition = unsafe {
-        (*tcb)
-            .park_disposition
-            .load(core::sync::atomic::Ordering::Acquire)
-    };
-    // REPLY is stamped only by reply-bound (sys_ipc_call) claim sites, which
-    // are unreachable from a non-call park episode.
-    debug_assert!(
-        disposition != PARK_DISPOSITION_REPLY,
-        "non-call park resume with REPLY disposition",
-    );
-    // TIMED_OUT is stamped only on the parks that resume through
-    // consume_park_cancel.
-    debug_assert!(
-        disposition != PARK_DISPOSITION_TIMED_OUT,
-        "park resume with TIMED_OUT disposition outside consume_park_cancel",
-    );
-    // NO_RECEIVER is stamped only on endpoint parks, which resume through
-    // consume_park_cancel (a receive) or the call's own disposition read.
-    debug_assert!(
-        disposition != PARK_DISPOSITION_NO_RECEIVER,
-        "park resume with NO_RECEIVER disposition outside consume_park_cancel",
-    );
-    disposition == PARK_DISPOSITION_INTERRUPTED
-}
-
-/// How a non-call park that the sleep-list timer may cancel ended, read on
-/// resume by [`consume_park_cancel`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ParkCancel
-{
-    /// A genuine wake, or a refused park whose coalesced deposit stands: the
-    /// caller reads the deposit (fail-open, as [`consume_park_interrupted`]).
-    None,
-    /// A cancellation claim stamped [`PARK_DISPOSITION_INTERRUPTED`].
-    Interrupted,
-    /// The timer claim stamped [`PARK_DISPOSITION_TIMED_OUT`].
-    TimedOut,
-    /// The endpoint's drain stamped [`PARK_DISPOSITION_NO_RECEIVER`]: only on
-    /// a `SYS_IPC_RECV` or `SYS_IPC_REPLY_RECV` receive park.
-    NoReceiver,
-}
-
-/// [`consume_park_interrupted`] for the non-call parks whose timeout the
-/// timer claims as a cancel (`SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`,
-/// `SYS_WAIT_SET_WAIT`, `SYS_NOTIFICATION_WAIT`, `SYS_EVENT_RECV`): it also
-/// reports a [`PARK_DISPOSITION_TIMED_OUT`]
-/// stamp, and, for a receive, a [`PARK_DISPOSITION_NO_RECEIVER`] one. The
-/// Acquire pairs with the stamp's Release.
-///
-/// # Safety
-/// `tcb` must be the current thread's valid TCB, resuming from a non-call
-/// park.
-#[inline]
-pub unsafe fn consume_park_cancel(tcb: *mut ThreadControlBlock) -> ParkCancel
-{
-    // SAFETY: tcb valid per caller contract.
-    let disposition = unsafe {
-        (*tcb)
-            .park_disposition
-            .load(core::sync::atomic::Ordering::Acquire)
-    };
-    debug_assert!(
-        disposition != PARK_DISPOSITION_REPLY,
-        "non-call park resume with REPLY disposition",
-    );
-    match disposition
-    {
-        PARK_DISPOSITION_INTERRUPTED => ParkCancel::Interrupted,
-        PARK_DISPOSITION_TIMED_OUT => ParkCancel::TimedOut,
-        PARK_DISPOSITION_NO_RECEIVER => ParkCancel::NoReceiver,
-        _ => ParkCancel::None,
-    }
-}
-
-// ── Carried timer expiry ──────────────────────────────────────────────────────
-
-/// A thread's carried sleep-timer expiry (`ThreadControlBlock::expiry_carry`):
-/// its carry word, which says whether a CPU's carry queue holds the thread and
-/// holds the carried park's snapshot, and the thread's link in that queue
-/// (`sched::expiry_carry`, `sched::sleep_home`).
-pub struct ExpiryCarry
-{
-    /// Next thread of the carry queue that holds this one, or null at its
-    /// tail. Written only by the CPU whose queue holds the thread, between
-    /// its claim of the link and its release of it, both through `word`.
-    pub next: *mut ThreadControlBlock,
-    /// The carry word (`sched::sleep_home::CarryWord`): the queued bit and
-    /// the carried park's IPC state code and `park_seq`. Changed only by a
-    /// compare-exchange of a carrying CPU or the swap of the CPU retrying the
-    /// thread.
-    pub word: core::sync::atomic::AtomicU64,
-}
-
-impl ExpiryCarry
-{
-    /// Not carried.
-    pub const fn new() -> Self
-    {
-        Self {
-            next: core::ptr::null_mut(),
-            word: core::sync::atomic::AtomicU64::new(0),
+            // SAFETY: the caller's contract is this callee's.
+            unsafe { leave_result(tcb, result) }
         }
     }
 }
@@ -1067,9 +805,8 @@ pub struct ThreadControlBlock
     pub last_enqueue: Option<EnqueueBreadcrumb>,
 
     /// Authoritative serializer for this TCB's Scheduling field group (`state`,
-    /// `ipc_state`, `resident_cpu`, `blocked_on_object`, `wake_pending`,
-    /// `park_seq`, `start_seq`), keyed on the TCB itself rather than on
-    /// whichever run queue links it. The group's run-queue list structure
+    /// `ipc_state`, `resident_cpu`, `blocked_on_object`, `start_seq`), keyed on the
+    /// TCB itself rather than on whichever run queue links it. The group's run-queue list structure
     /// (`queued_on`, `run_queue_next`) is serialised by the linking CPU's
     /// `PerCpuScheduler.lock` instead. This lock's place in the lock hierarchy
     /// and the ownership rules are specified in
@@ -1077,40 +814,15 @@ pub struct ThreadControlBlock
     /// TCB Ownership.
     pub sched_lock: crate::sync::Spinlock,
 
-    /// A wake arrived while this thread was still live (`Running`/`Ready`).
-    ///
-    /// Set under [`sched_lock`](Self::sched_lock) by a waker that coalesces such
-    /// a wake instead of linking the live incarnation; the park-commit re-reads
-    /// it under `sched_lock` and refuses to park when set, closing the
-    /// wake-before-park lost-wake without a timing dependence. Only ever
-    /// accessed under `sched_lock`.
-    pub wake_pending: bool,
-
     /// `timer::clock_now()` stamp of this thread's most recent park commit,
     /// written under [`sched_lock`](Self::sched_lock) by
-    /// `commit_blocked_under_local_lock`: the raw clock, which a reader
+    /// `block_current`: the raw clock, which a reader
     /// converts with `timer::tick_at`, so the park pays no division.
     /// Diagnostic-only: the owed-wake detector ages `Blocked` threads against
     /// it (see core/kernel/docs/scheduling-internals.md § Softlockup Watchdog);
     /// never gates control flow. Owned by `sched_lock`, under which the
     /// watchdog reads it.
     pub park_started_clock: u64,
-
-    /// Park-binding generation: advanced under [`sched_lock`](Self::sched_lock)
-    /// by every commit that publishes a new `Blocked` binding: a park commit
-    /// (`commit_blocked_under_local_lock`) to the next even value, a reply
-    /// rebind (`commit_reply_rebind_under_local_lock`) by setting the low bit,
-    /// so [`call_episode`] names the one `SYS_IPC_CALL` both parks belong to.
-    /// A teardown snapshots it with `state`, cancels the park it saw,
-    /// and commits only if it is unchanged, so it never writes `Exited` over a
-    /// live park: one it did not cancel was already claimed by a waker or a
-    /// concurrent cancel (`commit_cancelling_park`). The timer snapshots it at a
-    /// sleep-list pop and claims only the park it popped (§ Sleep List
-    /// Invariants). Atomic (Relaxed) because the timer reads it under
-    /// its sleep list's lock or the source lock rather than `sched_lock`; every
-    /// write holds `sched_lock`. A wrapping `u32` suffices: a snapshot is compared
-    /// within one lock-bracketed window, far shorter than 2^32 parks.
-    pub park_seq: crate::sync::atomic::AtomicU32,
 
     /// Start generation: advanced under [`sched_lock`](Self::sched_lock) by
     /// the `Ready` commit of the thread's start (`commit_start`) and by that of
@@ -1136,57 +848,42 @@ pub struct ThreadControlBlock
     pub hold: crate::sched::hold::HoldMark,
 
     // === IPC state ===
-    /// Current IPC blocking reason (None when not blocked on IPC). Owned, with
-    /// [`blocked_on_object`](Self::blocked_on_object), by two locks: the park
-    /// commits and clears write the pair under [`sched_lock`](Self::sched_lock),
-    /// and the source lock matching the blocking reason arbitrates the waiter's
-    /// claim (the IPC blocking row of § Cross-CPU TCB Ownership).
+    /// What the thread waits for in its last wait, `None` for a plain sleep. The
+    /// thread writes it with [`blocked_on_object`](Self::blocked_on_object) under
+    /// [`sched_lock`](Self::sched_lock) before it blocks, and a server that takes
+    /// the queued caller on writes the pair again under that lock. No wake clears
+    /// it: it holds while the thread is `Blocked`, or while its [`wait`](Self::wait)
+    /// says that a queue links it or that a server has it.
     pub ipc_state: IpcThreadState,
 
     /// The thread's IPC message, built and read in place (no IPC path builds
     /// a `Message` elsewhere or copies one whole; core/kernel/src/ipc/message.rs).
     /// Owned by the thread itself while it runs outside a park: it stages the
     /// message it sends here, and a receive or a resume delivers the one it
-    /// received from here. Otherwise owned by the holder of this thread's park
-    /// claim: the source's `ep.lock` while the thread is queued on it (the
-    /// thread stages its message before it enqueues itself; a receive that
-    /// dequeues it copies the message into its own `ipc_msg` under the same
-    /// lock), the dequeue claim, the `wake_in_flight` pin that lasts until
-    /// the thread's `enqueue_and_wake`, once a call dequeued it from a
-    /// receive queue (the caller copies its message in and finishes the
-    /// capability-transfer results after releasing the lock:
-    /// `endpoint_call`, `deliver_call_caps`), and the won `reply_tcb` claim
-    /// once the thread is bound for reply (the reply, or the failed-transfer
-    /// sentinel, is written by that claim's winner). The resuming thread reads
-    /// it with no lock (the bare-field exception of docs/coding-standards.md
-    /// § Concurrency).
+    /// received from here. While the thread waits it is owned by the lock of the
+    /// endpoint whose send queue links it (a receive that binds the caller copies
+    /// the message into its own `ipc_msg` in that hold), and once an event has
+    /// ended the wait by whoever made the event, until its wake: a call that
+    /// takes a receiver copies its message in and finishes the
+    /// capability-transfer results after releasing the lock (`endpoint_call`,
+    /// `deliver_call_caps`), and a reply, or the failed-transfer sentinel, is
+    /// written by the server that ended the caller's wait. The resuming thread
+    /// reads it with no lock (the bare-field exception of
+    /// docs/coding-standards.md § Concurrency).
     pub ipc_msg: crate::ipc::message::Message,
 
     /// Caller bound by this thread's last receive: consumed by its reply,
-    /// released at its next receive, or cleared by the cancel and dealloc
-    /// claims. `AtomicPtr` because those claims mutate it from outside
-    /// `ep.lock`; see core/kernel/docs/scheduling-internals.md § Cross-CPU TCB
-    /// Ownership.
+    /// released at its next receive or its teardown, or taken back by an event that
+    /// ends the caller's wait from outside. `AtomicPtr` because those reach it
+    /// with no common lock; see core/kernel/docs/scheduling-internals.md
+    /// § Cross-CPU TCB Ownership.
     pub reply_tcb: crate::sync::atomic::AtomicPtr<ThreadControlBlock>,
 
-    /// What the current park episode's wake deposited — one of the
-    /// `PARK_DISPOSITION_*` values. The episode protocol (reset before the thread
-    /// becomes claimable, which claims stamp, and the fail-closed call resume
-    /// versus the fail-open non-call resume) is specified in
-    /// core/kernel/docs/ipc-internals.md § Park Dispositions and Episodes.
-    pub park_disposition: crate::sync::atomic::AtomicU8,
-
-    /// Park-episode counter for the reply protocol's spurious-resume tripwire:
-    /// incremented by `sys_ipc_call` / `fault_dispatch` at episode start. A
-    /// debug-only `u32`: it and `deposit_episode` are compared within one park.
-    #[cfg(debug_assertions)]
-    pub park_episode: core::sync::atomic::AtomicU32,
-
-    /// Episode stamped by the most recent deposit; a resume observing
-    /// `deposit_episode != park_episode` was woken by nothing that deposited
-    /// for THIS park — the #352-class spurious resume.
-    #[cfg(debug_assertions)]
-    pub deposit_episode: core::sync::atomic::AtomicU32,
+    /// What the event that ended the thread's last wait left for it: the value of
+    /// a [`WaitResult`]. The thread clears it as it begins a wait, and the event
+    /// that ends the wait by its exchange of [`wait`](Self::wait) writes it before
+    /// the wake.
+    pub wait_result: crate::sync::atomic::AtomicU8,
 
     /// Intrusive IPC wait-queue link: the successor on an
     /// [`ipc::WaitQueue`](crate::ipc::WaitQueue). Owned by the lock of
@@ -1224,6 +921,12 @@ pub struct ThreadControlBlock
     /// written only under the lock of the endpoint it is queued on (the
     /// bare-field exception of docs/coding-standards.md § Concurrency).
     pub recv_round: u32,
+
+    /// The round of the object at which this thread last joined one of its queues
+    /// ([`WaitQueue::push`](crate::ipc::WaitQueue::push)): it tells an event that goes
+    /// past threads in several holds which of them came after it
+    /// (`ipc::pass`). Read and written as `recv_round`.
+    pub wait_round: u32,
 
     // === Fault-handler binding ===
     /// Bound fault-handler endpoint object per fault class (`null` = none).
@@ -1280,16 +983,13 @@ pub struct ThreadControlBlock
     /// [`crate::ipc::fault::FAULT_OUTCOME_REDIRECTED`] /
     /// [`crate::ipc::fault::FAULT_OUTCOME_REDIRECT_REFUSED`] /
     /// [`crate::ipc::fault::FAULT_OUTCOME_NO_RECEIVER`]. Set to `PENDING`
-    /// with the binding read that opens a delivery (under `sched_lock`), and by
-    /// the single wake-claim winner: `RESUME`, `DECLINED`, `FORWARDED`,
-    /// `REDIRECTED`, or `REDIRECT_REFUSED` by a genuine reply,
-    /// `KILL` by handler-thread destruction or a later receive of the
-    /// handler, `REDELIVER` by a binding change (or a refused park commit or
-    /// rebind), `NO_RECEIVER` by the
-    /// endpoint's drain
-    /// (`ipc::endpoint::release_waiters`, through [`stamp_no_receiver_deposit`])
-    /// when no Receive-right capability on it is left, so
-    /// resume-vs-cancellation is unambiguous. See `docs/fault-handling.md`.
+    /// with the binding read that opens a delivery (under `sched_lock`), and then
+    /// by the one event that ends the wait: `RESUME`, `DECLINED`, `FORWARDED`,
+    /// `REDIRECTED`, or `REDIRECT_REFUSED` by a reply, `KILL` by the handler
+    /// thread's end or a later receive of the handler, `REDELIVER` by a change of
+    /// the binding or by the thread's own commit, and `NO_RECEIVER` by the
+    /// endpoint's drain (`ipc::endpoint::release_waiters`) when no Receive-right
+    /// capability on it is left. See `docs/fault-handling.md`.
     pub fault_outcome: core::sync::atomic::AtomicU8,
 
     /// The endpoint a [`syscall::FAULT_REPLY_REDIRECT`] reply named, with a
@@ -1299,7 +999,7 @@ pub struct ThreadControlBlock
     /// [`fault_outcome`](Self::fault_outcome) `REDIRECTED`; taken (swapped to
     /// null) by the thread's own `fault_dispatch` once that wake resumes it,
     /// which hands the reference to the redirected delivery; and released by
-    /// `dealloc_object(Thread)`, after its wake-in-flight gate, for a thread
+    /// `dealloc_object(Thread)`, once the thread's wait is idle, for a thread
     /// destroyed before it ran again. A delivery is in flight only after its
     /// pass took the field, so a reply claiming one finds it null.
     pub fault_redirect: core::sync::atomic::AtomicPtr<crate::cap::object::EndpointObject>,
@@ -1316,18 +1016,11 @@ pub struct ThreadControlBlock
     /// `fault_dispatch` sets it with the binding read that opens a delivery,
     /// before the fault park commits, and clears it after the park resumes.
     /// Read from another thread under that `sched_lock` (a binder's in-flight
-    /// check, `ipc::fault::delivery_in_flight`), or by the claim on that park
-    /// (the `ep.lock` dequeue in `endpoint_recv`, a won `reply_tcb` CAS or
-    /// swap, a won send-queue unlink in `cancel_ipc_block`, the detach of the
-    /// endpoint's drain, `ipc::endpoint::release_waiters`, which runs when the
-    /// last Receive-right capability goes and at the endpoint's dealloc), which
-    /// the park's commit orders after the write; the claimants transition a
-    /// dequeued fault sender to `BlockedOnFault` (rather than `BlockedOnReply`)
-    /// or stamp the [`fault_outcome`](Self::fault_outcome): the reply's
-    /// outcome for a reply, `KILL` for handler-thread destruction or a later
-    /// receive of the handler, `REDELIVER` for a refused park or a
-    /// teardown's unlink or CAS, and
-    /// `NO_RECEIVER` for the drain (the bare-field exception of
+    /// check, `ipc::fault::delivery_in_flight`), under the lock of the endpoint
+    /// that queues the thread (a receive binds it as `BlockedOnFault` rather than
+    /// `BlockedOnReply`), or by the event that ended its wait, which leaves the
+    /// result in [`fault_outcome`](Self::fault_outcome). The thread was linked or
+    /// bound after the write (the bare-field exception of
     /// docs/coding-standards.md § Concurrency).
     pub in_fault_delivery: bool,
 
@@ -1346,10 +1039,10 @@ pub struct ThreadControlBlock
     /// binding read that opens a delivery, set by a binder's
     /// `ipc::fault::publish_bindings` when it changes the binding of a class
     /// whose delivery is in flight, both under [`sched_lock`](Self::sched_lock),
-    /// and read under that lock by the thread's own close of a delivery that
-    /// ended without a park (its endpoint had no receiver), which then delivers
-    /// the fault again rather than take it as unhandled. A delivery that parked
-    /// is cancelled by the binder's claim instead (`ipc::fault::redeliver_in_flight`).
+    /// and read under that lock by the thread itself: as it blocks, when it ends
+    /// its own wait (`sched::commit_wait`), and as it closes a delivery whose
+    /// endpoint had no receiver. It then delivers the fault again. The binder ends
+    /// the wait of a thread that is blocked already.
     pub fault_rebound: bool,
 
     // === Asynchronous upcall ===
@@ -1486,22 +1179,20 @@ pub struct ThreadControlBlock
     /// buffer row).
     pub ipc_buffer: Option<crate::mm::user_span::UserPage>,
 
-    /// Wakeup value delivered to this thread when its IPC wait is claimed.
+    /// The value the event that ended this thread's wait delivers.
     ///
-    /// Owned by the source lock: the waker that claims the park writes it
-    /// under that lock (`claim_waiter`: the bits `notification_send` acquired
-    /// on the waiter's behalf, an event-queue payload, a wait-set member badge
-    /// from `waitset_notify` or `waitset_add`'s ready-at-add wake, or `0` from
-    /// the sleep-list timer claim and from a source's or wait set's dealloc
-    /// drain, `interrupt_waiters_batch`). The resuming syscall reads and then clears
+    /// Owned by whoever ended the wait at its object, until the wake: it writes the
+    /// bits `notification_send` took on the waiter's behalf, an event-queue
+    /// payload, or the badge of a wait-set member. A wait that ended another way
+    /// has only its [`wait_result`](Self::wait_result). The resuming syscall reads and then clears
     /// it with no lock, before the thread can park again (the bare-field
     /// exception of docs/coding-standards.md § Concurrency).
     pub wakeup_value: u64,
 
     /// Second word of an event-queue entry delivered with the wake: the tag
-    /// word `event_queue_post` writes beside `claim_waiter`'s `wakeup_value`
+    /// word `event_queue_post` writes beside the `wakeup_value`
     /// when it hands an entry straight to a blocked receiver (a death event's
-    /// correlator). Owned by the source lock, as `wakeup_value` is; the
+    /// correlator). Owned as `wakeup_value` is; the
     /// resuming `sys_event_recv` reads and then clears it with no lock, before
     /// the thread can park again (the bare-field exception of
     /// docs/coding-standards.md § Concurrency).
@@ -1530,20 +1221,19 @@ pub struct ThreadControlBlock
     /// Address-space / capability row).
     pub iopb: *mut crate::arch::current::ThreadIopb,
 
-    // === IPC block cancellation ===
-    /// Pointer to the kernel IPC object this thread is currently blocked on
-    /// (null when not blocked). Cast to the concrete type using `ipc_state`:
+    /// The object of the thread's last wait, null for a plain sleep. Cast to the
+    /// concrete type using `ipc_state`:
     /// - `BlockedOnSend`/`BlockedOnRecv` → `*mut EndpointState`
     /// - `BlockedOnReply`/`BlockedOnFault` → `*mut ThreadControlBlock` (the server)
     /// - `BlockedOnNotification` → `*mut NotificationState`
     /// - `BlockedOnEventQueue` → `*mut EventQueueState`
     /// - `BlockedOnWaitSet` → `*mut WaitSetState`
     ///
-    /// Set when entering any IPC-blocked state; cleared on wakeup. Used by
-    /// `cancel_ipc_block` to unlink the thread from the blocking object. Owned with
-    /// [`ipc_state`](Self::ipc_state): written under
-    /// [`sched_lock`](Self::sched_lock), and arbitrated under the source lock
-    /// matching `ipc_state`.
+    /// An event from outside that ended the wait takes the thread off the queue of
+    /// this object, or back from this server. Written with
+    /// [`ipc_state`](Self::ipc_state), and good for as long. A server that finds
+    /// its caller's wait over nulls it under the caller's
+    /// [`sched_lock`](Self::sched_lock) before it lets the caller go.
     pub blocked_on_object: *mut u8,
 
     // === Identity ===
@@ -1561,32 +1251,16 @@ pub struct ThreadControlBlock
     /// on RISC-V RVWMO.
     pub context_saved: crate::sync::atomic::AtomicU32,
 
-    /// The owed-wake pin: 1 while some path holds a claim on this thread's
-    /// park whose `enqueue_and_wake` has not yet run.
+    /// Whether the thread's wait is live, what still names the thread for it, and
+    /// whether a wake is owed, in one atomic word whose exchange ends the wait
+    /// (`sched::wait_word`, core/kernel/docs/wait-protocol.md).
     ///
-    /// Set by a waker that claims the thread from a wait object (notification,
-    /// endpoint, event queue, or wait set) under that object's lock; by the
-    /// sleep timer when it pops a plain sleeper, under its sleep list's lock; by
-    /// `endpoint_call` / `endpoint_recv` before they publish a reply binding
-    /// to it; by a server's `dealloc_object(Thread)` when it claims a
-    /// reply-bound or fault-bound client; and by an upcall's cancel
-    /// (`syscall::thread::cancel_for_upcall`) inside the `sched_lock` hold of
-    /// the claim it won, for the wake its poster makes.
-    ///
-    /// Cleared by `enqueue_and_wake` when the owed wake lands: before it
-    /// releases `sched_lock`, except on a thread already `Exited`, where the
-    /// clear follows the release and is the waker's last touch of the TCB.
-    /// For a reply binding no wake will follow, it is cleared by the path
-    /// whose `reply_tcb` CAS tore the binding down (`cancel_ipc_block`, the
-    /// endpoint park rollbacks, the `dealloc_object(Thread)` detach).
-    ///
-    /// `dealloc_object(Thread)` waits on it: it spins with
-    /// Acquire loads after its wait-object unlink and before `retype_free`, so
-    /// a thread claimed for wake is not freed under the in-flight wake (the
-    /// wake-side analogue of `context_saved`). The release of a held space
-    /// starts no thread whose wake is owed (`residence::ready_to_link`). See
-    /// core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership.
-    pub wake_in_flight: crate::sync::atomic::AtomicU32,
+    /// Whoever frees the thread waits until it is idle, so an event that ended
+    /// its wait, a server that has it in hand and one that takes it off a queue
+    /// reach a live TCB until their last touch of the word (the wake-side analogue
+    /// of `context_saved`). The release of a held space starts no thread whose
+    /// wake is owed (`residence::ready_to_link`).
+    pub wait: crate::sched::wait_word::WaitWord,
 
     // === Death notification ===
     /// Observers to notify when this thread exits or faults: a chain of
@@ -1608,25 +1282,22 @@ pub struct ThreadControlBlock
     /// (the Death observers row); the Thread teardown takes the chain.
     pub death_observers: DeathObserverChain,
 
-    /// Exit reason recorded by the kernel at the moment this thread became
-    /// `Exited`, in the same hold as that commit (`exit_current`, under the
-    /// thread's `sched_lock` and its CPU's scheduler lock, or
-    /// `commit_cancelling_park` or its single pass
-    /// `commit_cancelling_park_once` for object teardown, under the
-    /// `sched_lock` and its resident CPU's lock): by `sys_exit` (`SYS_THREAD_EXIT`, clean exit,
-    /// value `0`),
-    /// by `sys_aspace_exit` (`encode_exit_code(arg0)`, a voluntary code in
-    /// `[0, EXIT_FAULT_BASE)`), by the architecture fault handlers (value
-    /// `EXIT_FAULT_BASE + vector`) and the run-limit end (`EXIT_RUN_LIMIT`)
-    /// before they call `post_death_notification`,
-    /// and by object teardown (`syscall::EXIT_KILLED`; that stop posts
-    /// nothing). A commit that finds the thread already `Exited` writes
-    /// nothing, so the winning writer's reason survives; a thread killed while
-    /// inside its own exit or fault path still posts that path's reason (no
-    /// death walk posts `EXIT_KILLED`), so the two can differ. Read
-    /// out-of-band by `sys_cap_info`'s `CAP_INFO_THREAD_STATE` selector so
-    /// userspace process managers can answer "did this thread die, and with
-    /// what reason?" without racing the userspace death-event drain.
+    /// Exit reason recorded by the kernel at the moment this thread became `Exited`,
+    /// in the same hold as that commit (`exit_current` for the thread itself,
+    /// `commit_exited` for an object teardown, both under the thread's `sched_lock`
+    /// and the scheduler lock of the CPU it resides on): by `sys_exit`
+    /// (`SYS_THREAD_EXIT`, clean exit, value `0`), by `sys_aspace_exit`
+    /// (`encode_exit_code(arg0)`, a voluntary code in `[0, EXIT_FAULT_BASE)`), by the
+    /// architecture fault handlers (value `EXIT_FAULT_BASE + vector`) and the
+    /// run-limit end (`EXIT_RUN_LIMIT`) before they call `post_death_notification`,
+    /// and by object teardown (`syscall::EXIT_KILLED`; that stop posts nothing). A
+    /// commit that finds the thread already `Exited` writes nothing, so the winning
+    /// writer's reason survives; a thread killed while inside its own exit or fault
+    /// path still posts that path's reason (no death walk posts `EXIT_KILLED`), so
+    /// the two can differ. Read out-of-band by `sys_cap_info`'s
+    /// `CAP_INFO_THREAD_STATE` selector so userspace process managers can answer "did
+    /// this thread die, and with what reason?" without racing the userspace
+    /// death-event drain.
     ///
     /// Owned by the hold of the `Exited` commit: every write holds
     /// [`sched_lock`](Self::sched_lock) (and the resident CPU's
@@ -1650,9 +1321,9 @@ pub struct ThreadControlBlock
     /// `SYS_THREAD_SLEEP` or a timed IPC wait); 0 = none. Set by the parker
     /// before its `sleep_list_add`; cleared under the lock of the sleep list
     /// `sleep_cpu` names, by that CPU's timer pop or by `sleep_list_remove`,
-    /// together with the entry, or by the parker's own rollback of a deadline
-    /// it never listed. Atomic because waker prechecks read it under a source
-    /// lock, not that lock.
+    /// together with the entry, or by the parker itself for a deadline it never
+    /// listed. Atomic because an event that ends the wait reads it first without
+    /// that lock.
     /// See core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
     pub sleep_deadline: crate::sync::atomic::AtomicU64,
     /// This thread's node in its CPU's sleep list, a deadline heap
@@ -1661,29 +1332,6 @@ pub struct ThreadControlBlock
     /// linked by `sleep_list_add`, unlinked by that CPU's timer pop or
     /// `sleep_list_remove`, together with the deadline's clear.
     pub sleep_node: crate::sched::deadline_heap::DeadlineNode,
-    /// Expiry pins: the number of sleep-timer expiries that popped one of this
-    /// thread's timed IPC parks and have not resolved it. Incremented by the
-    /// pop under its list's lock, before its Release clear of
-    /// `sleep_deadline`; decremented (Release) by the expiry after its last
-    /// access to this TCB, which may be ticks later when the park's source
-    /// stays busy, or by a carry merged into a queued one. `dealloc_object(Thread)`
-    /// waits for it to read 0 (`sched::expiry_pins_wait`, Acquire) before the
-    /// free. A count, not a flag: the expiry of a carried park and that of a
-    /// later park, on the same CPU or two, can both hold one. See
-    /// core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
-    pub expiry_pins: crate::sync::atomic::AtomicU32,
-    /// The sleep-list timer's carried expiry of this thread: the carry word
-    /// (the snapshot of a popped timed IPC park whose source stayed busy for
-    /// the timer's bounded tries, and whether a CPU's carry queue holds the
-    /// thread) and the thread's link in that queue (`sched::expiry_carry`).
-    /// Two CPUs can carry the thread at once, one an earlier park and one a
-    /// later; the word arbitrates (`sched::sleep_home`). While queued the
-    /// thread holds one of [`Self::expiry_pins`], which keeps this TCB
-    /// allocated, and the pin's Release drop follows the timer's last write
-    /// here. See core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
-    /// Invariants.
-    pub expiry_carry: ExpiryCarry,
-
     // === FPU / SIMD / Vector extended state ===
     /// Per-thread extended-state save area and the CPU that last loaded it
     /// (see [`ExtendedState`]). The pointer is immutable after construction
@@ -1803,50 +1451,6 @@ unsafe impl Send for ThreadControlBlock {}
 mod tests
 {
     use super::*;
-
-    // Defect guarded: the timer's expiry of a timed wait, carried to a later
-    // tick because the source's lock was busy, claiming the wait the thread
-    // parked in after a delivery woke it: an untimed wait on the same source
-    // (timing out a wait with no deadline), or any later wait of the thread.
-    #[test]
-    fn a_carried_expiry_never_claims_a_later_park_of_the_thread()
-    {
-        use IpcThreadState::{
-            BlockedOnEventQueue, BlockedOnFault, BlockedOnNotification, BlockedOnRecv,
-            BlockedOnReply, BlockedOnSend, BlockedOnWaitSet, None,
-        };
-        for state in [
-            BlockedOnNotification,
-            BlockedOnEventQueue,
-            BlockedOnRecv,
-            BlockedOnWaitSet,
-        ]
-        {
-            // The popped park itself is claimed.
-            assert!(timeout_may_claim(state, 6, state, 6));
-            // The next park on the same source: its commit advanced
-            // park_seq to the next even value.
-            assert!(!timeout_may_claim(state, 6, state, 8));
-            // Across the wrap of park_seq too.
-            assert!(!timeout_may_claim(state, u32::MAX - 1, state, 0));
-            // A later park on another kind of source.
-            assert!(!timeout_may_claim(state, 6, BlockedOnSend, 8));
-            assert!(!timeout_may_claim(state, 6, None, 6));
-        }
-        // A call's two parks share one episode; the next call does not.
-        assert!(timeout_may_claim(BlockedOnSend, 6, BlockedOnReply, 7));
-        assert!(timeout_may_claim(BlockedOnReply, 7, BlockedOnReply, 7));
-        assert!(!timeout_may_claim(BlockedOnSend, 6, BlockedOnSend, 8));
-        assert!(!timeout_may_claim(
-            BlockedOnReply,
-            7,
-            BlockedOnNotification,
-            8
-        ));
-        // A plain sleep or a fault park is never claimed this way.
-        assert!(!timeout_may_claim(None, 6, None, 6));
-        assert!(!timeout_may_claim(BlockedOnFault, 6, BlockedOnFault, 6));
-    }
 
     fn node(correlator: u64) -> DeathObserver
     {

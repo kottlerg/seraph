@@ -17,8 +17,9 @@
 //!   So a wait the kernel never ends, a wake it lost or a thread it left queued,
 //!   is charged all of its time and fails, and one whose CPU was held goes on,
 //!   to [`HOLD_LIMIT_US`] at the latest. A thread that moves only once a
-//!   watcher's wake has made its CPU schedule fails too: the time before the wake
-//!   is charged.
+//!   watcher's wake has made its CPU schedule fails too, the time before the wake
+//!   being charged, unless a timer interrupt was overdue there for as much of the
+//!   wait as it is past its bound.
 //! - [`CpuWatch::report`] logs the readings of a cell that failed.
 //!
 //! Two readings tell the time the host ran a CPU:
@@ -41,7 +42,9 @@
 //!
 //! A CPU that takes no tick because the kernel keeps interrupts masked reads as
 //! a held one: `settle` fails that wait at [`HOLD_LIMIT_US`], and the kernel's
-//! hardlockup detector reports it sooner.
+//! hardlockup detector reports it sooner. So does an idle CPU whose timer interrupt
+//! the kernel lost: the watcher's wake starts its tick again, which leaves the
+//! record of a hold, and a wait which that tick ends can pass.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 

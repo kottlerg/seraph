@@ -28,8 +28,10 @@
 //!
 //! After every round the memory of both threads is back within a bound of
 //! polls: a kernel whose two waits are for each other keeps both CPUs, and the
-//! round fails or the boot hangs. The log counts the rounds in which neither
-//! thread reported, so in which the two deletes met.
+//! round fails or the boot hangs. The measure is the memory before the first
+//! round, so the cell before this one must leave no teardown to the reaper.
+//! The log counts the rounds in which neither thread reported, so in which the
+//! two deletes met.
 //!
 //! Needs 2 CPUs.
 
@@ -125,8 +127,11 @@ fn start_pair(threads: [u64; PAIR]) -> TestResult
 }
 
 /// Delete the capability of each thread that reports, until the memory of both
-/// is back; returns whether neither reported.
-fn reap(memory: u64, baseline: u64, threads: [u64; PAIR]) -> Result<bool, &'static str>
+/// is back; returns whether neither reported. A round that fails logs its number
+/// and both values: fewer bytes than the baseline are a thread that was not freed,
+/// more are a baseline taken too early.
+fn reap(memory: u64, baseline: u64, round: u32, threads: [u64; PAIR])
+-> Result<bool, &'static str>
 {
     let mut met = true;
     for _ in 0..crate::scaled_polls(RECLAIM_POLLS)
@@ -147,6 +152,9 @@ fn reap(memory: u64, baseline: u64, threads: [u64; PAIR]) -> Result<bool, &'stat
         }
         let _ = thread_sleep(1);
     }
+    crate::tally::log_cell_u64(CELL, " failed round=", u64::from(round));
+    crate::tally::log_cell_u64(CELL, " baseline bytes=", baseline);
+    crate::tally::log_cell_u64(CELL, " available bytes=", available(memory)?);
     Err("stress::thread_mutual_delete: two threads that delete each other were not both freed")
 }
 
@@ -161,7 +169,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     }
     let baseline = available(ctx.memory_base)?;
     let mut met = 0u64;
-    for _ in 0..ROUNDS
+    for round in 0..ROUNDS
     {
         ARRIVED.store(0, Ordering::Release);
         for returned in &RETURNED
@@ -175,7 +183,7 @@ pub fn run(ctx: &TestContext) -> TestResult
                 .map_err(|_| "stress::thread_mutual_delete: cap_create_thread failed")?;
         }
         start_pair(threads)?;
-        met = met.saturating_add(u64::from(reap(ctx.memory_base, baseline, threads)?));
+        met = met.saturating_add(u64::from(reap(ctx.memory_base, baseline, round, threads)?));
     }
     crate::tally::log_cell_u64(CELL, " rounds=", u64::from(ROUNDS));
     crate::tally::log_cell_u64(CELL, " met=", met);

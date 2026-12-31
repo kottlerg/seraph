@@ -88,18 +88,24 @@
 //! touches the freed target; the cell itself cannot see a read of freed memory
 //! that happens to find plausible contents.
 //!
+//! Required at the end: `memory_base` has every byte back, so each target was
+//! freed. The reaper frees a target whose last reference the caller's syscall
+//! dropped, some time after the caller saw the handle go, so the cell waits
+//! for it and the next cell measures the memory from a settled value.
+//!
 //! Needs **≥ 3 CPUs**.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use syscall::{
     RIGHTS_ALL, cap_create_endpoint, cap_create_notification, cap_create_thread, cap_delete,
-    cap_derive, cap_revoke_all, notification_send, system_info, thread_configure, thread_exit,
-    thread_post_upcall, thread_read_regs, thread_set_affinity, thread_set_fault_handler,
-    thread_sleep, thread_start,
+    cap_derive, cap_info, cap_revoke_all, notification_send, system_info, thread_configure,
+    thread_exit, thread_post_upcall, thread_read_regs, thread_set_affinity,
+    thread_set_fault_handler, thread_sleep, thread_start,
 };
 use syscall_abi::{
-    EXIT_VOLUNTARY, FAULT_CLASS_ALL, SyscallError, SystemInfoType, UPCALL_ANY_INSTRUCTION,
+    CAP_INFO_MEMORY_AVAILABLE, EXIT_VOLUNTARY, FAULT_CLASS_ALL, SyscallError, SystemInfoType,
+    UPCALL_ANY_INSTRUCTION,
 };
 
 use crate::tally::{BadTally, await_report, log_cell_u64};
@@ -145,6 +151,10 @@ const READ_TRIES: u32 = 10_000;
 
 /// Bound on the wait for the caller to exit, in 1 ms polls.
 const EXIT_POLLS: u32 = 2000;
+
+/// Bound on the wait for the reaper to free the last target, in 1 ms polls,
+/// in [`crate::scaled_polls`] units.
+const MEMORY_POLLS: u32 = 5000;
 
 /// Register buffer size; holds the arch `TrapFrame`
 /// (`crate::arch::TRAP_FRAME_BYTES`) on every architecture, as the guard
@@ -246,11 +256,21 @@ pub fn run(ctx: &TestContext) -> TestResult
     }
     thread_set_affinity(ctx.thread_cap, CONTROLLER_CPU)
         .map_err(|_| "stress::thread_cap_delete_under_use: pin controller failed")?;
-    let result = phases(ctx);
+    let result = settled(ctx);
     let restore = thread_set_affinity(ctx.thread_cap, u32::MAX)
         .map_err(|_| "stress::thread_cap_delete_under_use: restore controller affinity failed");
     result?;
     restore
+}
+
+/// Run the phases, and wait until every byte they took is back.
+fn settled(ctx: &TestContext) -> TestResult
+{
+    let before = cap_info(ctx.memory_base, CAP_INFO_MEMORY_AVAILABLE)
+        .map_err(|_| "stress::thread_cap_delete_under_use: cap_info(MEMORY_AVAILABLE) failed")?;
+    phases(ctx)?;
+    spawn::wait_memory_baseline(ctx.memory_base, before, crate::scaled_polls(MEMORY_POLLS))
+        .map_err(|_| "stress::thread_cap_delete_under_use: the memory of a target did not return")
 }
 
 /// Run one phase of [`CYCLES`] rounds per way of freeing, and check each.

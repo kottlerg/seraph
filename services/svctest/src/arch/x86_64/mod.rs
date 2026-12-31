@@ -21,6 +21,18 @@ pub const SYSCALL_NR_OFFSET: usize = syscall_abi::REGS_X86_64_RAX_OFFSET;
 /// argument in (`rdi`).
 pub const SYSCALL_ARG0_OFFSET: usize = syscall_abi::REGS_X86_64_RDI_OFFSET;
 
+/// Byte offset of the register a `syscall` instruction returns its primary
+/// result in (`rax`).
+pub const SYSCALL_RET_OFFSET: usize = syscall_abi::REGS_X86_64_RAX_OFFSET;
+
+/// Byte offsets of the registers a `syscall` instruction takes its first four
+/// arguments in (`rdi`, `rsi`, `rdx`, `r10`), in the order the register file
+/// holds `rax`, `rbx`, `rcx`, `rdx`, `rsi`, `rdi`, `rbp` and `r8` to `r15`.
+pub const SYSCALL_ARGS_OFFSETS: [usize; 4] = [SYSCALL_ARG0_OFFSET, 4 * 8, 3 * 8, 9 * 8];
+
+/// The software breakpoint a debugger plants in a text: `int3`.
+pub const BREAKPOINT: [u8; 1] = [0xCC];
+
 /// How far before the instruction pointer of a thread blocked in a syscall its
 /// `syscall` instruction (`0F 05`) starts: the frame holds the address past
 /// it.

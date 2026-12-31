@@ -263,6 +263,13 @@ pub(super) fn derive_many(cap: u64, rights: u64, count: usize, phase: &str) -> V
         .collect()
 }
 
+/// Whether `copy`, a cap of svctest's, still names what it was derived from.
+pub(super) fn is_live(copy: u64) -> bool
+{
+    syscall::cap_info(copy, syscall::CAP_INFO_TAG_RIGHTS)
+        != Err(syscall_abi::SyscallError::InvalidCapability as i64)
+}
+
 /// Wait until every cap of `copies` has ended with the cap it was derived
 /// from, which the server may still be at when it has answered, in its reaper
 /// or in further calls. Each copy that ends is progress, so the wait lasts as
@@ -275,10 +282,7 @@ pub(super) fn assert_copies_end(copies: &[u64], phase: &str)
     loop
     {
         let before = live.len();
-        live.retain(|&copy| {
-            syscall::cap_info(copy, syscall::CAP_INFO_TAG_RIGHTS)
-                != Err(syscall_abi::SyscallError::InvalidCapability as i64)
-        });
+        live.retain(|&copy| is_live(copy));
         if live.is_empty()
         {
             return;

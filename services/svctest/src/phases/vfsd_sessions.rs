@@ -227,7 +227,7 @@ fn node_max(what: &str) -> u64
 }
 
 /// Every namespace right, the rights each root asks for.
-const ALL: u32 = NamespaceRights::ALL.raw();
+pub(super) const ALL: u32 = NamespaceRights::ALL.raw();
 
 /// The owner the roots phase opens a directory for.
 const OWNER: OwnerId = OwnerId(*b"svctest-owner-01");
@@ -242,7 +242,7 @@ const SET_AND_ONE: usize = 65;
 const RESTART_WAIT: Duration = Duration::from_secs(30);
 
 /// The name vfsd gives the driver of its `/esp` mount (`LIST_PROCESSES`).
-const ESP_DRIVER_NAME: &[u8] = b"fatfs:/esp";
+pub(super) const ESP_DRIVER_NAME: &[u8] = b"fatfs:/esp";
 
 /// How long a session's walk may take, at most, while another session waits on
 /// a silent driver: half the bound vfsd ends that wait by
@@ -281,7 +281,7 @@ const VFSD_WORKERS_FROM: usize = 2;
 const HELD_ROUNDS: u32 = 8;
 
 /// Call `cap` with `msg`, bounded by [`CALL_BOUND_MS`].
-fn call(cap: u64, msg: &IpcMessage, what: &str) -> IpcMessage
+pub(super) fn call(cap: u64, msg: &IpcMessage, what: &str) -> IpcMessage
 {
     // SAFETY: current_ipc_buf is this thread's registered IPC buffer page.
     unsafe { ipc::ipc_call_timeout(cap, msg, std::os::seraph::current_ipc_buf(), CALL_BOUND_MS) }
@@ -364,13 +364,13 @@ fn try_open(minter: u64, rights: u64, what: &str) -> Result<Session, u64>
 }
 
 /// A new endpoint's original cap.
-fn endpoint(what: &str) -> u64
+pub(super) fn endpoint(what: &str) -> u64
 {
     std::os::seraph::create_endpoint().unwrap_or_else(|| panic!("{what}: endpoint creation failed"))
 }
 
 /// A child of `cap` at `rights`.
-fn derive(cap: u64, rights: u64, what: &str) -> u64
+pub(super) fn derive(cap: u64, rights: u64, what: &str) -> u64
 {
     syscall::cap_derive(cap, rights)
         .unwrap_or_else(|e| panic!("{what}: deriving a cap at {rights:#x} failed ({e})"))
@@ -517,7 +517,7 @@ fn assert_dir(dir: u64, name: &str, what: &str)
 
 /// Assert that `cap` is a live directory cap: `NS_STAT` through it reads a
 /// directory.
-fn assert_live_dir(cap: u64, what: &str)
+pub(super) fn assert_live_dir(cap: u64, what: &str)
 {
     let (_, _, kind) = ns_stat(cap, std::os::seraph::current_ipc_buf())
         .unwrap_or_else(|e| panic!("{what}: NS_STAT replied {e:#x}"));
@@ -1323,53 +1323,77 @@ struct HeldStarts
     suspended: Suspended,
 }
 
+/// The caps of vfsd's [`DRIVER_STARTERS`] threads that create a driver, and
+/// of its [`VFSD_REAPERS`] others that wait on a condition variable while
+/// idle.
+///
+/// Idle, they are the threads of vfsd past [`VFSD_WORKERS_FROM`] parked in
+/// `SYS_NOTIFICATION_WAIT`: the list is in the order the threads registered in,
+/// and the reapers register after the others. Its other threads wait in a
+/// receive or on the watch set. A thread that waits for a lock parks there too,
+/// for as long as the lock is held, so the look is made again until it finds
+/// those threads alone, within [`SETTLE_WAIT`].
+fn idle_waiters(authority: u64, phase: &str) -> (Vec<u64>, Vec<u64>)
+{
+    let vfsd = super::crash::badge_named(authority, VFSD_NAME)
+        .unwrap_or_else(|| panic!("{phase}: LIST_PROCESSES lists no vfsd"));
+    let listed = threads_of(authority, vfsd, phase);
+    let start = Instant::now();
+    let mut starters = loop
+    {
+        let parked: Vec<u64> = listed
+            .iter()
+            .copied()
+            .skip(VFSD_WORKERS_FROM)
+            .filter(|&thread| {
+                crate::thread_util::parked_syscall(thread)
+                    .is_some_and(|(nr, _)| nr == syscall_abi::SYS_NOTIFICATION_WAIT)
+            })
+            .collect();
+        if parked.len() == DRIVER_STARTERS + VFSD_REAPERS
+        {
+            break parked;
+        }
+        assert!(
+            start.elapsed() < SETTLE_WAIT,
+            "{phase}: {} of vfsd's {} threads wait on a condition variable, not {}",
+            parked.len(),
+            listed.len(),
+            DRIVER_STARTERS + VFSD_REAPERS
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    for cap in listed
+    {
+        if !starters.contains(&cap)
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    }
+    let reapers = starters.split_off(DRIVER_STARTERS);
+    (starters, reapers)
+}
+
+/// The caps of vfsd's reaper threads.
+pub(super) fn vfsd_reapers(authority: u64, phase: &str) -> Vec<u64>
+{
+    let (starters, reapers) = idle_waiters(authority, phase);
+    for cap in starters
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    reapers
+}
+
 impl HeldStarts
 {
-    /// Find the threads and suspend them. Idle, they are the first
-    /// [`DRIVER_STARTERS`] of the threads of vfsd past [`VFSD_WORKERS_FROM`]
-    /// that wait on a condition variable, each parked in
-    /// `SYS_NOTIFICATION_WAIT`: the list is in the order the threads
-    /// registered in, and the [`VFSD_REAPERS`] others register after them. Its
-    /// other threads wait in a receive or on the watch set. A thread that waits for
-    /// a lock parks there too, for as long as the lock is held, so the look is
-    /// made again until it finds those threads alone, within [`SETTLE_WAIT`].
+    /// Find the threads ([`idle_waiters`]) and suspend them.
     fn hold(authority: u64, phase: &str) -> Self
     {
-        let vfsd = super::crash::badge_named(authority, VFSD_NAME)
-            .unwrap_or_else(|| panic!("{phase}: LIST_PROCESSES lists no vfsd"));
-        let listed = threads_of(authority, vfsd, phase);
-        let start = Instant::now();
-        let threads = loop
+        let (threads, reapers) = idle_waiters(authority, phase);
+        for cap in reapers
         {
-            let mut parked: Vec<u64> = listed
-                .iter()
-                .copied()
-                .skip(VFSD_WORKERS_FROM)
-                .filter(|&thread| {
-                    crate::thread_util::parked_syscall(thread)
-                        .is_some_and(|(nr, _)| nr == syscall_abi::SYS_NOTIFICATION_WAIT)
-                })
-                .collect();
-            if parked.len() == DRIVER_STARTERS + VFSD_REAPERS
-            {
-                parked.truncate(DRIVER_STARTERS);
-                break parked;
-            }
-            assert!(
-                start.elapsed() < SETTLE_WAIT,
-                "{phase}: {} of vfsd's {} threads wait on a condition variable, not {}",
-                parked.len(),
-                listed.len(),
-                DRIVER_STARTERS + VFSD_REAPERS
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        for cap in listed
-        {
-            if !threads.contains(&cap)
-            {
-                let _ = syscall::cap_delete(cap);
-            }
+            let _ = syscall::cap_delete(cap);
         }
         let suspended = Suspended::new(&threads, phase);
         Self { threads, suspended }

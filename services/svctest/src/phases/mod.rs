@@ -250,6 +250,7 @@ pub mod verified_read;
 pub mod vfsd;
 pub mod vfsd_caps;
 pub mod vfsd_held_disk;
+pub mod vfsd_relay_caps;
 pub mod vfsd_sessions;
 
 /// Ordered phase list. Order encodes cross-module dependencies, and the
@@ -321,6 +322,14 @@ fn device_phases(out: &mut Vec<Phase>)
 {
     out.extend_from_slice(devmgr_sleep::phases());
     out.extend_from_slice(vfsd_held_disk::phases());
+}
+
+/// The phases of a session's requests to vfsd: its own labels, and the caps its
+/// relays carry.
+fn vfsd_session_phases(out: &mut Vec<Phase>)
+{
+    out.extend_from_slice(vfsd_sessions::phases());
+    out.extend_from_slice(vfsd_relay_caps::phases());
 }
 
 /// The phases of logd's session endpoints, in order: the test minter's
@@ -481,7 +490,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(vfsd::phases());
     out.extend_from_slice(session_minters::phases());
     logd_session_phases(&mut out);
-    out.extend_from_slice(vfsd_sessions::phases());
+    vfsd_session_phases(&mut out);
     out.extend_from_slice(unmount::phases());
     out.extend_from_slice(vfsd_caps::phases());
     // After every phase that opens a session of the first sessiond instance:

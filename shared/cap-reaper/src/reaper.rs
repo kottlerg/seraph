@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use crate::queue::{ReapQueue, Room};
+use crate::release::{Level, Release, place};
 use crate::{Incomplete, Reap};
 
 /// Start the thread that runs `run`, and return once it holds the stack it runs
@@ -95,18 +96,21 @@ where
             (finish, reported),
             syscall::cap_revoke,
             syscall::cap_delete,
+            place,
         )
     }
 
-    /// [`Reaper::start`] with the capability syscalls to make.
+    /// [`Reaper::start`] with the capability syscalls to make, and what places
+    /// the thread at a level.
     fn start_with(
         name: &str,
         (mut finish, mut reported): (
             impl FnMut(D, Result<(), Incomplete>) -> Option<R> + Send + 'static,
             impl FnMut() + Send + 'static,
         ),
-        mut revoke: impl FnMut(u64) -> Result<(), i64> + Send + 'static,
-        mut delete: impl FnMut(u64) -> Result<(), i64> + Send + 'static,
+        revoke: impl FnMut(u64) -> Result<(), i64> + Send + 'static,
+        delete: impl FnMut(u64) -> Result<(), i64> + Send + 'static,
+        place: impl FnMut(Level) -> bool + Send + 'static,
     ) -> io::Result<Arc<Self>>
     {
         let reaper = Arc::new(Self {
@@ -115,25 +119,34 @@ where
         });
         let shared = Arc::clone(&reaper);
         spawn(name, move || {
-            shared.run((&mut finish, &mut reported), &mut revoke, &mut delete)
+            shared.run(
+                (&mut finish, &mut reported),
+                &mut Release::new(revoke, delete, place),
+            )
         })?;
         Ok(reaper)
     }
 
-    /// The reaper's thread: give each end handed over its turn.
+    /// The reaper's thread: give each end handed over its turn, whose capability
+    /// syscalls `release` makes in the fair class. The queue's lock, `finish` and
+    /// `reported` are taken and run here, at the server's own level.
     fn run(
         &self,
         (finish, reported): (
             &mut impl FnMut(D, Result<(), Incomplete>) -> Option<R>,
             &mut impl FnMut(),
         ),
-        revoke: &mut impl FnMut(u64) -> Result<(), i64>,
-        delete: &mut impl FnMut(u64) -> Result<(), i64>,
+        release: &mut Release<
+            impl FnMut(u64) -> Result<(), i64>,
+            impl FnMut(u64) -> Result<(), i64>,
+            impl FnMut(Level) -> bool,
+        >,
     ) -> !
     {
         loop
         {
-            match self.next().turn(revoke, delete)
+            let end = self.next();
+            match release.turn(end)
             {
                 Ok((what, result)) =>
                 {
@@ -296,6 +309,7 @@ mod tests
                 at_delete.lock().unwrap().delete(slot);
                 Ok(())
             },
+            |_| false,
         )
         .unwrap();
         for slot in [1, 2, 3]
@@ -318,6 +332,56 @@ mod tests
         reports.sort_unstable();
         assert_eq!(reports, [1, 3]);
         assert_eq!(reaper.take_done(), None);
+    }
+
+    // Defect caught: the server's code run at the release's level, where others
+    // keep the thread from the CPU while the server's own wait for it.
+    #[test]
+    fn the_servers_functions_run_at_its_own_level()
+    {
+        let (event, events) = mpsc::channel();
+        let of = |what: &'static str| {
+            let event = event.clone();
+            move || event.send(what).unwrap()
+        };
+        let trees = Arc::new(Mutex::new(Trees::new(3, &[(1, 5)])));
+        let (finished, reported, revoked) = (of("finish"), of("report"), of("revoke"));
+        let reaper = Reaper::start_with(
+            "reap-test",
+            (
+                move |slot: u64, _| {
+                    finished();
+                    Some(slot)
+                },
+                reported,
+            ),
+            move |slot| {
+                revoked();
+                trees.lock().unwrap().revoke(slot)
+            },
+            |_| Ok(()),
+            move |level| {
+                let level = match level
+                {
+                    Level::Release => "down",
+                    Level::Server => "up",
+                };
+                event.send(level).unwrap();
+                true
+            },
+        )
+        .unwrap();
+        assert!(reaper.promise());
+        reaper.hand(Reap::new(1, [(1, End::Revoke)]));
+        let seen: Vec<_> = (0..9)
+            .map(|_| events.recv_timeout(Duration::from_mins(1)).unwrap())
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                "up", "down", "revoke", "up", "down", "revoke", "up", "finish", "report",
+            ]
+        );
     }
 
     // Defect caught: a first turn that leaves the rest with nobody, one that

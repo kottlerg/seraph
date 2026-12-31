@@ -11,12 +11,15 @@
 //! while descendants are left. A server's thread that serves other clients
 //! therefore hands the capabilities ([`Reap`]) to a [`Reaper`], whose thread
 //! gives each end handed over one call that is cut short, then the next end
-//! its turn. Room for an end is promised when the server makes the capability
+//! its turn. A server above the fair class has that thread make the calls in the
+//! fair class, so a client's capabilities keep no thread below the server from
+//! the CPU. Room for an end is promised when the server makes the capability
 //! ([`Reaper::promise`]), so handing one over never fails.
 
 mod queue;
 mod reap;
 mod reaper;
+mod release;
 
 pub use reap::{End, Incomplete, Reap};
 pub use reaper::Reaper;

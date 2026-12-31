@@ -947,19 +947,22 @@ service executes as built, since procmgr verified it.
   use of the service, and one bounded part of the service's work for others. The kernel bounds one
   call of the revoke, at 256 capabilities, and a reaper thread of the service's carries on what it
   leaves ([shared/cap-reaper](../shared/cap-reaper/README.md)), one call for one client's capability
-  between two of another's. In procmgr threads of its own do so, at the level of its other releases:
-  below the capability of an exited thread a debugger attached to, one call in each process's turn,
-  and below those of a crash service that is gone, to their end, for which a new registration of a
-  crash service waits at most 1 s. A process that declares itself undebuggable while a debugger
-  holds its threads' capabilities takes one of procmgr's four workers for 16 calls a request, and
-  itself waits for as many requests as the debugger's copies make. A program that wrote a file makes
-  one call when it closes it, for the page it lent the filesystem driver. Where the driver kept more
-  than that call ends, or a mapping, the page stays charged to the program until the driver has
-  dropped it ([ruststd README](../runtime/ruststd/README.md#file-write-frames) § File write frames).
-  What waits for the end is what the client had: its memory and its place in the service's tables.
-  Where it was a driver, it is its device too, which devmgr neither gives to a driver nor resets
-  before, and with it, for at most 10 s each, a system sleep and the eject of that device's card,
-  which devmgr then refuses ([devmgr's
+  between two of another's. A service above the fair class makes those calls in it, so on a one-CPU
+  machine a tree keeps the services below from the CPU for one call at a time, shares it with the
+  fair class, and ends later while services keep every CPU ([shared/cap-reaper § The
+  level](../shared/cap-reaper/README.md#the-level)). In procmgr threads of its own do so, at the
+  same level: below the capability of an exited thread a debugger attached to, one call in each
+  process's turn, and below those of a crash service that is gone, to their end, for which a new
+  registration of a crash service waits at most 1 s. A process that declares itself undebuggable
+  while a debugger holds its threads' capabilities takes one of procmgr's four workers for 16 calls
+  a request, and itself waits for as many requests as the debugger's copies make. A program that
+  wrote a file makes one call when it closes it, for the page it lent the filesystem driver. Where
+  the driver kept more than that call ends, or a mapping, the page stays charged to the program
+  until the driver has dropped it ([ruststd README](../runtime/ruststd/README.md#file-write-frames)
+  § File write frames). What waits for the end is what the client had: its memory and its place in
+  the service's tables. Where it was a driver, it is its device too, which devmgr neither gives to a
+  driver nor resets before, and with it, for at most 10 s each, a system sleep and the eject of that
+  device's card, which devmgr then refuses ([devmgr's
   responsibilities.md](../services/devmgr/docs/responsibilities.md#withdrawal) § Withdrawal). A
   client that asks for a driver of the class meanwhile, and would find none, is answered late, by at
   most the same 10 s, and the reaper's CPU time is the service's. Such a driver can make a sleep

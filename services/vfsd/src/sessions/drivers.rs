@@ -44,12 +44,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use held_disk::Sending;
 use ipc::fs_labels::{self, EndpointReply, EndpointRequest};
 use ipc::vfsd_labels::SessionId;
 use ipc::{IpcMessage, fs_errors};
 use root_backend::Mount;
 use session::drivers::{Making, Reach, TakingRun, run_pages};
-use session::hold::{Sending, added, ended};
+use session::hold::{added, ended};
 use session::waits::Waits;
 use syscall_abi::SyscallError;
 

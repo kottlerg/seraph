@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+[package]
+name = "held-disk"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# `no_std`, no allocation: the rule by which a client that bounds its wait on a
+# server of files waits a system sleep's device phase out.
+[lib]
+doctest = false
+
+[dependencies]
+# `DevicePhase`, devmgr's answer.
+ipc = { path = "../ipc" }
+
+[lints]
+workspace = true

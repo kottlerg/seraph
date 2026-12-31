@@ -8,7 +8,7 @@
 //!
 //! [`Hold`] asks devmgr whether a phase is open, one thread for all that wait,
 //! and counts the threads of vfsd's two shared endpoints that wait for drivers.
-//! The rule it serves is the host-tested `session::hold`, and each request's
+//! The rule it serves is the host-tested `held-disk` crate's, and each request's
 //! wait is a [`crate::deadline::Deadline`].
 
 use std::cell::Cell;
@@ -16,12 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use ipc::devmgr_labels::DevicePhase;
-use session::hold::{Asking, POLL, Phase, Places, Turn};
-
-/// Bound on devmgr's answer. A registry worker answers from a record, whatever
-/// the phase is at, so only a devmgr that serves nothing passes it.
-const ANSWER_TIMEOUT_MS: u32 = 5_000;
+use held_disk::{ANSWER_TIMEOUT_MS, Asking, POLL, Phase, Turn};
+use session::hold::Places;
 
 /// Which requests a thread serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,8 +51,8 @@ pub fn server() -> Server
 /// What the waits on filesystem drivers share.
 pub struct Hold
 {
-    /// The `block` class SEND on devmgr's registry.
-    block_class: u64,
+    /// The SEND on devmgr's registry that carries `PHASE_QUERY`.
+    phase_query: u64,
     /// The start of the clock the rule counts on.
     base: Instant,
     asking: Mutex<Asking>,
@@ -73,10 +69,10 @@ impl Hold
 {
     /// The state of a vfsd whose endpoints have `service` and `namespace`
     /// threads, with no wait under way.
-    pub fn new(block_class: u64, service: usize, namespace: usize) -> Self
+    pub fn new(phase_query: u64, service: usize, namespace: usize) -> Self
     {
         Self {
-            block_class,
+            phase_query,
             base: Instant::now(),
             asking: Mutex::new(Asking::new()),
             answered: Condvar::new(),
@@ -185,37 +181,27 @@ impl Hold
         }
     }
 
-    /// Ask devmgr. The end of a phase is counted back from the answer's
-    /// arrival, so a slow one gives the driver more time, not less.
+    /// Ask devmgr.
     fn ask(&self) -> Phase
     {
         // SAFETY: the calling thread's registered IPC buffer.
         let answer = unsafe {
             ipc::query_device_phase(
-                self.block_class,
+                self.phase_query,
                 std::os::seraph::current_ipc_buf(),
                 ANSWER_TIMEOUT_MS,
             )
         };
+        let now = self.now();
         let was_silent = self.silent.swap(answer.is_err(), Ordering::Relaxed);
-        match answer
+        if let Err(e) = &answer
+            && !was_silent
         {
-            Ok(DevicePhase::Open) => Phase::Open,
-            Ok(DevicePhase::Ended { ago_ms }) => Phase::Ended {
-                at: self.now().saturating_sub(Duration::from_millis(ago_ms)),
-            },
-            Ok(DevicePhase::Never) => Phase::Unknown,
-            Err(e) =>
-            {
-                if !was_silent
-                {
-                    std::os::seraph::log!(
-                        warn: "devmgr did not say whether a sleep holds the disks, {e}"
-                    );
-                }
-                Phase::Unknown
-            }
+            std::os::seraph::log!(
+                warn: "devmgr did not say whether a sleep holds the disks, {e}"
+            );
         }
+        Phase::stated(answer.ok(), now)
     }
 }
 

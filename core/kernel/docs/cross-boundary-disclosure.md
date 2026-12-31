@@ -454,11 +454,11 @@ aperture refusals, the retype free-list corruption reports, the frame map's unde
 I/O APIC report, the VM generation ID's address and the address in a machine-check bank) are printed
 this way. The panic handler's backtrace and the x86-64 NMI backtrace print their kernel addresses
 through those two sinks, and so does the panic handler's message line: a panic or assertion message
-that formats a kernel pointer (the run-queue link and use-after-free checks print a TCB address, the
-sleep list's binding check a source address, and the reference-count checks an object address)
-reaches only `console::panic_write_fmt`, and each such format carries the `clippy::pointer_format`
-expectation that [docs/coding-standards.md](../../../docs/coding-standards.md) § Cross-Boundary Data
-Hygiene requires. The Phase-1 KASLR report prints address-free status lines (one for the image, one
+that formats a kernel pointer (the run-queue link and use-after-free checks print a TCB address, and
+the reference-count checks an object address) reaches only `console::panic_write_fmt`, and each such
+format carries the `clippy::pointer_format` expectation that
+[docs/coding-standards.md](../../../docs/coding-standards.md) § Cross-Boundary Data Hygiene
+requires. The Phase-1 KASLR report prints address-free status lines (one for the image, one
 for the direct map) via `kprintln!` and the slide/bases only via `kprintln_serial!`; the Phase-9
 init-thread report prints the thread id and priority on one `kprintln!` line and init's kernel stack
 top (a direct-map VA) on a separate `kprintln_serial!` line; the watchdog dump's lock-wait line

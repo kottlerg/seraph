@@ -58,6 +58,7 @@
 //!   `OUT_OF_BOUNDS`. The range registered again is a new grant, which
 //!   registers a region, and the phase retires it at its end.
 
+use std::cell::RefCell;
 use std::os::seraph::{current_ipc_buf, startup_info};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -68,6 +69,7 @@ use ipc::{IpcMessage, blk_errors, blk_labels};
 
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
+use crate::phases::progress::Progress;
 use crate::runner::Phase;
 use crate::suspend::Suspended;
 
@@ -131,8 +133,16 @@ const DRIVER_NAME: &[u8] = b"/system/services/drivers/virtio-blk";
 const REGION_CAP_COPIES: usize = 64;
 
 /// How long svctest waits for the driver to signal a region's result or its end,
-/// and to revoke an ended region's caps. A test wait bound.
-const REVOKE_WAIT: Duration = Duration::from_secs(60);
+/// and to revoke an ended region's caps, with no step of the wait seen
+/// ([`Progress`]). A test wait bound.
+const REVOKE_STALL: Duration = Duration::from_secs(60);
+
+/// How often svctest looks for a cap the driver is to revoke.
+const REVOKE_POLL: Duration = Duration::from_millis(1);
+
+/// How long svctest waits for a thread, its own or the driver's DMA thread, to
+/// run as far as one operation of its own: one step. A test wait bound.
+const THREAD_WAIT: Duration = Duration::from_secs(60);
 
 /// Child-mode dispatch for the argv token this module owns. A
 /// `blk-region-child` parks until its spawner kills it; on a miss control
@@ -185,15 +195,14 @@ fn gone(cap: u64) -> bool
 /// thread has revoked the caps of it.
 fn await_gone(caps: &[u64], what: &str)
 {
-    let start = Instant::now();
-    while !caps.iter().all(|&cap| gone(cap))
-    {
-        assert!(
-            start.elapsed() < REVOKE_WAIT,
-            "blk_regions: {what}: a cap of what ended was not revoked"
-        );
-        let _ = syscall::thread_yield();
-    }
+    Progress::start()
+        .stalled_after(REVOKE_STALL)
+        .until_none(REVOKE_POLL, || {
+            u64::try_from(caps.iter().filter(|&&cap| !gone(cap)).count()).unwrap_or(u64::MAX)
+        })
+        .unwrap_or_else(|why| {
+            panic!("blk_regions: {what}: a cap of what ended was not revoked; {why}")
+        });
 }
 
 /// The label a `BLK_REGION_STATE` on the region cap `cap` is answered, or `None`
@@ -207,18 +216,20 @@ fn state(cap: u64) -> Option<u64>
 }
 
 /// A look at the liveness cap `liveness` for the waits of `ipc::blk_region`, whose
-/// time is over after [`REVOKE_WAIT`].
+/// time is over once the system makes no progress ([`Progress`]).
 fn look_at(liveness: u64) -> impl Fn(u64) -> Seen
 {
-    let start = Instant::now();
+    let progress = RefCell::new(Progress::start().stalled_after(REVOKE_STALL));
     move |ms| {
-        if start.elapsed() < REVOKE_WAIT
+        let mut progress = progress.borrow_mut();
+        progress.look();
+        if progress.over()
         {
-            blk_region::look(liveness, ms)
+            Seen::TimeUp
         }
         else
         {
-            Seen::TimeUp
+            blk_region::look(liveness, ms)
         }
     }
 }
@@ -955,15 +966,7 @@ fn dead_childs_region(partition: u64)
         .kill()
         .expect("blk_regions: killing blk-region-child failed");
     let _ = child.wait();
-    let start = Instant::now();
-    while !gone(copy)
-    {
-        assert!(
-            start.elapsed() < REVOKE_WAIT,
-            "blk_regions: the dead child's region outlived its death"
-        );
-        std::thread::yield_now();
-    }
+    await_gone(&[copy], "the dead child's region");
     super::memmgr::await_deferred_at_most(
         baseline,
         "blk_regions: the dead child's region pages after its registration ended",
@@ -1399,8 +1402,8 @@ fn ended_while_asked(disk: u64, partition: u64, served: &Region, when: &str) -> 
         let _ = syscall::cap_delete(region.liveness);
         region.release(what);
         assert!(
-            start.elapsed() < REVOKE_WAIT,
-            "blk_regions: every region that ended {when} was withdrawn at once for {REVOKE_WAIT:?}"
+            start.elapsed() < THREAD_WAIT,
+            "blk_regions: every region that ended {when} was withdrawn at once for {THREAD_WAIT:?}"
         );
     }
 }
@@ -1627,7 +1630,7 @@ fn behind_backlog(
         while count.load(Ordering::Acquire) < want
         {
             assert!(
-                start.elapsed() < REVOKE_WAIT,
+                start.elapsed() < THREAD_WAIT,
                 "blk_regions: the backlog's threads did not start"
             );
             std::thread::sleep(Duration::from_millis(1));
@@ -1716,7 +1719,7 @@ fn retire_ends_the_holder(disk: u64, scratch: &Scratch)
     while made.load(Ordering::Acquire) == 0
     {
         assert!(
-            start.elapsed() < REVOKE_WAIT && !racer.is_finished(),
+            start.elapsed() < THREAD_WAIT && !racer.is_finished(),
             "blk_regions: the racer registered no region"
         );
         let _ = syscall::thread_yield();

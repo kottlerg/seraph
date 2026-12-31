@@ -31,6 +31,7 @@ use syscall_abi::PAGE_SIZE;
 use crate::bootstrap::Caps;
 use crate::phases::budget;
 use crate::phases::node_handle::{expect, handle_copy, handle_of, release_refused};
+use crate::phases::progress::Progress;
 use crate::phases::session_servers::ServersUp;
 use crate::phases::swap::{CHUNK_PAGES, HOG_TICK, Hog, phase_baseline, settle_resident};
 use crate::runner::Phase;
@@ -67,15 +68,16 @@ const LIGHT_WEIGHT: u32 = memmgr_labels::NODE_WEIGHT_DEFAULT;
 const HEAVY_WEIGHT: u32 = 4 * LIGHT_WEIGHT;
 /// `max_pages` of a sub-node with no max.
 const NO_MAX: u64 = u64::MAX;
-/// How long the phase waits for a child's fill to show in its node. A test
-/// wait bound.
-const FILL_BOUND: Duration = Duration::from_secs(60);
+/// How long the phase waits for a child's fill to show in its node, with no
+/// step of the wait seen ([`Progress`]). A test wait bound.
+const FILL_STALL: Duration = Duration::from_secs(60);
 /// Consecutive equal reads of a node's evictable resident pages, at least a
 /// region's, that show its child's fill is done.
 const STABLE_READS: u32 = 4;
 /// How long the phase holds the level at `LOW` for the lighter node to lose
-/// half a region. A test wait bound.
-const RECLAIM_BOUND: Duration = Duration::from_secs(120);
+/// half a region, with no step of the wait seen ([`Progress`]). A test wait
+/// bound.
+const RECLAIM_STALL: Duration = Duration::from_secs(120);
 /// The interval between reads of the nodes.
 const POLL: Duration = Duration::from_millis(50);
 /// What the child writes, XOR the page's index, to the first word of each
@@ -242,10 +244,12 @@ fn spawn_child(node: u64, what: &str) -> (u64, u64)
 
 /// Wait until the evictable resident pages of the node `node` hold at
 /// least a region and read the same [`STABLE_READS`] times in a row: its
-/// child (`what`, for the messages) has filled its region. The pages then.
+/// child (`what`, for the messages) has filled its region, more pages than
+/// before a step of the wait ([`Progress`]). The pages then.
 fn filled(node: u64, what: &str) -> u64
 {
-    let start = Instant::now();
+    let mut progress = Progress::start().stalled_after(FILL_STALL);
+    let mut most = 0;
     let mut last = 0;
     let mut same: u32 = 0;
     loop
@@ -264,21 +268,30 @@ fn filled(node: u64, what: &str) -> u64
         {
             return resident;
         }
-        assert!(
-            start.elapsed() < FILL_BOUND,
-            "{PHASE}: {what}'s node held {resident} evictable resident pages after \
-             {FILL_BOUND:?}, short of its region's {CHILD_PAGES} or still changing"
-        );
+        if resident > most
+        {
+            most = resident;
+            progress.step();
+        }
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!(
+                "{PHASE}: {what}'s node held {resident} evictable resident pages, short of its \
+                 region's {CHILD_PAGES} or still changing: {why}"
+            );
+        }
         std::thread::sleep(POLL);
     }
 }
 
 /// With the hog holding the level at `LOW`, read the evictable resident
 /// pages of the nodes `light` and `heavy` every [`POLL`] until the
-/// lighter node has lost half a region from `light_start`; both reads then.
+/// lighter node has lost half a region from `light_start`, more lost than before
+/// a step of the wait ([`Progress`]); both reads then.
 fn reclaimed(hog: &mut Hog, light: u64, heavy: u64, light_start: u64) -> (u64, u64)
 {
-    let start = Instant::now();
+    let mut progress = Progress::start().stalled_after(RECLAIM_STALL);
     loop
     {
         let polled = Instant::now();
@@ -289,16 +302,19 @@ fn reclaimed(hog: &mut Hog, light: u64, heavy: u64, light_start: u64) -> (u64, u
         }
         let (_, _, light_now) = reclaim_usage(light, "NODE_QUERY_USAGE of the light sub-node");
         let (_, _, heavy_now) = reclaim_usage(heavy, "NODE_QUERY_USAGE of the heavy sub-node");
-        if light_start.saturating_sub(light_now) >= CHILD_PAGES / 2
+        let lost = light_start.saturating_sub(light_now);
+        if progress.nearing((CHILD_PAGES / 2).saturating_sub(lost))
         {
             return (light_now, heavy_now);
         }
-        assert!(
-            start.elapsed() < RECLAIM_BOUND,
-            "{PHASE}: the light sub-node lost {} of {light_start} evictable resident pages in \
-             {RECLAIM_BOUND:?} at LOW (the heavy one holds {heavy_now}), short of half a region",
-            light_start.saturating_sub(light_now)
-        );
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!(
+                "{PHASE}: the light sub-node lost {lost} of {light_start} evictable resident \
+                 pages at LOW (the heavy one holds {heavy_now}), short of half a region: {why}"
+            );
+        }
     }
 }
 

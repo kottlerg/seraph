@@ -10,7 +10,7 @@
 //! liveness cap any more, because the client died or deleted it, is released.
 
 use std::os::seraph::{current_ipc_buf, startup_info};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ipc::{fs_labels, ns_labels};
 
@@ -23,6 +23,7 @@ use crate::ipc_util::gate::driver_gate;
 use crate::ipc_util::ns::{ns_lookup, ns_stat};
 use crate::phases::fs_sessions::{charge_handle, sub_node};
 use crate::phases::node_handle::release_refused;
+use crate::phases::progress::Progress;
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -161,8 +162,11 @@ const SESSION_UNDELIVERABLE_CHILD_ROLE: &str = "session-undeliverable-child";
 const READ_UNDELIVERABLE_CHILD_ROLE: &str = "read-undeliverable-child";
 
 /// How long the reclaim phase and its children wait for fatfs to end a
-/// session whose client is gone. A test wait bound.
-const RECLAIM_WAIT: Duration = Duration::from_secs(60);
+/// session whose client is gone, with no step of the wait seen
+/// ([`Progress`]). A test wait bound.
+const RECLAIM_STALL: Duration = Duration::from_secs(60);
+/// How often the phase asks for an open that fatfs is to end.
+const RECLAIM_POLL: Duration = Duration::from_millis(1);
 
 /// The scratch file the reclaim phase and its children open.
 const RECLAIM_NAME: &str = "reclaim.bin";
@@ -370,15 +374,14 @@ pub fn fs_reclaims_dead_opens_phase(_: &Caps)
 
     let kept = fs_open(node, ipc_buf).expect("fs_reclaim: FS_OPEN kept");
     let orphan = killed_childs_open(node, ipc_buf);
-    let start = Instant::now();
-    while open_live(orphan, ipc_buf)
-    {
-        assert!(
-            start.elapsed() < RECLAIM_WAIT,
-            "fs_reclaim: the dead child's open outlived its death"
-        );
-        std::thread::yield_now();
-    }
+    Progress::start()
+        .stalled_after(RECLAIM_STALL)
+        .until(RECLAIM_POLL, |_| {
+            (!open_live(orphan, ipc_buf)).then_some(())
+        })
+        .unwrap_or_else(|why| {
+            panic!("fs_reclaim: the dead child's open outlived its death: {why}")
+        });
 
     let sessions = dropped_session_swept(node, ipc_buf);
     assert!(
@@ -557,8 +560,8 @@ fn session_undeliverable_child_main() -> !
     // receive returns, before it serves the request that receive brings: a
     // request of this child's own brings it, whatever else fatfs serves.
     let _ = ns_stat(node, ipc_buf);
-    let start = Instant::now();
-    while start.elapsed() < RECLAIM_WAIT
+    let mut progress = Progress::counting().stalled_after(RECLAIM_STALL);
+    while !progress.over()
     {
         // A recheck of memmgr's deferred list pools a page fatfs has let go.
         let _ = small_call(
@@ -567,7 +570,7 @@ fn session_undeliverable_child_main() -> !
             &[0],
         );
         if small_call(own, ipc::memmgr_labels::NODE_QUERY_USAGE, &[])
-            .is_some_and(|r| r.label == ipc::memmgr_errors::SUCCESS && r.word2 == 0)
+            .is_some_and(|r| r.label == ipc::memmgr_errors::SUCCESS && progress.nearing(r.word2))
         {
             std::process::exit(0);
         }

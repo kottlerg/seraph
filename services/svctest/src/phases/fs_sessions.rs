@@ -31,7 +31,7 @@
 //! is made.
 
 use std::os::seraph::{current_ipc_buf, startup_info};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ipc::{IpcMessage, fs_errors, fs_labels, memmgr_errors, memmgr_labels};
 
@@ -44,6 +44,7 @@ use crate::ipc_util::gate::driver_gate;
 use crate::ipc_util::ns::ns_lookup;
 use crate::phases::budget;
 use crate::phases::node_handle::{expect, handle_copy, handle_of, node_usage, release_refused};
+use crate::phases::progress::Progress;
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -112,8 +113,10 @@ pub(super) const NO_MAX: u64 = u64::MAX;
 /// above what two pages of records hold. A test bound.
 const OPEN_BOUND: usize = 4096;
 /// How long the phase waits for a charge to leave a node once its session
-/// ends. A test wait bound.
-const SETTLE_WAIT: Duration = Duration::from_secs(60);
+/// ends, with no step of the wait seen ([`Progress`]). A test wait bound.
+const SETTLE_STALL: Duration = Duration::from_secs(60);
+/// How often a wait reads the charge, or an open that is to end.
+const SETTLE_POLL: Duration = Duration::from_millis(1);
 /// A file of the `/esp` driver, which is not the `/data/owners` driver.
 pub(super) const ESP_PROBE: &str = "/esp/EFI/seraph/bootstrap.bundle";
 /// Opens the child makes in its session.
@@ -197,21 +200,22 @@ pub(super) fn charge_handle(handle: u64, what: &str) -> u64
     handle_of(&reply, what)
 }
 
-/// Whether the subtree of the node of `handle` reads `pages` within
-/// [`SETTLE_WAIT`], each read after a recheck of memmgr's deferred list.
+/// Whether the subtree of the node of `handle` comes to read `pages`, each
+/// read after a recheck of memmgr's deferred list and one nearer `pages` a
+/// step of the wait ([`Progress`]).
 pub(super) fn settles_to(handle: u64, pages: u64, what: &str) -> bool
 {
-    let start = Instant::now();
-    while start.elapsed() < SETTLE_WAIT
+    let settled = Progress::start()
+        .stalled_after(SETTLE_STALL)
+        .until_none(SETTLE_POLL, || {
+            crate::phases::memmgr::recheck_deferred();
+            node_usage(handle, what).2.abs_diff(pages)
+        });
+    if let Err(why) = &settled
     {
-        crate::phases::memmgr::recheck_deferred();
-        if node_usage(handle, what).2 == pages
-        {
-            return true;
-        }
-        std::thread::yield_now();
+        std::os::seraph::log!("{what}: not at {pages} pages; {why}");
     }
-    false
+    settled.is_ok()
 }
 
 /// Whether `open` still names an open: an `FS_READ` on it reads.
@@ -430,15 +434,14 @@ fn end_session(opens: &[u64], liveness: u64, node: u64, what: &str)
     syscall::cap_delete(liveness).expect("deleting a session's liveness cap");
     release_refused(node, what);
     let ipc_buf = current_ipc_buf();
-    let start = Instant::now();
-    while opens.iter().any(|&open| open_reads(open, ipc_buf))
-    {
-        assert!(
-            start.elapsed() < SETTLE_WAIT,
-            "the session of {what} outlived its liveness cap and its node"
-        );
-        std::thread::yield_now();
-    }
+    Progress::start()
+        .stalled_after(SETTLE_STALL)
+        .until(SETTLE_POLL, |_| {
+            (!opens.iter().any(|&open| open_reads(open, ipc_buf))).then_some(())
+        })
+        .unwrap_or_else(|why| {
+            panic!("the session of {what} outlived its liveness cap and its node: {why}")
+        });
 }
 
 /// Delete the liveness cap `liveness` of the session charged to node

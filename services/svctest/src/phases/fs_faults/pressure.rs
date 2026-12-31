@@ -24,6 +24,7 @@ use crate::phases::memmgr::{
     hold_low, memory_usage, pool_pressure_status, recheck_deferred, release_grant, take_pages,
 };
 use crate::phases::node_handle::{node_usage, release_refused};
+use crate::phases::progress::Progress;
 
 /// The file's name, and its 8.3 entry as the root directory holds it.
 const NAME: &[u8] = b"PRESSURE.BIN";
@@ -42,9 +43,8 @@ const UNMAPPED_AT: usize = 5 * PAGE;
 /// Release cookies of the two `FS_READ_MEMORY` pages.
 const MAPPED_COOKIE: u64 = 0xA;
 const UNMAPPED_COOKIE: u64 = 0xB;
-/// How long the phase waits for fatfs's release, and for the level to fall
-/// back to `Normal`. A test wait bound.
-const PRESSURE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often the phase reads what fatfs's release, or the hog's, moves.
+const PRESSURE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 /// The FAT16 values at and past which a chain ends.
 const FAT16_EOC_MIN: u16 = 0xFFF8;
 
@@ -412,69 +412,57 @@ fn drive_low() -> Vec<(u64, u64)>
 }
 
 /// Poll svctest's children's charge until it has fallen by at least `floor`
-/// pages from `before`, within [`PRESSURE_WAIT`]; returns the fall.
+/// pages from `before`, a deeper fall a step of the wait ([`Progress`]); returns
+/// the fall.
 fn await_children_drop(before: u64, floor: u64) -> u64
 {
-    let start = std::time::Instant::now();
-    loop
-    {
-        let (own, _, subtree) = memory_usage();
-        let fall = before.saturating_sub(subtree.saturating_sub(own));
-        if fall >= floor
-        {
-            return fall;
-        }
-        assert!(
-            start.elapsed() < PRESSURE_WAIT,
-            "fs_pressure: the children's charge fell {fall} pages at Low, fewer than {floor}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let mut fall = 0;
+    Progress::start()
+        .until_none(PRESSURE_POLL, || {
+            let (own, _, subtree) = memory_usage();
+            fall = before.saturating_sub(subtree.saturating_sub(own));
+            floor.saturating_sub(fall)
+        })
+        .unwrap_or_else(|why| {
+            panic!("fs_pressure: the children's charge fell less than {floor} pages at Low; {why}")
+        });
+    fall
 }
 
 /// Poll the charge of the session's node `node` until it is one page under
-/// `before`, B given back, within [`PRESSURE_WAIT`].
+/// `before`, B given back, for as long as the system makes progress
+/// ([`Progress`]).
 fn await_kept_page_back(node: u64, before: u64)
 {
-    let start = std::time::Instant::now();
-    loop
-    {
-        recheck_deferred();
-        let now = node_usage(node, "fs_pressure: usage at Low").2;
-        if now < before
-        {
-            assert_eq!(
-                now.checked_add(1),
-                Some(before),
-                "fs_pressure: the session's pages after the release"
-            );
-            return;
-        }
-        assert!(
-            start.elapsed() < PRESSURE_WAIT,
-            "fs_pressure: the session's node still pays for {now} of {before} pages at Low"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let now = Progress::start()
+        .until(PRESSURE_POLL, |_| {
+            recheck_deferred();
+            let now = node_usage(node, "fs_pressure: usage at Low").2;
+            (now < before).then_some(now)
+        })
+        .unwrap_or_else(|why| {
+            panic!("fs_pressure: the session's node still pays for {before} pages at Low: {why}")
+        });
+    assert_eq!(
+        now.checked_add(1),
+        Some(before),
+        "fs_pressure: the session's pages after the release"
+    );
 }
 
-/// Poll memmgr's level until it reads `Normal`, within [`PRESSURE_WAIT`].
+/// Poll memmgr's level until it reads `Normal`, more free pages than before a
+/// step of the wait ([`Progress`]).
 fn await_normal()
 {
-    let start = std::time::Instant::now();
-    loop
-    {
-        let (total, free, level) = pool_pressure_status();
-        if level == ipc::memmgr_labels::PRESSURE_NORMAL
-        {
-            return;
-        }
-        assert!(
-            start.elapsed() < PRESSURE_WAIT,
-            "fs_pressure: level {level} with {free} of {total} pages free after the release"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    Progress::start()
+        .until(PRESSURE_POLL, |progress| {
+            let (total, free, level) = pool_pressure_status();
+            let _ = progress.nearing(total.saturating_sub(free));
+            (level == ipc::memmgr_labels::PRESSURE_NORMAL).then_some(())
+        })
+        .unwrap_or_else(|why| {
+            panic!("fs_pressure: the level did not return to Normal after the release: {why}")
+        });
 }
 
 /// memmgr's `QUERY_POOL_STATUS` `(system_ram, kernel_reserved, pool_total)`,

@@ -56,8 +56,9 @@ pub enum Found
 {
     /// None was set.
     None,
-    /// It had not passed.
-    Pending,
+    /// The clock holds no match: the alarm has not passed, or the clock was
+    /// reset in the sleep that the alarm ended, as QEMU resets a PC's.
+    NoMatch,
     /// It had passed, and the line's notification had been signalled or not.
     /// The signal shows an interrupt of the line only when the sleep ended
     /// before the kernel stopped a CPU for it: after a wake it is there in any
@@ -111,7 +112,7 @@ impl<L: Line> Alarm<L>
         {
             false => Found::None,
             true if passed => Found::Passed { signalled },
-            true => Found::Pending,
+            true => Found::NoMatch,
         }
     }
 }
@@ -147,7 +148,7 @@ impl<C: AlarmClock, L: Line> Power<C> for Alarm<L>
         {
             Found::None =>
             {}
-            Found::Pending => std::os::seraph::log!("wake alarm: not passed"),
+            Found::NoMatch => std::os::seraph::log!("wake alarm: no match held"),
             Found::Passed { signalled: true } =>
             {
                 std::os::seraph::log!("wake alarm: passed, line signalled");
@@ -325,7 +326,7 @@ mod tests
         let mut clock = clock();
         let mut alarm = wired(&clock);
         assert_eq!(alarm.begin(&mut clock, Some(1)), Ok(true));
-        assert_eq!(alarm.end(&mut clock), Found::Pending);
+        assert_eq!(alarm.end(&mut clock), Found::NoMatch);
         assert_eq!(alarm.begin(&mut clock, Some(1)), Ok(true));
         clock.passed = true;
         assert_eq!(alarm.end(&mut clock), Found::Passed { signalled: true });

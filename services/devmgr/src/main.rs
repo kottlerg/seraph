@@ -453,9 +453,10 @@ fn now_ms() -> u64
 /// [`REGISTRY_WORKERS`] threads of a [`recv_pool::RecvPool`] on the registry
 /// endpoint, each serving the requests the request gate admits
 /// (`ipc::devmgr_labels::REGISTRY_TABLE`) with [`Registry::handle`], which
-/// first holds devmgr's `CSpace` headroom ([`headroom::hold`]). Exits,
-/// logged, when none can be started; fewer serve, logged, when some cannot,
-/// and admit fewer requests that wait ([`Waits::set_workers`]).
+/// first holds devmgr's `CSpace` headroom ([`headroom::hold`]) for a request
+/// that takes slots. Exits, logged, when none can be started; fewer serve,
+/// logged, when some cannot, and admit fewer requests that wait
+/// ([`Waits::set_workers`]).
 fn start_registry_workers(registry: &Arc<Registry>)
 {
     let pool = {
@@ -1700,8 +1701,10 @@ impl Registry
     /// page is `ipc_buf`, replying before it returns. Of the request's
     /// caps, `SET_DRIVERS_DIR`'s and `BIND_DRIVERS`'s handlers own the release;
     /// no other label admits one. devmgr first holds its `CSpace` headroom
-    /// ([`headroom::hold`]); when that is refused, a request that would keep
-    /// slots is refused (`firmware::headroom::registry_refusal`).
+    /// ([`headroom::hold`]) for a request that takes slots
+    /// (`firmware::headroom::registry_takes_slots`); when that is refused, a
+    /// request that would keep slots is refused
+    /// (`firmware::headroom::registry_refusal`).
     fn handle(&self, req: &Admitted<'_, RegistryOp>, ipc_buf: *mut u64, reply: &mut Reply)
     {
         if firmware::headroom::registry_takes_slots(req.op())

@@ -693,9 +693,10 @@ of those arena pages funded.
 devmgr holds it before each turn of the control thread's loop (acpid's requests, hotplug jobs,
 withdrawals, and the bind passes they start), before each record's carves (PCI and platform), before
 each driver spawn (the IOMMU driver's included), before each hotplug slot's grant and each hotplug
-add job, before each registry request a worker serves, and before each DMA request. A failed top-up
-is retried at the next hold; the control thread logs a run of them once, whichever thread's top-up
-failed.
+add job, before each registry request a worker serves but one that takes no slot
+(`QUERY_DEVICE_PHASE`; `firmware::headroom::registry_takes_slots`), and before each DMA request. A
+failed top-up is retried at the next hold; the control thread logs a run of them once, whichever
+thread's top-up failed.
 
 While the headroom is short of the mark and its top-up was refused, devmgr takes no capability it
 would keep, so the slots left and the IPC receive reserve the next top-up's reply needs stay free: a

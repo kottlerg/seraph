@@ -8,15 +8,15 @@
 //!
 //! A probe pinned to [`PROBE_CPU`] unmaps a page of ktest's address space in
 //! a loop, each unmap a synchronous TLB shootdown of [`WORKER_CPU`], where a
-//! worker makes the measured call ([`measure_call`]). Every probe the call
-//! overlaps must be acknowledged within [`LATENCY_BOUND_US`], and a probe
-//! issued once the call was under way must be acknowledged before the call
-//! returned ([`check_measured`]); for a call too short to be sure of a probe
-//! inside it, before one of several calls returned ([`attempt_until_acked`]),
-//! each on a fixture grown until the call outlasts the probe's delay when the
-//! case sizes its fixture ([`attempt_growing`]).
+//! worker makes the measured call ([`measure_call`]). A call passes when a probe
+//! issued once it was under way was acknowledged before it returned, and no
+//! stretch of it longer than [`LATENCY_BOUND_US`] went without an
+//! acknowledgement ([`check_measured`]). A case makes several calls until one
+//! passes ([`attempt_until_acked`]), each on a fixture grown until the call
+//! outlasts the probe's delay when the case sizes its fixture
+//! ([`attempt_growing`]).
 //! A kernel that masks interrupts for the whole call acknowledges a probe
-//! issued inside it only once the call returns, so it fails the second check
+//! issued inside it only once the call returns, so it fails the first check
 //! whatever the host's scheduling.
 //!
 //! The probe's delay is the host's: a host that holds the probe's vCPU off
@@ -27,7 +27,11 @@
 //! off shows as a probe issued late in the call, or one returned well past
 //! its end. Only the first counts against the case's conclusive calls; the
 //! second is inconclusive, and the attempts end on a wall-clock budget
-//! ([`ATTEMPT_BUDGET_US`]) rather than a count. A call that may end inside
+//! ([`ATTEMPT_BUDGET_US`]) rather than a count. A long stretch without an
+//! acknowledgement inside a call that goes on after it leaves no such evidence,
+//! so repetition tells its cause: a batch of the kernel's that masks interrupts
+//! for that long is in every call, and a host that holds a CPU off for that long
+//! spares one of them. A call that may end inside
 //! one host turn of the worker's CPU, on a fixture that cannot grow (the
 //! registry walks of `unit::locked_windows`), is conclusive only when the host
 //! runs the probe's CPU while it is under way; a host that runs the two in
@@ -62,8 +66,8 @@ use syscall_abi::{MAP_WRITABLE, SystemInfoType};
 
 use crate::{TestContext, TestResult};
 
-/// Longest a probe that the measured call overlaps may wait for its
-/// acknowledgement, in microseconds (stretched by `scaled_bound`). Every
+/// Longest stretch of a passing call without an acknowledged probe
+/// ([`Unacked`]), in microseconds (stretched by `scaled_bound`). Every
 /// case keeps the call's longest masked stretch to one batch: a walk of
 /// `unit::retype`'s holes, or one derivation-lock batch of constant-time
 /// edits.
@@ -96,7 +100,8 @@ const CALL_DEADLINE_US: u64 = 60_000_000;
 /// as the call began). Neither tells anything about the kernel. A bracketed
 /// call is judged by the same margin for the first probe issued inside its
 /// stretch ([`Bracket`]); a call judged by its first half is conclusive only
-/// when acknowledged ([`Measured::judged_by_first_half`]). Only an
+/// when acknowledged ([`Measured::judged_by_first_half`]). An acknowledged call
+/// with a stretch past [`LATENCY_BOUND_US`] is conclusive and does not pass. Only an
 /// acknowledgement inside a call passes the case, so an inconclusive call
 /// cannot hide a masked stretch: under a kernel
 /// that masks the whole call no call passes, and the case fails once
@@ -525,6 +530,38 @@ impl Bracketed
     }
 }
 
+/// The longest stretch of a call without an acknowledged probe.
+///
+/// It runs from one acknowledgement to the next, not from a probe's issue to its
+/// return: a host that keeps the probe's CPU off between two probes while the
+/// kernel masks interrupts leaves no probe that waited, and would hide the masked
+/// stretch from a measure of the probes alone. The call's start and end bound it,
+/// so a probe that returns long after the call counts to the call's end.
+#[derive(Clone, Copy, Default)]
+struct Unacked
+{
+    /// The latest acknowledgement noted; 0 before the first.
+    last: u64,
+    longest: u64,
+}
+
+impl Unacked
+{
+    /// Note an acknowledgement at `at` in a call that started at `start` and
+    /// ended at `end`, each `0` while it has not; one before the start is not the
+    /// call's.
+    fn note(&mut self, (start, end): (u64, u64), at: u64)
+    {
+        if start == 0 || at < start
+        {
+            return;
+        }
+        let at = if end == 0 { at } else { at.min(end) };
+        self.longest = self.longest.max(at.saturating_sub(self.last.max(start)));
+        self.last = self.last.max(at);
+    }
+}
+
 /// The probes that judge a call without a bracket ([`Measured::judge`]).
 #[derive(Clone, Copy, Default)]
 struct Probes
@@ -566,8 +603,12 @@ pub struct Measured
 {
     /// The call's duration.
     pub span_us: u64,
-    /// The longest acknowledgement of a probe the call overlapped.
+    /// The longest acknowledgement of a probe the call overlapped, which sizes
+    /// the next fixture ([`attempt_growing`]).
     pub max_wait_us: u64,
+    /// The longest stretch of the call without an acknowledged probe, which
+    /// [`LATENCY_BOUND_US`] bounds.
+    pub unacked_us: u64,
     /// Whether a probe issued once the call was under way was acknowledged
     /// before it returned.
     pub acked_inside: bool,
@@ -608,6 +649,13 @@ pub struct Measured
 
 impl Measured
 {
+    /// Whether a stretch of the call past [`LATENCY_BOUND_US`] went without an
+    /// acknowledged probe.
+    fn past_bound(&self) -> bool
+    {
+        self.unacked_us > crate::scaled_bound(LATENCY_BOUND_US)
+    }
+
     /// Judge the call by its probes: acknowledged inside when the first probe
     /// issued `margin` after its start was acknowledged by `ack_by`. When it
     /// was not, conclusive when that probe was issued by `issue_by`, or the
@@ -801,6 +849,27 @@ fn start_worker(
     Ok(worker)
 }
 
+/// Wait until the worker reports ready, at most `deadline` microseconds from
+/// `begun`, and return the margin of its call: a probe the worker's CPU could
+/// acknowledge between two of its syscalls, just before or just after the call, is
+/// not counted against the call.
+fn await_ready(begun: u64, deadline: u64) -> Result<u64, &'static str>
+{
+    while !READY.load(Ordering::Acquire)
+    {
+        if crate::elapsed_us().saturating_sub(begun) > deadline
+        {
+            return Err("latency: the worker never reported ready");
+        }
+        thread_yield().ok();
+    }
+    GAP_US
+        .load(Ordering::Relaxed)
+        .checked_mul(8)
+        .and_then(|gap| gap.checked_add(10))
+        .ok_or("latency: probe margin out of range")
+}
+
 /// Start the worker ([`start_worker`]), probe it until its call returns, or
 /// until its exit's bracketed stretch has ended, and reap it.
 fn probe_worker(
@@ -824,23 +893,10 @@ fn probe_worker(
 
     let deadline = crate::scaled_bound(CALL_DEADLINE_US);
     let begun = crate::elapsed_us();
-    while !READY.load(Ordering::Acquire)
-    {
-        if crate::elapsed_us().saturating_sub(begun) > deadline
-        {
-            return Err("latency: the worker never reported ready");
-        }
-        thread_yield().ok();
-    }
-    // A probe the worker's CPU could acknowledge between two of its syscalls,
-    // just before or just after the call, is not counted against the call.
-    let margin = GAP_US
-        .load(Ordering::Relaxed)
-        .checked_mul(8)
-        .and_then(|gap| gap.checked_add(10))
-        .ok_or("latency: probe margin out of range")?;
+    let margin = await_ready(begun, deadline)?;
 
     let mut max_wait = 0u64;
+    let mut unacked = Unacked::default();
     let mut seen = Probes::default();
     let mut bracketed = Bracketed::default();
     // Whether a read after an acknowledgement saw the stretch ended.
@@ -881,6 +937,7 @@ fn probe_worker(
         {
             max_wait = max_wait.max(t1.wrapping_sub(t0));
         }
+        unacked.note((start, END.load(Ordering::Acquire)), t1);
         seen.note(start, margin, (t0, t1));
         Ok(())
     };
@@ -915,12 +972,19 @@ fn probe_worker(
     {
         return Err("latency: the exit's witness saw no death post");
     }
-    Ok(measured_from(
+    // From the last acknowledgement to the call's end, which for an exit is the
+    // witness's: the host can hold the probe's CPU between its last
+    // acknowledgement and the read that ends the probing.
+    let end = END.load(Ordering::Acquire);
+    unacked.note((START.load(Ordering::Acquire), end), end);
+    let mut measured = measured_from(
         margin,
         max_wait,
         seen,
         bracket.is_some().then_some(bracketed),
-    ))
+    );
+    measured.unacked_us = unacked.longest;
+    Ok(measured)
 }
 
 /// The measure of the call just probed, read from the worker's words:
@@ -943,7 +1007,7 @@ fn measured_from(
 
 /// The judgement of a call that started and ended at `call`'s times, with
 /// the worker's `margin`, by `bracketed` when there is one and otherwise by
-/// `probes` ([`measured_from`]); no probe wait and no result.
+/// `probes` ([`measured_from`]); no probe wait, no stretch and no result.
 fn judged(
     (start, end): (u64, u64),
     margin: u64,
@@ -954,6 +1018,7 @@ fn judged(
     let mut measured = Measured {
         span_us: end.saturating_sub(start),
         max_wait_us: 0,
+        unacked_us: 0,
         acked_inside: false,
         inconclusive: false,
         judged_return_us: None,
@@ -1073,6 +1138,93 @@ pub fn judgement_separates_masking_from_a_held_probe(_ctx: &TestContext) -> Test
     )
 }
 
+/// A stretch without an acknowledged probe runs from one acknowledgement to the
+/// next, whatever part of it a probe was in flight for, and no further than the
+/// call's own start and end ([`Unacked`]).
+pub fn a_stretch_runs_between_acknowledgements(_ctx: &TestContext) -> TestResult
+{
+    let longest = |acks: &[((u64, u64), u64)]| {
+        let mut unacked = Unacked::default();
+        for &(call, at) in acks
+        {
+            unacked.note(call, at);
+        }
+        unacked.longest
+    };
+    let (under_way, over) = ((1_000, 0), (1_000, 11_000));
+    let cases = [
+        // Before the call began, then as it did.
+        ([((0, 0), 900), (under_way, 950), (under_way, 1_200)], 200),
+        // No probe in flight for most of the longest stretch.
+        (
+            [(under_way, 1_100), (under_way, 9_000), (over, 11_000)],
+            7_900,
+        ),
+        // Returned long after the call's end.
+        (
+            [(under_way, 1_100), (under_way, 3_000), (over, 60_000)],
+            8_000,
+        ),
+    ];
+    for (acks, expected) in cases
+    {
+        let got = longest(&acks);
+        if got != expected
+        {
+            crate::log_u64("latency stretch expected_us=", expected);
+            crate::log_u64("latency stretch got_us=", got);
+            return Err("latency: a stretch without an acknowledged probe was measured wrongly");
+        }
+    }
+    Ok(())
+}
+
+/// A stretch past [`LATENCY_BOUND_US`] in one call, as a host that holds a CPU
+/// off leaves, costs that call alone; one in every call, as a kernel that masks
+/// interrupts for one long batch leaves, fails the case, although each call had a
+/// probe acknowledged inside it.
+pub fn a_long_stretch_fails_only_in_every_call(_ctx: &TestContext) -> TestResult
+{
+    let bound = crate::scaled_bound(LATENCY_BOUND_US);
+    let answered = Probes {
+        first: Some((1_100, 1_300)),
+        held: None,
+    };
+    let call = |unacked_us| {
+        let mut m = judged((1_000, 11_000), 50, answered, None);
+        m.unacked_us = unacked_us;
+        m
+    };
+    let mut calls = 0u32;
+    let spared = attempt_until_acked(|| {
+        calls = calls.saturating_add(1);
+        Ok(call(
+            if calls == 1
+            {
+                bound.saturating_add(1)
+            }
+            else
+            {
+                bound
+            },
+        ))
+    })?;
+    if calls != 2 || check_measured("latency synthetic call=held_once", &spared).is_err()
+    {
+        return Err("latency: a stretch of one call failed the case");
+    }
+    calls = 0;
+    let masked = attempt_until_acked(|| {
+        calls = calls.saturating_add(1);
+        Ok(call(bound.saturating_add(1)))
+    })?;
+    if calls != ATTEMPTS || check_measured("latency synthetic call=masked", &masked).is_ok()
+    {
+        return Err("latency: a stretch of every call did not fail the case");
+    }
+    Ok(())
+}
+
 /// Judge a 10 ms call from 1000 us to 11000 us with a 50 us margin by
 /// `probes`, or by `bracketed` when there is one, and check that it is judged
 /// `(acknowledged inside, inconclusive)` as `expected`; log `what` when not.
@@ -1129,12 +1281,16 @@ pub fn check_measured(call: &'static str, m: &Measured) -> TestResult
     crate::log(call);
     crate::log_u64("latency span_us=", m.span_us);
     crate::log_u64("latency max_probe_wait_us=", m.max_wait_us);
+    crate::log_u64("latency unacked_us=", m.unacked_us);
     crate::log_u64("latency acked_inside=", u64::from(m.acked_inside));
     crate::log_u64("latency inconclusive=", u64::from(m.inconclusive));
     crate::log_u64("latency conclusive_calls=", u64::from(m.conclusive_calls));
-    if m.max_wait_us > crate::scaled_bound(LATENCY_BOUND_US)
+    if m.past_bound()
     {
-        return Err("latency: a probe waited past LATENCY_BOUND_US for the call");
+        return Err(
+            "latency: no call kept every stretch without an acknowledged probe within \
+             LATENCY_BOUND_US",
+        );
     }
     if !m.acked_inside && m.conclusive_calls == 0
     {
@@ -1171,33 +1327,32 @@ pub fn cpus_present() -> bool
     true
 }
 
-/// Make the calls `once` measures until one sees a probe acknowledged inside
-/// it, `ATTEMPTS` of them were conclusive, or `ATTEMPT_BUDGET_US` has passed
-/// since the first began, and return the last call's measure with the longest
-/// probe wait of them all: every call's probes count against
-/// `LATENCY_BOUND_US`, and only a conclusive call counts against `ATTEMPTS`.
+/// Make the calls `once` measures until one passes, with a probe acknowledged
+/// inside it and no stretch past `LATENCY_BOUND_US` without an acknowledgement,
+/// `ATTEMPTS` of them were conclusive, or `ATTEMPT_BUDGET_US` has passed since
+/// the first began, and return the last call's measure. Only a conclusive call
+/// counts against `ATTEMPTS`. A kernel that masks interrupts past the bound
+/// in one batch of the call does so in every call, so none passes.
 pub fn attempt_until_acked(
     mut once: impl FnMut() -> Result<Measured, &'static str>,
 ) -> Result<Measured, &'static str>
 {
     let budget = crate::scaled_bound(ATTEMPT_BUDGET_US);
     let begun = crate::elapsed_us();
-    let mut max_wait_us = 0;
     let mut conclusive = 0u32;
     loop
     {
         let m = once()?;
         log_attempt(&m);
-        max_wait_us = max_wait_us.max(m.max_wait_us);
-        let (acked, inconclusive) = (m.acked_inside, m.inconclusive);
+        let passed = m.acked_inside && !m.past_bound();
+        let inconclusive = m.inconclusive;
         conclusive = conclusive.saturating_add(u32::from(!inconclusive));
         let last = Measured {
-            max_wait_us,
             conclusive_calls: conclusive,
             ..m
         };
         let spent = crate::elapsed_us().saturating_sub(begun);
-        if acked || (!inconclusive && conclusive >= ATTEMPTS) || spent >= budget
+        if passed || (!inconclusive && conclusive >= ATTEMPTS) || spent >= budget
         {
             return Ok(last);
         }
@@ -1299,12 +1454,12 @@ fn grown_size(size: u64, most: u64, delay_us: u64, span_us: u64) -> u64
     fitted.max(size.saturating_mul(2)).min(most)
 }
 
-/// Log one attempt's own measure, before the attempts' longest probe wait is
-/// folded into it.
+/// Log one attempt's own measure.
 fn log_attempt(m: &Measured)
 {
     crate::log_u64("latency attempt span_us=", m.span_us);
     crate::log_u64("latency attempt max_probe_wait_us=", m.max_wait_us);
+    crate::log_u64("latency attempt unacked_us=", m.unacked_us);
     crate::log_u64("latency attempt inconclusive=", u64::from(m.inconclusive));
     if let Some(returned) = m.judged_return_us
     {

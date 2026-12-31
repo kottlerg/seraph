@@ -27,7 +27,8 @@
 //! - **Page-pool latency** — the teardown of a pool of ten thousand
 //!   donations, and the seeding of one large donation, take interrupts
 //!   between batches: a TLB shootdown of the CPU making the call is
-//!   acknowledged within a bound while the call runs.
+//!   acknowledged while the call runs, and no stretch of the call past a
+//!   bound goes without an acknowledgement.
 //!
 //! All retype sources come from `ctx.memory_base` directly, but for the
 //! page-pool latency cases, which split a piece off its top and merge it
@@ -1364,13 +1365,10 @@ enum TeardownTarget
 
 /// Delete a target of kind `target` carrying `LAT_DONATIONS` one-page
 /// donations above `LAT_HOLES` free one-page holes of their Memory object, on
-/// a worker CPU, while probing that CPU with TLB shootdowns.
-fn teardown_case(ctx: &TestContext, target: TeardownTarget, call: &'static str) -> TestResult
+/// a worker CPU, while probing that CPU with TLB shootdowns: one call, on a
+/// source of its own.
+fn teardown_once(ctx: &TestContext, target: TeardownTarget) -> Result<Measured, &'static str>
 {
-    if !latency::cpus_present()
-    {
-        return Ok(());
-    }
     let source = split_latency_source(ctx)?;
     let measured = (|| {
         let mut fixture = TeardownFixture {
@@ -1394,8 +1392,21 @@ fn teardown_case(ctx: &TestContext, target: TeardownTarget, call: &'static str) 
         Ok(measured)
     })();
     let merged = merge_latency_source(ctx, source);
-    latency::check_measured(call, &measured?)?;
-    merged
+    let measured = measured?;
+    merged?;
+    Ok(measured)
+}
+
+/// Make the calls of [`teardown_once`] until one passes
+/// ([`latency::attempt_until_acked`]).
+fn teardown_case(ctx: &TestContext, target: TeardownTarget, call: &'static str) -> TestResult
+{
+    if !latency::cpus_present()
+    {
+        return Ok(());
+    }
+    let measured = latency::attempt_until_acked(|| teardown_once(ctx, target))?;
+    latency::check_measured(call, &measured)
 }
 
 /// Deleting a `CSpace` that carries ten thousand one-page donations, above a

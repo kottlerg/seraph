@@ -516,9 +516,9 @@ phase (`caps[6]` and `caps[24]`), the `logd_flood`, `logd_sinks`, `logd_flush`, 
 the `vfsd_gate` phase (`caps[4]`, `caps[5]`, `caps[14]` and `caps[26]`), the `blk_regions` phase
 (`caps[25]` and `caps[36]`), the `memmgr_swap_client`, `memmgr_swap_raw` and `swapd` phases
 (`caps[18]`), the `swapd` phase (`caps[29]`), the `devmgr_sleep` and `swap_sleep` phases (`caps[34]`
-and `caps[36]`), the `vfsd_held_disk` phase (`caps[4]`, `caps[25]`, `caps[26]`, `caps[34]`,
-`caps[35]` and `caps[36]`), the `sessiond_operator` phase (`caps[15]`, `caps[33]` and `caps[37]`),
-the `sessiond_shutdown` phase (the same), the `oom_policy` phase's session case (`caps[15]` and
+and `caps[36]`), the `vfsd_held_disk` phase (`caps[4]`, `caps[26]`, `caps[34]`, `caps[35]` and
+`caps[36]`), the `sessiond_operator` phase (`caps[15]`, `caps[33]` and `caps[37]`), the
+`sessiond_shutdown` phase (the same), the `oom_policy` phase's session case (`caps[15]` and
 `caps[37]`), the `sessiond_share` phase (`caps[15]`), the `crash_report_badges` phase (`caps[6]`,
 `caps[15]`, `caps[27]` and `caps[36]`), the `crash_origin` phase (`caps[6]` and `caps[15]`), the
 `logd_restart` phase's session (`caps[15]`), the `sessiond_restart` phase (`caps[15]`, `caps[36]`

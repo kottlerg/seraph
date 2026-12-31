@@ -1585,10 +1585,12 @@ budgets). memmgr cannot request memory from anyone else, so it funds its own slo
   others take, and `CACHE_CHUNKS_MAX`, the slots of a cache refill's splits, which run with G
   released (§ Per-CPU caches); the main thread also tops up before it creates each receive thread,
   whose cap takes a slot.
-- Beside the mark it holds growth budget for the arena pages of the bodies those slots' splits take:
-  one for every two slots of `CSPACE_LOW_WATER`, since a grant's split takes a body and its inner
-  none, and `CACHE_CHUNKS_MAX` for each receive thread. The slots cannot stand in for them: the
-  headroom also counts the free slots of pages the `CSpace` already has, which hold no body.
+- Beside the mark it holds growth budget for the arena pages of its splits' bodies: one for every
+  slot of `CSPACE_LOW_WATER`, since a fault's run and a superpage window's release take splits with
+  no inner beside them, and `CACHE_CHUNKS_MAX` for each receive thread. The base covers one batch of
+  a short selection's releases, `RELEASE_WINDOWS` windows of at most 31 splits (§ Superpage
+  windows). The slots cannot stand in for the bodies: the headroom also counts the free slots of
+  pages the `CSpace` already has, which hold no body.
 - When the budget falls below those pages, or the headroom below the mark plus their slots
   (`syscall_abi::cspace_topup_pages_for`), it pulls a contiguous run of `CSPACE_TOPUP_PAGES` (16)
   frames from the pool, or a single frame when no such run is free, and donates it to its own

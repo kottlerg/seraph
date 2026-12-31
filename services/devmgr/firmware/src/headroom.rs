@@ -44,27 +44,29 @@ const BIND_SLOTS: u64 = 7;
 const SPAWN_SLOTS: u64 = END_SLOTS as u64 + 6;
 
 /// Slots the registry's workers and the DMA thread take while one thread
-/// tops up: a few each, for four workers and the DMA thread. None is a body.
+/// tops up: a few each, for four workers and the DMA thread. Each may be a
+/// body: on x86-64 a worker derives the `IoPort` cap a
+/// `QUERY_ACPI_RESOURCES` of a fixed register block answers with.
 const CONCURRENT_SLOTS: u64 = 16;
 
 /// The bodies one record's bind makes at most, its carves and its driver's
-/// spawn, at the declaration bound of resources ([`MAX_RESOURCES`]): 147, five
-/// arena pages. devmgr holds those pages as growth budget beyond
+/// spawn, at the declaration bound of resources ([`MAX_RESOURCES`]), with
+/// those the other threads make meanwhile: 163, six arena pages. devmgr holds those pages as growth budget beyond
 /// [`CSPACE_LOW_WATER`] (`syscall_abi::cspace_topup_pages_for`): slots free in
 /// pages the `CSpace` already has hold no body.
-pub const CSPACE_BODIES: u64 = CAPS_PER_RESOURCE * MAX_RESOURCES as u64 + DEVICE_BODIES;
+pub const CSPACE_BODIES: u64 =
+    CAPS_PER_RESOURCE * MAX_RESOURCES as u64 + DEVICE_BODIES + CONCURRENT_SLOTS;
 
 /// General-allocation headroom of devmgr's `CSpace`, beyond the arena pages of
 /// [`CSPACE_BODIES`], below which it tops the pool up: the slots one record's
-/// bind takes at most, each body's among them, with those the other threads
-/// take meanwhile, and a page's slots for the directory page the `CSpace` may
+/// bind takes at most and those the other threads take meanwhile, each body's
+/// among them, and a page's slots for the directory page the `CSpace` may
 /// spend as it grows, which its capacity counts as slots. 236 slots.
-pub const CSPACE_LOW_WATER: u64 =
-    CSPACE_BODIES + BIND_SLOTS + SPAWN_SLOTS + CONCURRENT_SLOTS + CSPACE_SLOTS_PER_PAGE;
+pub const CSPACE_LOW_WATER: u64 = CSPACE_BODIES + BIND_SLOTS + SPAWN_SLOTS + CSPACE_SLOTS_PER_PAGE;
 
 /// Headroom a top-up funds: three times the mark, so a top-up comes only after
 /// several dozen more bound drivers of a few resources each. With the arena
-/// pages, about 18 pages.
+/// pages, about 19 pages.
 pub const CSPACE_TOPUP_SLOTS: u64 = 3 * CSPACE_LOW_WATER;
 
 /// Whether serving `op` may take a slot of devmgr's `CSpace`, so that the
@@ -214,7 +216,8 @@ mod tests
             self.slot()
         }
 
-        /// One bind at the declaration bound, `before` of its slots that are
+        /// One bind at the declaration bound, the other threads' bodies among
+        /// its own, `before` of its slots that are
         /// no body's taken ahead of the bodies and `after` of them past them.
         fn bind(mut self, before: u64, after: u64) -> Option<()>
         {
@@ -230,7 +233,7 @@ mod tests
     #[test]
     fn a_bind_the_hold_admits_never_lacks_a_slot_or_a_body()
     {
-        let others = BIND_SLOTS + SPAWN_SLOTS + CONCURRENT_SLOTS;
+        let others = BIND_SLOTS + SPAWN_SLOTS;
         let mut admitted = 0;
         for free in 0..=2 * CSPACE_TOPUP_SLOTS
         {

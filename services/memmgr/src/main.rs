@@ -7833,13 +7833,14 @@ fn cspace_low_water() -> u64
 }
 
 /// The bodies of memmgr's `CSpace` arena [`hold_cspace_headroom`] keeps growth
-/// budget for: a split takes one and an inner takes none, so half the slots of
-/// [`CSPACE_LOW_WATER`], and for every receive thread the splits of a cache
-/// refill. The slots cannot stand in for them: the headroom also counts the
+/// budget for: one for every slot of [`CSPACE_LOW_WATER`], since a fault's run
+/// and a superpage window's release take splits alone, with no inner beside
+/// them, and for every receive thread the splits of a cache refill. The base
+/// covers one batch of [`RELEASE_WINDOWS`] windows' releases, 31 splits each. The slots cannot stand in for them: the headroom also counts the
 /// free slots of pages the `CSpace` already has, which hold no body.
 fn cspace_bodies() -> u64
 {
-    (CSPACE_LOW_WATER / 2).saturating_add(
+    CSPACE_LOW_WATER.saturating_add(
         u64::from(free_pool::CACHE_CHUNKS_MAX)
             .saturating_mul(RECEIVE_THREADS.load(Ordering::Relaxed)),
     )

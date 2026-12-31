@@ -685,18 +685,19 @@ states, with two marks (`firmware/src/headroom.rs`): below a growth budget of th
 slot-page pool from memmgr for `CSPACE_TOPUP_SLOTS`, three times the slot mark, and those pages.
 
 Together the marks are the most one record's bind takes, its carves and its driver's spawn, at the
-declaration bound of resources (`spawn::MAX_BOUND_RESOURCES`), so a bind the hold admits lacks
-neither a slot nor a body:
+declaration bound of resources (`spawn::MAX_BOUND_RESOURCES`), with what the other threads take
+meanwhile, so a bind the hold admits lacks neither a slot nor a body:
 
-- **`CSPACE_BODIES`**, 147 bodies, five arena pages: devmgr's carved cap and the driver's copy of
-  each resource, the function's configuration page and the bind's copy of it, and its MSI-X table's
-  pages. They are held as growth budget, apart from the slots, because the headroom also counts the
-  free slots of pages the `CSpace` already has, which hold no body.
+- **`CSPACE_BODIES`**, 163 bodies, six arena pages: devmgr's carved cap and the driver's copy of
+  each resource, the function's configuration page and the bind's copy of it, its MSI-X table's
+  pages, and the requests the registry's workers and the DMA thread serve meanwhile, any of which
+  may make one (on x86-64 a worker derives the `IoPort` cap of a fixed ACPI register block). They
+  are held as growth budget, apart from the slots, because the headroom also counts the free slots
+  of pages the `CSpace` already has, which hold no body.
 - **`CSPACE_LOW_WATER`**, 236 slots: one for each of those bodies; the device's DMA capability, the
   driver's endpoints with their slabs and the copy of its binary; the spawn's other copies (the end
   round's endpoints, the badged creator, the argv and env, procmgr's create reply, the death
-  observer's copy); the requests the registry's workers and the DMA thread serve meanwhile, which
-  make no body; and a page's slots for a directory page the `CSpace` may spend as it grows.
+  observer's copy); and a page's slots for a directory page the `CSpace` may spend as it grows.
 
 devmgr holds it before each turn of the control thread's loop (acpid's requests, hotplug jobs,
 withdrawals, and the bind passes they start), before each record's carves (PCI and platform), before

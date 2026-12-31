@@ -104,9 +104,9 @@ pub(crate) const LOG_THREAD_STACK_PAGES: u64 = 4;
 /// Every process that logs before real-logd takes over the endpoint holds a
 /// slot (33 in the largest boot measured, svctest's with its fixtures at one
 /// CPU), and each registers its name once, so a table smaller than that count
-/// evicts named senders, which then log as `[?]` for the rest of the boot. The
-/// rest is room for new boot-time services.
-const MAX_SENDERS: usize = 64;
+/// evicts named senders, which then log as `[?]` for the rest of the boot.
+/// About twice the measured peak leaves room for new boot-time services.
+const MAX_SENDERS: usize = 72;
 
 /// Bytes of init-logd's captured history, in which entries are packed by
 /// length (`logd_codec::history`). The largest boot measured, svctest's with
@@ -465,7 +465,7 @@ extern "C" fn log_thread_entry(_arg: u64) -> !
 
 /// Per-sender state, keyed by the kernel-delivered badge: the display name
 /// registered via `STREAM_REGISTER_NAME` and the bytes accumulated since the
-/// last newline. Too large for the log thread's 16 KiB stack (about 36 KiB
+/// last newline. Too large for the log thread's 16 KiB stack (about 39 KiB
 /// at [`MAX_SENDERS`], its name counts among them), so it sits in init's BSS
 /// like [`HISTORY`]. The log thread is its only user; `log_receive_loop` takes
 /// the one reference to it.

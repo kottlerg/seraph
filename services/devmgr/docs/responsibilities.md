@@ -340,20 +340,21 @@ responsibilities are:
   takes. Five registry worker threads (`REGISTRY_WORKERS`, a concurrency setting that bounds no
   capacity) receive on the registry endpoint once the boot batch has settled, each on its own IPC
   buffer page ([shared/recv-pool](../../../shared/recv-pool/README.md)); vfsd's block class probes,
-  and every query of the serial and framebuffer drivers, wait in the registry endpoint's queue until
-  then. A request that leaves work for the control thread (`SET_DRIVERS_DIR`'s drivers-directory
-  pass and on-disk settle, and `BIND_DRIVERS`'s pass and settle) posts it as a job and replies; the
-  control thread runs it. A query whose answer names no driver (an ordinal past the class's last
-  served driver, so `NO_DEVICE`) waits while a posted job is not done, and, for at most
-  `WITHDRAWAL_WAIT` in all, while a withdrawal of its own class's driver that a restart may follow
-  is not over (§ Driver Restart). It is then answered, `NO_DEVICE` when the class still has no
-  driver there, and a later start signals the class's watchers. So a query received after
+  and every query of the serial and framebuffer drivers, wait in the registry endpoint's queue
+  until then. A request that leaves work for the control thread (`SET_DRIVERS_DIR`'s
+  drivers-directory pass and on-disk settle, and `BIND_DRIVERS`'s pass and settle) posts it as a
+  job and replies; the control thread runs it. A query whose answer names no driver (an ordinal
+  past the class's last served driver, so `NO_DEVICE`) waits while a posted job is not done, and,
+  for at most `WITHDRAWAL_WAIT` in all, while a withdrawal of its own class's driver that a restart
+  may follow is not over (§ Driver Restart). It is then answered, `NO_DEVICE` when the class still
+  has no driver there, and a later start signals the class's watchers. So a query received after
   `SET_DRIVERS_DIR`'s reply sees the on-disk batch's drivers, at most the settle bound plus the
   bound of each withdrawn device's reset (§ Withdrawal) after its pass, with no such withdrawal
   under way. A query whose answer names a driver, live or withdrawn, is answered at once, during a
   settle too: a class's ordinals only grow, so that answer is final. The requests that wait are
   bounded, so they never hold every worker (§ Registry Workers). The workers and the control thread
-  share the served drivers under one lock, under which no thread makes an IPC call or logs; a reply
+  share the served drivers under one lock, under which no thread logs or makes an IPC call but the
+  heap's to memmgr, which never calls devmgr, when a table added to under it grows; a reply
   carrying a SEND derived from a driver's endpoint is sent while the lock is held, so a withdrawal,
   which takes the driver out under the lock and ends its endpoint after, cannot delete that SEND
   before the reply. Such a reply would otherwise reach its caller as `IPC_REPLY_TRANSFER_FAILED`

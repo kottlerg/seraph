@@ -365,6 +365,14 @@ pub fn run_all(ctx: &TestContext)
         crate::latency::judgement_separates_masking_from_a_held_probe(ctx)
     );
     run_test!(
+        "latency::a_stretch_runs_between_acknowledgements",
+        crate::latency::a_stretch_runs_between_acknowledgements(ctx)
+    );
+    run_test!(
+        "latency::a_long_stretch_fails_only_in_every_call",
+        crate::latency::a_long_stretch_fails_only_in_every_call(ctx)
+    );
+    run_test!(
         "teardown_windows::cascade_takes_interrupts",
         teardown_windows::cascade_takes_interrupts(ctx)
     );

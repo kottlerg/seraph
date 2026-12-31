@@ -16,12 +16,13 @@
 //! (services/fixtures/leader/README.md § Behaviour); svctest holds the view's
 //! root through `HOLD_ROOTS` and walks it to each tree's root.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use svctest_fixtures::apps::{LEADER_APP, LEADER_ENTRY};
 
 use super::fs_lent_pages::{IMAGE_BYTES, image_read_fits_its_max};
-use super::sessiond::{POLL, ROOT_DEATH_WAIT, Session, answers, hold_roots, serves_a_directory};
+use super::progress::Progress;
+use super::sessiond::{POLL, Session, answers, hold_roots, serves_a_directory};
 use super::unmount::{assert_copies_end, derive_many};
 use crate::ipc_util::fs::{
     dead_open_refuses_stat, fs_close, fs_create, fs_open, fs_remove, fs_write_inline,
@@ -36,6 +37,10 @@ const IN_MEMORY_PROFILE: &[u8] = b"scratch";
 /// The trees of the session's view held in memory, in the order its root
 /// lists them.
 const TREES: [&[u8]; 3] = [b"temp", b"runtime", b"scratch"];
+
+/// How long [`spawn_parked`] waits for its thread to park in a syscall the
+/// thread runs straight to: one step. A test wait bound.
+const PARK_WAIT: Duration = Duration::from_secs(30);
 
 /// The step: [`trees_apart`], then [`rendezvous_removed`], then
 /// [`rendezvous_end`], then [`owner_in_memory`].
@@ -243,15 +248,12 @@ fn trees_apart(operator: u64, phase: &str)
         );
     }
     session.close(phase);
-    let start = Instant::now();
-    while roots.iter().any(|&cap| answers(cap))
-    {
-        assert!(
-            start.elapsed() < ROOT_DEATH_WAIT,
-            "{phase}: a root of the ended session's in-memory trees still answers"
-        );
-        std::thread::sleep(POLL);
-    }
+    // sessiond ends the session once procmgr has posted its leader's end.
+    Progress::start()
+        .until_none(POLL, || count(roots.iter().filter(|&&cap| answers(cap))))
+        .unwrap_or_else(|why| {
+            panic!("{phase}: a root of the ended session's in-memory trees still answers; {why}")
+        });
     for cap in roots
     {
         let _ = syscall::cap_delete(cap);
@@ -296,6 +298,12 @@ fn fs_caps<const N: usize>(
     (held, reply.word(0))
 }
 
+/// How many `caps` gives, as the count a wait takes.
+fn count<T>(caps: impl Iterator<Item = T>) -> u64
+{
+    u64::try_from(caps.count()).unwrap_or(u64::MAX)
+}
+
 /// Whether `cap` is refused `InvalidCapability` by a rights query, the
 /// probe `SYS_CAP_INFO` answers for a slot that holds nothing.
 fn is_gone(cap: u64) -> bool
@@ -306,7 +314,7 @@ fn is_gone(cap: u64) -> bool
 
 /// A thread running `body`, whose thread cap it publishes first, and the
 /// handle to join; returns once the thread is parked in syscall `nr` with
-/// first argument `arg0`, within [`ROOT_DEATH_WAIT`].
+/// first argument `arg0`, within [`PARK_WAIT`].
 fn spawn_parked<T: Send + 'static>(
     nr: u64,
     arg0: u64,
@@ -330,7 +338,7 @@ fn spawn_parked<T: Send + 'static>(
             "{phase}: {what} returned before the session ended"
         );
         assert!(
-            start.elapsed() < ROOT_DEATH_WAIT,
+            start.elapsed() < PARK_WAIT,
             "{phase}: {what} was never parked in its syscall"
         );
         std::thread::sleep(POLL);
@@ -401,31 +409,19 @@ impl Rendezvous
         self.held[3].1
     }
 
-    /// Wait, within [`ROOT_DEATH_WAIT`], until every held cap is refused
-    /// `InvalidCapability`. At the session's end the ring caps die at the view
+    /// Wait until every held cap is refused `InvalidCapability`, each one that
+    /// goes a step of the wait ([`Progress`]). At the session's end the ring caps die at the view
     /// service's death, when memmgr revokes them, the others at the session's
     /// revoke; at the removal of the nodes the view service's reaper ends all.
     fn await_gone(&self, phase: &str)
     {
-        let start = Instant::now();
-        loop
-        {
-            let alive: Vec<&str> = self
-                .held
-                .iter()
-                .filter(|&&(_, cap)| !is_gone(cap))
-                .map(|&(name, _)| name)
-                .collect();
-            if alive.is_empty()
-            {
-                return;
-            }
-            assert!(
-                start.elapsed() < ROOT_DEATH_WAIT,
-                "{phase}: after their end, still held: {alive:?}"
-            );
-            std::thread::sleep(POLL);
-        }
+        let alive = || self.held.iter().filter(|&&(_, cap)| !is_gone(cap));
+        Progress::start()
+            .until_none(POLL, || count(alive()))
+            .unwrap_or_else(|why| {
+                let names: Vec<&str> = alive().map(|&(name, _)| name).collect();
+                panic!("{phase}: after their end, still held: {names:?}; {why}")
+            });
     }
 
     /// Delete every cap held.

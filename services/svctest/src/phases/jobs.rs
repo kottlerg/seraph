@@ -60,6 +60,7 @@ use super::app_create::{
 };
 use super::app_read::{App, fixtures_set, row};
 use super::job_leader::JobLeader;
+use super::progress::Progress;
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
 
@@ -80,7 +81,8 @@ const FIRST_MEMBERS: u64 = 7;
 /// The `first` operation's last call, whose answer it exits on.
 const FIRST_WAIT: u64 = 8;
 
-/// How long the phase waits for a child's call, or for a process's exit.
+/// How long the phase waits for a child's call, or for the exit of a process
+/// that was told to: one step each. A test wait bound.
 const WAIT_MS: u64 = 10_000;
 
 /// How long a stopped process is left before the phase checks it did not
@@ -169,22 +171,18 @@ fn procmgr_jobs_phase(caps: &Caps)
 
 /// Which of the jobs `a` and `b` procmgr posts the end of, then the other:
 /// the post follows the teardown of the job's members, which goes on after
-/// the stop's reply.
+/// the stop's reply, for as long as the system makes progress ([`Progress`]).
 fn first_ended<'a>(a: &'a Job, b: &'a Job) -> (&'a Job, &'a Job)
 {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(WAIT_MS)
-    {
-        for (ended, live) in [(a, b), (b, a)]
-        {
-            if ended.observer.next() == Some(job_end())
-            {
-                return (ended, live);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    panic!("{PHASE}: STOP_CANDIDATE of a job: no job's end posted in {WAIT_MS} ms")
+    Progress::start()
+        .until(Duration::from_millis(1), |_| {
+            [(a, b), (b, a)]
+                .into_iter()
+                .find(|(ended, _)| ended.observer.next() == Some(job_end()))
+        })
+        .unwrap_or_else(|why| {
+            panic!("{PHASE}: STOP_CANDIDATE of a job: no job's end posted: {why}")
+        })
 }
 
 /// Step 2: sessiond's `STOP_CANDIDATE` of a job's key in a second listing

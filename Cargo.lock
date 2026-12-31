@@ -1361,6 +1361,7 @@ dependencies = [
  "fatfs-parse",
  "fs-session",
  "hwrng-protocol",
+ "init-sender-table",
  "iommu-core",
  "ipc",
  "log",

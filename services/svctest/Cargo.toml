@@ -12,6 +12,9 @@ test = false
 [dependencies]
 # The form of a size in a log line.
 byte-size = { workspace = true }
+# `console::most_taken_in`: the logd_handover phase checks what init-logd took
+# of a flood against the console budget init-logd keeps.
+init-sender-table = { path = "../init/sender-table" }
 # `EventCounters`: the pmu_authority phase counts a loop through the event
 # columns a benchmark reports, with the copy svcmgr delivers.
 bench = { path = "../../shared/bench", features = ["pmu"] }

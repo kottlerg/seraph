@@ -16,10 +16,17 @@
 //!
 //! It bounds the waits whose work is many steps of other processes: a service,
 //! a driver or a session that starts, restarts or ends, a level of memory that
-//! oomd's stops change, and a line another component logs. A wait on one step
-//! (a message or the exit of a child that was told to send it or to exit, a
-//! thread seen in a syscall) keeps a fixed bound many times what the step
-//! takes, and a time a phase judges is no wait of this kind.
+//! oomd's stops change, memory that memmgr, swapd or a dead process's teardown
+//! moves, and a line another component logs. A wait on one step (a message or
+//! the exit of a child that was told to send it or to exit, a thread seen in a
+//! syscall) keeps a fixed bound many times what the step takes, and a time a
+//! phase judges is no wait of this kind.
+//!
+//! Memory given back, evicted or written to disk is not logged as it moves, so
+//! a wait for a count of it takes each look nearer to the awaited value than
+//! every look before as a step too ([`Progress::nearing`]). A count that moves
+//! back and forth, as another process takes and gives back the same pages, is
+//! no nearer and no step.
 //!
 //! Both bounds are read only between a wait's calls ([`Progress::ended`]), so
 //! each call the wait makes must end by itself: a query of logd has its own
@@ -47,7 +54,8 @@ pub(super) const WAIT_BOUND: Duration = Duration::from_secs(300);
 const LOOK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// This process's `logd.query` seed, 0 until [`arm`] or when it has none: a
-/// role that waits here is seeded with it and arms it itself.
+/// role that waits on the history is seeded with it and arms it itself, and
+/// one that waits on a count alone needs none ([`Progress::counting`]).
 static QUERY: AtomicU64 = AtomicU64::new(0);
 
 /// Keep `query`, svctest's `logd.query` seed, for [`Progress::start`].
@@ -60,7 +68,8 @@ pub(crate) fn arm(query: u64)
 /// documentation).
 pub(super) struct Progress
 {
-    /// The `logd.query` cap the history is read through.
+    /// The `logd.query` cap the history is read through, 0 for a wait whose
+    /// steps are a count's alone ([`counting`](Self::counting)).
     query: u64,
     /// How long the wait goes on with no step seen.
     stall: Duration,
@@ -71,6 +80,8 @@ pub(super) struct Progress
     looked: Option<Instant>,
     /// The arrival sequence and the stamp of the newest entry seen.
     newest: Option<(u64, u64)>,
+    /// The least distance [`nearing`](Self::nearing) was given.
+    nearest: Option<u64>,
     /// The last failed read of the history.
     failed: Option<QueryFailure>,
 }
@@ -88,6 +99,7 @@ impl Progress
             moved: now,
             looked: None,
             newest: None,
+            nearest: None,
             failed: None,
         }
     }
@@ -104,6 +116,15 @@ impl Progress
              (progress::arm)"
         );
         Self::new(query)
+    }
+
+    /// A wait that begins now and reads no history: only the steps its caller
+    /// takes ([`nearing`](Self::nearing), [`step`](Self::step)) are progress.
+    /// For a child of svctest, which has no `logd.query`, and for a wait that a
+    /// log entry must not lengthen.
+    pub(super) fn counting() -> Self
+    {
+        Self::new(0)
     }
 
     /// The wait with `stall` in place of [`STALL_BOUND`], for work that may
@@ -136,6 +157,25 @@ impl Progress
             }
             std::thread::sleep(poll);
         }
+    }
+
+    /// Call `apart`, how far a count is from the value the wait is for, every
+    /// `poll` until it gives 0, or the wait is over: how near the count came
+    /// and the reason. Each look nearer than every one before is a step
+    /// ([`nearing`](Self::nearing)).
+    pub(super) fn until_none(
+        self,
+        poll: Duration,
+        mut apart: impl FnMut() -> u64,
+    ) -> Result<(), String>
+    {
+        let mut nearest = u64::MAX;
+        self.until(poll, |progress| {
+            let now = apart();
+            nearest = nearest.min(now);
+            progress.nearing(now).then_some(())
+        })
+        .map_err(|why| format!("{nearest} from the count awaited at the nearest: {why}"))
     }
 
     /// When [`WAIT_BOUND`] ends the wait: the deadline of a call it makes to a
@@ -173,10 +213,10 @@ impl Progress
     }
 
     /// Read the history's newest entry for its progress alone, at most once
-    /// in [`LOOK_INTERVAL`].
+    /// in [`LOOK_INTERVAL`]; nothing for a wait that reads none.
     pub(super) fn look(&mut self)
     {
-        if self.looked.is_some_and(|at| at.elapsed() < LOOK_INTERVAL)
+        if self.query == 0 || self.looked.is_some_and(|at| at.elapsed() < LOOK_INTERVAL)
         {
             return;
         }
@@ -219,6 +259,18 @@ impl Progress
     pub(super) fn step(&mut self)
     {
         self.moved = Instant::now();
+    }
+
+    /// Take `apart`, how far a count is from the value the wait is for, as a
+    /// step when it is less than every one before. Returns whether it is 0.
+    pub(super) fn nearing(&mut self, apart: u64) -> bool
+    {
+        if self.nearest.is_none_or(|nearest| apart < nearest)
+        {
+            self.nearest = Some(apart);
+            self.step();
+        }
+        apart == 0
     }
 
     /// Whether a bound has ended the wait. Allocates nothing.

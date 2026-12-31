@@ -1931,11 +1931,6 @@ fn session_stop(operator: u64, send: u64, phase: &str)
     );
 }
 
-/// How long a step of `super::session_scratch` waits for a session's
-/// capabilities to die after its leader's end, which sessiond acts on once
-/// procmgr has posted it.
-pub(super) const ROOT_DEATH_WAIT: Duration = Duration::from_secs(5);
-
 /// The interval at which a step looks again for what it waits for.
 pub(super) const POLL: Duration = Duration::from_millis(10);
 

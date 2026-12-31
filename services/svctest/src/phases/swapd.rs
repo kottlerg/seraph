@@ -72,7 +72,7 @@
 //! charge below svctest's node back to it.
 
 use std::os::seraph::current_ipc_buf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ipc::{memmgr_errors, procmgr_errors};
 use syscall_abi::PAGE_SIZE;
@@ -124,12 +124,9 @@ const OWN_FAULT_BYTES: usize = 256 * 1024;
 /// How long part A waits for the fixture's line, to find none: the fault it
 /// asked for is held. A test wait bound.
 const HELD_QUIET: Duration = Duration::from_millis(200);
-/// How long part B waits for swapd to write chunks out at `CRITICAL`. A test
-/// wait bound.
-const WRITE_BOUND: Duration = Duration::from_secs(60);
-/// How long part B waits for swapd's want thread to restore the chunk
-/// `MAKE_RESIDENT` posted. A test wait bound.
-const WANT_BOUND: Duration = Duration::from_secs(10);
+/// How long part B waits for swapd to write chunks out at `CRITICAL` with no
+/// step of the wait seen ([`Progress`]). A test wait bound.
+const WRITE_STALL: Duration = Duration::from_secs(60);
 
 /// The `[start, start + CHUNK_LEN)` chunk bases of the main region, the hole's
 /// chunk excluded.
@@ -174,26 +171,22 @@ pub(super) fn first_pending_chunk(authority: u64, process: u64, ready: &Ready) -
 }
 
 /// Wait until no write is in flight, every slot taken holding a chunk on
-/// disk, within [`WRITE_BOUND`].
+/// disk, a write ended a step of the wait ([`Progress`]).
 fn await_writes_ended()
 {
-    let start = Instant::now();
-    loop
-    {
-        let status = pool();
-        let taken = SWAP_SLOTS.saturating_sub(status.free_slots);
-        if taken.saturating_mul(CHUNK_LEN) == status.on_disk
-        {
-            return;
-        }
-        assert!(
-            start.elapsed() < WRITE_BOUND,
-            "{PHASE}: {taken} slots taken and {} bytes on disk {WRITE_BOUND:?} after the \
-             level fell from CRITICAL",
-            status.on_disk
-        );
-        std::thread::sleep(HOG_TICK);
-    }
+    Progress::start()
+        .stalled_after(WRITE_STALL)
+        .until_none(HOG_TICK, || {
+            let status = pool();
+            let taken = SWAP_SLOTS.saturating_sub(status.free_slots);
+            taken.saturating_mul(CHUNK_LEN).abs_diff(status.on_disk)
+        })
+        .unwrap_or_else(|why| {
+            panic!(
+                "{PHASE}: the bytes of the slots taken and those on disk differ after the level \
+                 fell from CRITICAL; {why}"
+            )
+        });
 }
 
 /// Part A: memmgr never waits on storage, with a write and a restore in
@@ -331,7 +324,7 @@ pub(super) fn to_disk(
     await_swapped(hog, fixture, 4 * CHUNK_PAGES);
     let _ = hog.fill_to_floor();
     let (main_on_disk, at_critical) =
-        main_to_disk(hog, fixture, WRITTEN_CHUNKS * CHUNK_LEN, WRITE_BOUND, PHASE);
+        main_to_disk(hog, fixture, WRITTEN_CHUNKS * CHUNK_LEN, WRITE_STALL, PHASE);
     for (name, stack) in stacks
     {
         require_stack(authority, stack, name);
@@ -372,15 +365,12 @@ fn part_b(
     let thread = *threads.first().expect("the attach returned a thread");
     let want = first_pending_chunk(authority, process, ready)
         .unwrap_or_else(|| panic!("{PHASE}: no chunk of the main region replied pending"));
-    let start = Instant::now();
-    while !(page_present(thread, want) && chunk_reads_pattern(thread, want, ready.region))
-    {
-        assert!(
-            start.elapsed() < WANT_BOUND,
-            "{PHASE}: the chunk at {want:#x} was not restored in {WANT_BOUND:?}"
-        );
-        std::thread::sleep(HOG_TICK);
-    }
+    Progress::start()
+        .until(HOG_TICK, |_| {
+            (page_present(thread, want) && chunk_reads_pattern(thread, want, ready.region))
+                .then_some(())
+        })
+        .unwrap_or_else(|why| panic!("{PHASE}: the chunk at {want:#x} was not restored: {why}"));
     assert_eq!(
         pool().on_disk,
         disk1.saturating_sub(CHUNK_LEN),

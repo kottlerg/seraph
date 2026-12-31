@@ -34,6 +34,7 @@
 
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
 use std::process::exit;
+use std::time::Duration;
 
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use syscall_abi::PAGE_SIZE;
@@ -41,11 +42,12 @@ use syscall_abi::PAGE_SIZE;
 use crate::bootstrap::Caps;
 use crate::phases::heap_commit::{
     CHUNK_PAGES, HOG_BALLAST_FAILED, HOG_MARGIN_PAGES, HOG_MAX_ROUNDS, HOG_NOT_COMMITTED,
-    HOG_PAST_FRAMES, HOG_STATUS_FAILED, POOL_POLLS, POOL_WINDOWS, SPANNED_PAGES, ballast,
-    children_reclaimed, commit_spanned, commit_to_margin, expect_region_reply, full_run_returns,
-    memmgr_label, memmgr_reply, own_usage, pool_totals, region_call, touch_committed,
-    windows_settle,
+    HOG_PAST_FRAMES, HOG_STATUS_FAILED, POOL_WINDOWS, SPANNED_PAGES, ballast, children_reclaimed,
+    commit_spanned, commit_to_margin, expect_region_reply, full_run_returns, memmgr_label,
+    memmgr_reply, own_usage, pool_totals, region_call, touch_committed, windows_settle,
 };
+use crate::phases::memmgr::{deferred_bytes, recheck_deferred, returns_in_window};
+use crate::phases::progress::Progress;
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -89,6 +91,8 @@ const REGION_PAGES: u64 = 4 * CHUNK_PAGES;
 const CHUNK_LEN: u64 = CHUNK_PAGES * PAGE_SIZE;
 /// Pages a discard of two chunks returns.
 const TWO_CHUNKS: u64 = 2 * CHUNK_PAGES;
+/// How often the wait for a discard's uncharge reads svctest's charge.
+const UNCHARGE_POLL: Duration = Duration::from_millis(1);
 
 /// Exit code of the discard hog: its region's registration failed.
 const HOG_REGION_FAILED: i32 = 10;
@@ -255,27 +259,17 @@ fn check_pages(base: u64, pages: u64, zeroed: std::ops::Range<u64>, what: &str)
 }
 
 /// Whether memmgr's free total rises `free` pages above `before`, and its
-/// promised total `promised` pages when given, within [`POOL_POLLS`] polls,
-/// each after a recheck of memmgr's deferred list, on which a run the kernel
-/// still held at the unmap waits.
-fn totals_rise(before: (u64, u64, u64), free: u64, promised: Option<u64>) -> bool
+/// promised total `promised` pages when given, in this window
+/// ([`returns_in_window`]). `deferred` is memmgr's deferred total before, on
+/// whose list a run the kernel still held at the unmap waits.
+fn totals_rise(before: (u64, u64, u64), deferred: u64, free: u64, promised: Option<u64>) -> bool
 {
-    for _ in 0..POOL_POLLS
-    {
-        crate::phases::memmgr::recheck_deferred();
-        let Some((f, p, _)) = pool_totals()
-        else
-        {
-            return false;
-        };
-        let promised_rose = promised.is_none_or(|n| p >= before.1.saturating_add(n));
-        if f >= before.0.saturating_add(free) && promised_rose
-        {
-            return true;
-        }
-        std::thread::yield_now();
-    }
-    false
+    returns_in_window(deferred, || {
+        pool_totals().is_some_and(|(f, p, _)| {
+            f >= before.0.saturating_add(free)
+                && promised.is_none_or(|n| p >= before.1.saturating_add(n))
+        })
+    })
 }
 
 /// memmgr's refusals, with `INVALID_ARGUMENT`, of discards on a committed
@@ -330,6 +324,7 @@ fn committed_region_window() -> bool
     let base = range.va_start();
     write_markers(base, REGION_PAGES);
     let own = own_usage();
+    let deferred = deferred_bytes();
     let before = pool_totals().expect("QUERY_POOL_STATUS failed");
     let success = memmgr_errors::SUCCESS;
     let middle = page_va(base, CHUNK_PAGES);
@@ -340,7 +335,7 @@ fn committed_region_window() -> bool
         success,
         "DISCARD_RANGE of two touched chunks of a committed region",
     );
-    let discarded = totals_rise(before, TWO_CHUNKS, Some(TWO_CHUNKS));
+    let discarded = totals_rise(before, deferred, TWO_CHUNKS, Some(TWO_CHUNKS));
     expect_region_reply(
         DISCARD_RANGE,
         middle,
@@ -355,6 +350,7 @@ fn committed_region_window() -> bool
     );
     let zeroed = CHUNK_PAGES..3 * CHUNK_PAGES;
     check_pages(base, REGION_PAGES, zeroed, "after the committed discard");
+    let deferred = deferred_bytes();
     let before = pool_totals().expect("QUERY_POOL_STATUS failed");
     expect_region_reply(
         SHRINK_REGION,
@@ -363,7 +359,7 @@ fn committed_region_window() -> bool
         success,
         "SHRINK_REGION of a touched committed region to one chunk",
     );
-    let shrunk = totals_rise(before, 3 * CHUNK_PAGES, None);
+    let shrunk = totals_rise(before, deferred, 3 * CHUNK_PAGES, None);
     unregister_committed(range, CHUNK_PAGES);
     discarded && shrunk
 }
@@ -386,21 +382,18 @@ fn uncommitted_region()
         memmgr_errors::SUCCESS,
         "DISCARD_RANGE of two touched chunks of an uncommitted region",
     );
-    let uncharged = (0..POOL_POLLS).any(|_| {
-        crate::phases::memmgr::recheck_deferred();
-        let low = own_usage().saturating_add(TWO_CHUNKS) <= own;
-        if !low
-        {
-            std::thread::yield_now();
-        }
-        low
-    });
-    assert!(
-        uncharged,
-        "the discard of {TWO_CHUNKS} touched pages of an uncommitted region left svctest charged \
-         {} pages, from {own}",
-        own_usage()
-    );
+    let want = own.saturating_sub(TWO_CHUNKS);
+    Progress::start()
+        .until_none(UNCHARGE_POLL, || {
+            recheck_deferred();
+            own_usage().saturating_sub(want)
+        })
+        .unwrap_or_else(|why| {
+            panic!(
+                "the discard of {TWO_CHUNKS} touched pages of an uncommitted region left svctest \
+                 charged more than {want} pages, from {own}; {why}"
+            )
+        });
     check_pages(
         base,
         REGION_PAGES,
@@ -680,8 +673,14 @@ fn heap_release_main() -> !
         {
             exit(HOG_STATUS_FAILED)
         };
+        let deferred = deferred_bytes();
         drop(lower);
-        let discarded = totals_rise(before, RELEASE_DISCARD_PAGES, Some(RELEASE_DISCARD_PAGES));
+        let discarded = totals_rise(
+            before,
+            deferred,
+            RELEASE_DISCARD_PAGES,
+            Some(RELEASE_DISCARD_PAGES),
+        );
         drop(upper);
         let Some((trimmed, _, _)) = crate::phases::budget::memory_usage()
         else

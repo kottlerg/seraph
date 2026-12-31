@@ -403,6 +403,7 @@ impl SleepService
             {
                 Some(answer) =>
                 {
+                    self.note_end(machine.registry);
                     // A worker that is gone leaves nothing to tell.
                     let _ = job.reply.send(answer);
                 }
@@ -416,6 +417,7 @@ impl SleepService
                 warn: "sleep: no step for {STEP_TIMEOUT_MS} ms, devmgr ends the device phase"
             );
             open.phase.finish_alone(&mut open.held.on(machine));
+            self.note_end(machine.registry);
         }
         // The owner has its answer before what follows the last step.
         let Some(open) = self.open.take_if(|open| open.phase.over())
@@ -425,6 +427,21 @@ impl SleepService
         };
         open.close(machine);
         true
+    }
+
+    /// Note a phase that is over for `QUERY_DEVICE_PHASE`, before its owner has
+    /// the last step's answer and before the withdrawn drivers are bound anew: the
+    /// disks are served again. One that failed is over too, since no step can
+    /// bring them back: a client gives its driver up as it does outside a phase.
+    fn note_end(&self, registry: &Registry)
+    {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.phase.over() || open.phase.failed())
+        {
+            registry.phase_ended();
+        }
     }
 
     /// Take `step`, posted at `since`, the first one opening the phase, and the
@@ -451,6 +468,7 @@ impl SleepService
                 open.held.kept.len() as u64,
                 open.phase.to_withdraw() as u64
             );
+            machine.registry.phase_opened();
             self.open = Some(open);
         }
         let Some(open) = &mut self.open

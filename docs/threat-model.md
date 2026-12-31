@@ -657,7 +657,9 @@ service executes as built, since procmgr verified it.
   the swap service, before it holds the target and under the hold, for a time of its own
   (`CAPTURE_SWAP_WAIT_MS` in the same file); and vfsd gives each request on its namespace endpoint
   or a session's endpoint, and each `PATH_ROOT`, one for all its waits on filesystem drivers
-  (`services/vfsd/src/deadline.rs`). The calls these bounds end are also in
+  (`services/vfsd/src/deadline.rs`), which a system sleep that holds the disks extends, as it does
+  the bounds of the probe and the `FS_UNMOUNT`, on devmgr's word alone and never a driver's
+  (`services/vfsd/session/src/hold.rs`). The calls these bounds end are also in
   `services/devmgr/src/bind.rs`, `services/devmgr/src/platform.rs`, `services/devmgr/src/spawn.rs`
   and `services/devmgr/src/iommu.rs`, `services/vfsd/src/partition.rs`,
   `services/vfsd/src/worker_pool.rs`, `services/vfsd/src/sessions/mod.rs` and

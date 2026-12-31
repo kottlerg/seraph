@@ -12,6 +12,32 @@ use std::thread;
 use crate::queue::{ReapQueue, Room};
 use crate::{Incomplete, Reap};
 
+/// Start the thread that runs `run`, and return once it holds the stack it runs
+/// on: the most a spawn touches, half the demand chunk its first instruction
+/// takes. A reaper gives memory back, so it takes none when it first runs,
+/// which can be when memory is short, and its server's charge does not grow by
+/// a stack after its start.
+#[cfg(target_os = "seraph")]
+fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<()>
+{
+    use std::os::seraph::thread::{BuilderExt, MAX_STACK_TOUCH_BYTES};
+
+    thread::Builder::new()
+        .name(name.into())
+        .spawn_backed::<MAX_STACK_TOUCH_BYTES, _, _>(run)
+        .map(drop)
+}
+
+/// Start the thread that runs `run`, on a host, whose stacks are the test's own.
+#[cfg(not(target_os = "seraph"))]
+fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<()>
+{
+    thread::Builder::new()
+        .name(name.into())
+        .spawn(run)
+        .map(drop)
+}
+
 /// A server's reaper: the ends its threads hand over, and the thread that
 /// carries them out.
 ///
@@ -32,7 +58,8 @@ where
     D: Send + 'static,
     R: Send + 'static,
 {
-    /// Start the reaper's thread, named `name`, for the process's life.
+    /// Start the reaper's thread, named `name`, for the process's life, and
+    /// return once it holds the stack pages it runs on.
     ///
     /// `finish` runs on that thread each time the last capability of an end has
     /// ended, with what the end was of and whether every call succeeded: when one
@@ -87,9 +114,9 @@ where
             handed: Condvar::new(),
         });
         let shared = Arc::clone(&reaper);
-        thread::Builder::new()
-            .name(name.into())
-            .spawn(move || shared.run((&mut finish, &mut reported), &mut revoke, &mut delete))?;
+        spawn(name, move || {
+            shared.run((&mut finish, &mut reported), &mut revoke, &mut delete)
+        })?;
         Ok(reaper)
     }
 

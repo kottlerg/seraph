@@ -10,12 +10,15 @@
 //! [`Phase`] holds the order and what became of each driver; what a step does
 //! to a driver, the configuration or the IOMMU is the caller's
 //! [`Machine`]. The caller that took the first step owns the phase. When it
-//! goes away, [`Phase::finish_alone`] takes the steps it left.
+//! goes away, [`Phase::finish_alone`] takes the steps it left. [`Record`] is
+//! what devmgr answers of its phases while one runs.
 
 extern crate alloc;
 
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
+
+use ipc::devmgr_labels::DevicePhase;
 
 use crate::withdrawal::Clear;
 
@@ -162,6 +165,55 @@ pub enum Refusal
     NotSaved,
     /// The IOMMU is lost, and no interrupt has a route.
     NoInterruptRoute,
+}
+
+/// What `QUERY_DEVICE_PHASE` is answered from: whether a phase is open, and
+/// when the last one ended. The control thread, which runs the phase, writes
+/// it; a registry worker reads it, so the answer waits for no step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Record
+{
+    #[default]
+    Never,
+    Open,
+    /// On the clock the caller gives, in milliseconds.
+    Ended
+    {
+        at_ms: u64,
+    },
+}
+
+impl Record
+{
+    /// A phase opens; its drivers are untouched yet.
+    pub fn opened(&mut self)
+    {
+        *self = Self::Open;
+    }
+
+    /// The open phase ended at `now_ms`: no step of it follows. Without one
+    /// open nothing changes, so an end noted twice keeps its first time.
+    pub fn ended(&mut self, now_ms: u64)
+    {
+        if *self == Self::Open
+        {
+            *self = Self::Ended { at_ms: now_ms };
+        }
+    }
+
+    /// The answer at `now_ms`.
+    #[must_use]
+    pub fn answer(self, now_ms: u64) -> DevicePhase
+    {
+        match self
+        {
+            Self::Never => DevicePhase::Never,
+            Self::Open => DevicePhase::Open,
+            Self::Ended { at_ms } => DevicePhase::Ended {
+                ago_ms: now_ms.saturating_sub(at_ms),
+            },
+        }
+    }
 }
 
 struct KeptDriver<Id>
@@ -624,6 +676,26 @@ mod tests
                 end => return end,
             }
         }
+    }
+
+    // Defect caught: a client of a held disk told that no phase is open, or
+    // that the last one ended later than it did, so that it gives a healthy
+    // driver up or waits for one that nothing holds.
+    #[test]
+    fn a_record_answers_open_until_the_end_and_then_the_time_since()
+    {
+        let mut record = Record::default();
+        assert_eq!(record.answer(50), DevicePhase::Never);
+        record.ended(60);
+        assert_eq!(record.answer(70), DevicePhase::Never);
+        record.opened();
+        assert_eq!(record.answer(1_000_000), DevicePhase::Open);
+        record.ended(100);
+        record.ended(400);
+        assert_eq!(record.answer(500), DevicePhase::Ended { ago_ms: 400 });
+        assert_eq!(record.answer(90), DevicePhase::Ended { ago_ms: 0 });
+        record.opened();
+        assert_eq!(record.answer(501), DevicePhase::Open);
     }
 
     const ASLEEP: [Did; 7] = [

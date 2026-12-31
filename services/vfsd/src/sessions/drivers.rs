@@ -44,18 +44,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ipc::fs_errors;
 use ipc::fs_labels::{self, EndpointReply, EndpointRequest};
 use ipc::vfsd_labels::SessionId;
+use ipc::{IpcMessage, fs_errors};
 use root_backend::Mount;
 use session::drivers::{Making, Reach, TakingRun, run_pages};
+use session::hold::{Sending, added, ended};
 use session::waits::Waits;
 use syscall_abi::SyscallError;
 
 use super::{release_page, request_pages};
 use crate::VfsdRuntime;
-use crate::deadline::{Deadline, FALLTHROUGH_TIMEOUT_MS};
-use crate::endpoint::{self, Halves, Lent};
+use crate::deadline::{Deadline, FALLTHROUGH_TIMEOUT_MS, expired_call};
+use crate::endpoint::{self, Halves};
 
 /// What vfsd holds of one session's endpoint to one driver instance.
 pub(super) struct Endpoint
@@ -168,6 +169,22 @@ pub(super) enum Unreached
     /// mount's endpoint yielded no SEND to the driver or no badge to reach it
     /// with.
     Failed,
+    /// The request was given up to keep a thread free while a sleep holds the
+    /// disks ([`Deadline::refused`]).
+    Held,
+}
+
+/// Why an endpoint is not there after a wait that `deadline` ended.
+fn unanswered(deadline: &Deadline<'_>) -> Unreached
+{
+    if deadline.refused()
+    {
+        Unreached::Held
+    }
+    else
+    {
+        Unreached::Failed
+    }
 }
 
 /// The key of the next endpoint; never zero, which a driver refuses.
@@ -244,7 +261,7 @@ pub(super) fn reach(
     rt: &VfsdRuntime,
     id: SessionId,
     driver: Driver,
-    deadline: Deadline,
+    deadline: &Deadline<'_>,
     ipc_buf: *mut u64,
 ) -> Result<(), Unreached>
 {
@@ -260,14 +277,16 @@ pub(super) fn reach(
             Reach::Closed => break Err(Unreached::Failed),
             Reach::Busy =>
             {
-                if !sessions.settled.wait_past(seen, deadline.left())
+                // The other request's hand-over waits a phase out too.
+                if !(deadline.enter()
+                    && (sessions.settled.wait_past(seen, deadline.left()) || deadline.goes_on()))
                 {
                     std::os::seraph::log!(
                         warn: "session: an endpoint being made was not there within \
                          {FALLTHROUGH_TIMEOUT_MS} ms, instance={}",
                         driver.instance
                     );
-                    break Err(Unreached::Failed);
+                    break Err(unanswered(deadline));
                 }
             }
             Reach::TakeRun(taking) =>
@@ -349,7 +368,7 @@ fn make_for(
     id: SessionId,
     making: Making,
     driver: Driver,
-    deadline: Deadline,
+    deadline: &Deadline<'_>,
     ipc_buf: *mut u64,
 ) -> Result<(), Unreached>
 {
@@ -362,7 +381,7 @@ fn make_for(
         driver.drop_unreached();
         return Err(Unreached::Limit);
     }
-    let Some((halves, lent, run)) = make(rt, id)
+    let Some((halves, run)) = make(rt, id)
     else
     {
         endpoint::withdraw(&rt.reaper);
@@ -371,7 +390,7 @@ fn make_for(
         return Err(Unreached::Failed);
     };
     let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
-    let added = add(driver.service, key, &lent, deadline, ipc_buf);
+    let taken = add(driver.service, key, halves, deadline, ipc_buf);
     let endpoint = Endpoint {
         instance: driver.instance,
         key,
@@ -379,7 +398,7 @@ fn make_for(
         service: driver.service,
         run,
     };
-    if let Err(unreached) = added
+    if let Err(unreached) = taken
     {
         sessions.lock().drivers.abandon(making);
         endpoint.end_clients(rt);
@@ -403,11 +422,10 @@ fn run_size() -> Option<u64>
     Some(run_pages(syscall_abi::retype_class_bytes(debit)))
 }
 
-/// Retype an endpoint from session `id`'s run: its halves, the caps to hand
-/// the driver, and the run, held so that it outlives the endpoint. `None`, every
-/// cap made deleted and the run let go of, when the session ended or a step
-/// fails.
-fn make(rt: &VfsdRuntime, id: SessionId) -> Option<(Halves, Lent, Arc<Run>)>
+/// Retype an endpoint from session `id`'s run: its halves, and the run, held so
+/// that it outlives the endpoint. `None`, every cap made deleted and the run let
+/// go of, when the session ended or a step fails.
+fn make(rt: &VfsdRuntime, id: SessionId) -> Option<(Halves, Arc<Run>)>
 {
     let run = Arc::clone(rt.sessions.lock().drivers.run(id)?);
     let halves = syscall::cap_create_endpoint(run.cap)
@@ -415,35 +433,45 @@ fn make(rt: &VfsdRuntime, id: SessionId) -> Option<(Halves, Lent, Arc<Run>)>
         .and_then(Halves::split);
     if let Some(halves) = halves
     {
-        if let Some(lent) = halves.lend()
-        {
-            return Some((halves, lent, run));
-        }
-        halves.discard();
+        return Some((halves, run));
     }
     let_go(run, std::os::seraph::current_ipc_buf());
     None
 }
 
 /// Hand the driver on `service` the endpoint `key` names, by `deadline`: its
-/// receive side and the SEND it mints on.
+/// receive side and the SEND it mints on, lent for each attempt, since the one
+/// before may have moved its own.
 fn add(
     service: u64,
     key: u64,
-    lent: &Lent,
-    deadline: Deadline,
+    halves: Halves,
+    deadline: &Deadline<'_>,
     ipc_buf: *mut u64,
 ) -> Result<(), Unreached>
 {
-    let msg = fs_labels::endpoint_message(&EndpointRequest::Add {
-        key,
-        receive: lent.receive,
-        send: lent.mint,
-    });
-    let reply = deadline.call(service, &msg, ipc_buf);
-    // A transfer the call made left these handles naming nothing, so their
-    // deletes fail; a refused or unsent one left them vfsd's.
-    super::delete_caps(&[lent.receive, lent.mint]);
+    let sent = deadline.again(
+        |sent: &Option<(Sending, Result<IpcMessage, i64>)>| {
+            sent.as_ref()
+                .is_some_and(|(_, answer)| expired_call(answer))
+        },
+        |sending| {
+            let lent = halves.lend()?;
+            let msg = fs_labels::endpoint_message(&EndpointRequest::Add {
+                key,
+                receive: lent.receive,
+                send: lent.mint,
+            });
+            // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
+            let answer =
+                unsafe { ipc::ipc_call_within(service, &msg, ipc_buf, Some(deadline.left())) };
+            // A transfer the call made left these handles naming nothing, so
+            // their deletes fail; a refused or unsent one left them vfsd's.
+            super::delete_caps(&[lent.receive, lent.mint]);
+            Some((sending, answer))
+        },
+    );
+    let (sending, reply) = sent.flatten().ok_or_else(|| unanswered(deadline))?;
     let reply = reply.map_err(|code| {
         if code == SyscallError::WouldBlock as i64
         {
@@ -451,18 +479,22 @@ fn add(
                 warn: "session: a driver did not take an endpoint within {FALLTHROUGH_TIMEOUT_MS} ms"
             );
         }
-        Unreached::Failed
+        unanswered(deadline)
     })?;
     // The reply carries no cap; any it does is deleted unread.
     super::delete_caps(reply.caps());
-    match fs_labels::endpoint_reply(&reply)
+    let answer = fs_labels::endpoint_reply(&reply);
+    if added(answer, sending)
     {
-        Some(EndpointReply::Done) => Ok(()),
+        return Ok(());
+    }
+    match answer
+    {
         Some(EndpointReply::Refused(fs_errors::TOO_MANY_OPEN | fs_errors::OUT_OF_MEMORY)) =>
         {
             Err(Unreached::Limit)
         }
-        Some(EndpointReply::Refused(_)) | None =>
+        Some(EndpointReply::Refused(_) | EndpointReply::Done) | None =>
         {
             std::os::seraph::log!(warn: "session: a driver refused an endpoint, label={:#x}", reply.label);
             Err(Unreached::Failed)
@@ -502,8 +534,8 @@ pub(super) fn end(
     for endpoint in &endpoints
     {
         waits.call(endpoint.instance, |left| {
-            let deadline = Deadline::within(left);
-            tell_end(endpoint, deadline, ipc_buf).then(|| deadline.left())
+            let deadline = Deadline::within(&rt.hold, left);
+            tell_end(endpoint, &deadline, ipc_buf).then(|| deadline.left())
         });
     }
     for endpoint in endpoints
@@ -518,21 +550,31 @@ pub(super) fn end(
 
 /// Tell the driver of `endpoint`, by `deadline`, that vfsd ends it. `false`,
 /// logged, when it did not say it is done.
-fn tell_end(endpoint: &Endpoint, deadline: Deadline, ipc_buf: *mut u64) -> bool
+fn tell_end(endpoint: &Endpoint, deadline: &Deadline<'_>, ipc_buf: *mut u64) -> bool
 {
     let msg = fs_labels::endpoint_message(&EndpointRequest::End { key: endpoint.key });
-    let ended = deadline
-        .call(endpoint.service, &msg, ipc_buf)
-        .is_ok_and(|reply| {
+    let sent = deadline.again(
+        |(_, answer)| expired_call(answer),
+        |sending| {
+            // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
+            let answer = unsafe {
+                ipc::ipc_call_within(endpoint.service, &msg, ipc_buf, Some(deadline.left()))
+            };
+            (sending, answer)
+        },
+    );
+    let done = sent.is_some_and(|(sending, answer)| {
+        answer.is_ok_and(|reply| {
             // The reply carries no cap; any it does is deleted unread.
             super::delete_caps(reply.caps());
-            fs_labels::endpoint_reply(&reply) == Some(EndpointReply::Done)
-        });
-    if !ended
+            ended(fs_labels::endpoint_reply(&reply), sending)
+        })
+    });
+    if !done
     {
         std::os::seraph::log!(warn: "session: a driver did not end an endpoint");
     }
-    ended
+    done
 }
 
 /// Let go of a session's run: the last holder gives it back to memmgr, its cap

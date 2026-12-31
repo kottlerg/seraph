@@ -31,7 +31,8 @@
 //! [`drivers::Drivers`], and the codes a request on an anchor is refused in
 //! are [`refusal::refusal_label`]'s. The wait sets the receive sides join are
 //! [`sets::WaitSet`]s, which know when a set must be replaced. What the end of
-//! sessions waits for each driver is counted by [`waits::Waits`].
+//! sessions waits for each driver is counted by [`waits::Waits`], and a driver
+//! whose disk a system sleep holds is told from a stuck one by [`hold`].
 //!
 //! A receive thread uses a session's caps after it lets go of the lock under
 //! which the session can be closed; [`Serving`] keeps what a session closed
@@ -46,6 +47,7 @@
 extern crate alloc;
 
 pub mod drivers;
+pub mod hold;
 pub mod refusal;
 pub mod sets;
 pub mod waits;

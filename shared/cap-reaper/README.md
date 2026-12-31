@@ -15,7 +15,11 @@ a bounded time, and hands the capabilities to a `Reaper`.
 
 `Reaper::start` starts the reaper's one thread, for the process's life, with a function `finish` of
 the server's. `Reaper::start_signalled` also takes one the thread runs after each report is there to
-take, for a server whose thread sleeps until then. The server's threads share the `Reaper`:
+take, for a server whose thread sleeps until then. Each returns once the thread holds the stack it
+runs on ([ruststd § Backed thread stacks](../../runtime/ruststd/README.md#backed-thread-stacks)): a
+reaper gives memory back, so it takes none when it first runs, which can be when memory is short,
+and the server's charge does not grow by a stack at some later time. The wait covers the thread's
+registration with procmgr. The server's threads share the `Reaper`:
 
 | Call | When |
 |---|---|

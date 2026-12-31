@@ -30,7 +30,8 @@ use crate::cache;
 /// private to their crates, so vfsd's names this one as depending on it. A
 /// request that removes a large file can take seconds; one that reaches the
 /// bound makes an unmount queued behind it time out, so vfsd tears the mount
-/// down without the driver's cooperation, and its line names the request. A
+/// down without the driver's cooperation unless a system sleep held the disk,
+/// and its line names the request. A
 /// diagnostic bound that bounds no capacity: it decides only which requests are
 /// logged.
 pub const SLOW_REQUEST: Duration = Duration::from_secs(5);

@@ -472,6 +472,17 @@ responsibilities are:
   ordinals, waits for a settle as the query does, and logs nothing. vfsd
   asks it of each disk it holds ([services/vfsd/README.md](../../vfsd/README.md)).
 
+  `QUERY_DEVICE_PHASE` on a class SEND of the `block` class answers whether the device phase of a
+  system sleep is open, or how long ago the last one ended
+  ([docs/power-management.md](../../../docs/power-management.md#devices) § Devices). The control
+  thread records the opening before the phase's first step acts on a driver, and the end with its
+  last, in the registry's state (`firmware::phase::Record`), and a worker answers from that record,
+  so the answer comes during the phase too and waits for nothing. A class SEND of another class is
+  refused `INVALID_REQUEST`, so no holder learns of a sleep that does not hold a disk's class. vfsd
+  asks it before it takes a silent filesystem driver for a failed one
+  ([namespace-composition.md](../../vfsd/docs/namespace-composition.md#a-held-disk) § A held disk).
+  The handler logs nothing.
+
   devmgr mints class SENDs on `MINT_CLASS_SEND`, gated on `CLASS_AUTHORITY`
   (right 4 of the registry's client kind), which svcmgr and init each derive from their badge-0
   registry source and no published name carries. The request carries the rights
@@ -589,7 +600,7 @@ derivation on RISC-V). Init's side of the transfer is summarized in [services/in
 
 | Capability | Rights | Purpose |
 |---|---|---|
-| Endpoint (devmgr registry, round 1 `caps[0]`) | `RIGHTS_ALL` (incl. Recv, Send, Grant) | Service endpoint for the device-registry IPC: devmgr serves the client queries (`QUERY_DEVICE`, `WATCH_CLASS`, `DECLINE_RESTART`, and `QUERY_DEVICE_LOCATION`, on a class SEND; `MINT_CLASS_SEND`, `QUERY_ACPI_TABLE`, `QUERY_SHUTDOWN_DEVICE`, `QUERY_HOST_BRIDGE`), acpid's labels (`QUERY_ACPI_RESOURCES`, `ACPI_REGION_GRANT`, `ACPI_PCI_CONFIG`, `OSC_RESULT`, `BRIDGE_WINDOWS`, `PRT_TABLE`, `ACPI_HOTPLUG`), `SET_DRIVERS_DIR`, and `BIND_DRIVERS` on it; every driver's query cap, for `QUERY_DEVICE_INFO` and `DRIVER_READY`, is on its settle batch's private endpoint instead (above). `BIND_DRIVERS` is gated on `BIND_AUTHORITY`, which only the `devmgr.bind` cap carries: a seed-only name svctest alone seeds. |
+| Endpoint (devmgr registry, round 1 `caps[0]`) | `RIGHTS_ALL` (incl. Recv, Send, Grant) | Service endpoint for the device-registry IPC: devmgr serves the client queries (`QUERY_DEVICE`, `WATCH_CLASS`, `DECLINE_RESTART`, `QUERY_DEVICE_LOCATION` and `QUERY_DEVICE_PHASE`, on a class SEND; `MINT_CLASS_SEND`, `QUERY_ACPI_TABLE`, `QUERY_SHUTDOWN_DEVICE`, `QUERY_HOST_BRIDGE`), acpid's labels (`QUERY_ACPI_RESOURCES`, `ACPI_REGION_GRANT`, `ACPI_PCI_CONFIG`, `OSC_RESULT`, `BRIDGE_WINDOWS`, `PRT_TABLE`, `ACPI_HOTPLUG`), `SET_DRIVERS_DIR`, and `BIND_DRIVERS` on it; every driver's query cap, for `QUERY_DEVICE_INFO` and `DRIVER_READY`, is on its settle batch's private endpoint instead (above). `BIND_DRIVERS` is gated on `BIND_AUTHORITY`, which only the `devmgr.bind` cap carries: a seed-only name svctest alone seeds. |
 | Mmio (one per boot-provided aperture) | Map, Write | Per-device BAR / register caps derived from it, over ranges devmgr gives out once, for drivers, and into each IOMMU unit's register cap (a VT-d unit's register page, a RISC-V IOMMU's BAR 0 page), which devmgr delivers to the IOMMU driver, keeping its own for a restart; the ECAM windows carved from them stay devmgr's, from which it derives the configuration page of each function devmgr binds a driver to, which devmgr keeps to write its Command register (above) |
 | Interrupt (full-rights derivation of init's root IRQ range) | Notify, Mint | Per-line Interrupt caps derived from it (`SYS_CAP_DERIVE` with a range), each routed with `SYS_IRQ_ROUTE` when derived and kept for the boot, whose derivations are delegated to drivers; mint message-signaled targets with `SYS_IRQ_MSG_ALLOC` through a copy carrying `RIGHTS_IRQ_MINT` alone, derived at startup ([docs/device-management.md](../../../docs/device-management.md#message-signaled-interrupts) § Message-Signaled Interrupts) |
 | IoPort (x86-64, full-rights derivation of init's root) | Use / carve | Carve narrow per-driver port caps (a platform record's `IoPort` resource, such as CMOS or COM1) and acpid's FADT register-block ports |

@@ -750,7 +750,7 @@ pub fn timer_isr(user_pc: Option<u64>)
             cpu::write_msr(IA32_TSC_DEADLINE, CLOCK.counter_at(next));
         }
     }
-    crate::sched::late_tick::on_tick(now, next, period, user_pc);
+    let times = crate::sched::late_tick::on_tick(now, next, period, user_pc);
     // EOI must be sent before `crate::sched::timer_tick()` (which may switch
     // away) to avoid masking the APIC.
     interrupts::eoi();
@@ -758,7 +758,7 @@ pub fn timer_isr(user_pc: Option<u64>)
     super::ioapic::check_stuck_entries();
     // SAFETY: called from interrupt handler on a valid kernel stack.
     unsafe {
-        crate::sched::timer_tick();
+        crate::sched::timer_tick(times);
     }
 }
 

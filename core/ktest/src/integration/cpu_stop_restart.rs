@@ -608,7 +608,7 @@ const BEFORE: u64 = 0x0BEF_0BEF_0BEF_0BEF;
 const AFTER: u64 = 0xAF7E_AF7E_AF7E_AF7E;
 
 /// How long the CPU stays stopped (ms): past the all-idle softlockup threshold
-/// (3 s) and, up to 255 CPUs, past the heartbeat checks' grace (8 s;
+/// (3.5 s) and, up to 255 CPUs, past the heartbeat checks' grace (8 s;
 /// core/kernel/docs/scheduling-internals.md § Softlockup Watchdog), by more than
 /// a second. A watchdog's dump fails the boot, as in
 /// `idle_past_watchdog_threshold`.

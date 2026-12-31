@@ -4,7 +4,7 @@
 // core/ktest/src/integration/idle_past_watchdog_threshold.rs
 
 //! Integration: an idle system is not a softlockup. Every CPU idles past the
-//! kernel's all-idle softlockup threshold (`WATCHDOG_THRESHOLD_SECONDS`, 3 s,
+//! kernel's all-idle softlockup threshold (`ALL_IDLE_STALL_MS`, 3.5 s,
 //! core/kernel/docs/scheduling-internals.md § Softlockup Watchdog) and the
 //! kernel prints no watchdog dump.
 //!
@@ -20,10 +20,10 @@ use syscall::thread_sleep;
 
 use crate::{TestContext, TestResult};
 
-/// The idle span: past the kernel's 3 s all-idle threshold with a second of
+/// The idle span: past the kernel's 3.5 s all-idle threshold with a second of
 /// margin. Not scaled with the CPU count: it is a lower bound on idleness,
 /// not a bound on progress.
-const IDLE_MS: u64 = 4000;
+const IDLE_MS: u64 = 4500;
 
 pub fn run(_ctx: &TestContext) -> TestResult
 {

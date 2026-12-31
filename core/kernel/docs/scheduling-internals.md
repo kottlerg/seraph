@@ -2572,21 +2572,24 @@ stamps it when a tick that decides a reschedule (a slice expiry, or a fair threa
 RT) finds preemption disabled and must suppress the dispatch — a non-idle `current` taking timer
 ticks inside a shootdown ack-wait is live, and without this stamp a map/unmap storm whose ack-waits
 cover every CPU's slice expiries starves all stamps and false-fires the detector (the dump's serial
-output then stalls the acks it misdiagnosed). The BSP `timer_tick` increments a global tick counter
-and, on every tick, reads one window of the detector's sweep of the CPUs (`sweep_window`: at most
-`CPU_SCAN_WINDOW`, 128, CPUs from the sweep's cursor, so a sweep of n CPUs takes ceil(n / 128)
-ticks and a boot of up to 128 CPUs reads every CPU at every tick). For each CPU of the window it
-samples whether the CPU has work: whether its `current` is its idle thread and no run queue but
-the idle queue links a thread (`PerCpuScheduler::has_no_work`). A CPU asked to stop, or stopped
-([cpu-stop.md](cpu-stop.md)), counts as one without work, by the stop request in its run-queue word:
-the threads it queues wait for its start, not for a dispatch it missed. A sweep that finds every
-CPU idle records the tick it ends at (`WATCHDOG_LAST_IDLE_TICK`, printed in the dump's header). The
-detector fires at the end of a sweep when the system has not been seen idle for
-`WATCHDOG_THRESHOLD_SECONDS` (3 s, converted to ticks at `ticks_per_second()`) and every CPU's
-last non-idle dispatch, read by that sweep, is that old (`all_idle_tick`, which is host-tested).
-The sample is recorded before the decision, so the stall clock restarts at the last idle sweep: a
-thread that slept the threshold since the last dispatch, woken by a CPU's
-`sleep_check_wakeups` at the same tick just before the check, has not waited undispatched at all.
+output then stalls the acks it misdiagnosed). The BSP `timer_tick` advances the watchdog's counter
+(**Time without a tick**, below) and, on every tick, reads one window of the detector's sweep of the
+CPUs (`sweep_window`: at most `CPU_SCAN_WINDOW`, 128, CPUs from the sweep's cursor, so a sweep of n
+CPUs takes ceil(n / 128) ticks and a boot of up to 128 CPUs reads every CPU at every tick). For each
+CPU of the window it samples whether the CPU has work: whether its `current` is its idle thread and
+no run queue but the idle queue links a thread (`PerCpuScheduler::has_no_work`). A CPU asked to
+stop, or stopped ([cpu-stop.md](cpu-stop.md)), counts as one without work, by the stop request in
+its run-queue word: the threads it queues wait for its start, not for a dispatch it missed. A sweep
+that finds every CPU idle records the tick it ends at (`WATCHDOG_LAST_IDLE_TICK`, printed in the
+dump's header). The detector fires at the end of a sweep when the system has not been seen idle for
+`ALL_IDLE_STALL_MS` (3.5 s, converted to ticks at `ticks_per_second()`) and every CPU's last
+non-idle dispatch, read by that sweep, is that old (`all_idle_tick`, which is host-tested). That is
+`WATCHDOG_THRESHOLD_SECONDS` (3 s), the least time work waits before it is reported, and one
+`LONGEST_IDLE_MS` (0.5 s): the last idle sweep, and the counter value a dispatch stamps, can each be
+that much older than the moment the work appeared or the thread was dispatched. The sample is
+recorded before the decision, so the stall clock restarts at the last idle sweep: a thread that
+slept the threshold since the last dispatch, woken by a CPU's `sleep_check_wakeups` at the same tick
+just before the check, has not waited undispatched at all.
 
 The sweep bounds the BSP tick's cost: at most 128 CPUs' samples and 128 dispatch stamps per tick,
 whatever the CPU count. Each window's reads stop at the first CPU that settles the sweep's answer
@@ -2598,7 +2601,7 @@ therefore reported at most 3 * ceil(n / 128) ticks after one walk of every CPU p
 report it: the last idle sweep can end up to a sweep after the CPU's work appeared, the sweep under
 way when the clock reaches the threshold does not fire, and the next sweep fires at its end. In a
 boot of up to 128 CPUs, where every tick is a whole sweep, the detector decides at every tick as
-that walk would; at the 8192-CPU ceiling, with the 1 ms tick, the bound is 192 ms beside the 3 s
+that walk would; at the 8192-CPU ceiling, with the 1 ms tick, the bound is 192 ms beside the 3.5 s
 threshold.
 
 The sample takes no lock: it reads each scheduler's `current`, `idle`, and `non_empty` atomics
@@ -2649,19 +2652,19 @@ reply waits) match no rule: a wait that is live owes nothing. Each commit of a w
 convert to a tick (`timer::tick_at`), so a wait pays no division.
 
 **3. Timer-heartbeat cross-checks.** Every CPU stamps its `CpuDiag.tick_heartbeat` (its record in
-the per-CPU `CPU_DIAG` slab) with `timer::current_tick()` on each `timer_tick` entry (`current_tick`
-derives from a globally consistent counter on both arches — TSC / `time` CSR — so cross-CPU age
-comparison is sound). Each AP compares the BSP's stamp against its own (`bsp_stall_check`): a BSP
-wedged interrupts-off stops every BSP-hosted detector and the expiry of its own sleep list at once,
-while the other CPUs keep expiring theirs, so the AP-side check is the only detector that can name
-that state (#375). Symmetrically the BSP scans AP stamps (`ap_silence_check`) and fires on an AP
-silent past the grace window. Each of its scans, one per `DETECTOR_SCAN_INTERVAL_MS`, reads one
-window of a sweep of the APs (`sweep_window`, at most 128 APs), so in a boot of n CPUs a silent AP
-is named at most ceil((n - 1) / 128) scans, ceil((n - 1) / 128) * 0.5 s, after its grace runs out:
-one scan up to 129 CPUs, as a scan of every AP would, and 32 s at the 8192-CPU ceiling, where the
-grace is 512 s. Both checks defer to an in-flight TLB shootdown, as below. A stamp of 0 is a CPU
-that has not ticked yet, which no check names; a CPU that stops sets its own back to 0
-([cpu-stop.md](cpu-stop.md) § The stop).
+the per-CPU `CPU_DIAG` slab) on each `timer_tick` entry with the tick at which the interrupt entered
+(`timer::tick_at` of its clock read, which derives from a globally consistent counter on both arches
+— TSC / `time` CSR — so cross-CPU age comparison is sound). Each AP compares the BSP's stamp against
+its own (`bsp_stall_check`): a BSP wedged interrupts-off stops every BSP-hosted detector and the
+expiry of its own sleep list at once, while the other CPUs keep expiring theirs, so the AP-side
+check is the only detector that can name that state (#375). Symmetrically the BSP scans AP stamps
+(`ap_silence_check`) and fires on an AP silent past the grace window. Each of its scans, one per
+`DETECTOR_SCAN_INTERVAL_MS`, reads one window of a sweep of the APs (`sweep_window`, at most 128
+APs), so in a boot of n CPUs a silent AP is named at most ceil((n - 1) / 128) scans, ceil((n - 1) /
+128) * 0.5 s, after its grace runs out: one scan up to 129 CPUs, as a scan of every AP would, and 32
+s at the 8192-CPU ceiling, where the grace is 512 s. Both checks defer to an in-flight TLB
+shootdown, as below. A stamp of 0 is a CPU that has not ticked yet, which no check names; a CPU that
+stops sets its own back to 0 ([cpu-stop.md](cpu-stop.md) § The stop).
 
 The observer's report would show only its own state, so before it prints, once it holds the latch,
 it has the silent CPU print its own frame (`arch::current::interrupts::dump_remote_frame`). On
@@ -2694,6 +2697,28 @@ while guest-visible time keeps advancing, so on resume the heartbeat checks
 read the stop window as staleness and fire once, and so does the hardlockup
 detector of a CPU whose overflow lands in a masked stretch before its next
 tick. A dump immediately after a debugger detach is that artifact, not a wedge.
+
+**Time without a tick.** The detectors do not need a tick each period. They need a timer interrupt
+of every CPU that is not wedged at least once per `LONGEST_IDLE_MS` (0.5 s, the scans' cadence
+`DETECTOR_SCAN_INTERVAL_MS`), whether the CPU idles or not, and a compile-time assertion keeps that
+interval at most an eighth of `WEDGE_GRACE_SECONDS`. An idle CPU has no exemption and no mark of its
+own: a CPU can wedge in its idle halt, and only a heartbeat that goes stale there shows it. Every
+CPU takes a tick each period, an idle one included, which is inside that bound. What each detector
+depends on:
+
+- *The heartbeats* (3 above and 4 below): a healthy CPU's stamp is at most `LONGEST_IDLE_MS` old,
+  against a grace of 8 s or more and a hardlockup allowance of twice that.
+- *The watchdog's counter* (`WATCHDOG_TICK_COUNTER`), by which 1 measures and the scans of 2 and 3
+  are timed. Each timer interrupt of the BSP advances it by the periods from the previous one's
+  entry to the deadline the timer was armed for, or to its own entry when that came first
+  (`watched_ticks`, host-tested): one tick when the BSP ticks each period, and the length of the
+  interval when it did not. How late the host delivered the interrupt is not counted, so the counter
+  runs slow when the host starves the BSP, and the all-idle threshold and the scans' cadence stretch
+  with it.
+- *The scans' cadence* (2 and 3) is a due time in that counter (`scan_due`), since a counter that
+  moves by more than one can pass any single value.
+- *A pass or a sweep under way* (1 above 128 CPUs, and 2) moves on one step per timer interrupt of
+  the BSP, so its length in time is the number of its steps times the interval between them.
 
 **4. Hardlockup detector (every CPU, its own counter's overflow).** Detects a CPU wedged in kernel
 mode with interrupts masked when no other CPU is left to observe it: the all-CPU wedge, in which no
@@ -2827,23 +2852,21 @@ dispatched by its wedged owner CPU nor stolen by an idle one (e.g. the save-wind
 running/idle thread, so both victim shapes — a `Blocked` waiter on an IPC object, or a `Ready`
 thread stranded in a wedged CPU's run queue — were invisible before this enumeration (#351).
 
-**Cost:** per tick per CPU, one `current_tick()` read plus one Relaxed
-heartbeat store (APs add one Relaxed load + compare for the BSP check); one
-Relaxed counter increment per BSP tick and two early-exit loops over one sweep
-window of at most `CPU_SCAN_WINDOW` (128) CPUs (the idle sample, which stops at
-the first CPU with work, and, once the system has not been seen idle for the
-threshold, the dispatch-stamp scan, which stops at the first CPU with a recent
-dispatch); the AP-stamp sweep, one window of at most 128 APs per scan, runs only
-on the 0.5 s cadence, and the registry scan, which that cadence starts, walks one
-batch per BSP tick until the pass ends; one plain stamp store per commit of a wait;
-three Relaxed stores per syscall (the dispatcher's `syscall_nr` stamp on the
-running TCB at entry and exit, which
-feeds the lock-holder line, and its per-CPU `note_cpu_syscall` stamp at
-entry, which feeds the per-CPU dump line); on a CPU whose hardlockup detector
-is armed, one overflow handler, with its counter's re-arm, per 2 s of the
-CPU's kernel-mode cycles on riscv64, with a release and claim of the kernel
-counter per `SYS_PMU_CONFIGURE`, and per 2 s of its unhalted cycles in every
-mode on x86-64, where a configure leaves the kernel counter alone. Zero dump overhead when healthy.
+**Cost:** per tick per CPU, one conversion of the tick's entry clock to a tick (`tick_at`) plus one
+Relaxed heartbeat store (APs add one Relaxed load + compare for the BSP check); per BSP tick the
+counter's advance, which divides only after an interval longer than a period, the cadence's compare,
+and two early-exit loops over one sweep window of at most `CPU_SCAN_WINDOW` (128) CPUs (the idle
+sample, which stops at the first CPU with work, and, once the system has not been seen idle for the
+threshold, the dispatch-stamp scan, which stops at the first CPU with a recent dispatch); the
+AP-stamp sweep, one window of at most 128 APs per scan, runs only on the 0.5 s cadence, and the
+registry scan, which that cadence starts, walks one batch per BSP tick until the pass ends; one
+plain stamp store per commit of a wait; three Relaxed stores per syscall (the dispatcher's
+`syscall_nr` stamp on the running TCB at entry and exit, which feeds the lock-holder line, and its
+per-CPU `note_cpu_syscall` stamp at entry, which feeds the per-CPU dump line); on a CPU whose
+hardlockup detector is armed, one overflow handler, with its counter's re-arm, per 2 s of the CPU's
+kernel-mode cycles on riscv64, with a release and claim of the kernel counter per
+`SYS_PMU_CONFIGURE`, and per 2 s of its unhalted cycles in every mode on x86-64, where a configure
+leaves the kernel counter alone. Zero dump overhead when healthy.
 
 **Catches:** all-CPUs-idle with work queued (a lost reschedule: a thread
 linked on a run queue no CPU dispatches); every CPU stalled with a non-idle

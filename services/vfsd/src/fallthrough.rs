@@ -212,9 +212,14 @@ impl RootFs for Reach<'_>
     fn call(&mut self, dir: u64, msg: &IpcMessage) -> Result<IpcMessage, NsError>
     {
         self.deadline.call(dir, msg, self.ipc_buf).map_err(|code| {
-            std::os::seraph::log!(
-                warn: "root fs did not answer a request that falls through, err={code}"
-            );
+            // A request refused for a phase is no fault of the driver, and its
+            // client asks again for as long as the phase lasts.
+            if !self.deadline.refused()
+            {
+                std::os::seraph::log!(
+                    warn: "root fs did not answer a request that falls through, err={code}"
+                );
+            }
             self.deadline.error()
         })
     }

@@ -69,7 +69,9 @@ process creation to procmgr IPC.
   handover and svcmgr's reconcile, until the svcmgr-launched
   real-logd pulls its captured history via `HANDOVER_PULL` and
   init-logd self-terminates (see [Handover](#handover) and the
-  [logd handover protocol](../../logd/docs/handover-protocol.md)). init-logd is also the kernel
+  [logd handover protocol](../../logd/docs/handover-protocol.md)). That history is bounded, and a
+  full one drops the oldest lines of the sender holding the most of it, so no sender's volume costs
+  another its boot lines (§ `LINE` there states the rule). init-logd is also the kernel
   log's first reader: it uses init's root `KernelLog` cap, creates a notification from init's
   arena, the
   third member of its wait set, writes each kernel record to

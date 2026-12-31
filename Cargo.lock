@@ -525,6 +525,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "held-disk"
+version = "0.1.8"
+dependencies = [
+ "ipc",
+]
+
+[[package]]
 name = "hello"
 version = "0.1.8"
 
@@ -1560,6 +1567,7 @@ version = "0.1.8"
 dependencies = [
  "boot-protocol",
  "cap-reaper",
+ "held-disk",
  "ipc",
  "namespace-protocol",
  "ns-client",
@@ -1604,6 +1612,7 @@ dependencies = [
 name = "vfsd-session"
 version = "0.1.8"
 dependencies = [
+ "held-disk",
  "ipc",
  "namespace-protocol",
 ]

@@ -98,15 +98,15 @@ Init runs three stages between `_start` and `sys_thread_exit`:
    that never completes leaves init-logd serving and init's memory caps held until shutdown (a
    benign hold, not a wedge). svcmgr publishes the well-known names it now owns (`rootfs.root`,
    `svcmgr`, `devmgr.registry`, `devmgr.shutdown`, `devmgr.bind`, `devmgr.acpi`, `devmgr.sleep`,
-   `vfsd.mount`, `vfsd.deny`,
-   `vfsd.swap`, `memmgr.swap`, `memmgr.hold`, `logd.query`, `logd.follow`,
-   `logd.control`, `logd.flush`), configures devmgr's device classes and publishes each as
-   `devmgr.class.<stem>` (the class file's name without `.class`), and installs devmgr's
-   `/system/services/drivers/` cap via `SET_DRIVERS_DIR` from the endowment (see [svcmgr
-   IPC interface](../svcmgr/docs/ipc-interface.md)); it then launches the non-bootstrap services
-   itself — real-logd (the log sink), `timed` and `pwrmgr` (providers), `entropyd`, `terminal`, the
-   staged test harnesses — and publishes their names (see [svcmgr](../svcmgr/README.md)). The
-   per-arch RTC chip driver is spawned lazily by devmgr after `SET_DRIVERS_DIR` (see [devmgr
+   `devmgr.phase`, `vfsd.mount`, `vfsd.deny`, `vfsd.swap`, `memmgr.swap`, `memmgr.hold`,
+   `logd.query`, `logd.follow`, `logd.control`, `logd.flush`), configures devmgr's device classes
+   and publishes each as `devmgr.class.<stem>` (the class file's name without `.class`), and
+   installs devmgr's `/system/services/drivers/` cap via `SET_DRIVERS_DIR` from the endowment (see
+   [svcmgr IPC interface](../svcmgr/docs/ipc-interface.md)); it then launches the non-bootstrap
+   services itself — real-logd (the log sink), `timed` and `pwrmgr` (providers), `entropyd`,
+   `terminal`, the staged test harnesses — and publishes their names (see
+   [svcmgr](../svcmgr/README.md)). The per-arch RTC chip driver is spawned lazily by devmgr after
+   `SET_DRIVERS_DIR` (see [devmgr
    responsibilities](../devmgr/docs/responsibilities.md#responsibilities)) and resolved by
    [timed](../timed/README.md) via `QUERY_DEVICE` on the rtc class SEND.
 

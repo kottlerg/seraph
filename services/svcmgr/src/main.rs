@@ -396,8 +396,18 @@ fn publish_well_known(registry: &mut registry::Registry, caps: &service::SvcmgrC
         Visibility::SeedOnlyGrant,
     );
 
+    publish_devmgr_names(registry, caps.devmgr_registry);
+    publish_logd_names(registry, caps.master_log_source);
+}
+
+/// Publish devmgr's authority names, each a SEND minted from the endowed
+/// devmgr-registry `source`: `devmgr.registry`, `devmgr.shutdown`,
+/// `devmgr.bind`, `devmgr.acpi`, `devmgr.sleep` and `devmgr.phase`
+/// (`services/svcmgr/docs/service-definitions.md`).
+fn publish_devmgr_names(registry: &mut registry::Registry, source: u64)
+{
     // devmgr.registry / devmgr.shutdown / devmgr.bind / devmgr.acpi /
-    // devmgr.sleep — badged SENDs minted from the endowed badge-0
+    // devmgr.sleep / devmgr.phase — badged SENDs minted from the endowed badge-0
     // `SEND|GRANT` source. The badge bits ride through
     // `registry_lookup_derived`'s plain `cap_derive` to consumers.
     // Each is a client badge carrying registry rights
@@ -433,19 +443,22 @@ fn publish_well_known(registry: &mut registry::Registry, caps: &service::SvcmgrC
             ipc::devmgr_labels::SLEEP_AUTHORITY,
             Visibility::SeedOnly,
         ),
+        (
+            ipc::published_names::DEVMGR_PHASE,
+            ipc::devmgr_labels::PHASE_QUERY,
+            Visibility::SeedOnly,
+        ),
     ]
     {
         publish_minted_send(
             registry,
-            caps.devmgr_registry,
+            source,
             "devmgr-registry",
             name,
             ipc::devmgr_labels::authority_badge(rights),
             visibility,
         );
     }
-
-    publish_logd_names(registry, caps.master_log_source);
 }
 
 /// Publish logd's authority names, each a SEND minted from the reserved

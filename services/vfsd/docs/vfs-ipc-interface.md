@@ -35,12 +35,14 @@ Label `12` on the service endpoint is reserved and MUST NOT be reused for an unr
 ## Endpoint
 
 vfsd holds the receive side of one un-badged service endpoint, created and delivered by init at
-vfsd's bootstrap (round 1, `caps[0]`). Round 1 also carries the boot device record, six data words
-laid out by [`shared/ipc/src/vfsd_bootstrap.rs`](../../../shared/ipc/src/vfsd_bootstrap.rs). vfsd
-exits at bootstrap on a round 1 without a well-formed record, stores the record with its
-capabilities, and logs it at startup (`boot ESP` and `boot controller`). It takes the boot disk from
-the record: without its ESP part, or without exactly one held disk at its location carrying that
-ESP, there is no boot disk, no partition takes any role, and the root self-mount fails
+vfsd's bootstrap (round 1, `caps[0]`). Round 1 also carries the `block` class SEND (`caps[1]`), the
+SEND on which vfsd asks devmgr whether a system sleep holds the disks (`caps[2]`), and the boot
+device record, six data words laid out by
+[`shared/ipc/src/vfsd_bootstrap.rs`](../../../shared/ipc/src/vfsd_bootstrap.rs). vfsd exits at
+bootstrap on a round 1 without a well-formed record, stores the record with its capabilities, and
+logs it at startup (`boot ESP` and `boot controller`). It takes the boot disk from the record:
+without its ESP part, or without exactly one held disk at its location carrying that ESP, there is
+no boot disk, no partition takes any role, and the root self-mount fails
 ([storage.md](../../../docs/storage.md#gpt-role-guid-discovery)). Init holds a SEND badged with the
 seed right for `GET_SYSTEM_ROOT_CAP` during boot; it issues no `MOUNT`, since vfsd self-mounts root
 (see [services/init/docs/bootstrap.md](../../init/docs/bootstrap.md#per-stage-authority-transfers)).

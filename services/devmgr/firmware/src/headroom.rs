@@ -17,6 +17,16 @@
 
 use ipc::{devmgr_dma_errors, devmgr_dma_labels, devmgr_errors, devmgr_labels};
 
+/// Whether serving `op` may take a slot of devmgr's `CSpace`, so that the
+/// registry holds its headroom first, which can call memmgr for a top-up.
+/// `QUERY_DEVICE_PHASE` answers two words from a record, so a run of them, which
+/// devmgr does not bound, costs it no more than the answers.
+#[must_use]
+pub fn registry_takes_slots(op: devmgr_labels::RegistryOp) -> bool
+{
+    op != devmgr_labels::RegistryOp::DevicePhase
+}
+
 /// The error devmgr's registry refuses `op` with while its `CSpace` is
 /// short: `OUT_OF_RESOURCES` for `WATCH_CLASS`, each of which keeps a
 /// Notification; `None` for every other operation. `SET_DRIVERS_DIR` keeps
@@ -99,6 +109,22 @@ mod tests
         for event in 2..=64
         {
             assert_eq!(hotplug_refusal(event), None, "event {event}");
+        }
+    }
+
+    // Defect caught: a run of phase queries that has devmgr call memmgr, or a
+    // request that keeps a capability served with no headroom held.
+    #[test]
+    fn only_the_phase_query_takes_no_slot()
+    {
+        for row in devmgr_labels::REGISTRY_TABLE.rows()
+        {
+            assert_eq!(
+                registry_takes_slots(row.op),
+                row.opcode != devmgr_labels::QUERY_DEVICE_PHASE,
+                "label {}",
+                row.opcode
+            );
         }
     }
 

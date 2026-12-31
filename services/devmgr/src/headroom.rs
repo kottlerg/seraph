@@ -53,7 +53,8 @@ static HEADROOM: CSpaceHeadroom = CSpaceHeadroom::new(CSPACE_LOW_WATER, CSPACE_T
 /// Hold devmgr's `CSpace` above [`CSPACE_LOW_WATER`] before an operation
 /// that allocates slots, on any devmgr thread: each control-loop turn, each
 /// record's bind before its carves, each driver spawn, each hotplug slot's
-/// grant and add job, each registry request, and each DMA request. Logs
+/// grant and add job, each registry request that takes slots
+/// (`firmware::headroom::registry_takes_slots`), and each DMA request. Logs
 /// nothing; the control thread reports a run of failed top-ups, once
 /// ([`hold_and_report`]).
 ///

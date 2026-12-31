@@ -115,7 +115,8 @@ round per window (`ipc::bootstrap::slot_rounds`); the fourteen slots below take 
 svcmgr mints the `devmgr.registry` publish cap
 (`REGISTRY_QUERY_AUTHORITY`), the `devmgr.shutdown`, `devmgr.bind` and `devmgr.acpi` publish caps
 (`REGISTRY_QUERY_AUTHORITY` plus `SHUTDOWN_DEVICE_AUTHORITY`, `BIND_AUTHORITY` or
-`ACPI_AUTHORITY`), the `devmgr.sleep` publish cap (`SLEEP_AUTHORITY` alone), the
+`ACPI_AUTHORITY`), the `devmgr.sleep` publish cap (`SLEEP_AUTHORITY` alone), the `devmgr.phase`
+publish cap (`PHASE_QUERY` alone), the
 `MINT_CLASS_SEND` cap (`CLASS_AUTHORITY`) with which it configures devmgr's device classes
 ([service-definitions.md § Device class files](service-definitions.md#device-class-files)), and
 the `SET_DRIVERS_DIR` cap (`DRIVERS_DIR_AUTHORITY`) from the devmgr-registry source, and publishes
@@ -172,7 +173,8 @@ both of theirs at its start on the core-death queue, not on its own death queues
 vfsd's death-notification at endowment time — the matching `.svc` definition is paired at
 reconciliation, on [`HANDOVER_COMPLETE`](#label-2-handover_complete). After draining the endowment
 svcmgr publishes the well-known names it owns (`rootfs.root`, `svcmgr`, `svcmgr.grant`,
-`devmgr.registry`, `devmgr.shutdown`, `devmgr.bind`, `devmgr.acpi`, `devmgr.sleep`, `vfsd.mount`,
+`devmgr.registry`, `devmgr.shutdown`, `devmgr.bind`, `devmgr.acpi`, `devmgr.sleep`, `devmgr.phase`,
+`vfsd.mount`,
 `vfsd.deny`, `vfsd.swap`, `vfsd.sessions`, `vfsd.sessions.test`, `memmgr.swap`, `memmgr.hold`,
 `logd.query`, `logd.follow`, `logd.control`, `logd.flush`, `logd.sessions`, `logd.sessions.test`)
 into its own registry, configures devmgr's device classes and publishes each as
@@ -274,23 +276,24 @@ freshly-derived `RIGHTS_EP_SEND` cap on the published endpoint. `QUERY_ENDPOINT`
 `GRANT`, for any name.
 
 Only public names resolve. A name whose cap carries authority is published seed-only and answers
-`UNKNOWN_NAME`, as an unknown name does: `rootfs.root`, the six `devmgr.*` names (`devmgr.bind`,
-`devmgr.acpi` and `devmgr.sleep` included), `vfsd.mount`, `vfsd.swap`, `vfsd.sessions`,
-`vfsd.sessions.test`, `memmgr.swap`, `memmgr.hold`, `logd.query`, `logd.follow`, `logd.control`,
-`logd.flush`, `logd.sessions`, `logd.sessions.test`, and each provider name whose badge carries a
-kind or rights bit, or whose SEND carries `GRANT` (today `pwrmgr.shutdown`, `pwrmgr.shutdown.test`,
-`acpid.power`, `acpid.power.test`, `timed.test`, `stopsrc.ctl.test`, `swapd.restore`,
-`sessiond.operator`, `sessiond.console`, `sessiond.shutdown` and `crashd.core`). `vfsd.deny` and
-`svcmgr.grant` carry no authority but are seed-only too: they are svctest's test twins, reached only
-through svctest's recipe. `vfsd.sessions` and `logd.sessions` are SENDs of the session-minter kind
-of vfsd and logd; sessiond's recipes seed both, and `timed` besides, and svctest's seeds
-`vfsd.sessions.test` and `logd.sessions.test`. vfsd and logd serve their session-minter labels on
-their minter kinds ([vfsd's IPC interface](../../vfsd/docs/vfs-ipc-interface.md) § Session minter;
-[logd's IPC interface](../../logd/docs/ipc-interface.md) § Session minter), on which sessiond opens
-every session's vfsd endpoint and log endpoint. `svcmgr.grant` is a `SEND|GRANT` on svcmgr's own
-service endpoint under the published `svcmgr` badge, through which svctest sends requests that carry
-caps, which svcmgr deletes. A seed-only name reaches a process only through a recipe's `seed = ...`
-line, which svcmgr resolves itself, so its authority stays with the recipes that seed it
+`UNKNOWN_NAME`, as an unknown name does: `rootfs.root`, every `devmgr.*` name (`devmgr.bind`,
+`devmgr.acpi`, `devmgr.sleep` and `devmgr.phase` included), `vfsd.mount`, `vfsd.swap`,
+`vfsd.sessions`, `vfsd.sessions.test`, `memmgr.swap`, `memmgr.hold`, `logd.query`, `logd.follow`,
+`logd.control`, `logd.flush`, `logd.sessions`, `logd.sessions.test`, and each provider name whose
+badge carries a kind or rights bit, or whose SEND carries `GRANT` (today `pwrmgr.shutdown`,
+`pwrmgr.shutdown.test`, `acpid.power`, `acpid.power.test`, `timed.test`, `stopsrc.ctl.test`,
+`swapd.restore`, `sessiond.operator`, `sessiond.console`, `sessiond.shutdown` and `crashd.core`).
+`vfsd.deny` and `svcmgr.grant` carry no authority but are seed-only too: they are svctest's test
+twins, reached only through svctest's recipe. `vfsd.sessions` and `logd.sessions` are SENDs of the
+session-minter kind of vfsd and logd; sessiond's recipes seed both, and `timed` besides, and
+svctest's seeds `vfsd.sessions.test` and `logd.sessions.test`. vfsd and logd serve their
+session-minter labels on their minter kinds ([vfsd's IPC
+interface](../../vfsd/docs/vfs-ipc-interface.md) § Session minter; [logd's IPC
+interface](../../logd/docs/ipc-interface.md) § Session minter), on which sessiond opens every
+session's vfsd endpoint and log endpoint. `svcmgr.grant` is a `SEND|GRANT` on svcmgr's own service
+endpoint under the published `svcmgr` badge, through which svctest sends requests that carry caps,
+which svcmgr deletes. A seed-only name reaches a process only through a recipe's `seed = ...` line,
+which svcmgr resolves itself, so its authority stays with the recipes that seed it
 ([service-definitions.md § `seed`](service-definitions.md#seed)). A seed is `SEND` except
 `devmgr.bind`, `memmgr.swap`, `memmgr.hold`, `logd.query`, `logd.follow`, `svcmgr.grant`, the four
 session-minter names (`vfsd.sessions`, `logd.sessions` and their `.test` twins) and each `:grant`

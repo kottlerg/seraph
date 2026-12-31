@@ -8,6 +8,8 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+# `Sending`, which sending of a request an answer is to (`hold`).
+held-disk = { path = "../../../shared/held-disk" }
 # The session minter's wire types (`Minter`, `SessionId`, `RootPath`) and
 # bounds the records are sized by.
 ipc = { path = "../../../shared/ipc" }

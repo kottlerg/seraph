@@ -340,20 +340,21 @@ responsibilities are:
   takes. Five registry worker threads (`REGISTRY_WORKERS`, a concurrency setting that bounds no
   capacity) receive on the registry endpoint once the boot batch has settled, each on its own IPC
   buffer page ([shared/recv-pool](../../../shared/recv-pool/README.md)); vfsd's block class probes,
-  and every query of the serial and framebuffer drivers, wait in the registry endpoint's queue until
-  then. A request that leaves work for the control thread (`SET_DRIVERS_DIR`'s drivers-directory
-  pass and on-disk settle, and `BIND_DRIVERS`'s pass and settle) posts it as a job and replies; the
-  control thread runs it. A query whose answer names no driver (an ordinal past the class's last
-  served driver, so `NO_DEVICE`) waits while a posted job is not done, and, for at most
-  `WITHDRAWAL_WAIT` in all, while a withdrawal of its own class's driver that a restart may follow
-  is not over (§ Driver Restart). It is then answered, `NO_DEVICE` when the class still has no
-  driver there, and a later start signals the class's watchers. So a query received after
+  and every query of the serial and framebuffer drivers, wait in the registry endpoint's queue
+  until then. A request that leaves work for the control thread (`SET_DRIVERS_DIR`'s
+  drivers-directory pass and on-disk settle, and `BIND_DRIVERS`'s pass and settle) posts it as a
+  job and replies; the control thread runs it. A query whose answer names no driver (an ordinal
+  past the class's last served driver, so `NO_DEVICE`) waits while a posted job is not done, and,
+  for at most `WITHDRAWAL_WAIT` in all, while a withdrawal of its own class's driver that a restart
+  may follow is not over (§ Driver Restart). It is then answered, `NO_DEVICE` when the class still
+  has no driver there, and a later start signals the class's watchers. So a query received after
   `SET_DRIVERS_DIR`'s reply sees the on-disk batch's drivers, at most the settle bound plus the
   bound of each withdrawn device's reset (§ Withdrawal) after its pass, with no such withdrawal
   under way. A query whose answer names a driver, live or withdrawn, is answered at once, during a
   settle too: a class's ordinals only grow, so that answer is final. The requests that wait are
   bounded, so they never hold every worker (§ Registry Workers). The workers and the control thread
-  share the served drivers under one lock, under which no thread makes an IPC call or logs; a reply
+  share the served drivers under one lock, under which no thread logs or makes an IPC call but the
+  heap's to memmgr, which never calls devmgr, when a table added to under it grows; a reply
   carrying a SEND derived from a driver's endpoint is sent while the lock is held, so a withdrawal,
   which takes the driver out under the lock and ends its endpoint after, cannot delete that SEND
   before the reply. Such a reply would otherwise reach its caller as `IPC_REPLY_TRANSFER_FAILED`
@@ -472,14 +473,16 @@ responsibilities are:
   ordinals, waits for a settle as the query does, and logs nothing. vfsd
   asks it of each disk it holds ([services/vfsd/README.md](../../vfsd/README.md)).
 
-  `QUERY_DEVICE_PHASE` on a class SEND of the `block` class answers whether the device phase of a
-  system sleep is open, or how long ago the last one ended
-  ([docs/power-management.md](../../../docs/power-management.md#devices) § Devices). The control
-  thread records the opening before the phase's first step acts on a driver, and the end with its
-  last, in the registry's state (`firmware::phase::Record`), and a worker answers from that record,
-  so the answer comes during the phase too and waits for nothing. A class SEND of another class is
-  refused `INVALID_REQUEST`, so no holder learns of a sleep that does not hold a disk's class. vfsd
-  asks it before it takes a silent filesystem driver for a failed one
+  `QUERY_DEVICE_PHASE`, on a client badge that carries `PHASE_QUERY`, answers whether the device
+  phase of a system sleep is open, or how long ago the last one ended, and names no device and no
+  owner of the phase ([docs/power-management.md](../../../docs/power-management.md#devices) §
+  Devices). `PHASE_QUERY` (right 7 of the registry's client kind) gates that label and no other:
+  init mints it for vfsd, and svcmgr for the seed-only name `devmgr.phase`. The control thread
+  records the opening before the phase's first step acts on a driver, and the end with its last, in
+  the registry's state (`firmware::phase::Record`), and a worker answers from that record, so the
+  answer comes during the phase too and waits for nothing, and takes no slot of devmgr's `CSpace`
+  (`firmware::headroom::registry_takes_slots`). vfsd asks it before it takes a silent filesystem
+  driver for a failed one
   ([namespace-composition.md](../../vfsd/docs/namespace-composition.md#a-held-disk) § A held disk).
   The handler logs nothing.
 
@@ -600,7 +603,7 @@ derivation on RISC-V). Init's side of the transfer is summarized in [services/in
 
 | Capability | Rights | Purpose |
 |---|---|---|
-| Endpoint (devmgr registry, round 1 `caps[0]`) | `RIGHTS_ALL` (incl. Recv, Send, Grant) | Service endpoint for the device-registry IPC: devmgr serves the client queries (`QUERY_DEVICE`, `WATCH_CLASS`, `DECLINE_RESTART`, `QUERY_DEVICE_LOCATION` and `QUERY_DEVICE_PHASE`, on a class SEND; `MINT_CLASS_SEND`, `QUERY_ACPI_TABLE`, `QUERY_SHUTDOWN_DEVICE`, `QUERY_HOST_BRIDGE`), acpid's labels (`QUERY_ACPI_RESOURCES`, `ACPI_REGION_GRANT`, `ACPI_PCI_CONFIG`, `OSC_RESULT`, `BRIDGE_WINDOWS`, `PRT_TABLE`, `ACPI_HOTPLUG`), `SET_DRIVERS_DIR`, and `BIND_DRIVERS` on it; every driver's query cap, for `QUERY_DEVICE_INFO` and `DRIVER_READY`, is on its settle batch's private endpoint instead (above). `BIND_DRIVERS` is gated on `BIND_AUTHORITY`, which only the `devmgr.bind` cap carries: a seed-only name svctest alone seeds. |
+| Endpoint (devmgr registry, round 1 `caps[0]`) | `RIGHTS_ALL` (incl. Recv, Send, Grant) | Service endpoint for the device-registry IPC: devmgr serves the client queries (`QUERY_DEVICE`, `WATCH_CLASS`, `DECLINE_RESTART` and `QUERY_DEVICE_LOCATION`, on a class SEND; `QUERY_DEVICE_PHASE`, `MINT_CLASS_SEND`, `QUERY_ACPI_TABLE`, `QUERY_SHUTDOWN_DEVICE`, `QUERY_HOST_BRIDGE`), acpid's labels (`QUERY_ACPI_RESOURCES`, `ACPI_REGION_GRANT`, `ACPI_PCI_CONFIG`, `OSC_RESULT`, `BRIDGE_WINDOWS`, `PRT_TABLE`, `ACPI_HOTPLUG`), `SET_DRIVERS_DIR`, and `BIND_DRIVERS` on it; every driver's query cap, for `QUERY_DEVICE_INFO` and `DRIVER_READY`, is on its settle batch's private endpoint instead (above). `BIND_DRIVERS` is gated on `BIND_AUTHORITY`, which only the `devmgr.bind` cap carries: a seed-only name svctest alone seeds. |
 | Mmio (one per boot-provided aperture) | Map, Write | Per-device BAR / register caps derived from it, over ranges devmgr gives out once, for drivers, and into each IOMMU unit's register cap (a VT-d unit's register page, a RISC-V IOMMU's BAR 0 page), which devmgr delivers to the IOMMU driver, keeping its own for a restart; the ECAM windows carved from them stay devmgr's, from which it derives the configuration page of each function devmgr binds a driver to, which devmgr keeps to write its Command register (above) |
 | Interrupt (full-rights derivation of init's root IRQ range) | Notify, Mint | Per-line Interrupt caps derived from it (`SYS_CAP_DERIVE` with a range), each routed with `SYS_IRQ_ROUTE` when derived and kept for the boot, whose derivations are delegated to drivers; mint message-signaled targets with `SYS_IRQ_MSG_ALLOC` through a copy carrying `RIGHTS_IRQ_MINT` alone, derived at startup ([docs/device-management.md](../../../docs/device-management.md#message-signaled-interrupts) § Message-Signaled Interrupts) |
 | IoPort (x86-64, full-rights derivation of init's root) | Use / carve | Carve narrow per-driver port caps (a platform record's `IoPort` resource, such as CMOS or COM1) and acpid's FADT register-block ports |
@@ -691,9 +694,10 @@ of those arena pages funded.
 devmgr holds it before each turn of the control thread's loop (acpid's requests, hotplug jobs,
 withdrawals, and the bind passes they start), before each record's carves (PCI and platform), before
 each driver spawn (the IOMMU driver's included), before each hotplug slot's grant and each hotplug
-add job, before each registry request a worker serves, and before each DMA request. A failed top-up
-is retried at the next hold; the control thread logs a run of them once, whichever thread's top-up
-failed.
+add job, before each registry request a worker serves but one that takes no slot
+(`QUERY_DEVICE_PHASE`; `firmware::headroom::registry_takes_slots`), and before each DMA request. A
+failed top-up is retried at the next hold; the control thread logs a run of them once, whichever
+thread's top-up failed.
 
 While the headroom is short of the mark and its top-up was refused, devmgr takes no capability it
 would keep, so the slots left and the IPC receive reserve the next top-up's reply needs stay free: a

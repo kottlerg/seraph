@@ -786,21 +786,17 @@ pub const ABORT_STEP: u64 = 36;
 /// Query whether a system sleep holds the disks: whether a device phase
 /// ([`SLEEP_STEP`]) is open, or how long ago the last one ended. A `block`
 /// driver is kept through the phase and answers nothing of a held disk until
-/// it is resumed, so vfsd, which bounds its waits on a filesystem driver, asks
-/// here before it takes a silent one for a failed one
-/// (services/vfsd/docs/namespace-composition.md § A held disk).
+/// it is resumed, so a client that bounds its waits on a server of files asks
+/// here before it takes a silent one for a failed one (shared/held-disk).
 ///
-/// Served on a class SEND ([`MINT_CLASS_SEND`]) of the class
-/// [`PHASE_CLASS`] alone. Request: no data. Reply
+/// Served on a client badge holding [`PHASE_QUERY`]. Request: no data. Reply
 /// ([`super::devmgr_errors::SUCCESS`]): `data[0..2]` as [`DevicePhase::words`]
-/// packs them; no cap. The phase is open from before the first driver is
-/// suspended until the last one is resumed or lost. devmgr answers it during
-/// the phase too, and never makes it wait. A class SEND of any other class is
-/// refused [`super::devmgr_errors::INVALID_REQUEST`]. The handler logs nothing,
-/// as [`QUERY_DEVICE`]'s does not.
+/// packs them; no cap, and nothing that names a device or the phase's owner.
+/// The phase is open from before the first driver is suspended until the last
+/// one is resumed or lost. devmgr answers it during the phase too, never makes
+/// it wait, and takes no capability slot for it. The handler logs nothing, as
+/// [`QUERY_DEVICE`]'s does not.
 pub const QUERY_DEVICE_PHASE: u64 = 37;
-/// The class whose SENDs [`QUERY_DEVICE_PHASE`] is served on.
-pub const PHASE_CLASS: &str = "block";
 
 /// What [`QUERY_DEVICE_PHASE`] answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -921,6 +917,11 @@ pub const ACPI_AUTHORITY: Rights = Rights::bit::<5>();
 /// it publishes seed-only as [`crate::published_names::DEVMGR_SLEEP`], which
 /// svctest alone seeds.
 pub const SLEEP_AUTHORITY: Rights = Rights::bit::<6>();
+/// Right gating [`QUERY_DEVICE_PHASE`], and nothing else. Every holder has it
+/// alone: vfsd, for which init mints it from the devmgr-registry source it
+/// holds, and whoever seeds [`crate::published_names::DEVMGR_PHASE`], the
+/// seed-only name svcmgr publishes it as.
+pub const PHASE_QUERY: Rights = Rights::bit::<7>();
 /// The threads of acpid that call devmgr, each with one request at a time: its
 /// evaluation thread and its hotplug thread. acpid makes exactly this many
 /// handles on its SEND, one per thread, and devmgr admits as many requests of
@@ -936,7 +937,8 @@ pub const CLIENT_RIGHTS: Rights = REGISTRY_QUERY_AUTHORITY
     .union(BIND_AUTHORITY)
     .union(CLASS_AUTHORITY)
     .union(ACPI_AUTHORITY)
-    .union(SLEEP_AUTHORITY);
+    .union(SLEEP_AUTHORITY)
+    .union(PHASE_QUERY);
 
 /// The class kind of the registry endpoint: a class SEND
 /// ([`MINT_CLASS_SEND`]), whose identity is the class's slot in devmgr's
@@ -1186,11 +1188,16 @@ const REGISTRY_ROWS: [Row<RegistryOp>; 21] = [
         SLEEP_AUTHORITY,
         Count::exactly(0),
     ),
+    client_row(
+        RegistryOp::DevicePhase,
+        QUERY_DEVICE_PHASE,
+        PHASE_QUERY,
+        Count::exactly(0),
+    ),
     class_row(RegistryOp::Device, QUERY_DEVICE, 1),
     class_row(RegistryOp::WatchClass, WATCH_CLASS, 0),
     class_row(RegistryOp::DeclineRestart, DECLINE_RESTART, 1),
     class_row(RegistryOp::DeviceLocation, QUERY_DEVICE_LOCATION, 1),
-    class_row(RegistryOp::DevicePhase, QUERY_DEVICE_PHASE, 0),
 ];
 
 /// The table devmgr checks every request on the registry endpoint against:
@@ -1218,11 +1225,11 @@ pub const REGISTRY_LABELS: [u64; 21] = [
     SLEEP_STEP,
     WAKE_STEP,
     ABORT_STEP,
+    QUERY_DEVICE_PHASE,
     QUERY_DEVICE,
     WATCH_CLASS,
     DECLINE_RESTART,
     QUERY_DEVICE_LOCATION,
-    QUERY_DEVICE_PHASE,
 ];
 
 const _: () = core::assert!(
@@ -1801,11 +1808,11 @@ mod tests
             (SLEEP_STEP, Some(SLEEP_AUTHORITY), [1, 1], [0, 0]),
             (WAKE_STEP, Some(SLEEP_AUTHORITY), [0, 0], [0, 0]),
             (ABORT_STEP, Some(SLEEP_AUTHORITY), [0, 0], [0, 0]),
+            (QUERY_DEVICE_PHASE, Some(PHASE_QUERY), [0, 0], [0, 0]),
             (QUERY_DEVICE, None, [1, 1], [0, 0]),
             (WATCH_CLASS, None, [0, 0], [0, 0]),
             (DECLINE_RESTART, None, [1, 1], [0, 0]),
             (QUERY_DEVICE_LOCATION, None, [1, 1], [0, 0]),
-            (QUERY_DEVICE_PHASE, None, [0, 0], [0, 0]),
         ]
     }
 
@@ -1847,6 +1854,32 @@ mod tests
                 Some(Refusal::UnknownLabel),
                 "label {label}"
             );
+        }
+    }
+
+    // Defect caught: the right to ask about a sleep reaching a driver, a class or
+    // a step of the sleep too.
+    #[test]
+    fn the_phase_right_admits_the_phase_query_alone()
+    {
+        use devmgr_labels::*;
+        let badge = authority_badge(PHASE_QUERY);
+        for (label, right, words, caps) in registry_labels()
+        {
+            let expected = match right
+            {
+                Some(PHASE_QUERY) => None,
+                Some(_) => Some(Refusal::MissingRight),
+                None => Some(Refusal::WrongKind),
+            };
+            assert_eq!(expected.is_none(), label == QUERY_DEVICE_PHASE);
+            // Of its own shape, and of any other, which is judged later.
+            for (words, caps) in [(words[0], caps[0]), (64, 4)]
+            {
+                let refusal = REGISTRY_TABLE.admit(label, badge, words, caps).err();
+                let expected = expected.or((words == 64).then_some(Refusal::WordCount));
+                assert_eq!(refusal, expected, "label {label}, {words} words");
+            }
         }
     }
 

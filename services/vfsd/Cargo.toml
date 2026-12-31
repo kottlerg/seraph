@@ -21,6 +21,9 @@ cap-reaper = { path = "../../shared/cap-reaper" }
 gpt = { path = "gpt", package = "vfsd-gpt" }
 # Pure host-tested cut-off of a partition grant (revoke, retire, delete).
 grant = { path = "grant", package = "vfsd-grant" }
+# The rule by which a wait on a filesystem driver lets a system sleep's device
+# phase pass.
+held-disk = { path = "../../shared/held-disk" }
 ipc = { path = "../../shared/ipc" }
 namespace-protocol = { path = "../../shared/namespace-protocol" }
 # The walk to the storage statement.

@@ -420,19 +420,21 @@ bound of that `RESUME` is treated as in § Failure after the wake.
   `virtio-blk` answers them throughout the phase, so the bound tells a failed driver from a held
   one: a partition is registered and retired as ever, and a read of a partition table is answered
   that the disk serves no transfer yet.
-- **A mount of a held disk that was not read yet** is the one exception. vfsd trusts a `block`
-  driver less than itself, and a driver can say without end that it is held, so vfsd waits 5 s
-  (`REGION_WAIT`), sets the disk aside unread and goes on. A `MOUNT` or a `GET_SWAP_PARTITION` that
-  names a partition of the disk fails until then, and each later one looks at the disk again, so the
-  first after the wake finds it.
+- **The swap partition of a held disk that was not read yet** is the one exception. vfsd trusts a
+  `block` driver less than itself, and a driver can say without end that it is held, so vfsd waits 5
+  s (`REGION_WAIT`), sets the disk aside unread and goes on. A `GET_SWAP_PARTITION` for a partition
+  of the disk fails until the wake, and each later one looks at the disk again, so the first after
+  the wake finds it. A `MOUNT` waits the device phase out before it looks for its partition, or is
+  refused `BUSY` when every other thread of vfsd's service endpoint waits too.
 - **A filesystem driver** waits for its disk without a bound, and answers nothing meanwhile. vfsd
   bounds its calls to one, asks devmgr when a bound has passed whether a device phase is open
-  (`devmgr_labels::QUERY_DEVICE_PHASE`, on its `block` class SEND), and then waits the phase out
-  and sends the request again with its whole bound. A lookup, a listing, a mount and an unmount so
-  see a delay alone. A change to a directory cannot be sent twice: one that the driver had already
-  taken when the phase began fails, its outcome not known, when the phase keeps its answer back past
-  vfsd's 10 s. When many requests wait at once, vfsd answers some that they are to be sent again, to
-  keep a thread for the requests that need no disk
+  (`devmgr_labels::QUERY_DEVICE_PHASE`, on a SEND of its own that carries `PHASE_QUERY`), and then
+  waits the phase out and sends the request again with its whole bound
+  ([shared/held-disk](../shared/held-disk/README.md)). A lookup, a listing, a mount and an unmount
+  so see a delay alone. A change to a directory cannot be sent twice: one that the driver had
+  already taken when the phase began fails, its outcome not known, when the phase keeps its answer
+  back past vfsd's 10 s. When many requests wait at once, vfsd answers some that they are to be sent
+  again, to keep a thread for the requests that need no disk
   ([namespace-composition.md](../services/vfsd/docs/namespace-composition.md#a-held-disk) § A held
   disk). Services that bound their own calls to a filesystem driver do not ask, and a phase longer
   than their bounds fails those calls ([#2817](https://github.com/kottlerg/seraph/issues/2817)).

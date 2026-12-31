@@ -99,6 +99,7 @@ members = [
     "shared/objsig",
     "shared/font",
     "shared/mmio",
+    "shared/held-disk",
     "shared/hwrng-protocol",
     "shared/namespace-protocol",
     "shared/process-layout",

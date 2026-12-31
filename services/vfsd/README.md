@@ -31,8 +31,8 @@ vfsd/
 │                            # minters' sessions: the session table, anchors, owners watches,
 │                            # each session's endpoints to the fs drivers it reaches, the wait
 │                            # sets of the sessions' receive sides, what a session's end
-│                            # waits for each driver, and how a driver a sleep's hold keeps
-│                            # silent is told from a failed one
+│                            # waits for each driver, and how many threads of an endpoint
+│                            # may wait for a disk that a sleep holds
 ├── swap/                    # `vfsd-swap` crate: pure host-tested swap-partition hand-out
 ├── src/
 │   ├── main.rs              # Entry, root self-mount, service + namespace loops, MOUNT,

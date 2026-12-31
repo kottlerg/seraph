@@ -25,9 +25,9 @@
 use std::cell::Cell;
 use std::time::Duration;
 
+use held_disk::{Next, Phase, Sending, expired};
 use ipc::IpcMessage;
 use namespace_protocol::NsError;
-use session::hold::{Next, Phase, Sending, expired};
 use syscall_abi::SyscallError;
 
 use crate::hold::{Hold, Server, pause, server};
@@ -297,7 +297,7 @@ impl<'a> Deadline<'a>
             return None;
         }
         let mut last = None;
-        session::hold::send(
+        held_disk::send(
             |sending| {
                 let came_to = attempt(sending);
                 if unanswered(&came_to)
@@ -351,7 +351,7 @@ impl Drop for Deadline<'_>
     }
 }
 
-impl session::hold::Waiter for Deadline<'_>
+impl held_disk::Waiter for Deadline<'_>
 {
     fn now(&self) -> Duration
     {

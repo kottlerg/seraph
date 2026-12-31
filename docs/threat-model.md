@@ -269,6 +269,16 @@ service executes as built, since procmgr verified it.
   `acpid_request` (`services/devmgr/firmware/src/acpid_request.rs`), each held to its layout under
   the parser rule, and the words of the other requests devmgr answers without its control thread by
   `worker_request` (`services/devmgr/firmware/src/worker_request.rs`), held to theirs the same way.
+- A SEND that carries `PHASE_QUERY` reaches one label of devmgr's registry endpoint,
+  `QUERY_DEVICE_PHASE`, which names no device. Any other request on it costs devmgr the gate's
+  check and the refusal. An answered one costs the check, one read of a record under the registry's
+  lock, which no holder keeps across an IPC call but the heap's to memmgr when a table it adds to
+  grows, and the reply: no allocation, no capability slot (`registry_takes_slots` in
+  `services/devmgr/firmware/src/headroom.rs`), none of the places of requests that wait
+  (`services/devmgr/firmware/src/waits.rs`), and the same work however many devices there are. An
+  endpoint's callers are served in the order they arrive and a thread has one call at a time, so a
+  holder that asks without end delays another's request by at most one such answer for each of its
+  threads, and cannot keep the worker devmgr leaves free of waiting requests from it.
 - devmgr gives acpid an interrupt line only as its own reading of the firmware's tables describes
   it: the SCI by the FADT, and an interrupt that the `_CRS` of a Generic Event Device names in the
   DSDT or an SSDT, with that reading's trigger and polarity. What acpid asks for selects from that
@@ -659,7 +669,7 @@ service executes as built, since procmgr verified it.
   or a session's endpoint, and each `PATH_ROOT`, one for all its waits on filesystem drivers
   (`services/vfsd/src/deadline.rs`), which a system sleep that holds the disks extends, as it does
   the bounds of the probe and the `FS_UNMOUNT`, on devmgr's word alone and never a driver's
-  (`services/vfsd/session/src/hold.rs`). The calls these bounds end are also in
+  (`shared/held-disk/src/lib.rs`). The calls these bounds end are also in
   `services/devmgr/src/bind.rs`, `services/devmgr/src/platform.rs`, `services/devmgr/src/spawn.rs`
   and `services/devmgr/src/iommu.rs`, `services/vfsd/src/partition.rs`,
   `services/vfsd/src/worker_pool.rs`, `services/vfsd/src/sessions/mod.rs` and

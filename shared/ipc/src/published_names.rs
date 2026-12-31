@@ -164,6 +164,13 @@ pub const DEVMGR_ACPI: &[u8] = b"devmgr.acpi";
 /// role; no shipped recipe holds it (xtask/src/layers.rs).
 pub const DEVMGR_SLEEP: &[u8] = b"devmgr.sleep";
 
+/// SEND on devmgr's registry endpoint with a client badge carrying
+/// `devmgr_labels::PHASE_QUERY` alone: whether a system sleep holds the disks
+/// (`devmgr_labels::QUERY_DEVICE_PHASE`), and no other label. Seed-only, for a
+/// client that bounds its waits on a server of files (shared/held-disk). vfsd,
+/// which svcmgr does not start, has its own from init.
+pub const DEVMGR_PHASE: &[u8] = b"devmgr.phase";
+
 /// SEND on acpid's service endpoint with a client badge carrying
 /// `acpid_labels::POWER_AUTHORITY`: `acpid_labels::SLEEP`, `acpid_labels::QUERY_SLEEP`,
 /// `acpid_labels::RESET` and `acpid_labels::WAIT_EVENT`. Seed-only and seeded

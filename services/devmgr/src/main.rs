@@ -453,9 +453,10 @@ fn now_ms() -> u64
 /// [`REGISTRY_WORKERS`] threads of a [`recv_pool::RecvPool`] on the registry
 /// endpoint, each serving the requests the request gate admits
 /// (`ipc::devmgr_labels::REGISTRY_TABLE`) with [`Registry::handle`], which
-/// first holds devmgr's `CSpace` headroom ([`headroom::hold`]). Exits,
-/// logged, when none can be started; fewer serve, logged, when some cannot,
-/// and admit fewer requests that wait ([`Waits::set_workers`]).
+/// first holds devmgr's `CSpace` headroom ([`headroom::hold`]) for a request
+/// that takes slots. Exits, logged, when none can be started; fewer serve,
+/// logged, when some cannot, and admit fewer requests that wait
+/// ([`Waits::set_workers`]).
 fn start_registry_workers(registry: &Arc<Registry>)
 {
     let pool = {
@@ -1020,17 +1021,23 @@ impl RegistryState
 /// from and the control thread fills, and the read-only authority the
 /// workers serve from beside it.
 ///
-/// Lock order: the state lock is a leaf. While it is held a thread makes no
-/// IPC call, logs nothing (a log line takes the log sender's lock, and is a
-/// call to logd, which may itself be waiting on a registry query, where the
-/// sender could not be started), spawns no thread, and takes no other lock;
-/// it runs only table operations and syscalls that do not block. A worker
-/// replies with a SEND derived from a served driver's endpoint before it
-/// releases the lock (a reply does not block), so a withdrawal's end of the
-/// endpoint cannot delete the derived cap, and the slot be reused, between the
-/// derivation and the reply. A withdrawal takes its driver out of the table
-/// under the lock, leaving its tombstone, and makes its IPC once the lock is
-/// released; no query reaches the driver from then on.
+/// Lock order: the state lock is taken before no lock but two. One is the
+/// heap's, which a table that grows under it takes, and which may call memmgr
+/// (`docs/ipc-design.md` § Multi-threaded servers: memmgr never calls devmgr,
+/// so the call back that section forbids cannot come). The other is the link's
+/// of the [`iommu::IommuClient`], which [`ServedDrivers::serve_ready`] takes to
+/// see whether the driver failed, and under which no other lock is taken and no
+/// call made. While the state lock is held a thread makes no other IPC call,
+/// logs nothing (a log line takes the log sender's lock, and is a call to logd,
+/// which may itself be waiting on a registry query, where the sender could not
+/// be started), spawns no thread, and takes no other lock; it runs only table
+/// operations and syscalls that do not block. A worker replies with a SEND
+/// derived from a served driver's endpoint before it releases the lock (a reply
+/// does not block), so a withdrawal's end of the endpoint cannot delete the
+/// derived cap, and the slot be reused, between the derivation and the reply. A
+/// withdrawal takes its driver out of the table under the lock, leaving its
+/// tombstone, and makes its IPC once the lock is released; no query reaches the
+/// driver from then on.
 struct Registry
 {
     state: Mutex<RegistryState>,
@@ -1700,11 +1707,14 @@ impl Registry
     /// page is `ipc_buf`, replying before it returns. Of the request's
     /// caps, `SET_DRIVERS_DIR`'s and `BIND_DRIVERS`'s handlers own the release;
     /// no other label admits one. devmgr first holds its `CSpace` headroom
-    /// ([`headroom::hold`]); when that is refused, a request that would keep
-    /// slots is refused (`firmware::headroom::registry_refusal`).
+    /// ([`headroom::hold`]) for a request that takes slots
+    /// (`firmware::headroom::registry_takes_slots`); when that is refused, a
+    /// request that would keep slots is refused
+    /// (`firmware::headroom::registry_refusal`).
     fn handle(&self, req: &Admitted<'_, RegistryOp>, ipc_buf: *mut u64, reply: &mut Reply)
     {
-        if !headroom::hold()
+        if firmware::headroom::registry_takes_slots(req.op())
+            && !headroom::hold()
             && let Some(code) = firmware::headroom::registry_refusal(req.op())
         {
             reply.set_status(code);
@@ -1749,7 +1759,7 @@ impl Registry
             RegistryOp::WatchClass => self.watch_class(req, reply),
             RegistryOp::DeclineRestart => self.decline_restart(req, reply),
             RegistryOp::DeviceLocation => self.query_device_location(req, reply),
-            RegistryOp::DevicePhase => self.query_device_phase(req, reply),
+            RegistryOp::DevicePhase => self.query_device_phase(reply),
         }
     }
 
@@ -2044,31 +2054,12 @@ impl Registry
 
     /// `QUERY_DEVICE_PHASE`: reply whether a system sleep's device phase is
     /// open, or when the last one ended, from the record the control thread
-    /// keeps, so no answer waits for a step of the phase. Refused on a class
-    /// SEND of another class than `block`, whose holders alone wait for a
-    /// disk. Logs nothing, as `QUERY_DEVICE` does not.
-    fn query_device_phase(&self, req: &Admitted<'_, RegistryOp>, reply: &mut Reply)
+    /// keeps, so no answer waits for a step of the phase. A holder of the right
+    /// may ask as often as it likes, so an answer takes no slot and none of the
+    /// workers' waiting places. Logs nothing, as `QUERY_DEVICE` does not.
+    fn query_device_phase(&self, reply: &mut Reply)
     {
-        let ClassBadge { slot, .. } = match self.class_of(req)
-        {
-            Ok(class) => class,
-            Err(code) => return reply.set_status(code),
-        };
-        let phase = {
-            let state = self.lock();
-            state
-                .served
-                .classes
-                .name(slot)
-                .filter(|name| name.as_str() == ipc::devmgr_labels::PHASE_CLASS)
-                .map(|_| state.phase.answer(now_ms()))
-        };
-        let Some(phase) = phase
-        else
-        {
-            reply.set_status(ipc::devmgr_errors::INVALID_REQUEST);
-            return;
-        };
+        let phase = self.lock().phase.answer(now_ms());
         let [state, ago_ms] = phase.words();
         reply.set(
             IpcMessage::builder(ipc::devmgr_errors::SUCCESS)

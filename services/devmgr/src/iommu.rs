@@ -234,7 +234,8 @@ impl Until
 ///
 /// Every lock is a leaf: none is held while another of the client's is
 /// taken, or across an IPC. The DMA thread takes the link's inside the DMA
-/// table's ([`Self::serves`]).
+/// table's ([`Self::serves`]), and the thread that serves a started driver
+/// takes it inside the registry's state lock ([`Self::failed`]).
 pub struct IommuClient
 {
     link: Mutex<Link>,

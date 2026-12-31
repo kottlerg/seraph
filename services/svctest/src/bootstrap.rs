@@ -131,15 +131,18 @@ pub struct Caps
     /// SEND on devmgr's registry endpoint whose client badge carries
     /// `SLEEP_AUTHORITY` alone (`devmgr.sleep`), in slot 34.
     pub devmgr_sleep: u64,
+    /// SEND on devmgr's registry endpoint whose client badge carries
+    /// `PHASE_QUERY` alone (`devmgr.phase`), in slot 35.
+    pub devmgr_phase: u64,
     /// `DEBUG_AUTHORITY`-badged `SEND|GRANT` on procmgr, which the recipe's
-    /// `debug_authority = yes` delivers in slot 35, after the seeds.
+    /// `debug_authority = yes` delivers in slot 36, after the seeds.
     pub debug_authority: u64,
     /// SEND of the stop kind on svcmgr's stop endpoint (`STOP_BADGE`),
-    /// which the recipe's `stop_authority = yes` delivers in slot 36, after
+    /// which the recipe's `stop_authority = yes` delivers in slot 37, after
     /// the debug-authority slot.
     pub stop_authority: u64,
     /// A `PmuControl` copy carrying `Configure`, which the recipe's
-    /// `pmu_authority = yes` delivers in slot 37, after the stop-authority
+    /// `pmu_authority = yes` delivers in slot 38, after the stop-authority
     /// slot.
     pub pmu_authority: u64,
 }
@@ -169,7 +172,7 @@ fn request_round() -> Caps
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: IPC buffer is registered by `_start` and page-aligned by
     // the boot protocol.
-    // Thirty-five seeds and the debug-, stop- and PMU-authority slots take ten rounds; an
+    // Thirty-six seeds and the debug-, stop- and PMU-authority slots take ten rounds; an
     // absent slot decodes as `0`, and a round that does not decode leaves every slot `0`.
     let Ok(
         [
@@ -208,11 +211,12 @@ fn request_round() -> Caps
             stopsrc_ctl_test,
             sessiond_shutdown,
             devmgr_sleep,
+            devmgr_phase,
             debug_authority,
             stop_authority,
             pmu_authority,
         ],
-    ) = (unsafe { ipc::bootstrap::request_slots::<38>(info.creator_endpoint, ipc_buf) })
+    ) = (unsafe { ipc::bootstrap::request_slots::<39>(info.creator_endpoint, ipc_buf) })
     else
     {
         return caps;
@@ -252,6 +256,7 @@ fn request_round() -> Caps
     caps.stopsrc_ctl_test = stopsrc_ctl_test;
     caps.sessiond_shutdown = sessiond_shutdown;
     caps.devmgr_sleep = devmgr_sleep;
+    caps.devmgr_phase = devmgr_phase;
     caps.debug_authority = debug_authority;
     caps.stop_authority = stop_authority;
     caps.pmu_authority = pmu_authority;

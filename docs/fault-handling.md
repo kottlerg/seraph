@@ -148,15 +148,22 @@ own (e.g. an access to an unmapped page that is not a stale-TLB artifact), the k
 
 If the thread has **no** fault handler bound, the fault is terminal: the thread is killed with exit
 reason `EXIT_FAULT_BASE + <fault code>`, the behavior for all faults absent this mechanism, or, for
-a run-limit fault, `EXIT_RUN_LIMIT` ([Run-Limit Faults](#run-limit-faults)). A fault
-of a restartable syscall's copy of a user buffer is the exception: it fails that syscall with
+a run-limit fault, `EXIT_RUN_LIMIT` ([Run-Limit Faults](#run-limit-faults)). A fault of a
+restartable syscall's copy of a user buffer is the exception: it fails that syscall with
 `InvalidAddress` instead (see [Kernel Copies](#kernel-copies)). On x86-64, `#DF`, `#MC`, and a
-hardware NMI that finds no watchdog backtrace request pending are not the thread's faults: they
-are never delivered to a handler, record no exit reason, and halt the CPU they arrive on whatever
-ring they interrupt, leaving the interrupted thread `current` there with no death event posted.
-Voluntary exit codes occupy the disjoint range `[1, EXIT_FAULT_BASE)` below it (see
-[Process Lifecycle](process-lifecycle.md#exit-reason)), so a fault reason and a voluntary exit code
-can never alias; `ExitStatus::success()`/`code()` distinguish them without ambiguity.
+hardware NMI that finds no watchdog backtrace request pending are not the thread's faults: they are
+never delivered to a handler, record no exit reason, and halt the CPU they arrive on whatever ring
+they interrupt, leaving the interrupted thread `current` there with no death event posted. Voluntary
+exit codes occupy the disjoint range `[1, EXIT_FAULT_BASE)` below it (see [Process
+Lifecycle](process-lifecycle.md#exit-reason)), so a fault reason and a voluntary exit code can never
+alias; `ExitStatus::success()`/`code()` distinguish them without ambiguity.
+
+Before an `#MC` halts its CPU, the kernel prints the errors that CPU's machine-check banks hold.
+riscv64 has no machine check. A hart that has the hardware error exception (`scause` 19) raises it
+on the instruction that used the corrupt data, so from U-mode it is that thread's fault, delivered
+or terminal as any other, and from S-mode it is a kernel exception, which halts the hart. The SBI
+implementation chooses whether S-mode takes it, and any other hardware error is reported to that
+implementation alone.
 
 Fault delivery reuses the synchronous IPC machinery of [IPC Design](ipc-design.md): the
 suspended thread occupies the same role as a caller blocked awaiting a reply, and the

@@ -169,8 +169,9 @@ fn parse_priority_value(lineno: usize, value: &str, key: &'static str) -> Result
 /// `entropy_authority`, `pmu_authority` or `session_creator`, a
 /// `shutdown_actuator` that names no `provides` entry of the recipe of the
 /// client kind carrying a right without `:grant` (`provides::actuates`) or sits
-/// on a `restart = never` service, `oom_stop = yes` on a recipe the stop rule
-/// refuses (`super::stop::stop_refusal`), `stop_source` on a recipe without
+/// on a `restart = never` service or on one without `reserve = yes`,
+/// `oom_stop = yes` on a recipe the stop rule refuses
+/// (`super::stop::stop_refusal`), `stop_source` on a recipe without
 /// `provides`, with an unbadged `provides` entry, or with `restart = never`,
 /// `stop_endpoint = yes` without `stop_source`, `state = yes` under a namespace
 /// that does not reach the state directory, `sched_max` below `priority`), a
@@ -755,6 +756,16 @@ pub fn parse(name: &str, contents: &str) -> Result<Definition, ParseError>
         {
             return Err(ParseError::InvalidValue(0, oom_stop_refusal(refusal)));
         }
+    }
+    if shutdown_actuator.is_some() && !reserve
+    {
+        // The actuator drives a system sleep and is the last resort of a wake
+        // that fails: outside the reserve, memory at the growth floor ends it
+        // and refuses its restart.
+        return Err(ParseError::InvalidValue(
+            0,
+            "shutdown_actuator needs reserve = yes",
+        ));
     }
 
     // The service's own band must cover its starting level, so it can
@@ -1680,7 +1691,7 @@ sched_max = 12\n";
     {
         format!(
             "binary = /system/services/x\nrestart = on_failure\ncritical = no\nnamespace = none\n\
-             provides = {provides}\nshutdown_actuator = {name}\n"
+             provides = {provides}\nreserve = yes\nshutdown_actuator = {name}\n"
         )
     }
 
@@ -1762,6 +1773,29 @@ sched_max = 12\n";
         ));
     }
 
+    // Defect guarded: an actuator outside the system reserve, which memory at
+    // the growth floor ends, and whose restart it refuses, while a wake waits
+    // on it.
+    #[test]
+    fn a_shutdown_actuator_must_be_in_the_reserve()
+    {
+        let recipe = actuator_recipe("x.off:client+shutdown", "x.off");
+        assert!(parse("pwrmgr", &recipe).expect("actuator recipe").reserve);
+        for without in [
+            recipe.replace("reserve = yes\n", ""),
+            recipe.replace("reserve = yes", "reserve = no"),
+        ]
+        {
+            assert!(matches!(
+                parse("pwrmgr", &without),
+                Err(ParseError::InvalidValue(
+                    0,
+                    "shutdown_actuator needs reserve = yes"
+                ))
+            ));
+        }
+    }
+
     #[test]
     fn a_shutdown_actuator_value_is_one_name_given_once()
     {
@@ -1778,7 +1812,7 @@ sched_max = 12\n";
                 "pwrmgr",
                 &actuator_recipe("x.off:client+shutdown x.on:client+shutdown", "x.off x.on")
             ),
-            Err(ParseError::InvalidValue(6, _))
+            Err(ParseError::InvalidValue(7, _))
         ));
     }
 

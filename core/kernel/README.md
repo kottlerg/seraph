@@ -53,6 +53,7 @@ core/kernel/
 │   │   │   ├── interrupts.rs   # Phase 5 interrupt init, local APIC (xAPIC/x2APIC), IPIs
 │   │   │   ├── idt.rs          # IDT, ISR stubs, exception and IRQ handlers
 │   │   │   ├── ioapic.rs       # I/O APIC driver
+│   │   │   ├── machine_check.rs # Machine checks: enable and report; host-tested
 │   │   │   ├── timer.rs        # TSC-deadline / periodic-APIC timer for preemption
 │   │   │   ├── timer_rate.rs   # TSC rate source order and arithmetic, APIC timer rate; host-tested
 │   │   │   ├── syscall.rs      # SYSCALL/SYSRET entry glue

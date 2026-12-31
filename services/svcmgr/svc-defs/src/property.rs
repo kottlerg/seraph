@@ -351,10 +351,10 @@ fn entry_badge(service: &str, badge: u64) -> bool
 /// within the name bound and their badges of the forms the grammar mints,
 /// `GRANT` only on a badged entry; a stop source's entries all badged and the
 /// source restarted; a shutdown actuator's entry one of its own list, of the
-/// client kind with a right and without `GRANT`; every `seed` name within the
-/// name bound; a `state = yes` recipe's namespace reaching its state
-/// directory; and no session creator on the log sink, whose round has no slot
-/// for it.
+/// client kind with a right and without `GRANT`, and the actuator in the
+/// reserve; every `seed` name within the name bound; a `state = yes` recipe's
+/// namespace reaching its state directory; and no session creator on the log
+/// sink, whose round has no slot for it.
 pub(crate) fn recipe_holds(service: &str, text: &str)
 {
     let Ok(def) = parse(service, text)
@@ -440,6 +440,7 @@ fn definition_holds(service: &str, def: &Definition)
                 && actuates(p.badge, p.grant)),
             "a shutdown actuator outside its provides list"
         );
+        assert!(def.reserve, "a shutdown actuator outside the reserve");
     }
 }
 

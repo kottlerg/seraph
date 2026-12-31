@@ -174,6 +174,10 @@ Each feature is classified per architecture as one of:
   decision, its reason and its cost against Intel's advice are in
   [core/kernel/docs/transient-execution.md](../core/kernel/docs/transient-execution.md)
   § Data-operand-independent timing.
+- **Machine checks** (`#MC`, CPUID `01H` EDX[7]) and their banks (EDX[14]; AMD's scalable banks,
+  CPUID `80000007H` EBX[3], where it has them) — a CPU that has them prints a hardware error it
+  cannot correct and halts, on every CPU from its start ([fault-handling.md](fault-handling.md) §
+  Mechanism Overview). Without them nothing is reported.
 - **Performance counters** — the user performance counters of a `PmuControl` holder
   ([core/kernel/docs/perfmon.md](../core/kernel/docs/perfmon.md)): Intel architectural performance
   monitoring (CPUID leaf 0AH, version 1 or later) and AMD core counters (family 17h and later,

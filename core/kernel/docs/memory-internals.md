@@ -407,12 +407,13 @@ take a `Flushed`, which only the settling of an edit's invalidation returns.
 
 What an edit owes, each covering the ones before it (`Owed`):
 
-- **Nothing**, after a Fresh or a Widen rewrite (§ SMP TLB Shootdown), or a harvest that split no
-  large leaf.
-- **Leaves elsewhere**, after a Replace rewrite or a one-page unmap: the span's leaves on every
-  other CPU. The edit flushes the page on this CPU as it writes it.
-- **Leaves**, after a span unmap that cleared one, a withdrawal, or a look for a mapping's pages
-  that found none: the span's leaves on every CPU.
+- **Nothing**, after a Fresh or a Widen rewrite (§ SMP TLB Shootdown), an unmap or a withdrawal that
+  cleared no leaf, a look for a mapping's pages, or a harvest that split no large leaf. All of these
+  but the harvest owe leaves while an edit whose span meets theirs has its invalidation still to
+  come (below).
+- **Leaves elsewhere**, after a Replace rewrite or a one-page unmap that cleared the page: the
+  span's leaves on every other CPU. The edit flushes the page on this CPU as it writes it.
+- **Leaves**, after a span unmap or a withdrawal that cleared one: the span's leaves on every CPU.
 - **Tables**, after a span unmap that freed one: the span's leaves, and the cached entries that
   named the table, on every CPU.
 - **The space**, after a promotion, or a harvest that split a large leaf: every translation of the
@@ -426,22 +427,61 @@ invalidation also drops the entries that name tables (§ TLB Management).
 A piece collects the old frames as runs of contiguous frames in a batch of `RELEASE_RUNS` (16). When
 the batch fills, the edit settles its invalidation there, lowers the counts, and goes on.
 
-An edit releases `pt_lock` before it waits for other CPUs, except where a later holder of the lock
-relies on the wait being over:
+An edit releases `pt_lock` before it waits for other CPUs, except where it reuses a table, which no
+CPU may still walk:
 
-- **A span unmap** settles under the lock. A table it freed is handed out again only under the lock,
-  so no CPU reuses the frame before every CPU has dropped the entry that named it. And a later unmap
-  of the same span that finds nothing mapped invalidates nothing, so it must not return before the
-  earlier one's invalidation is done.
+- **A span unmap that freed a table** settles under the lock. The frame is handed out again only
+  under the lock, so no CPU reuses it before every CPU has dropped the entry that named it.
 - **A promotion** settles under the lock, since it then reads and keeps the tables it replaced
   (§ Large Leaves).
 
 The contended `pt_lock` path waits with interrupts enabled, so a CPU that waits for the lock still
-answers the shootdown. A one-page unmap and a withdrawal (`Edit::unmap_if_phys`) release the lock
-first, and so invalidate even when they find no page to unmap: another CPU can have cleared or
-remapped a page and not yet invalidated it. The look for a page of an `Mmio` mapping
-(`Edit::maps_if_phys`) does the same when it finds none, since the mapping's record, by which a
-withdrawal would find it, is then given up.
+answers the shootdown.
+
+**Edits whose invalidation is still to come.** Between the release of the lock and the end of its
+invalidation, an edit's change is in the tables while other CPUs still use what it replaced. A
+second edit can find the page so: an unmap or a withdrawal finds it cleared, a map finds it empty, a
+protect finds the rights it asks for, and the look for a page of an `Mmio` mapping
+(`Edit::maps_if_phys`), whose record is given up when it finds none, finds another frame. Each
+changes nothing another CPU can cache and would owe nothing, yet its caller may take its return to
+mean that no CPU uses the old translation. So the space records the span of each edit that made a
+change and has its invalidation still to come (`AddressSpace::in_flight`,
+`mm::page_table::SpansInFlight`). Such an edit records its span before it releases the lock and
+removes it once the invalidation has returned. An edit that changed nothing looks at the recorded
+spans under the lock (`Edit::release`): when one shares a page with its own span, it owes the leaves
+of its own span, on this CPU too unless it has flushed them there. It records nothing for that,
+since the span of the edit that made the change stays until no CPU uses what it replaced. If it did,
+edits that overlap and change nothing would make each other owe without end.
+
+When no recorded span meets the edit's own, no CPU uses an older translation of its span than the
+tables hold:
+
+- An edit changes no translation outside its span, the one it records. An unmap, a protect and a map
+  write only leaves of the span. Where they first demote a large leaf or take a contiguity group
+  apart (§ Large Leaves, § NAPOT Contiguity (RISC-V)), and where a promotion or a harvest replaces a
+  whole window, the pages outside the span keep their frame and their rights, so an entry another
+  CPU still holds for them is as good as the new one. A table is freed only when none of its entries
+  is in use.
+- Every earlier change that left an older translation in use was made under the lock, by an edit
+  that then either settled under the lock, before the reader could take it, or recorded its span
+  under the lock, where the reader, which took the lock later, sees it. The changes that do neither
+  leave none: a Fresh or a Widen rewrite, and a harvest, which keeps every frame and its rights.
+- The span is the whole one the edit covers, not the pages it has changed so far, and it stays
+  through every later hold of the lock by the same edit until its invalidation has returned.
+- A reader that no longer sees a span sees its removal, a Release the reader's Acquire load pairs
+  with, and that comes after every CPU has answered.
+
+The record has one word that names the slots in use, which is all that an edit reads when no
+invalidation is to come, and 32 slots (`SPANS`), each one word: the address of the span's first
+page, with the page count in the bits below it. A CPU has at most one span recorded, since
+preemption is disabled from the record to the removal, so a machine of 32 CPUs or fewer never runs
+out, and a slot comes free without any thread having to run. An edit that finds no slot is counted
+instead, and every edit that changed nothing owes while that count is not zero. The other answer to
+a full record, settling under the lock, would make each edit of the space wait for that edit's
+shootdown.
+
+So a map of empty pages beside another CPU's unmap interrupts no CPU, unless their spans meet or
+more than 32 CPUs edit the space at once.
 
 ### Interrupt Windows of the Mapping Syscalls
 
@@ -494,7 +534,8 @@ held from one piece to the next.
   tables when their last child goes, and a large leaf whose window lies wholly in the span is
   cleared whole, its demotion-stack frame freed to the pool (§ Large Leaves). Without it every table
   stays: a large leaf is demoted to its leaf table first, which the clear leaves linked. A piece
-  of an unmap that cleared no leaf and freed no table invalidates nothing.
+  of an unmap that cleared no leaf and freed no table invalidates nothing, unless an edit whose span
+  meets the piece has its invalidation still to come (§ Edits of an Address Space).
 - **Promotion.** `SYS_MEM_MAP` and `SYS_MEM_PROTECT` promote the 2 MiB windows a piece completed
   once the piece has ended, with no lock held, in `pt_lock` holds of at most `PROMOTE_BATCH` windows
   each, and take a window between two holds (§ Large Leaves).
@@ -861,14 +902,15 @@ When a mapping is modified in an address space that has active threads on other 
 entries on those CPUs may need invalidation. The leaf PTE is edited under the per-address-space
 `pt_lock`, which is then **released before** any cross-CPU work: holding it across the IPI ack-wait
 would serialize every concurrent map/unmap on the address space behind cross-CPU latency. A span
-unmap and a promotion hold it across the shootdown (§ Edits of an Address Space, which states why,
-what each edit owes and when it settles). A piece that writes its leaves one by one (§ Interrupt
-Windows of the Mapping Syscalls) makes the remote shootdowns its Replace rewrites owe as one, at the
-piece's end. The withdrawal of an `SYS_MMIO_MAP` mapping when its Mmio object is freed
-(`unmap_region_if_phys`) clears each 2 MiB piece's leaves under one `pt_lock` hold, skipping a page
-remapped to other memory, and invalidates the piece after releasing it, also when it cleared no
-leaf; it frees no page table and the device frames are never reallocated, so no reuse waits on it
-(see [capability-internals.md](capability-internals.md) § Mmio Mappings).
+unmap that freed a table, and a promotion, hold it across the shootdown (§ Edits of an Address
+Space, which states why, what each edit owes and when it settles). A piece that writes its leaves
+one by one (§ Interrupt Windows of the Mapping Syscalls) makes the remote shootdowns its Replace
+rewrites owe as one, at the piece's end. The withdrawal of an `SYS_MMIO_MAP` mapping when its Mmio
+object is freed (`unmap_region_if_phys`) clears each 2 MiB piece's leaves under one `pt_lock` hold,
+skipping a page remapped to other memory, and invalidates the piece after releasing it, when it
+cleared no leaf only while an edit whose span meets it has its invalidation still to come; it frees
+no page table and the device frames are never reallocated, so no reuse waits on it (see
+[capability-internals.md](capability-internals.md) § Mmio Mappings).
 
 The shootdown itself is lock-free — there is no global shootdown lock and no IPI
 payload. Each CPU owns a request slot. The initiator publishes `(root, virt, pages, tag)`
@@ -912,13 +954,14 @@ initiator sees it online and waits for it, or its flush follows the entry's edit
 The shootdown is **not** issued unconditionally. Each rewrite is classified as it
 commits (`MapOutcome`):
 
-- **Fresh** (no prior mapping) and **Widen** (same frame, strictly broader rights)
-  skip the remote shootdown. No remote CPU can hold an entry granting more than the
-  live PTE, so the worst case is a spurious fault the page-fault handler resolves by
-  re-walking the live PTE and retrying.
+- **Fresh** (no prior mapping) and **Widen** (same frame, strictly broader rights) skip the remote
+  shootdown. No remote CPU can hold an entry granting more than the live PTE, so the worst case is a
+  spurious fault the page-fault handler resolves by re-walking the live PTE and retrying. Such a
+  rewrite of a page whose Replace on another CPU has its own shootdown still to come issues one too
+  (§ Edits of an Address Space): until then a remote CPU can hold what that one replaced.
 - **Replace** (different frame, or a permission narrowing) issues the synchronous
   shootdown above: a stale entry would alias a freed/reused frame or cache revoked
-  rights, which no retry can recover. `unmap` is always synchronous.
+  rights, which no retry can recover. An `unmap` that clears a leaf is always synchronous.
 
 The shootdown targets only CPUs currently running the space (`active_cpus`). A CPU that
 switched away still holds the space's tagged entries (the switch did not flush them), so it

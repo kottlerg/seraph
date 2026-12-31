@@ -142,7 +142,7 @@ const RENAMED_COMPONENTS: [&[u8]; 4] = [b"data", b"owners", b"svctest", b"reserv
 
 /// The process names of the root mount's filesystem driver and the `/data/owners`
 /// mount's (`LIST_PROCESSES`).
-const ROOT_DRIVER: &[u8] = b"fatfs:/";
+pub(super) const ROOT_DRIVER: &[u8] = b"fatfs:/";
 const DATA_DRIVER: &[u8] = b"fatfs:/data/owners";
 
 /// The label recorded for a cold walk that succeeded.

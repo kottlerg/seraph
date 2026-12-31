@@ -937,8 +937,8 @@ pub fn sys_mem_unmap(tf: UserFrame) -> Result<Progress, SyscallError>
         unsafe { Edit::piece(aspace, aso, virt_base, page_count) }.unmap_span(tables);
         return Ok(Progress::Done);
     }
-    // The span in 2 MiB pieces, each cleared, invalidated and released under
-    // one `pt_lock` hold (`Edit::unmap_span`), an absent table
+    // The span in 2 MiB pieces, each cleared under one `pt_lock` hold and
+    // invalidated before the next (`Edit::unmap_span`), an absent table
     // passed over whole, and with `MEM_UNMAP_RECLAIM_PTS` each table the
     // clear left empty reclaimed to the AS's pool.
     let end = super::long_call::in_pieces(

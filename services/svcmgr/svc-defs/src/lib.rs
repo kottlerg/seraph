@@ -704,7 +704,7 @@ mod tests
         );
         if actuator
         {
-            contents.push_str("shutdown_actuator = p\n");
+            contents.push_str("reserve = yes\nshutdown_actuator = p\n");
         }
         // Read as pwrmgr's, whose row names the right; renamed after.
         let mut def = parse::parse("pwrmgr", &contents).expect("valid recipe");

@@ -238,6 +238,7 @@ pub mod swap;
 pub mod swap_client;
 pub mod swap_commit;
 pub mod swap_raw;
+pub mod swap_sleep;
 pub mod swapd;
 pub mod thread_bound;
 pub mod thread_exits;
@@ -321,6 +322,7 @@ fn device_phases(out: &mut Vec<Phase>)
 {
     out.extend_from_slice(devmgr_sleep::phases());
     out.extend_from_slice(vfsd_held_disk::phases());
+    out.extend_from_slice(swap_sleep::phases());
 }
 
 /// The phases of logd's session endpoints, in order: the test minter's

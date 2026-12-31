@@ -123,9 +123,9 @@ pub fn case(case: TestCase) -> Case
 {
     use super::dma_confinement;
     use super::{
-        blk_stall, cet, debug_port, enrolment, hotplug, kaslr, launch_stall, pstore, pstore_logd,
-        rollback, secureboot, shutdown, signing, storage_roles, terminal, tpm, varstore, vmgenid,
-        wedge, zicfiss,
+        blk_stall, cet, debug_port, enrolment, hotplug, kaslr, launch_stall, machine_check, pstore,
+        pstore_logd, rollback, secureboot, shutdown, signing, storage_roles, terminal, tpm,
+        varstore, vmgenid, wedge, zicfiss,
     };
     match case
     {
@@ -242,6 +242,15 @@ pub fn case(case: TestCase) -> Case
             options: &[],
             weight: Some(190),
             run: wedge::run,
+        },
+        // One boot, whose last AP and then BSP take a machine check.
+        TestCase::MachineCheck => Case {
+            arches: &[(Arch::X86_64, 1)],
+            bundle: Harness::Init,
+            cell: Cell::Ci(Tester::Usertest),
+            options: &[],
+            weight: Some(15),
+            run: machine_check::run,
         },
         // The saved boot and its restore.
         TestCase::Vmgenid => Case {
@@ -786,6 +795,7 @@ mod tests
                 Enrolment,
                 Secureboot,
                 Wedge,
+                MachineCheck,
                 Vmgenid,
                 StorageRoles,
                 BlkStall,

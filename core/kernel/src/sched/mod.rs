@@ -834,9 +834,10 @@ pub(crate) struct CpuDiag
     /// The times this CPU's idle thread has halted it since boot, one per
     /// halt of the idle loop ([`note_idle_halt`]): one per stretch in which
     /// the CPU found no thread to run, and one more for each interrupt or
-    /// wake that ends a halt, or monitored wait, and leaves it with none.
-    /// Written by the idle thread only,
-    /// a Relaxed load and store; read by a syscall on this CPU only
+    /// wake that ends a halt, or monitored wait, and leaves it with none. A
+    /// wait that returns with neither is taken again as the same halt
+    /// ([`late_tick::halt_goes_on`]). Written by the idle thread only, a
+    /// Relaxed load and store; read by a syscall on this CPU only
     /// (`SYS_SYSTEM_INFO`'s `IdleHalts`, [`idle_halts_since_mark`]), never by
     /// another CPU, and never reported whole: a caller learns only its
     /// difference between two of its own calls.
@@ -3313,6 +3314,48 @@ fn holds_against_stop(cpu: usize) -> bool
         || crate::klog::signal_owed()
 }
 
+/// Halt this CPU, or where the monitored wait is available wait on its idle wake flag
+/// `wake`, and count the halt ([`CpuDiag::idle_halts`]). Returns with interrupts
+/// enabled; any pending wake interrupt has been recognised.
+///
+/// # Safety
+/// The idle thread of the CPU `wake` belongs to, with interrupts disabled;
+/// with the monitored wait, `begin_poll` has set the flag.
+#[cfg(not(test))]
+unsafe fn take_idle_halt(wake: &idle_wake::IdleWake)
+{
+    // Counted before it is taken: the interrupt that ends the halt can switch
+    // straight to the thread it woke, which must then read the halt in the count.
+    // A wait that returned with no interrupt and no wake is taken again as the
+    // same halt.
+    if !late_tick::halt_goes_on()
+    {
+        note_idle_halt();
+    }
+    // Stamped after the count, with interrupts still masked: the halt's start for
+    // a tick it delays (late_tick module docs).
+    late_tick::note_halt();
+    if crate::arch::current::cpu::idle_wait_available()
+    {
+        // SAFETY: interrupts are masked (contract), the wait's precondition; the
+        // word is this CPU's own, live for the boot.
+        unsafe {
+            crate::arch::current::cpu::wait_on_word(wake.word(), idle_wake::POLLING);
+        }
+        if wake.end_poll()
+        {
+            late_tick::end_halt();
+        }
+    }
+    else
+    {
+        halt_until_interrupt();
+    }
+    // From here a tick is taken in kernel mode, and the halt goes on unless an
+    // interrupt or a wake ended it.
+    late_tick::suspend_halt();
+}
+
 /// Entry function for idle threads.
 ///
 /// Runs at priority 0. Each iteration drains the sole-reference table, finishes the
@@ -3423,6 +3466,8 @@ fn idle_thread_entry(_cpu_id: u64) -> !
                 {
                     wake.end_poll();
                 }
+                // A thread runs next, so the next halt is another one.
+                late_tick::end_halt();
                 // A stop request reads as work, so a loop with none tests for
                 // it at no cost. The CPU stops here, where it holds nothing
                 // another CPU waits for and has done its duties, or on a later
@@ -3477,29 +3522,8 @@ fn idle_thread_entry(_cpu_id: u64) -> !
                 idle_cpu_set().enter(cpu);
             }
 
-            // Returns with interrupts enabled; any pending wake interrupt
-            // has been recognised. The halt is counted before it is
-            // taken: the interrupt that ends it can switch straight to the
-            // thread it woke, which must then read the halt in the count.
-            note_idle_halt();
-            // Stamped after the count, with interrupts still masked: the
-            // halt's start for a tick it delays (late_tick module docs).
-            late_tick::note_halt();
-            if monitored
-            {
-                // SAFETY: interrupts are masked (step 1), the wait's
-                // precondition; the word is this CPU's own, live for the boot.
-                unsafe {
-                    crate::arch::current::cpu::wait_on_word(wake.word(), idle_wake::POLLING);
-                }
-                wake.end_poll();
-            }
-            else
-            {
-                halt_until_interrupt();
-            }
-            // The halt is over: from here a tick is taken in kernel mode.
-            late_tick::end_halt();
+            // SAFETY: interrupts are masked (step 1); the flag is this CPU's own.
+            unsafe { take_idle_halt(wake) };
         }
 
         // Test mode: no real halt; the primitive is a host-side no-op.

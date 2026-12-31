@@ -686,8 +686,8 @@ interrupts off, after its last return work: one assembly fragment per architectu
 completion). A stub that returns only to kernel mode runs it never. A host test in
 `sched::late_tick` counts the fragment's uses against the return instructions, so an exit added
 without it fails `cargo xtask test`. The idle loop stamps
-the clock before it halts and clears the stamp after (`late_tick::note_halt`, `end_halt`), and
-every other interrupt taken in kernel mode clears it on entry.
+the clock before it halts and clears or suspends the stamp after (`late_tick::note_halt`,
+`end_halt`, `suspend_halt`), and every other interrupt taken in kernel mode clears it on entry.
 
 **The clock.** The monotonic clock is the architecture's counter plus one offset
 (`clock::MonotonicClock`), in the counter's unit. It reads 0 when the timer is initialised. A

@@ -1711,9 +1711,10 @@ interrupted decides the host part (`sched::late_tick::classify`):
 - **User mode at the resume PC:** none. The tick may have fallen due while the kernel ran with
   interrupts masked before the return.
 - **The idle halt:** the time from the later of the deadline and the halt's stamp. The idle loop
-  stamps the clock right before it halts (`note_halt`) and clears the stamp once the halt returns
-  (`end_halt`); every other interrupt taken in kernel mode clears it on entry, so a tick such an
-  interrupt delays is classified as kernel mode.
+  stamps the clock right before it halts (`note_halt`). Once the halt returns, the stamp is cleared
+  (`end_halt`), or suspended until the next wait when no interrupt and no wake ended it
+  (`suspend_halt`), and a tick from there on is classified as kernel mode; every other interrupt
+  taken in kernel mode clears it on entry, so a tick such an interrupt delays is too.
 - **Kernel mode anywhere else:** none.
 
 So the host part holds no time the kernel ran with interrupts masked, apart from the handler of an

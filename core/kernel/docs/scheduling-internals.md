@@ -1849,6 +1849,7 @@ Consumer side (`idle_thread_entry`, `core/kernel/src/sched/mod.rs`):
 2. has_work = current_scheduler().has_runnable()   // non_empty.load(Acquire)
 3. if has_work {
        if monitored: idle_wake.end_poll()          // swap(0, AcqRel)
+       end_halt()                                  // the next halt is another one
        if duties_done && stop_requested()
              && !holds_against_stop() { stop_this_cpu() }  // returns only if the halt is refused;
                                                  // on the boot CPU it makes the asked sleep
@@ -1862,14 +1863,16 @@ Consumer side (`idle_thread_entry`, `core/kernel/src/sched/mod.rs`):
        enable interrupts; continue;
    }
 3b. enter the idle-CPU set, if not in it          // a hint (scheduler.md § Load Balancing)
-4. note_idle_halt()                                // this CPU's idle-halt count
+4. if !halt_goes_on() { note_idle_halt() }         // this CPU's idle-halt count
+   note_halt()                                     // the halt's stamp (scheduler.md § Late Ticks)
 5. if monitored {
        wait_on_word(word, POLLING)   // x86: monitor; re-read; sti;mwait
                                      // riscv: lr.w (re-read); wrs.nto; csrsi SIE
-       idle_wake.end_poll()          // swap(0, AcqRel)
+       if idle_wake.end_poll() { end_halt() }      // swap(0, AcqRel): a waker ended the wait
    } else {
        halt_until_interrupt()        // x86: sti;hlt   riscv: wfi (atomic)
    }
+   suspend_halt()                                  // nothing if an interrupt or a wake ended it
 ```
 
 `monitored` is `arch::current::cpu::idle_wait_available()`, chosen once at boot
@@ -1878,11 +1881,15 @@ monitor (on riscv64 the `lr.w` is both), and waits only while the flag is still 
 returns with interrupts enabled, after a store to the word's line, an interrupt, or a spurious
 wake.
 
-Step 4 counts the halt, a monitored wait or `hlt`/`wfi`, in the CPU's own diagnostic record
-before it is taken, so a thread whose wake ends it, and which the CPU runs next, reads the halt in
-the count
-(`SYS_SYSTEM_INFO(IdleHalts)`, [syscalls.md](syscalls.md) § `SYS_SYSTEM_INFO`). The idle thread
-is its one writer, a Relaxed load and store, and a syscall on the same CPU its one reader.
+Step 4 counts the halt, a monitored wait or `hlt`/`wfi`, in the CPU's own diagnostic record before
+it is taken, so a thread whose wake ends it, and which the CPU runs next, reads the halt in the
+count (`SYS_SYSTEM_INFO(IdleHalts)`, [syscalls.md](syscalls.md) § `SYS_SYSTEM_INFO`). The idle
+thread is its one writer, a Relaxed load and store, and a syscall on the same CPU its one reader. A
+wait that returned with no interrupt and no wake goes on as the same halt, which the count holds
+once: `mwait` and `wrs.nto` may return for any reason, and QEMU's TCG returns from both at once on
+a machine of two vCPUs or more, so an idle vCPU there passes this loop about every microsecond. An
+interrupt taken in kernel mode, an NMI or SSE event apart, and step 3 before it dispatches end the
+halt (`end_halt`), so the next one is counted.
 
 Consumer side at a return to user mode (`sched::preempt_if_outranked`,
 `core/kernel/src/sched/mod.rs`; [scheduler.md](scheduler.md) § Wake Preemption):

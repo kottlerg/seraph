@@ -3753,18 +3753,20 @@ pub enum SystemInfoType
     /// Number of times the idle thread of the CPU the call runs on has halted
     /// that CPU since the calling thread's previous IdleHalts call, when that
     /// call ran on the same CPU: one per stretch in which the CPU found no
-    /// thread to run, and one more for each interrupt or wake that ends a halt,
-    /// or monitored wait, and leaves it with none. Counted before the halt, so
-    /// a thread whose wake ends it reads it. Each call marks its CPU and that CPU's count
-    /// in the calling thread's TCB, which a thread's creation leaves unmarked,
-    /// so a thread reads only the halts between two of its own calls on one
-    /// CPU, never a count since boot. InvalidState when the thread has made no
-    /// call, or made its previous one on another CPU: that call marks its CPU
-    /// too, and the next call there answers. Takes no argument and answers for
-    /// no other CPU. A diagnostic, readable by any process with no capability;
-    /// a benchmark pinned to one CPU calls it before and after its measured
-    /// loop, so that its result line says whether a timed window waited with
-    /// the CPU idle (shared/bench/README.md § Idle halts).
+    /// thread to run, and one more for each interrupt or wake that ends a
+    /// halt, or monitored wait, and leaves it with none. A wait that returns
+    /// with neither, as mwait and wrs.nto may, is taken again as the same
+    /// halt. Counted before the halt, so a thread whose wake ends it reads it.
+    /// Each call marks its CPU and that CPU's count in the calling thread's
+    /// TCB, which a thread's creation leaves unmarked, so a thread reads only
+    /// the halts between two of its own calls on one CPU, never a count since
+    /// boot. InvalidState when the thread has made no call, or made its
+    /// previous one on another CPU: that call marks its CPU too, and the next
+    /// call there answers. Takes no argument and answers for no other CPU. A
+    /// diagnostic, readable by any process with no capability; a benchmark
+    /// pinned to one CPU calls it before and after its measured loop, so that
+    /// its result line says whether a timed window waited with the CPU idle
+    /// (shared/bench/README.md § Idle halts).
     IdleHalts           = 15,
 
     /// Raw retype debit of one Endpoint, in bytes: the 32-byte object

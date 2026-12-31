@@ -13,9 +13,10 @@
 //! - `power-button` ([`power_button`], `x86_64` only): a press of the ACPI
 //!   power button over QMP powers it off, reason `guest-shutdown`, after one
 //!   that aborted a sleep and one that ended a sleep, neither of which may.
-//! - `wake-devmgr` ([`wake_devmgr`]): devmgr's death in its first step after a
-//!   wake, made from outside the guest, powers it off, reason
-//!   `guest-shutdown`, since no device comes back.
+//! - `wake-devmgr` ([`wake_devmgr`]): devmgr wedged from outside the guest in
+//!   its first step after a wake, alive and answering nothing, so that no
+//!   device comes back: pwrmgr powers it off once its bound on the step has run
+//!   out, reason `guest-shutdown`.
 //! - `memmgr`, `procmgr`, `procmgr-reaper`, `svcmgr`, `devmgr`, `vfsd`,
 //!   `logd` ([`core_death`]): the death of that core or critical service,
 //!   made from outside the guest, powers it off, reason `guest-shutdown`.

@@ -563,10 +563,10 @@ architectures: the RTC's alarm wakes the machine, every driver serves again, and
 riscv64 it also asks for one without a delay, which pwrmgr refuses for want of a source once the
 device phase is over, so every driver goes through a real abort
 ([services/svctest/README.md](../services/svctest/README.md)). The `shutdown` case adds a devmgr
-that dies at the wake, on both, and on x86-64 the button: a press that aborts, one that wakes and
-one that shuts down ([testing.md](testing.md) § Power button and § Failed wake). Design intent; not
-yet implemented, [#1942](https://github.com/kottlerg/seraph/issues/1942): a suspend case and an
-abort case of the whole system. What a sleep in a test proves differs, because of what QEMU's
+that never answers after the wake, on both, and on x86-64 the button: a press that aborts, one that
+wakes and one that shuts down ([testing.md](testing.md) § Power button and § Failed wake). Design
+intent; not yet implemented, [#1942](https://github.com/kottlerg/seraph/issues/1942): a suspend case
+and an abort case of the whole system. What a sleep in a test proves differs, because of what QEMU's
 machines do:
 
 - **x86-64: a real loss of state.** QEMU resets every CPU and every device, so a test proves the

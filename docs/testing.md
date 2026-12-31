@@ -1426,14 +1426,18 @@ A machine whose devices do not come back after a sleep powers off
    the current sysroot as a machine that can sleep, with a QMP socket and QEMU's gdbstub.
 2. Set a hardware breakpoint on the devmgr function of the first step after a wake, before the
    machine sleeps; QEMU keeps it across the sleep. The clock's alarm wakes the machine, and at the
-   stop the host kills devmgr as the core-death boots kill memmgr (below). No driver is resumed, so
-   the disk and the serial console stay down.
-3. The test passes on a QMP `SHUTDOWN` event whose reason is `guest-shutdown`, within 90 s of the
-   kill, and QEMU's own exit. It asks for no line of the guest's, since none can reach the console.
+   stop the host wedges devmgr in a loop with no exit, as the `memmgr-loop` boot wedges memmgr
+   (below). devmgr lives and answers nothing, and no driver is resumed, so the disk and the serial
+   console stay down.
+3. The test passes on a QMP `SHUTDOWN` event whose reason is `guest-shutdown`, 175 to 240 s after
+   the wedge, and QEMU's own exit. It asks for no line of the guest's, since none can reach the
+   console.
 
-A devmgr that answers `NO_INTERRUPT_ROUTE`, or that does not answer within pwrmgr's 180 s bound,
-takes the same path in pwrmgr, which its library's host tests cover. In CI it is the `shutdown`
-case's boot after the power-button one, or after the reboot one on riscv64.
+pwrmgr waits 180 s for one step (`STEP_BOUND_MS`), so a power-off before 175 s is another's and
+fails the boot. devmgr is not killed, since the death of a critical service powers the machine off
+by itself (Core death below), whatever pwrmgr makes of the step. A devmgr that answers
+`NO_INTERRUPT_ROUTE` takes the same path in pwrmgr at once, which its library's host tests cover. In
+CI it is the `shutdown` case's boot after the power-button one, or after the reboot one on riscv64.
 
 ### Core death (`shutdown` case)
 
@@ -2326,7 +2330,8 @@ cases compute the verdict host-side and kill QEMU themselves. The reboot boot's 
 `REBOOT`, the host reads the reset over QMP, and QEMU exits on its own. Each core-death boot is
 powered off by the death it makes, read over QMP, and QEMU exits on its own. The power-button boot
 is powered off by its last press: the host presses the button over QMP, reads the power-off there,
-and QEMU exits on its own. The failed-wake boot is powered off by pwrmgr once devmgr is dead.
+and QEMU exits on its own. The failed-wake boot is powered off by pwrmgr once devmgr has left a step
+unanswered for 180 s.
 
 A local run of a cell takes `--lanes` as CI does when the host allows it: each lane's boots are
 small boots of the host launch rules

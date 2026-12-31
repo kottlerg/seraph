@@ -890,8 +890,8 @@ impl phase::Machine for Moves<'_, '_, '_>
         }
     }
 
-    // Kept out of line: the `shutdown` case's `wake-devmgr` cause kills devmgr
-    // here, in the first step after a wake.
+    // Kept out of line: the `shutdown` case's `wake-devmgr` cause wedges
+    // devmgr here, in the first step after a wake.
     #[inline(never)]
     fn restore(&mut self)
     {

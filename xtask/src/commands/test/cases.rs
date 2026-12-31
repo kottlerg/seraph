@@ -335,7 +335,7 @@ pub fn case(case: TestCase) -> Case
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[CaseOption::Cause],
-            weight: Some(300),
+            weight: Some(550),
             run: shutdown::run,
         },
         // The echo fixture's boot, then the GDB stub's.

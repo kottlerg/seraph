@@ -12,9 +12,10 @@
 //! driver, which declares itself undebuggable and so is out of every in-guest
 //! debugger's reach. A wedge leaves the process alive and serving nothing: the
 //! `shutdown` case's `memmgr-loop` and `memmgr-deadlock` causes wedge memmgr
-//! so. The same stop also times what the host does to the machine rather than
-//! to the process ([`run_at_breakpoint`]): the `power-button` cause presses the
-//! button while devmgr takes the last step before a sleep.
+//! so, and its `wake-devmgr` cause devmgr. The same stop also times what the
+//! host does to the machine rather than to the process ([`run_at_breakpoint`]):
+//! the `power-button` cause presses the button while devmgr takes the last step
+//! before a sleep.
 
 use std::path::Path;
 use std::thread;

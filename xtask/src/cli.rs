@@ -1693,8 +1693,8 @@ value_enum! {
         /// that aborts a sleep, one that wakes the machine, and one that powers
         /// it off.
         PowerButton,
-        /// The death of devmgr in its first step after a wake, which leaves
-        /// the devices down.
+        /// devmgr wedged in its first step after a wake, which leaves the
+        /// devices down, until pwrmgr's bound on the step ends the machine.
         WakeDevmgr,
         /// The death of a memmgr receive thread other than the main one, in an
         /// allocation.

@@ -1650,14 +1650,15 @@ reason is `guest-shutdown`, and QEMU exits on its own within 30 seconds;
 press runs through. The sockets are `power-button.qmp` and `power-button.gdb` in the case's socket
 directory ([§ Cases](#cases)).
 
-**Failed wake** (`wake-devmgr`: devmgr ends as the machine wakes). Stages the `suspend-alarm` recipe
-(the same role, asking for one sleep of 5 s), boots as the power-button boot does, sets a hardware
-breakpoint on devmgr's first step after a wake once the fixture's line has appeared, and kills
-devmgr at that stop by moving the stopped thread to program counter 0. It passes when QMP's
-`SHUTDOWN` event gives reason `guest-shutdown` within 90 seconds of the kill and QEMU exits on its
-own; [docs/testing.md](../docs/testing.md#failed-wake-shutdown-case) § Failed wake says why pwrmgr
-alone can power the machine off then. The sockets are `wake-devmgr.qmp` and `wake-devmgr.gdb` in
-the case's socket directory ([§ Cases](#cases)).
+**Failed wake** (`wake-devmgr`: devmgr stops answering as the machine wakes). Stages the
+`suspend-alarm` recipe (the same role, asking for one sleep of 5 s), boots as the power-button boot
+does, sets a hardware breakpoint on devmgr's first step after a wake once the fixture's line has
+appeared, and wedges devmgr at that stop by writing a jump to itself there. It passes when QMP's
+`SHUTDOWN` event gives reason `guest-shutdown` 175 to 240 seconds after the wedge, pwrmgr's
+180-second bound on one step being what ends the wait, and QEMU exits on its own;
+[docs/testing.md](../docs/testing.md#failed-wake-shutdown-case) § Failed wake says why devmgr is
+wedged and not killed. The sockets are `wake-devmgr.qmp` and `wake-devmgr.gdb` in the case's socket
+directory ([§ Cases](#cases)).
 
 **Core death** (`memmgr`, `procmgr`, `procmgr-reaper`, `svcmgr`, `devmgr`, `vfsd`, `logd`: the death
 of a core or critical service powers the system off). Each boot kills its cause's service by moving

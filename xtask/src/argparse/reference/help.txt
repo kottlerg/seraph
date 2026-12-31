@@ -596,7 +596,7 @@ Options:
           Possible values:
           - reboot:          pwrmgr's `REBOOT`, which the `reboot` fixture sends: QMP's reason `guest-reset`
           - power-button:    The ACPI power button, pressed over QMP (`x86_64` only): a press that aborts a sleep, one that wakes the machine, and one that powers it off
-          - wake-devmgr:     The death of devmgr in its first step after a wake, which leaves the devices down
+          - wake-devmgr:     devmgr wedged in its first step after a wake, which leaves the devices down, until pwrmgr's bound on the step ends the machine
           - memmgr:          The death of a memmgr receive thread other than the main one, in an allocation
           - memmgr-loop:     A memmgr thread wedged in a loop with no exit under its ledger lock, which its run limit ends
           - memmgr-deadlock: memmgr's ledger lock deadlocked, which the run limit of a thread that spins on it ends

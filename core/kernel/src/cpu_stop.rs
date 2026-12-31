@@ -390,8 +390,9 @@ mod live
     /// the stop or the machine did not sleep.
     ///
     /// # Safety
-    /// The idle thread of `cpu` with interrupts disabled, no lock held, and nothing
-    /// held that another CPU waits for (`sched::holds_against_stop`).
+    /// The idle thread of `cpu` with interrupts disabled, no lock held, and nothing left
+    /// that no other CPU would do or that another waits for
+    /// (`sched::holds_against_stop`).
     pub unsafe fn stop_this_cpu(cpu: usize)
     {
         if cpu == 0

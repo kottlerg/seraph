@@ -121,10 +121,9 @@ Notes on the non-obvious entries:
   `data_count` and `cap_count`. `Message` keeps the counts and arrays private, and its
   accessors (`Message::data`, `Message::caps`), the only view of them, return exactly the
   counted words, so no copy (`Message::copy_from`) or delivery reaches a word past them. A
-  receive that binds no sender after skipping a dead one empties the receiver's message. A receive
-  whose park a coalesced wake refused (`ParkCommit::RefusedWake`) publishes its `ipc_msg` as it
-  stands (fail-open, [ipc-internals.md](ipc-internals.md) § Park Dispositions and Episodes): a
-  message the thread itself sent, received, or staged, never another thread's.
+  receive that binds no sender after skipping a dead one empties the receiver's message. A
+  receive reads its message only when an event delivered one
+  ([ipc-internals.md](ipc-internals.md) § Wait Results).
 - **Fault messages** carry, for `FAULT_KIND_VM`, the user faulting address in `d1`
   (`CR2` on x86-64, `stval` on RISC-V), access flags in `d2`, and the user instruction
   pointer from the `TrapFrame` in `ip`; for `FAULT_KIND_EXCEPTION`, a normalized
@@ -455,11 +454,11 @@ aperture refusals, the retype free-list corruption reports, the frame map's unde
 I/O APIC report, the VM generation ID's address and the address in a machine-check bank) are printed
 this way. The panic handler's backtrace and the x86-64 NMI backtrace print their kernel addresses
 through those two sinks, and so does the panic handler's message line: a panic or assertion message
-that formats a kernel pointer (the run-queue link and use-after-free checks print a TCB address, the
-sleep list's binding check a source address, and the reference-count checks an object address)
-reaches only `console::panic_write_fmt`, and each such format carries the `clippy::pointer_format`
-expectation that [docs/coding-standards.md](../../../docs/coding-standards.md) § Cross-Boundary Data
-Hygiene requires. The Phase-1 KASLR report prints address-free status lines (one for the image, one
+that formats a kernel pointer (the run-queue link and use-after-free checks print a TCB address, and
+the reference-count checks an object address) reaches only `console::panic_write_fmt`, and each such
+format carries the `clippy::pointer_format` expectation that
+[docs/coding-standards.md](../../../docs/coding-standards.md) § Cross-Boundary Data Hygiene
+requires. The Phase-1 KASLR report prints address-free status lines (one for the image, one
 for the direct map) via `kprintln!` and the slide/bases only via `kprintln_serial!`; the Phase-9
 init-thread report prints the thread id and priority on one `kprintln!` line and init's kernel stack
 top (a direct-map VA) on a separate `kprintln_serial!` line; the watchdog dump's lock-wait line

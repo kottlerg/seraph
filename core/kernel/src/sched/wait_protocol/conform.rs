@@ -14,7 +14,7 @@
 //! Several states can fit one view, since the steps still to take and what a
 //! claimant holds do not show; all of them are followed.
 
-use super::model::{CPUS, Do, Kind, Model, Run, State, T, THREADS, Wait, key_of};
+use super::model::{CPUS, Do, Kind, Model, Run, State, T, THREADS, Wait, Word, key_of};
 use super::stand::Told;
 use core::fmt;
 use std::collections::HashMap;
@@ -27,8 +27,6 @@ pub type Kinds = HashMap<Kind, Do>;
 pub struct Waiting
 {
     pub on: Wait,
-    /// Its object's queue holds it, for an event to find.
-    pub linked: bool,
     pub deadline: u8,
 }
 
@@ -39,16 +37,13 @@ pub struct ThreadView
     /// The CPU whose run queue links it.
     pub queued: Option<T>,
     pub waits: Option<Waiting>,
-    /// The number of its waits, as the model counts them.
-    pub number: u8,
+    /// None for a thread that runs, or that has exited on its CPU: it begins a
+    /// wait in several steps, and none looks at its word before it can end the
+    /// wait.
+    pub word: Option<Word>,
     /// The caller it owes a reply.
     pub owes: Option<T>,
-    /// A wake found it running.
-    pub pending: bool,
     pub upcall: bool,
-    /// A claimant has still to wake it. None reads this of a running thread,
-    /// for which it is false here.
-    pub pinned: bool,
     /// How many of its acts have ended, and how the last did.
     pub told: (u8, Option<Told>),
 }
@@ -59,11 +54,9 @@ impl ThreadView
         run: Run::Freed,
         queued: None,
         waits: None,
-        number: 0,
+        word: None,
         owes: None,
-        pending: false,
         upcall: false,
-        pinned: false,
         told: (0, None),
     };
 }
@@ -83,8 +76,17 @@ impl View
 {
     fn of(state: &State) -> Self
     {
+        let runs = |at: usize, run: Run| {
+            run == Run::Running
+                || run == Run::Exited
+                    && state
+                        .cpus
+                        .iter()
+                        .any(|cpu| cpu.current.map(usize::from) == Some(at))
+        };
         Self {
-            threads: state.threads.map(|th| {
+            threads: core::array::from_fn(|at| {
+                let th = &state.threads[at];
                 if th.run == Run::Freed
                 {
                     return ThreadView::FREED;
@@ -94,14 +96,11 @@ impl View
                     queued: th.queued.then_some(th.on),
                     waits: (th.run == Run::Blocked).then_some(Waiting {
                         on: th.wait,
-                        linked: th.linked.is_some(),
                         deadline: th.deadline,
                     }),
-                    number: th.number,
+                    word: (!runs(at, th.run)).then(|| th.word()),
                     owes: th.owes,
-                    pending: th.pending,
                     upcall: th.upcall,
-                    pinned: th.is_pinned() && th.run != Run::Running,
                     told: th.told_last(),
                 }
             }),
@@ -113,14 +112,15 @@ impl View
     }
 
     /// Whether a state with this view can still come to have the view `to`: a
-    /// clock, a count of waits and a count of acts never go back.
+    /// clock and a count of acts never go back.
     fn is_before(&self, to: &Self) -> bool
     {
         self.cpus.iter().zip(&to.cpus).all(|(a, b)| a.1 <= b.1)
-            && self.threads.iter().zip(&to.threads).all(|(a, b)| {
-                b.run == Run::Freed
-                    || a.run != Run::Freed && a.number <= b.number && a.told.0 <= b.told.0
-            })
+            && self
+                .threads
+                .iter()
+                .zip(&to.threads)
+                .all(|(a, b)| b.run == Run::Freed || a.run != Run::Freed && a.told.0 <= b.told.0)
     }
 }
 

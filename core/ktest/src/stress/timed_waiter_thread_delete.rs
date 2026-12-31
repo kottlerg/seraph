@@ -4,31 +4,27 @@
 // core/ktest/src/stress/timed_waiter_thread_delete.rs
 
 //! Stress: delete a timed waiter's last Thread capability while its deadline
-//! expires, so `dealloc_object(Thread)` races the timer's pop and claim of
-//! that waiter.
+//! expires, so `dealloc_object(Thread)` races the timer's end of that wait.
 //!
 //! ## The hazard
 //!
-//! The timer pops an expired entry under its sleep list's lock and claims the TCB
-//! after dropping the lock; `dealloc_object(Thread)` removes the TCB's entry
-//! under the same lock before it frees the TCB. If the dealloc cleared the
-//! TCB's binding before that removal, a pop in between would snapshot a
-//! binding no claim arm recognises and claim the TCB unpinned, while the
-//! dealloc, finding no entry and no claim in flight, freed it under the
-//! timer. The dealloc therefore removes the entry before its IPC unlink, and
-//! the timer claims only a plain sleeper or a still-registered timed waiter
-//! (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants).
+//! The timer takes an expired entry off its sleep list and ends the wait of its
+//! thread in one hold of the list's lock, and wakes the thread after that hold.
+//! `dealloc_object(Thread)` must therefore remove the thread's entry, if it still
+//! has one, before it frees the thread, and wait for the wake of a timer that has
+//! ended the wait (core/kernel/docs/wait-protocol.md § Rules, `AwaitWake`). After
+//! a timeout the thread is still linked to its source, so the delete also takes it
+//! off, or the source's queue names a freed thread.
 //!
 //! ## How this exercises it
 //!
 //! Each cycle starts a waiter looping a 1 ms timed wait — a plain
 //! `thread_sleep`, a `notification_wait_timeout`, or an `event_recv_timeout`,
 //! by cycle — and the controller, pinned to CPU 1, off the waiter's CPU,
-//! whose own tick expires the wait,
-//! deletes the waiter's only Thread capability after a sleep and a varying
-//! spin, so the delete lands around its deadlines. The tripwires are the
-//! kernel's (the TCB poison and liveness assertions, the wake-in-flight gate,
-//! the pop-time binding assertion). Each cycle waits for the waiter's first
+//! whose own tick expires the wait, deletes the waiter's only Thread capability
+//! after a sleep and a varying spin, so the delete lands around its deadlines.
+//! The tripwires are the kernel's (the TCB poison and liveness assertions, the
+//! wait word's own checks). Each cycle waits for the waiter's first
 //! timed wait before the delete, so every delete lands on a looping waiter.
 //!
 //! Needs **≥ 2 CPUs** (the delete must run concurrently with the tick of the

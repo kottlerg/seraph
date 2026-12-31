@@ -6,7 +6,7 @@
 //! Watched atomics: `core`'s, each access of which is a step of the
 //! exploration. The kernel's names for them are `crate::sync::atomic`.
 
-use super::explore::{Kind, touch};
+use super::explore::{Kind, exchanged, touch};
 pub use core::sync::atomic::Ordering;
 
 macro_rules! watched {
@@ -53,8 +53,10 @@ macro_rules! watched {
                 failure: Ordering,
             ) -> Result<$value, $value>
             {
-                self.step(Kind::Store);
-                self.0.compare_exchange(old, new, success, failure)
+                self.step(Kind::Exchange);
+                let answer = self.0.compare_exchange(old, new, success, failure);
+                exchanged(core::ptr::from_ref(self) as usize, &answer);
+                answer
             }
 
             /// The value, read without a step: for a check of the state

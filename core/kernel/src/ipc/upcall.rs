@@ -15,14 +15,14 @@
 //! handler reads and edits its registers, and any disposition resumes it,
 //! a decline or a cancellation from the handler's side dropping the upcall.
 //!
-//! A thread blocked when the post arrives has its block cancelled
-//! (`syscall::thread::cancel_ipc_block`), and is woken: its syscall returns
-//! `Interrupted`, and the upcall is delivered at that return. A park committed
-//! after the post is refused for the same reason
-//! (`sched::commit_blocked_under_local_lock`), so no post finds a thread
-//! between its check and its park. A call (`SYS_IPC_CALL`) is the exception: it
-//! is atomic with respect to upcalls, so its park is neither cancelled nor
-//! refused, and the upcall is delivered at the call's own return, with the
+//! A thread blocked when the post arrives has its wait ended
+//! (`sched::abandon_wait`), and is woken: its syscall returns `Interrupted`, and
+//! the upcall is delivered at that return. A thread that comes to block after the
+//! post finds the upcall pending and ends the wait itself (`sched::commit_wait`).
+//! Both read and write the pending upcall under the thread's `sched_lock`, so no
+//! post falls between the thread's check and its block. A call (`SYS_IPC_CALL`) is
+//! the exception: it is atomic with respect to upcalls, so its wait goes on, and
+//! the upcall is delivered at the call's own return, with the
 //! call's result in the registers
 //! (core/kernel/docs/thread-lifecycle-and-sleep.md § Upcall Cancel-and-Wake
 //! Protocol).
@@ -39,8 +39,8 @@ use syscall::SyscallError;
 /// Refused with `InvalidState` when `target` is `Created` or `Exited`, or has
 /// no handler bound for the upcall class (a right with no handler is inert),
 /// and with `QueueFull` when an upcall is already pending on it; nothing is
-/// then changed. Otherwise the upcall is pending, and the block of `target` is
-/// cancelled and it is woken (a call's block is left to the call's return), or,
+/// then changed. Otherwise the upcall is pending, and the wait of `target` ends
+/// and it is woken (a call's wait is left to the call's return), or,
 /// for an `any_instruction` post, a CPU running it is interrupted so it reaches
 /// an interrupt's return.
 ///
@@ -114,31 +114,32 @@ pub unsafe fn post(
         // SAFETY: resident_cpu of a Running thread names an online CPU.
         unsafe { crate::percpu::post_return_work_to(cpu, bit) };
     }
+    // End the target's wait in the hold that posted. A wait that this does not end
+    // is a call's, which the upcall waits out, or over: the thread then runs, and
+    // ends any other wait it begins while the upcall is pending.
+    // SAFETY: target is valid, and its sched_lock is held.
+    let (ipc, _) = unsafe { crate::sched::thread::binding_of(target) };
+    // SAFETY: as above.
+    let ended = if refusal.is_none()
+        && unsafe { crate::syscall::thread::upcall_may_cancel(target, ipc) }
+    {
+        // SAFETY: as above, the only lock held; this wakes target below.
+        unsafe { crate::sched::abandon_wait(target) }
+    }
+    else
+    {
+        None
+    };
     // SAFETY: paired with the lock_raw above.
     unsafe { sched_lock.unlock_raw(saved) };
     if let Some(e) = refusal
     {
         return Err(e);
     }
-
-    // Cancel the target's block, in one pass. A lost claim leaves nothing to
-    // repeat: a waker or a concurrent cancel owns the episode, or the thread
-    // left the snapshotted park, and any park it commits while the upcall is
-    // pending is refused but a call's, which the upcall waits out. The post
-    // runs in syscall context with no lock held; the cancel's one wait, for
-    // the park's source lock, is that lock's ticket queue, at most one hold
-    // per other CPU (ipc::lock_bound_source), so it masks interrupts for no
-    // longer than any acquisition of the source lock and needs no window.
-    // SAFETY: target valid and pinned; no lock held. A won cancel owes the
-    // wake, which wake_in_flight (set inside the claim) keeps for this call.
-    if unsafe { crate::syscall::thread::cancel_for_upcall(target) }
+    if let Some(ended) = ended
     {
-        // SAFETY: target valid; its park was claimed by the cancel above,
-        // whose wake_in_flight keeps it allocated.
-        let cpu = unsafe { crate::sched::select_target_cpu(target) };
-        // SAFETY: target valid and claimed, cpu came from select_target_cpu,
-        // and no lock is held.
-        unsafe { crate::sched::enqueue_and_wake(target, cpu) };
+        // SAFETY: no lock is held (contract).
+        unsafe { ended.wake() };
         return Ok(());
     }
 

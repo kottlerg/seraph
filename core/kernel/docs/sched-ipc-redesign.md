@@ -11,7 +11,15 @@ IMPLEMENTED in #292, the structural fix to the recurring cross-CPU TCB-lifecycle
 behind #116 #117 #128 #144 #160 #207 #225 #244 #282 #289 #284. The authoritative, binding
 invariants live in [scheduling-internals.md](scheduling-internals.md); this document records
 WHY the per-TCB `sched_lock` design was chosen and HOW it was migrated, and is retained for
-the code comments that cite its rationale sections (`§1`, `§2`, `§2.1`, `§3`).
+the code comments that cite its rationale sections (`§1`, `§2`, `§3`).
+
+The thread's wait word ([wait-protocol.md](wait-protocol.md), #2762) has since replaced the part of
+this design that decided how a wait ends: `wake_pending`, the refused commits (`ParkCommit`),
+`wake_in_flight`, `park_seq`, the cancels (`cancel_ipc_block`, `cancel_for_timeout`) and the locks
+they took are gone, a thread's commit and its waker meet in the word, and the word keeps the thread
+allocated for the wake it is owed. The sections below name them as they stood. What they say of
+`sched_lock` as the one owner of a thread's `state`, of its order against the other locks, and of
+`schedule()` still holds.
 
 ## 0. History — why this is the SECOND design in this doc
 
@@ -190,7 +198,7 @@ under the source lock before any waker can claim them. The reply wake takes no s
 `dealloc_object(Thread)`, which takes no `ep.lock`: its claim follows the dying thread's
 park-cancelling `Exited` commit and its gates, which order it after the caller's commit
 ([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § `dealloc_object(Thread)`
-Drain Protocol, step 13). No current waker reaches the `Running` arm; a waker that did would
+Drain Protocol, step 11). No current waker reaches the `Running` arm; a waker that did would
 set `wake_pending`, the caller's commit would return `RefusedWake`, and `endpoint_call`
 would roll the call back.
 
@@ -487,5 +495,5 @@ burn-in (#314, with #316) is also closed.
 
 ## Summarized By
 
-[core/kernel/README.md](../README.md), [IPC Subsystem Internals](ipc-internals.md),
-[SMP Scheduling and Locking Invariants](scheduling-internals.md)
+[core/kernel/README.md](../README.md), [SMP Scheduling and Locking
+Invariants](scheduling-internals.md)

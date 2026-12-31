@@ -524,11 +524,12 @@ parts:
    alarm that passes before the entry is covered so too: it raises the RTC's own line, although it
    leaves no trace in the PM1 status (§ Evidence).
 3. **The kernel checks last.** It stops the other CPUs, saves its state, takes what is pending on
-   the boot CPU, turns interrupts off, and refuses the entry, with `Interrupted`, while a binding
-   of any line owes an acknowledgement. It is the state the kernel already keeps for each line, so
-   the check adds no argument and no knowledge of ACPI events to the kernel, and it covers every
-   wake source that is an interrupt, on both architectures. A masked line could not report a wake
-   in any case.
+   the boot CPU, turns interrupts off, and refuses the entry, with `Interrupted`, while a binding of
+   any line owes an acknowledgement, or while the boot CPU has yet to finish telling a notification
+   of an interrupt (`core/kernel/docs/wait-protocol.md` § An Event in an Interrupt). It is the state
+   the kernel already keeps for each line, so the check adds no argument and no knowledge of ACPI
+   events to the kernel, and it covers every wake source that is an interrupt, on both
+   architectures. A masked line could not report a wake in any case.
 
 **Every wired line is delivered to the boot CPU**, from the moment it is routed, where a message
 takes the next CPU in turn. The last check sees only what reaches the CPU that

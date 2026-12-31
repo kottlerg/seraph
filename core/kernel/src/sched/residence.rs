@@ -252,9 +252,6 @@ mod proofs
         saved: bool,
         /// A pass reservation (`wake_passing`) is outstanding, its pin held.
         reserved: bool,
-        /// An IPC park's pre-clear of `context_saved`, not yet committed or
-        /// rolled back.
-        precleared: bool,
         /// A start commit's link is owed (its `start_seq` is current).
         start_owed: bool,
         /// The CPUs a `STOPPED` post reached.
@@ -278,7 +275,6 @@ mod proofs
                 flip: [false; CPUS],
                 saved: true,
                 reserved: false,
-                precleared: false,
                 start_owed: false,
                 posted: [false; CPUS],
                 gates: 0,
@@ -318,33 +314,19 @@ mod proofs
         {
             match choice
             {
-                // An IPC park's pre-clear, under the source lock.
-                0 if self.state == ThreadState::Running && self.saved && !self.precleared =>
-                {
-                    self.saved = false;
-                    self.precleared = true;
-                }
-                // The rollback of a pre-clear whose park did not commit.
-                1 if self.precleared =>
-                {
-                    self.saved = true;
-                    self.precleared = false;
-                }
-                // `commit_blocked`: the park commit, under the sched_lock.
-                2 if self.state == ThreadState::Running =>
+                // `commit_wait`: the commit of a wait, under the sched_lock.
+                0 if self.state == ThreadState::Running =>
                 {
                     self.state = ThreadState::Blocked;
                     self.saved = false;
-                    self.precleared = false;
                     self.window[cpu] = true;
                 }
                 // `schedule()`'s local requeue and switch to another thread,
                 // under the sched_lock and this CPU's lock; it requeues only
                 // a thread this CPU dispatched (`owned_by_another_cpu`).
-                3 if self.state == ThreadState::Running
+                1 if self.state == ThreadState::Running
                     && self.linked.is_none()
-                    && self.resident == cpu
-                    && !self.precleared =>
+                    && self.resident == cpu =>
                 {
                     self.state = ThreadState::Ready;
                     self.linked = Some(cpu);
@@ -354,10 +336,9 @@ mod proofs
                 }
                 // `schedule()`'s requeue to the CPU its affinity names,
                 // under the sched_lock and that CPU's lock.
-                4 if self.state == ThreadState::Running
+                2 if self.state == ThreadState::Running
                     && self.linked.is_none()
-                    && self.resident == cpu
-                    && !self.precleared =>
+                    && self.resident == cpu =>
                 {
                     let to = (cpu + 1) % CPUS;
                     self.saved = false;
@@ -368,8 +349,7 @@ mod proofs
                 }
                 // `schedule()` switching away from a `Stopped` or
                 // `Exited` thread, which its requeue denylist skips.
-                5 if matches!(self.state, ThreadState::Stopped | ThreadState::Exited)
-                    && !self.precleared =>
+                3 if matches!(self.state, ThreadState::Stopped | ThreadState::Exited) =>
                 {
                     self.saved = false;
                     self.window[cpu] = true;

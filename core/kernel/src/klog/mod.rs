@@ -18,7 +18,7 @@
 
 pub mod ring;
 
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 
 use syscall::KLOG_LINE_MAX;
 
@@ -108,8 +108,13 @@ static LAST_READ_SEQ: AtomicU64 = AtomicU64::new(0);
 static SINCE_US: AtomicU64 = AtomicU64::new(0);
 static STALLED_AT: AtomicU64 = AtomicU64::new(0);
 
+/// What [`signal_pending`] has to do, [`APPENDED`] and [`UNFINISHED`].
+static SIGNAL: AtomicU8 = AtomicU8::new(0);
 /// A record was appended since the reader was last signalled.
-static PENDING: AtomicBool = AtomicBool::new(false);
+const APPENDED: u8 = 1 << 0;
+/// The signal went past as many waits that are over as one hold of the notification's
+/// lock may, and there are more threads to look at.
+const UNFINISHED: u8 = 1 << 1;
 
 /// Serialises the binding: its change, its clearing when the notification
 /// is freed, and the signal through it. The signal's send takes, under
@@ -176,7 +181,7 @@ fn append(level: Level, us: u64, args: core::fmt::Arguments)
     let mut c = load_cursor();
     c.on_append(seq, us);
     SINCE_US.store(c.since_us, Ordering::Relaxed);
-    PENDING.store(true, Ordering::Release);
+    SIGNAL.fetch_or(APPENDED, Ordering::Release);
 }
 
 /// [`print`] for a userspace fault diagnostic, which written directly goes to
@@ -374,23 +379,36 @@ pub fn complete_read(ack_seq: u64, returned_last: u64)
     unsafe { KLOG_LOCK.unlock_raw(saved) };
 }
 
-/// Signal the reader when records were appended since it was last signalled.
-/// Called by the timer tick of a CPU that runs a thread, and by the idle loop,
-/// with interrupts masked up to its halt, so an append on a CPU is signalled at
-/// that CPU's next tick or before it halts, whichever comes first
-/// (core/kernel/docs/kernel-log.md § Reader notification). One load when
-/// nothing was appended.
+/// Signal the reader when records were appended since it was last signalled, or go
+/// on with a signal that is not finished ([`UNFINISHED`]). Called by the timer tick
+/// of a CPU that runs a thread, and by the idle loop, with interrupts masked up to
+/// its halt, so an append on a CPU is signalled at that CPU's next tick or before it
+/// halts, whichever comes first (core/kernel/docs/kernel-log.md § Reader
+/// notification). One load when there is nothing to do.
 ///
 /// # Safety
 /// Interrupts are disabled, and the caller holds no lock.
 #[cfg(not(test))]
+#[inline]
 pub unsafe fn signal_pending()
 {
-    if PENDING.load(Ordering::Relaxed) && PENDING.swap(false, Ordering::Acquire)
+    if signal_owed()
     {
-        // SAFETY: caller contract.
-        unsafe { signal_reader() };
+        let owed = SIGNAL.swap(0, Ordering::Acquire);
+        if owed != 0
+        {
+            // SAFETY: caller contract.
+            unsafe { signal_reader(owed) };
+        }
     }
+}
+
+/// Whether the next [`signal_pending`], on any CPU, has something to do. A CPU neither
+/// halts nor stops while it has: a CPU that does not run makes no tick.
+#[cfg(not(test))]
+pub fn signal_owed() -> bool
+{
+    SIGNAL.load(Ordering::Relaxed) != 0
 }
 
 /// The timer tick's check, on every CPU: end the attach of a reader that has
@@ -444,55 +462,67 @@ pub fn check_stall()
     unsafe { KLOG_LOCK.unlock_raw(saved) };
 }
 
-/// Signal the bound notification, if any, and wake the waiter it released.
+/// Signal the bound notification, if any, for the kinds of `owed`, and wake the waiter
+/// it released.
 ///
-/// The wake runs under [`BINDING_LOCK`]: the send claims the waiter and leaves
-/// its park binding naming the notification, which only the wake nulls, and
-/// the binding holds no reference on the notification. Inside the section, the
-/// wake comes before a deallocation's [`forget_notification`], or a rebind's
-/// store, that the section orders before the notification is freed, so no
-/// canceller reads a binding that names a freed notification
-/// (`crate::ipc::lock_bound_source`).
+/// The signal is one hold of the notification's lock, since the caller can open no
+/// interrupt window. When that hold leaves threads to look at, the signal goes on at
+/// the next call, on whatever CPU, which needs no new bits: it finds the bits still
+/// set, unless somebody took them meanwhile.
+///
+/// The send runs under [`BINDING_LOCK`], which keeps the notification allocated:
+/// the binding holds no reference on it, and its deallocation clears the binding
+/// under this lock first ([`forget_notification`]). The wake needs no notification,
+/// and comes after.
 ///
 /// # Safety
 /// Interrupts are disabled, and the caller holds no lock.
 #[cfg(not(test))]
-unsafe fn signal_reader()
+#[cold]
+#[inline(never)]
+unsafe fn signal_reader(owed: u8)
 {
-    // SAFETY: released below. notification_send takes, under it, the
+    // SAFETY: released below. The send takes, under it, the
     // notification's lock and, for a notification in a wait set, the wait
     // set's lock and the woken waiter's sched_lock and a CPU's scheduler
-    // lock, and the wake takes the waiter's sched_lock and a CPU's scheduler
     // lock; the caller holds no lock, and no holder of those takes
     // BINDING_LOCK.
     let saved = unsafe { BINDING_LOCK.lock_raw() };
     let sig = BINDING_SIG.load(Ordering::Relaxed);
-    let bits = BINDING_BITS.load(Ordering::Relaxed);
+    let bits = if owed & APPENDED == 0
+    {
+        0
+    }
+    else
+    {
+        BINDING_BITS.load(Ordering::Relaxed)
+    };
     let woken = if sig.is_null()
     {
         None
     }
     else
     {
+        let left = |_: &mut NotificationState| {
+            SIGNAL.fetch_or(UNFINISHED, Ordering::Relaxed);
+        };
         // SAFETY: a bound notification is live while BINDING_LOCK is held:
         // its deallocation clears the binding under this lock first
         // (forget_notification).
-        unsafe { crate::ipc::notification::notification_send(sig, bits) }
+        unsafe { crate::ipc::notification::notification_send_once(sig, bits, left) }
     };
+    // SAFETY: paired with lock_raw above.
+    unsafe { BINDING_LOCK.unlock_raw(saved) };
     if let Some(tcb) = woken
     {
-        // Woken before BINDING_LOCK is released, so the notification stays
-        // allocated until the wake has nulled the waiter's binding (the
-        // function's doc).
-        // SAFETY: tcb is the waiter notification_send claimed for wake; the
+        // SAFETY: tcb is the waiter whose wait the send ended, which the
+        // wake it is owed keeps allocated; the
         // waker is the timer tick or the idle loop, not a thread, so the wake
         // takes no hint.
         let target_cpu = unsafe { crate::sched::select_target_cpu(tcb) };
         // SAFETY: tcb and target_cpu are valid; as in irq's signal.
         unsafe { crate::sched::enqueue_and_wake(tcb, target_cpu) };
     }
-    // SAFETY: paired with lock_raw above.
-    unsafe { BINDING_LOCK.unlock_raw(saved) };
 }
 
 /// Bind `sig` as the reader's notification, signalled with `bits`, replacing
@@ -546,18 +576,16 @@ mod tests
 {
     use super::*;
 
-    // Defect caught: the reader's signal woke the waiter its send claimed after
-    // releasing BINDING_LOCK, so a deallocation's forget_notification could
-    // pass before the wake nulled the waiter's binding, and a canceller then
-    // took a ticket on the freed notification's lock through that binding.
-    // signal_reader runs only in the kernel, so the order is read from its
-    // source.
+    // Defect caught: the reader's signal sent to the notification it read from the
+    // binding after it released BINDING_LOCK, which a deallocation's
+    // forget_notification could pass first. signal_reader runs only in the kernel,
+    // so the order is read from its source.
     #[test]
-    fn the_readers_signal_wakes_its_waiter_under_the_binding_lock()
+    fn the_readers_signal_sends_under_the_binding_lock()
     {
         let src = include_str!("mod.rs");
         let start = src
-            .find("unsafe fn signal_reader()")
+            .find("unsafe fn signal_reader(owed: u8)")
             .expect("signal_reader is defined");
         let body = &src[start..];
         let body = &body[..body.find("\n}\n").expect("signal_reader ends")];
@@ -566,10 +594,10 @@ mod tests
                 .unwrap_or_else(|| panic!("signal_reader holds {what}"))
         };
         let lock = at("BINDING_LOCK.lock_raw()");
-        let send = at("notification_send(sig, bits)");
-        let wake = at("enqueue_and_wake(tcb, target_cpu)");
+        let read = at("BINDING_SIG.load");
+        let send = at("notification_send_once(sig, bits, left)");
         let unlock = at("BINDING_LOCK.unlock_raw(saved)");
-        assert!(lock < send && send < wake && wake < unlock);
+        assert!(lock < read && read < send && send < unlock);
         assert_eq!(body.matches("unlock_raw").count(), 1);
     }
 

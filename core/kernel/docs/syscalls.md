@@ -848,7 +848,7 @@ Blocked receivers queue in arrival order; each post wakes the longest-waiting on
 
 `WouldBlock` covers both the try-once-empty case and the timer-fired case;
 the caller already knows which mode it asked for. The kernel uses an
-out-of-band marker (the park disposition `PARK_DISPOSITION_TIMED_OUT`) rather than an in-band
+out-of-band marker (the wait's result `TimedOut`) rather than an in-band
 `wakeup_value` sentinel because event-queue payloads may be any `u64`
 (0 included; see [ipc-internals.md](ipc-internals.md) § Event Queue, Recv Path)
 — contrast `SYS_NOTIFICATION_WAIT`, where a notification wake never carries
@@ -925,10 +925,10 @@ is created by `SYS_CAP_CREATE_THREAD` (10), which takes capabilities to what the
 **What each type is carved as:**
 
 - **Endpoint.** The retype debit is `SYS_SYSTEM_INFO(EndpointRetypeBytes)`, fixed for a boot: the
-  32-byte object wrapper, the 48-byte endpoint state, and the slot hints of the CPUs'
+  32-byte object wrapper, the 56-byte endpoint state, and the slot hints of the CPUs'
   parked-receiver tables, two bits for each CPU of the boot, zeroed at creation
   ([ipc-internals.md](ipc-internals.md) § Object Structure). The kernel rounds it up to its size
-  class: the 128-byte bin up to 192 CPUs, the 512-byte bin up to 1728, and whole pages above.
+  class: the 128-byte bin up to 160 CPUs, the 512-byte bin up to 1696, and whole pages above.
 - **Event queue.** The retype debit is `event_queue_retype_bytes(size, observers)`: the ring, and
   one node per observer, live inline in the queue's retype slot. Each `SYS_CAP_BIND_DEATH` or
   `SYS_CAP_BIND_SOLE_REFERENCE` onto the queue holds one node while its binding lives; a queue that
@@ -1462,11 +1462,11 @@ with such a thread bound (see [scheduling-internals.md](scheduling-internals.md)
 the call does not return, or, when the reaper has the object, the reaper does not go on. An object
 another thread's syscall is still using is not freed under it: the syscall holds a pin on it until
 it drops it (see [capability-internals.md](capability-internals.md#storage-hybrid-radix-directory) §
-Storage: Hybrid Radix Directory), and a thread's teardown reaches the IPC source it was parked on
-only through a binding that proves the source live (see
+Storage: Hybrid Radix Directory), and a thread's teardown touches the object it waited at only while
+it is linked in its queue, which keeps the object allocated (see
 [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol) §
-`dealloc_object(Thread)` Drain Protocol, step 10); a waker that claimed the thread holds the source
-live until its wake completes (device IRQ delivery through the reference its binding holds on the
+`dealloc_object(Thread)` Drain Protocol, steps 7 and 10); an event that ends a wait holds the object
+live while it uses it (device IRQ delivery through the reference its binding holds on the
 Notification, fault delivery through its pin on the endpoint, the death post through the observer
 binding's reference; see
 [capability-internals.md](capability-internals.md#kernel-object-reference-counting) § Kernel Object
@@ -3483,7 +3483,7 @@ delivery or syscall it resumes at the release still writes its frame.
 
 No kernel path writes a held space's user memory on behalf of its threads. A wake's deposit stays
 in the thread's kernel state (an IPC reply in its message staging, a fault reply as its fault
-outcome, a timeout or a cancellation as its park disposition), and the thread copies a reply into
+outcome, a timeout or an interruption as its wait's result), and the thread copies a reply into
 its IPC buffer itself when it resumes after the release. Writes by other agents still land: a
 `SYS_THREAD_WRITE_MEM`, a `SYS_MEM_MAP`, `SYS_MEM_UNMAP` or `SYS_MEM_PROTECT` through a
 capability to the space, and any write to a frame the space shares with another address space
@@ -3768,7 +3768,7 @@ pub enum SystemInfoType
     IdleHalts           = 15,
 
     /// Raw retype debit of one Endpoint, in bytes: the 32-byte object
-    /// wrapper, the 48-byte endpoint state, and the slot hints of the CPUs'
+    /// wrapper, the 56-byte endpoint state, and the slot hints of the CPUs'
     /// parked-receiver tables, two bits for each CPU of the boot. Fixed for a
     /// boot, not across machines; the kernel rounds it up to its size class.
     /// ruststd sizes every endpoint's slab request from it
@@ -3954,7 +3954,9 @@ The checks are made in this order, and the first that fails gives the error:
 8. With the other CPUs stopped and no interrupt left to take, both conditions of the lines in one
    hold of the routing lock: check 5 again, and no binding of a line owes an acknowledgement, else
    `Interrupted`. A binding owes one from its creation and from each delivery until its
-   `SYS_IRQ_ACK`. A message-signaled target owes nothing.
+   `SYS_IRQ_ACK`. A message-signaled target owes nothing. The boot CPU has no interrupt's signal
+   still to finish either ([wait-protocol.md](wait-protocol.md) § An Event in an Interrupt), else
+   `Interrupted`.
 9. On x86-64 the boot CPU's local APIC holds no device interrupt it accepted and did not serve,
    else `Interrupted`.
 10. The platform takes the entry, else `NotSupported`. On x86-64 that is a machine still running one

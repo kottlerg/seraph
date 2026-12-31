@@ -105,7 +105,9 @@
 //! switch moves only while no source holds a slot (`Routing::sources`).
 //!
 //! # Notification references
-//! A bound binding holds a reference on its notification's object, taken by
+//! A bound binding holds a reference on its notification's object, under which a
+//! signal that a CPU has to finish later takes one of its own
+//! (`ipc::interrupt_signals`). The binding's is taken by
 //! [`register`] and released by the change that takes the notification from the
 //! binding (a rebind to another notification, or the binding's removal when its
 //! Interrupt object is freed, [`unregister`]), so a notification a binding names
@@ -171,11 +173,11 @@
 //! write between the two would be lost or would restore the Remote IRR the EOI
 //! cleared.
 //!
-//! Delivery itself (`notification_send`, `sched::enqueue_and_wake`) takes, with
-//! interrupts disabled, the notification's lock, under it, as the send needs
-//! them, a wait set's lock (`wait_set::waitset_notify`, for a notification that
-//! is a wait set's member) and a timed waiter's sleep-list lock
-//! (`ipc::claim_waiter`), and the scheduler's spinlocks. Those,
+//! Delivery itself (`ipc::interrupt_signals::signal`, `sched::enqueue_and_wake`)
+//! takes, with interrupts disabled, the notification's lock once, under it, as the
+//! send needs them, a wait set's lock (for a notification that is a wait set's
+//! member) and a timed waiter's sleep-list lock (`ipc::cancel_timed_entry`), and
+//! the scheduler's spinlocks. Those,
 //! and on x86-64 `IOAPIC_LOCK` at the mask and the EOI, are every lock a
 //! delivery takes inside its gate, which bounds a change's wait for it
 //! (`Hardware::wait_out`).
@@ -1884,6 +1886,10 @@ pub enum SleepBlock
     /// A binding owes an acknowledgement: its driver has an interrupt to handle,
     /// or was bound and has not started. It passes once the driver acknowledges.
     Owing,
+    /// This CPU has an interrupt's signal to finish (`ipc::interrupt_signals`), so a
+    /// driver may not have been told of an event. It passes once the CPU's idle loop
+    /// has finished it.
+    Unfinished,
 }
 
 /// Whether the lines of `routes` admit a sleep: every line with a binding is on
@@ -1921,8 +1927,11 @@ pub fn lines_on_boot_cpu() -> bool
     ROUTING.with(|routing| sleep_block(routing.routes) != Err(SleepBlock::Elsewhere))
 }
 
-/// The last check before a system sleep ([`sleep_block`]), of both conditions in
-/// one hold of the routing lock, so no route or binding changes between them.
+/// The last check before a system sleep: that this CPU has no interrupt's signal to
+/// finish, and both conditions of [`sleep_block`] in one hold of the routing lock, so
+/// no route or binding changes between them. An acknowledgement can clear the debt of
+/// a signal that is not finished, and a message owes none, so the first is asked for
+/// itself. The other CPUs have none: a CPU stops with nothing to finish.
 ///
 /// It says what a sleep may rely on only where the entry follows with nothing
 /// able to intervene: on the boot CPU, with interrupts disabled from before the
@@ -1939,7 +1948,12 @@ pub fn lines_on_boot_cpu() -> bool
 #[cfg(not(test))]
 pub fn lines_admit_sleep() -> Result<(), SleepBlock>
 {
-    ROUTING.with(|routing| sleep_block(routing.routes))
+    ROUTING.with(|routing| sleep_block(routing.routes))?;
+    if crate::ipc::interrupt_signals::work_pending()
+    {
+        return Err(SleepBlock::Unfinished);
+    }
+    Ok(())
 }
 
 /// Program every routed line at its controller again, in the mode and to the target
@@ -2246,19 +2260,23 @@ unsafe fn deliver_line(
 }
 
 /// OR notification bit 0 into `notification` and enqueue the waiter it woke.
-/// `SYS_IRQ_REGISTER` takes no bit argument, so every binding signals bit 0.
+/// `SYS_IRQ_REGISTER` takes no bit argument, so every binding signals bit 0. When
+/// many waits that are over stand before the waiter, this CPU finds it later, at its
+/// next point that can open an interrupt window (`ipc::interrupt_signals`).
 ///
 /// # Safety
-/// Interrupt context with interrupts disabled; `notification` is a live
-/// `NotificationState`.
+/// Interrupt context with interrupts disabled, inside the delivery gate;
+/// `notification` is the live `NotificationState` of an object, which a binding
+/// names.
 #[cfg(not(test))]
 unsafe fn signal(notification: *mut NotificationState)
 {
     // SAFETY: caller contract.
-    let woken = unsafe { crate::ipc::notification::notification_send(notification, 1) };
+    let woken = unsafe { crate::ipc::interrupt_signals::signal(notification, 1) };
     if let Some(tcb) = woken
     {
-        // SAFETY: tcb is a valid ThreadControlBlock pointer returned by notification_send.
+        // SAFETY: the signal ended this thread's wait, and the wake it is owed keeps its
+        // TCB valid.
         let target_cpu = unsafe { crate::sched::select_target_cpu(tcb) };
         // SAFETY: tcb and target_cpu are valid; enqueue_and_wake sends wakeup IPI if needed.
         unsafe {

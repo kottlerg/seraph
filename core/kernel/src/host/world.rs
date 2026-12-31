@@ -188,13 +188,10 @@ impl World
         self.now[cpu].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The timer ticks `cpu` has still to take: at least one while its timer
-    /// owes an expiry it could not finish.
+    /// The timer ticks `cpu` has still to take.
     pub fn ticks_left(&self, cpu: usize) -> usize
     {
-        self.ticks[cpu]
-            .load(Ordering::Relaxed)
-            .max(usize::from(crate::sched::owes_expiry(cpu)))
+        self.ticks[cpu].load(Ordering::Relaxed)
     }
 
     /// The tick `cpu`'s clock shows.

@@ -30,10 +30,9 @@ pub const CPUS: usize = 3;
 const ACTS: usize = 3;
 const DEPTH: usize = 14;
 
-/// The tries a timer makes on a source's lock.
+/// The tries on a busy lock that are more than a wait in turn takes.
 const TRIES: u8 = 2;
-/// The most ticks a timeout may come after its deadline, for a lock another
-/// CPU keeps busy.
+/// The most ticks a timeout may come after its deadline.
 const LATE: u8 = 2;
 
 /// A thread, a CPU or a small count.
@@ -88,7 +87,7 @@ pub enum Wait
     Reply(Option<T>),
 }
 
-/// Who ends a wait that its event did not end.
+/// Who ends a wait from outside, but a timer.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Mode
 {
@@ -96,20 +95,6 @@ pub enum Mode
     Upcall,
     /// A change of the handler of the fault the thread waits for.
     Rebind,
-    Timeout(Expiry),
-}
-
-/// A deadline a timer took off its list: the wait it bounded.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct Expiry
-{
-    popped: Wait,
-    number: u8,
-    due: u8,
-    /// The timer waits for the source's lock, rather than try it.
-    waits: bool,
-    /// The call's first cancel found it on neither side of its rebinding.
-    again: bool,
 }
 
 /// How far the hold of a thread's address space is.
@@ -139,9 +124,6 @@ pub enum Place
     Any,
     /// Any but the waker's, which stays in the kernel.
     Elsewhere,
-    /// Any, and the waker still holds the lock of the member it woke a thread
-    /// of the wait set for.
-    UnderMember,
 }
 
 /// What a claimant does that found a thread in one step, and ends its wait in
@@ -214,7 +196,6 @@ pub enum Do
     Call(u8),
     Bind(T, u8),
     CommitCall(T),
-    UndoCall(T),
     Copy(T),
     HandOver(T),
     /// Drop the call's reference, and switch to the thread passed.
@@ -222,16 +203,14 @@ pub enum Do
     LetGo,
     Seek(u8, Option<T>),
     ParkReceive(Option<T>),
-    Withdraw(Option<T>),
-    ParkClaimed(Option<T>),
     TryReceive,
-    /// Bind the caller taken off the queue: for a receive of so many ticks,
-    /// after the answer to a caller, or for a poll.
-    Rebind(T, Option<(u8, Option<T>)>),
+    /// Without `BindInHold`: bind the caller that was taken off the queue in the
+    /// hold before, and wake the one answered.
+    Rebind(T, Option<T>),
     Answer(Option<u8>),
     Claim(Option<u8>),
     UseUnclaimed(T),
-    /// A claimed caller, used once more by the server that claimed it.
+    /// A caller whose wait this server ended, used once more by it.
     Ended(T, Told),
     WakeCaller(T),
     MayYield,
@@ -239,33 +218,30 @@ pub enum Do
     // ── The end of a wait from outside ──
     Upcall(T),
     Cancel(T, Mode),
-    Draw(T, Mode, Queue, u8),
-    AtSource(T, Mode, Queue, u8, u8),
-    AtReply(T, Mode, T, u8),
-    Unexpire(T),
     Pop,
 
     // ── The end of a thread ──
     Kill(T),
-    Exit(T, u8),
     OffCpu(T),
     Orphan(T),
     Unbind(T, T),
     Unsleep(T),
     Unpinned(T),
-    Unexpired(T),
     Free(T),
 
-    // ── What a claim by the word needs beside it ──
-    /// Claim the caller taken off the reply link, in the wait of this number.
+    // ── A wait's end by the word of its thread, and what comes with it ──
+    /// End the wait of the caller taken off the reply link, in the wait of this
+    /// number.
     Own(T, u8, Taken),
     /// End the wait of this number of a thread found a step before.
     Strike(T, u8, Aim),
-    /// Take the caller, claimed from outside, off the reply link.
+    /// Take the caller, whose wait ended from outside, off the reply link.
     Recall(T),
-    /// Mark that the claimed thread goes to leave its queue.
+    /// Mark that the thread, whose wait is over, goes to leave its queue.
     Quit(T),
     LeaveQueue(T, Queue),
+    /// Without `WaitInTurn`: the same, after so many tries on the object's lock.
+    TryLeave(T, Queue, u8),
     /// Go on past waits that are over, for what an event left at the object or
     /// for a poll: the threads still to look at, a bit for each.
     Past(Queue, u8),
@@ -281,8 +257,12 @@ pub enum Do
     GoOn,
     /// The object of that event is on no CPU's list any more.
     Unlist,
-    /// Look on for a partner for this thread, which waits at the endpoint.
-    Meet,
+    /// Look on for a partner for this thread, which is linked at the endpoint and
+    /// runs. A receive names the caller it answered.
+    Meet(Option<T>),
+    /// Commit the wait of this caller, which looked for a server or told the wait
+    /// set in further holds.
+    CommitQueued,
 
     // ── The end of an object ──
     Close,
@@ -325,18 +305,18 @@ impl Do
     /// calls, and at the switch of a wait it has committed. The kernel has the
     /// first alone. A switch at the second has to leave the wait as it is
     /// (`LeaveBlocked`).
-    const fn is_gap(&self) -> bool
+    const fn is_gap(self) -> bool
     {
         matches!(self, Self::User | Self::Schedule(Switch::Park, None))
     }
 
     /// Whether interrupts open before this step, which goes on with an event in
     /// another hold.
-    const fn is_window(&self) -> bool
+    const fn is_window(self) -> bool
     {
         matches!(
             self,
-            Self::Past(..) | Self::PastInSet(..) | Self::PostFull(..) | Self::Meet
+            Self::Past(..) | Self::PastInSet(..) | Self::PostFull(..) | Self::Meet(_)
         )
     }
 
@@ -345,18 +325,20 @@ impl Do
     /// of the way past waits that are over, what a claimed thread still needs
     /// until its wake, the hold of an object's lock that its end waits for, and
     /// the rest of the way into a wait.
-    const fn is_awaited(&self) -> bool
+    const fn is_awaited(self) -> bool
     {
         matches!(
             self,
             Self::Own(..)
                 | Self::Strike(..)
                 | Self::LeaveQueue(..)
+                | Self::TryLeave(..)
                 | Self::Past(..)
                 | Self::PastInSet(..)
                 | Self::PostLate(..)
                 | Self::PostFull(..)
-                | Self::Meet
+                | Self::Meet(_)
+                | Self::CommitQueued
                 | Self::Wake(..)
                 | Self::LastTouch(_)
                 | Self::Bind(..)
@@ -366,11 +348,8 @@ impl Do
                 | Self::Schedule(_, Some(_))
                 | Self::LinkPassed(_)
                 | Self::Rebind(..)
-                | Self::AtSource(.., 0)
                 | Self::Seek(_, Some(_))
                 | Self::ParkReceive(_)
-                | Self::Withdraw(_)
-                | Self::ParkClaimed(_)
                 | Self::ListSleep
                 | Self::WakeCaller(_)
         )
@@ -380,24 +359,20 @@ impl Do
         clippy::wildcard_enum_match_arm,
         reason = "the other steps name neither"
     )]
-    pub const fn kind(&self) -> Kind
+    pub const fn kind(self) -> Kind
     {
         let (queue, mode) = match self
         {
-            Self::Look(queue, _) | Self::Past(queue, _) => (Some(*queue), None),
-            Self::Cancel(_, mode) | Self::AtReply(_, mode, ..) => (None, Some(mode)),
-            Self::Draw(_, mode, queue, _) | Self::AtSource(_, mode, queue, ..) =>
-            {
-                (Some(*queue), Some(mode))
-            }
+            Self::Look(queue, _) | Self::Past(queue, _) => (Some(queue), None),
+            Self::Cancel(_, mode) => (None, Some(mode)),
             _ => (None, None),
         };
         let mode = match mode
         {
-            Some(mode) => Some(discriminant(mode)),
+            Some(mode) => Some(discriminant(&mode)),
             None => None,
         };
-        (discriminant(self), queue, mode)
+        (discriminant(&self), queue, mode)
     }
 }
 
@@ -456,16 +431,37 @@ impl core::fmt::Debug for Todo
     }
 }
 
-/// Where the wait of a thread stands: with a claim by the word, a part of the
-/// word.
+/// Where the wait of a thread stands: a part of its word.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Phase
+pub enum Phase
 {
     /// It has none, or its last is over and nobody owes it a wake.
     Idle,
     Waiting,
     /// One event has ended it, and still owes the thread its wake.
     Ended,
+}
+
+/// How a queue, or a CPU's slot, has a thread.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Link
+{
+    None,
+    Linked,
+    /// Its wait is over, and somebody is about to take it off.
+    Leaving,
+    /// A call has its record in the slot, and has yet to end its wait.
+    InHand,
+}
+
+/// What shows of a thread's word, and of what it names.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Word
+{
+    pub phase: Phase,
+    pub link: Link,
+    /// A server has it.
+    pub bound: bool,
 }
 
 #[expect(
@@ -483,22 +479,14 @@ pub struct Thread
     pub saved: bool,
     pub wait: Wait,
     pub linked: Option<Queue>,
-    /// The number of its waits, twice, and 1 more once its call is received. A
-    /// claim by the word does not read it: it is there to check that none ends
-    /// another wait than the one it came for.
-    pub number: u8,
+    /// The number of its waits. The word does not hold it: it is there to check
+    /// that no event ends another wait than the one it came for.
+    number: u8,
     /// The tick that ends its wait, 0 for none.
     pub deadline: u8,
     timer: u8,
     listed: bool,
-    /// A wake found it running.
-    pub pending: bool,
     pub upcall: bool,
-    /// A server has it in hand, or on its reply link: it is not freed (a claim
-    /// by the queue).
-    pinned: bool,
-    /// Timers have still to finish with it: it is not freed.
-    expiring: u8,
     /// The caller that waits for its reply.
     pub owes: Option<T>,
     phase: Phase,
@@ -513,18 +501,19 @@ pub struct Thread
     exits: bool,
     /// Its server runs on its turn.
     lent: bool,
-    /// A server has it on its reply link, or in hand on the way to it or off
-    /// it (a claim by the word).
+    /// A server has it on its reply link, or in hand on the way off it.
     bound: bool,
     /// It, or who ended its wait, is about to take it off its queue under the
-    /// lock (a claim by the word).
+    /// lock.
     leaving: bool,
-    /// A call holds its record in a CPU's slot (a claim by the word).
+    /// It ended its wait at its commit, and leaves its queue when it goes on.
+    refused: bool,
+    /// A call holds its record in a CPU's slot.
     held: bool,
-    /// A queue links it, and its word does not say so (a claim by the word).
+    /// A queue links it, and its word does not say so.
     unmarked: bool,
     /// The threads its receive or its call has still to look at, in the queue
-    /// it looks for a partner in: a bit for each (a claim by the word).
+    /// it looks for a partner in: a bit for each.
     seen: u8,
     act: u8,
     pub said: [Option<Told>; ACTS],
@@ -541,8 +530,10 @@ pub struct Cpu
     preempts: u8,
     /// The interrupts of a device it has still to take: each sends its bit.
     lines: u8,
-    pub stopped: bool,
-    carried: [Option<(T, Expiry)>; 2],
+    /// Its stop may still be asked for.
+    stops: bool,
+    /// It has stopped, and starts again at some point.
+    stopped: bool,
     /// The steps of an interrupt or a switch, before those of its thread.
     todo: Todo,
 }
@@ -617,8 +608,9 @@ pub enum Broken
     Stuck,
     /// A thread waits for what has come.
     Missed,
-    /// A CPU tries a lock again and again with interrupts masked, or a
-    /// timeout stays off while another CPU keeps a lock busy.
+    /// A CPU tries a lock again and again with interrupts masked, a timeout
+    /// stays off while another CPU keeps a lock busy, or an event lasts for as
+    /// long as others add to what it goes past.
     Unbounded,
     /// An upcall ended a call.
     CutCall,
@@ -632,9 +624,8 @@ pub enum Broken
     LentOut,
 }
 
-/// A rule of the protocol: each the fix of a past defect, or what one counts
-/// on, but those from [`Self::QuitBeforeNext`] on, which a claim by the word
-/// needs.
+/// A rule of the protocol: each keeps a past defect from coming back, but those
+/// from [`Self::QuitBeforeNext`] on, which the end of a wait by one word needs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Rule
 {
@@ -644,18 +635,19 @@ pub enum Rule
     DeferUnsaved,
     /// A thread runs only once its registers are saved.
     AwaitSave,
-    /// A caller is bound to its server under its own lock, while it waits.
-    RebindUnderLock,
+    /// A server binds a queued caller in the hold that takes it off the queue.
+    BindInHold,
     /// A schedule requeues no thread that waits.
     LeaveBlocked,
     /// A schedule requeues no thread another CPU has.
     LeaveOwned,
-    /// A dying server's name is taken off its caller before it is freed.
+    /// A server that finds its caller's wait over takes its name off the caller
+    /// before it lets the caller go.
     UnbindServer,
     /// A release is refused until the hold has seen the thread leave its CPU.
     ReleaseAfterHold,
-    /// A dying server looks for its caller after the last call that claimed it
-    /// has bound one.
+    /// A dying server looks for its caller after the last call that ended its
+    /// receive has bound one.
     BinderFirst,
     /// A teardown wakes a caller on another CPU than its own.
     WakeElsewhere,
@@ -663,13 +655,7 @@ pub enum Rule
     PollIsNoWait,
     /// A cancel leaves the result it ended the wait with.
     CancelTells,
-    /// A canceller holds a ticket on the source's lock before it lets the
-    /// waiter go, and a source is freed after the last ticket.
-    TicketPinsSource,
-    /// An event at a member of a wait set wakes the set's thread before it lets
-    /// go the member's lock, which the set's end takes.
-    WakeUnderMember,
-    /// A replier uses its caller only after it claimed it.
+    /// A replier uses its caller only after it ended the caller's wait.
     ClaimBeforeUse,
     /// A fault's delivery pins its handler's endpoint.
     FaultPinsEndpoint,
@@ -677,16 +663,16 @@ pub enum Rule
     UpcallSparesCalls,
     /// A fault whose wait is cancelled is delivered again.
     FaultMadeAgain,
-    /// A dying thread leaves its queue before it is marked exited.
+    /// The wait of a dying thread ends in the hold that marks it exited.
     CancelBeforeExit,
     /// A receiver moved from a CPU's slot to the queue can be claimed all
     /// along.
     EvictedIsClaimable,
-    /// A canceller waits its turn for a lock, and does not try it again and
-    /// again.
+    /// Who takes a thread off its queue waits its turn for the lock, and does not
+    /// try it again and again.
     WaitInTurn,
-    /// A timer that found a lock busy waits its turn at its next tick.
-    CarryInTurn,
+    /// A timer ends a wait with no lock of the object.
+    TimerTakesNoLock,
     /// A thread leaves the queue of a wait that is over before it goes on.
     QuitBeforeNext,
     /// Who ends a wait from outside takes the thread off its queue, but a
@@ -718,6 +704,8 @@ pub enum Rule
     PastInTurns,
     /// An event is at the object before it goes on past waits that are over.
     OfferFirst,
+    /// An event goes past no wait that was linked after it came.
+    StopAtLater,
     /// A claimant ends a wait in the hold in which it finds the thread: a wait
     /// needs no number.
     ClaimInHold,
@@ -729,6 +717,9 @@ pub enum Rule
     /// A post that finds no room goes past the waits that are over before it
     /// gives up.
     FullGoesPast,
+    /// A post that finds room only in a later hold starts again with every thread
+    /// that waits by then.
+    StartAgain,
     /// A CPU finishes the event of an interrupt before it runs user code or
     /// halts.
     FinishEvent,
@@ -745,21 +736,13 @@ pub enum Rule
     HaltClear,
 }
 
-/// What ends a wait.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Claims
-{
-    /// The removal from the queue that holds the thread: the kernel's.
-    ByQueue,
-    /// One exchange on a word of the thread, apart from any queue: the design
-    /// that would replace it.
-    ByWord,
-}
-
 /// What a scene leads to.
 pub struct Explored
 {
     pub kinds: Kinds,
+    /// A CPU stopped with a thread in its queue, and one with a deadline on its
+    /// timer.
+    pub kept: bool,
     /// What the threads were told, for each way the scene ends.
     pub ends: HashSet<[[Option<Told>; ACTS]; THREADS]>,
 }
@@ -773,13 +756,12 @@ pub struct Model
     pub preempts: [u8; CPUS],
     /// The interrupts of a device each CPU takes, each of which sends a bit.
     pub lines: [u8; CPUS],
-    /// The CPUs that may stop once idle.
+    /// The CPUs that may be stopped once, whatever they queue.
     pub stops: [bool; CPUS],
     /// The entries the event queue has room for.
     pub room: u32,
     /// The rule taken away, if one is.
     pub without: Option<Rule>,
-    pub claims: Claims,
 }
 
 /// A number of a scene: a thread, a CPU, a tick, a bit.
@@ -840,17 +822,6 @@ pub fn key_of(state: &State) -> u64
     BuildHasherDefault::<Mix>::default().hash_one(state)
 }
 
-/// Whether the timeout of the wait `popped` may end the wait `live`.
-fn may_expire(popped: (Wait, u8), live: (Wait, u8)) -> bool
-{
-    let is_call = |wait| matches!(wait, Wait::At(Queue::Send) | Wait::Reply(_));
-    if is_call(popped.0)
-    {
-        return is_call(live.0) && popped.1 | 1 == live.1 | 1;
-    }
-    popped == live
-}
-
 /// The object whose lock a step takes.
 #[expect(
     clippy::wildcard_enum_match_arm,
@@ -860,7 +831,10 @@ const fn takes(step: Do) -> Option<On>
 {
     match step
     {
-        Do::Look(queue, _) | Do::AtSource(_, _, queue, ..) => Some(queue.on()),
+        Do::Look(queue, _) | Do::LeaveQueue(_, queue) | Do::TryLeave(_, queue, _) =>
+        {
+            Some(queue.on())
+        }
         Do::Peek(on) | Do::Detach(on) | Do::Drain(on) => Some(on),
         Do::Announce => Some(On::Notification),
         Do::Post(_) | Do::PollParked => Some(On::EventQueue),
@@ -897,11 +871,20 @@ struct Taking<'a>
 
 impl Thread
 {
-    /// Whether an event, or the server that has it in hand, still touches it:
-    /// it is not freed.
-    pub fn is_pinned(&self) -> bool
+    pub fn word(&self) -> Word
     {
-        self.phase == Phase::Ended || self.pinned
+        let link = match self.linked
+        {
+            None => Link::None,
+            Some(_) if self.held => Link::InHand,
+            Some(_) if self.leaving => Link::Leaving,
+            Some(_) => Link::Linked,
+        };
+        Word {
+            phase: self.phase,
+            link,
+            bound: self.bound,
+        }
     }
 
     /// How many acts have ended, and how the last one did.
@@ -924,7 +907,6 @@ impl Model
             stops: [false; CPUS],
             room: u8::BITS,
             without: None,
-            claims: Claims::ByQueue,
         }
     }
 
@@ -959,10 +941,7 @@ impl Model
                     deadline: 0,
                     timer: 0,
                     listed: false,
-                    pending: false,
                     upcall: false,
-                    pinned: false,
-                    expiring: 0,
                     owes: None,
                     phase: Phase::Idle,
                     told: None,
@@ -973,6 +952,7 @@ impl Model
                     lent: false,
                     bound: false,
                     leaving: false,
+                    refused: false,
                     held: false,
                     unmarked: false,
                     seen: 0,
@@ -987,8 +967,8 @@ impl Model
                 ticks: small(scene.ticks.get(cpu).copied().unwrap_or(0)),
                 preempts: self.preempts[cpu],
                 lines: self.lines[cpu],
+                stops: self.stops[cpu],
                 stopped: false,
-                carried: [None; 2],
                 todo: Todo::NONE,
             }),
             objects: [On::Notification, On::EventQueue, On::WaitSet, On::Endpoint].map(|on| {
@@ -1010,11 +990,6 @@ impl Model
     fn keeps(&self, rule: Rule) -> bool
     {
         self.without != Some(rule)
-    }
-
-    fn by_word(&self) -> bool
-    {
-        self.claims == Claims::ByWord
     }
 
     fn acts(&self, at: T) -> &'static [Act]
@@ -1043,6 +1018,7 @@ impl Model
         };
         if own.stopped
         {
+            taking.start();
             return Ok(());
         }
         if let Some(step) = own.todo.top()
@@ -1086,7 +1062,7 @@ impl Model
                 taking.interrupt();
                 taking.s = *s;
             }
-            if own.ticks > 0 || own.carried[0].is_some()
+            if own.ticks > 0
             {
                 taking.tick();
                 taking.s = *s;
@@ -1102,10 +1078,12 @@ impl Model
         taking.masked = false;
         let th = &s.threads[usize::from(current)];
         let step = th.todo.top().expect("a running thread has a step");
-        let gap = step.is_gap() && !th.todo.has(|step| step.is_awaited());
-        if own.preempts > 0 && (gap || !self.keeps(Rule::StayOn))
+        let gap = step.is_gap() && !th.todo.has(Do::is_awaited);
+        // Who asks for the CPU's stop takes the thread off it too.
+        if own.stops && gap || own.preempts > 0 && (gap || !self.keeps(Rule::StayOn))
         {
-            taking.s.cpus[cpu].preempts -= 1;
+            let left = &mut taking.s.cpus[cpu].preempts;
+            *left = left.saturating_sub(1);
             taking.then(&[Do::Schedule(Switch::Yield, None)]);
             taking.done();
             taking.s = *s;
@@ -1127,7 +1105,7 @@ impl Model
     }
 
     /// The guarantees that hold in every state.
-    fn check(&self, s: &State) -> Step
+    fn check(s: &State) -> Step
     {
         for (at, th) in s.threads.iter().enumerate()
         {
@@ -1151,13 +1129,14 @@ impl Model
             }
             let parks = th
                 .todo
-                .has(|step| matches!(step, Do::ParkReceive(_) | Do::Withdraw(_)));
-            // Only a timeout leaves it to the thread to leave its queue.
-            let quits = th.told == Some(Told::Interrupted) && th.run != Run::Blocked;
+                .has(|step| matches!(step, Do::ParkReceive(_) | Do::Meet(_) | Do::CommitQueued));
+            // After a timeout, and after a wait that it ended itself, the thread
+            // leaves its queue. Any other end from outside does it at once.
+            let quits = th.told == Some(Told::Interrupted) && th.run != Run::Blocked && !th.refused;
             if let Some(queue) = th.linked
                 && !(th.run == Run::Blocked && th.wait == Wait::At(queue)
                     || parks
-                    || self.by_word() && th.phase != Phase::Waiting && (!quits || th.leaving))
+                    || th.phase != Phase::Waiting && (!quits || th.leaving))
             {
                 return Err(Broken::StaleLink);
             }
@@ -1166,7 +1145,7 @@ impl Model
                 return Err(Broken::StaleLink);
             }
             let runs = s.cpus.iter().any(|cpu| cpu.current == Some(small(at)));
-            if !runs && th.todo.has(|step| step.is_awaited())
+            if !runs && th.todo.has(Do::is_awaited)
             {
                 return Err(Broken::Unbounded);
             }
@@ -1174,7 +1153,9 @@ impl Model
         Ok(())
     }
 
-    /// The guarantees of a state in which no CPU has a step to take.
+    /// The guarantees of a state in which no CPU has a step to take, but a
+    /// stopped one, which may start: only the threads it queues and the
+    /// deadlines of its timer wait for that.
     fn check_end(&self, s: &State) -> Step
     {
         let stuck = |cpu: &Cpu| {
@@ -1201,6 +1182,10 @@ impl Model
         {
             if th.run == Run::Ready
             {
+                if th.queued && s.cpus[usize::from(th.on)].stopped
+                {
+                    continue;
+                }
                 return Err(Broken::Missed);
             }
             if th.run != Run::Blocked
@@ -1224,10 +1209,7 @@ impl Model
             {
                 return Err(Broken::Missed);
             }
-            let held = if self.by_word() { th.bound } else { th.pinned };
-            if th.expiring != 0
-                || th.phase != Phase::Waiting
-                || held != matches!(th.wait, Wait::Reply(_))
+            if th.phase != Phase::Waiting || th.bound != matches!(th.wait, Wait::Reply(_))
             {
                 return Err(Broken::Stuck);
             }
@@ -1246,6 +1228,7 @@ impl Model
         seen.insert(key_of(&start), (0, 0));
         let mut kinds = Kinds::new();
         let mut ends = HashSet::new();
+        let mut kept = false;
         let mut out = Vec::new();
         while let Some(state) = next.pop_front()
         {
@@ -1253,7 +1236,9 @@ impl Model
             let fail = |broken, last: &State, seen: &HashMap<u64, (u64, u8)>| {
                 Err((broken, self.way_to(from, last, seen)))
             };
-            let mut ended = true;
+            kept |= (0..self.scene.cpus).any(|cpu| state.is_kept(cpu));
+            // No CPU has a step, but a stopped one: and not even such a one.
+            let (mut rests, mut ended) = (true, true);
             let own = (0..self.scene.cpus).find(|&cpu| self.is_own(&state, cpu));
             let cpus = own.map_or(0..self.scene.cpus, |cpu| cpu..cpu + 1);
             for cpu in cpus
@@ -1263,6 +1248,7 @@ impl Model
                 {
                     return fail(broken, &state, &seen);
                 }
+                rests &= out.is_empty() || state.cpus[cpu].stopped;
                 ended &= out.is_empty();
                 if !out.is_empty()
                     && let Some(step) = state.next_of(cpu)
@@ -1277,24 +1263,24 @@ impl Model
                         continue;
                     }
                     seen.insert(key, (from, small(cpu)));
-                    if let Err(broken) = self.check(&to)
+                    if let Err(broken) = Self::check(&to)
                     {
                         return fail(broken, &to, &seen);
                     }
                     next.push_back(to);
                 }
             }
+            if rests && let Err(broken) = self.check_end(&state)
+            {
+                return fail(broken, &state, &seen);
+            }
             if ended
             {
-                if let Err(broken) = self.check_end(&state)
-                {
-                    return fail(broken, &state, &seen);
-                }
                 ends.insert(state.threads.map(|th| th.said));
             }
             assert!(seen.len() <= most, "more than {most} states");
         }
-        Ok(Explored { kinds, ends })
+        Ok(Explored { kinds, kept, ends })
     }
 
     /// The steps that led to the state of this hash, and the state `last`.
@@ -1355,6 +1341,16 @@ impl State
             own.current
                 .and_then(|at| self.threads[usize::from(at)].todo.top())
         })
+    }
+
+    /// Whether `cpu` has stopped with a thread in its queue, and one with a
+    /// deadline on its timer.
+    fn is_kept(&self, cpu: usize) -> bool
+    {
+        let mine = |of: u8| usize::from(of) == cpu;
+        self.cpus[cpu].stopped
+            && self.threads.iter().any(|th| th.queued && mine(th.on))
+            && self.threads.iter().any(|th| th.listed && mine(th.timer))
     }
 
     /// Whether `cpu` owes an interrupt's event the rest, and is idle or about to

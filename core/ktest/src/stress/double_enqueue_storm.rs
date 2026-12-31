@@ -27,9 +27,10 @@
 //!     re-enqueue). The wake lands while the queue entry is being relocated.
 //!   * **Phase 2 — wake racing dealloc.** For each worker the controller
 //!     issues a wake and *immediately* `cap_delete(Thread)` with no intervening
-//!     yield, so the notification's `enqueue_and_wake` races the dealloc
-//!     `Exited` commit, its `Stopped|Exited` wake-abort, and the
-//!     `BlockedOnNotification` waiter-unlink + wake-in-flight gate.
+//!     yield, so the notification's `enqueue_and_wake` races the dealloc's
+//!     `Exited` commit, its unlink of the waiter, and its wait for the wake it
+//!     owes the waiter (core/kernel/docs/wait-protocol.md § Rules,
+//!     `AwaitWake`).
 //!
 //! Pass criterion is structural: the harness boots clean to
 //! `[ktest] ALL TESTS PASSED`. A reintroduced double-link panics the kernel

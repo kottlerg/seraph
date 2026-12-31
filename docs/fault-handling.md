@@ -72,13 +72,12 @@ CPU and no death event is posted for it; a teardown of it does not complete (see
 Protocol](../core/kernel/docs/thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol),
 invariant 3), a hold of its address space never returns (see [§ Address-Space
 Hold](../core/kernel/docs/thread-lifecycle-and-sleep.md#address-space-hold)), and the other CPUs run
-on until one needs the halted CPU. A halt also ends the expiry of the halted CPU's own sleep list
-and carry queue, so no park still listed there or held in that queue times out, the queue holding
-parks other CPUs popped too. Every other CPU's timeouts still fire, unless that CPU's tick takes a
-lock the halted CPU held: its tick then spins on that lock, and every expiry and retry of its own
-list and queue stops with it (see [§ Sleep List
-Invariants](../core/kernel/docs/thread-lifecycle-and-sleep.md#sleep-list-invariants), invariants 5
-and 6). A halt of the boot CPU also ends the BSP-hosted watchdog detectors, which run only there; on
+on until one needs the halted CPU. A halt also ends the expiry of the halted CPU's own sleep
+list, so no wait still listed there times out. Every other CPU's timeouts still fire, unless that
+CPU's tick takes a lock the halted CPU held: its tick then spins on that lock, and every expiry of
+its own list stops with it (see [§ Sleep List
+Invariants](../core/kernel/docs/thread-lifecycle-and-sleep.md#sleep-list-invariants), invariant 5).
+A halt of the boot CPU also ends the BSP-hosted watchdog detectors, which run only there; on
 a multi-CPU system an AP's BSP-heartbeat check then reports the halted boot CPU once its grace
 window elapses, unless a TLB shootdown is pending, which the check defers to (a shootdown naming the
 halted boot CPU ends in the IPI watchdog's `fatal` instead; see [§ Softlockup

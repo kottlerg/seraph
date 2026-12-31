@@ -2124,13 +2124,16 @@ Each iteration of `idle_thread_entry` first runs a sole-reference pass
 (`cap::sole_reference::drain`) with interrupts enabled. While its run queues are empty and the
 sole-reference table still has work, it runs further passes, each bounded by `POST_BUDGET`
 ([capability-internals.md](capability-internals.md#sole-reference-observers) § Sole-Reference
-Observers). It then masks interrupts and, unless a thread is queued, which a CPU woken for one runs
-at once, does the duties below; a CPU asked to stop does them whatever is queued. It then checks
-`has_runnable` again, which sees a thread that a duty queued. If the run queues hold work, it
-re-enables interrupts and calls `schedule(Requeue::Always)`, then loops; a stop request reads as
-work too, and the CPU stops here instead ([cpu-stop.md](cpu-stop.md) § The stop). If the
-sole-reference table has work again, this CPU has a watchdog dump to carry on, or the pass left the
-duties for a thread that another CPU has taken since, it re-enables interrupts and loops, so a halt
+Observers). Next it finishes the signals this CPU's interrupts left it
+([wait-protocol.md](wait-protocol.md) § An Event in an Interrupt). It then masks interrupts and,
+unless a thread is queued, which a CPU woken for one runs at once, does the duties below; a CPU
+asked to stop does them whatever is queued. It then checks `has_runnable` again, which sees a thread
+that a duty queued. If the run queues hold work, it re-enables interrupts and
+calls `schedule(Requeue::Always)`, then loops; a stop request reads as work too, and the CPU stops
+here instead ([cpu-stop.md](cpu-stop.md) § The stop). If the
+sole-reference table has work again, this CPU has a watchdog dump to carry on or an interrupt's
+signal to finish, the kernel log's reader is owed a signal, or the pass left the duties for a thread
+that another CPU has taken since, it re-enables interrupts and loops, so a halt
 follows only a pass that did them. Otherwise it enters the idle-CPU set (§ Load Balancing, "Idle
 push") and waits, with interrupts enabled atomically at the wait, until an interrupt or a waker ends
 the wait, and loops. Masking before the checks means a wake IPI that lands between them and the wait
@@ -2146,6 +2149,7 @@ that any CPU's tick makes:
 | Sole-reference work ([capability-internals.md](capability-internals.md#sole-reference-observers)) | The tick posts a pass for the next return to user mode | Passes before the wait, until the table has none | The marking CPU's next return to user mode or idle pass |
 | Guard-epoch TLB flush ([memory-internals.md](memory-internals.md) § Shadow-Stack Pages) | The tick | Before the wait | One tick of the CPU's running time; a CPU in the wait stores nothing |
 | Jitter sample ([entropy.md](entropy.md)) | The tick | One before each wait | None owed: a contribution, not a deadline |
+| Interrupts' signals left to finish ([wait-protocol.md](wait-protocol.md) § An Event in an Interrupt) | At the next return to user mode, or an interrupt window of a long call | Before the wait, with no wait while one is left | The marking CPU's next return to user mode or idle pass |
 | Kernel-log reader signal ([kernel-log.md](kernel-log.md) § Reader notification) | The tick | Before the wait | One tick, or the appending CPU's next wait when that comes first |
 | Watchdog dump this CPU carries on ([scheduling-internals.md](scheduling-internals.md) § Softlockup Watchdog) | One registry batch a tick | One batch a pass, with no wait in between | The registry's batches |
 | VMGENID log line, kernel-log stall check | Every CPU's tick | The same | The first tick any CPU takes after the change or the due time |

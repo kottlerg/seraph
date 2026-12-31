@@ -179,9 +179,9 @@ fn restart_below(machine: &impl Machine, end: usize)
 }
 
 /// Put `machine` to sleep. Returns only when it did not sleep, with every CPU as it
-/// was: `Interrupted` when an AP did not stop, was started again since, or a binding
-/// owes an acknowledgement, `NotSupported` for a line on another CPU, or what the entry
-/// gives.
+/// was: `Interrupted` when an AP did not stop, was started again since, a binding owes
+/// an acknowledgement, or the boot CPU has an interrupt's signal to finish,
+/// `NotSupported` for a line on another CPU, or what the entry gives.
 ///
 /// Each stop is an operation of its own, so a debug kernel's `CpuStop` query, made on an
 /// AP not yet stopped, can start one that is. With every AP offline after the last stop
@@ -211,7 +211,7 @@ fn attempt(machine: &impl Machine) -> SyscallError
     let error = match machine.last_check()
     {
         Err(SleepBlock::Elsewhere) => SyscallError::NotSupported,
-        Err(SleepBlock::Owing) => SyscallError::Interrupted,
+        Err(SleepBlock::Owing | SleepBlock::Unfinished) => SyscallError::Interrupted,
         Ok(()) => machine.enter(),
     };
     machine.unsilence();
@@ -700,13 +700,14 @@ mod tests
         );
     }
 
-    // Defect guarded: a sleep over an interrupt a driver has yet to handle, or a
-    // line on another CPU reported as an event, which its caller would retry.
+    // Defect guarded: a sleep over an interrupt a driver has yet to handle or was not
+    // told of, or a line on another CPU reported as an event, which its caller would retry.
     #[test]
     fn a_line_that_blocks_the_sleep_is_never_slept_over()
     {
         for (block, error) in [
             (SleepBlock::Owing, SyscallError::Interrupted),
+            (SleepBlock::Unfinished, SyscallError::Interrupted),
             (SleepBlock::Elsewhere, SyscallError::NotSupported),
         ]
         {

@@ -91,18 +91,20 @@ pub fn main()
     let start = Instant::now();
     // Alone, and before the blank lines can spend the budget, so the flood
     // holds a line of control characters whichever threads run first.
-    let first = flood_escapes(escapes, 1);
+    let first = flood_escapes(escapes, start, 1);
     let all = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..ESCAPE_THREADS)
-            .map(|_| scope.spawn(move || flood_escapes(escapes, u64::MAX)))
-            .chain((0..BLANK_THREADS).map(|_| scope.spawn(move || flood(blank, u64::MAX))))
+            .map(|_| scope.spawn(move || flood_escapes(escapes, start, u64::MAX)))
+            .chain((0..BLANK_THREADS).map(|_| scope.spawn(move || flood(blank, start, u64::MAX))))
             .collect();
         threads
             .into_iter()
             .map(|t| t.join().unwrap_or_default())
             .fold(
                 Answers {
-                    handed_over: true,
+                    // A first message that was neither taken nor answered by
+                    // real-logd is a failed call, as one of a thread is.
+                    handed_over: first.handed_over || first.taken == 1,
                     ..first
                 },
                 Answers::and,
@@ -149,9 +151,9 @@ fn take_round()
 }
 
 /// [`flood`] with `text`, a line of control characters.
-fn flood_escapes(text: &[u8; MESSAGE_BYTES], most: u64) -> Answers
+fn flood_escapes(text: &[u8; MESSAGE_BYTES], start: Instant, most: u64) -> Answers
 {
-    let seen = flood(text, most);
+    let seen = flood(text, start, most);
     Answers {
         escapes: seen.taken,
         ..seen
@@ -159,15 +161,14 @@ fn flood_escapes(text: &[u8; MESSAGE_BYTES], most: u64) -> Answers
 }
 
 /// Send `text` again and again until init-logd has taken `most` messages,
-/// real-logd answers, a call fails, or [`FLOOD_MS`] has passed.
-fn flood(text: &[u8; MESSAGE_BYTES], most: u64) -> Answers
+/// real-logd answers, a call fails, or [`FLOOD_MS`] has passed since `start`.
+fn flood(text: &[u8; MESSAGE_BYTES], start: Instant, most: u64) -> Answers
 {
     let cap = std::os::seraph::log::acquire();
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let label = STREAM_BYTES | SENDER_NAMED | length_bits(text.len()) | level_bits(LEVEL_INFO);
     let msg = IpcMessage::builder(label).bytes(0, text).build();
     let mut seen = Answers::default();
-    let start = Instant::now();
     while seen.taken < most
     {
         let left = Duration::from_millis(FLOOD_MS).saturating_sub(start.elapsed());

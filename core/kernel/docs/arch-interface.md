@@ -490,10 +490,10 @@ pub unsafe fn init_ap();
 /// CPU `cpu`'s device-interrupt slots, empty when it has none: a CPU that starts
 /// after a stop delivers each occupied one once (cpu-stop.md § Interrupts).
 pub fn device_slots(cpu: usize) -> &'static [irq::SlotEntry];
-/// Initialise the BSP's own interrupt-controller state that needs its per-CPU
-/// pointer, once, after `init` and `percpu::init_bsp`: RISC-V's BSP IMSIC file,
-/// whose first AIA CSR access recovers from a trap (`init_ap` does the same for
-/// each AP); nothing on x86-64.
+/// Initialise the BSP's own state that needs its per-CPU pointer, once, after
+/// `init` and `percpu::init_bsp`: RISC-V's BSP IMSIC file, whose first AIA CSR
+/// access recovers from a trap, and x86-64's machine checks, whose report names
+/// the CPU (`init_ap` does the same for each AP).
 pub unsafe fn init_bsp_local();
 
 /// Acknowledge / mask / unmask an external interrupt line. On x86-64, `mask` and

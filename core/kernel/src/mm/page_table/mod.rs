@@ -22,6 +22,7 @@
 //! the kernel holds.
 
 mod edit;
+mod in_flight;
 
 use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
@@ -34,6 +35,7 @@ use crate::mm::paging::{
 };
 
 pub use edit::{Cpus, Edit, Edited, Flush, Flushed, PROMOTE_BATCH};
+pub use in_flight::SpansInFlight;
 
 /// Entries of one table.
 pub const TABLE_ENTRIES: usize = 512;

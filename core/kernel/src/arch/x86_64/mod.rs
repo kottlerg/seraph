@@ -16,6 +16,7 @@ pub mod gdt;
 pub mod idt;
 pub mod interrupts;
 pub mod ioapic;
+pub mod machine_check;
 pub mod mitigation;
 pub mod msi;
 pub mod paging;

@@ -2,5 +2,5 @@
 # Format: xtask/README.md (`cargo xtask bench-check`).
 threads=1 pages=16 cpus=1 unit=cycles p50=38442
 threads=1 pages=16 cpus=4 unit=cycles p50=38441
-threads=2 pages=16 cpus=4 unit=cycles p50=266023
-threads=4 pages=16 cpus=4 unit=cycles p50=553181
+threads=2 pages=16 cpus=4 unit=cycles p50=219988
+threads=4 pages=16 cpus=4 unit=cycles p50=660072

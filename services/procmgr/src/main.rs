@@ -210,7 +210,7 @@ fn main() -> !
     // (runtime/ruststd/README.md § Thread registration).
     if !start_ending_threads(ctx)
     {
-        std::os::seraph::log!(error: "no stop or teardown thread started");
+        std::os::seraph::log!(error: "a thread that ends processes not started");
         syscall::thread_exit();
     }
     if std::thread::Builder::new()
@@ -250,12 +250,21 @@ fn main() -> !
     pool.serve_on_current()
 }
 
-/// Start the thread that stops the marked processes and the threads that tear
-/// them down (`endings`). Returns `false` when the first or every one of the
-/// second could not start: no process would then end. Fewer teardown threads
+/// Start the thread that stops the marked processes, the thread that ends the
+/// copies of retired threads' caps, and the threads that tear processes down
+/// (`endings`). Returns `false` when either of the first two or every one of the
+/// third could not start: no process would then end, or a debugged one's threads
+/// would fill its registry for good. Fewer teardown threads
 /// than `TEARDOWN_THREADS` tear processes down later, which a warning says.
 fn start_ending_threads(ctx: &'static ProcmgrCtx) -> bool
 {
+    if std::thread::Builder::new()
+        .name("procmgr-retire".into())
+        .spawn(move || endings::retire_loop(&ctx.tables))
+        .is_err()
+    {
+        return false;
+    }
     if std::thread::Builder::new()
         .name("procmgr-stop".into())
         .spawn(move || endings::stop_loop(&ctx.tables))
@@ -1042,8 +1051,7 @@ fn dispatch_ipc(
         // line (services/procmgr/README.md § Concurrency).
         ProcmgrOp::AttachProcess =>
         {
-            let table = &mut ctx.tables.lock().table;
-            handle_attach_process(req, ipc_buf, table, ctx.self_endpoint, reply);
+            handle_attach_process(req, ipc_buf, &ctx.tables, ctx.self_endpoint, reply);
         }
         ProcmgrOp::ListProcesses => handle_list_processes(req, &ctx.tables.lock().table, reply),
         ProcmgrOp::DetachProcess => handle_detach_process(req, &mut ctx.tables.lock().table, reply),
@@ -1140,8 +1148,7 @@ fn handle_register_thread(
 
     let thread = req.cap(0);
     let register = |offer: &mut PageOffer| {
-        let table = &mut ctx.tables.lock().table;
-        process::register_thread(req.badge(), thread, table, headroom, offer)
+        process::register_thread(req.badge(), thread, &ctx.tables, headroom, offer)
     };
     let mut made = register(&mut PageOffer::Unasked);
     if matches!(made, Err(Unregistered::Unpaid))
@@ -1284,11 +1291,12 @@ fn crash_service_thread(ctx: &ProcmgrCtx, service: u64) -> Result<process::CapGu
 fn handle_attach_process(
     req: &Request<'_>,
     ipc_buf: *mut u64,
-    table: &mut process::ProcessTable,
+    tables: &process::Tables,
     service_ep: u64,
     reply: &mut Reply,
 )
 {
+    let table = &mut tables.lock().table;
     let watch = req.cap(0);
     let asked = procmgr_labels::AttachRequest::decode(req.message());
     let (entry, named) = match process_table::attach_target(table, asked.target)
@@ -1310,10 +1318,7 @@ fn handle_attach_process(
     let mut page = Err(PageFailed::Gone);
     for _ in 0..ATTACH_PAGE_TRIES
     {
-        entry.threads.sweep(
-            |t| process::thread_is_listed(t.cap),
-            process::release_registered_thread,
-        );
+        process::sweep_registry(tables, entry);
         page = derive_attach_page(entry, asked.first);
         if !matches!(page, Err(PageFailed::Gone))
         {
@@ -1603,10 +1608,12 @@ enum PageFailed
 }
 
 /// Derive the caps of `entry`'s attach list from index `first`, at most
-/// `ATTACH_THREADS_PAGE`: the main thread at 0, then the registered threads.
+/// `ATTACH_THREADS_PAGE`: the main thread at 0, then the registered threads,
+/// each marked lent before its derive (`ThreadRegistry::lend`): no other
+/// request hands a registered thread's cap out.
 /// Returns them and their count; on failure, deletes the ones derived.
 fn derive_attach_page(
-    entry: &process::ProcessEntry,
+    entry: &mut process::ProcessEntry,
     first: usize,
 ) -> Result<([u64; procmgr_labels::ATTACH_THREADS_PAGE], usize), PageFailed>
 {
@@ -1618,10 +1625,7 @@ fn derive_attach_page(
         let source = match index
         {
             0 => entry.thread_cap,
-            _ => entry
-                .threads
-                .get(index.saturating_sub(1))
-                .map_or(0, |t| t.cap),
+            _ => entry.threads.lend(index.saturating_sub(1)).unwrap_or(0),
         };
         let Ok(cap) = syscall::cap_derive(source, syscall_abi::RIGHTS_THREAD)
         else
@@ -1658,13 +1662,15 @@ fn derive_attach_page(
 /// hold a process it waits on, so the mark comes before the unbinding, and a
 /// failed mark fails the declaration with nothing removed. A process
 /// created while memmgr was unwired (memmgr badge 0) has no memmgr record,
-/// lends nothing and takes no mark. Then, under the lock, mark it undebuggable, delete the debugger
-/// watch an attach left, unbind its main thread and every thread it
-/// registered from the crash endpoint and from any debugger
-/// (`process::unbind_declared`), and release the registered threads; a
+/// lends nothing and takes no mark, and one declared already has it. Then mark
+/// it undebuggable, delete the debugger watch an attach left, release every
+/// thread it registered, the copies an attach handed out first, and unbind them
+/// and its main thread from the crash endpoint and from any debugger
+/// (`process::declare_no_debug`); a
 /// thread it spawns after starts unbound, as its spawner is
 /// (`SYS_CAP_CREATE_THREAD`). Reply
-/// `SUCCESS`, `INVALID_BADGE` when the badge names no live process,
+/// `SUCCESS`, `DECLARE_MORE` while copies are left, which the declarer asks
+/// again on, `INVALID_BADGE` when the badge names no live process,
 /// `UNAUTHORIZED` from a process of a tree marked no-opt-out (checked first,
 /// so nothing is marked), or `OUT_OF_MEMORY` when the mark failed
 /// (`services/procmgr/docs/ipc-interface.md` § `DECLARE_NO_DEBUG`).
@@ -1676,48 +1682,27 @@ fn handle_declare_no_debug(
     reply: &mut Reply,
 )
 {
-    let memmgr_badge = tables
+    let sender = tables
         .lock()
         .table
         .find_by_badge(badge)
-        .map(|e| e.memmgr_badge);
-    let marked = match memmgr_badge
+        .map(|e| (e.memmgr_badge, e.no_debug));
+    let marked = match sender
     {
         None => procmgr_errors::INVALID_BADGE,
-        Some(0) => procmgr_errors::SUCCESS,
-        Some(m) => process::mark_no_lend(memmgr_ep, m, ipc_buf),
+        Some((0, _) | (_, true)) => procmgr_errors::SUCCESS,
+        Some((m, false)) => process::mark_no_lend(memmgr_ep, m, ipc_buf),
     };
-    if marked != procmgr_errors::SUCCESS
-    {
-        reply.set_status(marked);
-        return;
-    }
-    let table = &mut tables.lock().table;
-    let code = match table.declare_no_debug(badge)
-    {
-        Some(declared) =>
+    reply.set_status(
+        if marked == procmgr_errors::SUCCESS
         {
-            if declared.debugger != 0
-            {
-                let _ = syscall::cap_delete(declared.debugger);
-            }
-            if let Some(entry) = table.find_mut_by_badge(badge)
-            {
-                let registered = entry.threads.take_all();
-                process::unbind_declared(entry, declared.thread_cap);
-                for t in &registered
-                {
-                    process::unbind_declared(entry, t.cap);
-                }
-                registered
-                    .into_iter()
-                    .for_each(process::release_registered_thread);
-            }
-            procmgr_errors::SUCCESS
+            process::declare_no_debug(tables, badge)
         }
-        None => procmgr_errors::INVALID_BADGE,
-    };
-    reply.set_status(code);
+        else
+        {
+            marked
+        },
+    );
 }
 
 /// Handle `BIND_DEATH_OBSERVER` — bind the queue of `caps[0]` as a
@@ -3071,7 +3056,7 @@ fn handle_snapshot(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply
             })
             .and_then(|entry| {
                 image_ref = entry.image_ref;
-                capture_target(entry)
+                capture_target(&ctx.tables, entry)
             })
     };
     // Logged, when it is, after the table lock.
@@ -3188,9 +3173,7 @@ fn is_notify_cap(cap: u64) -> bool
 /// every path.
 fn handle_checkpoint(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
-    use ipc::procmgr_snapshot::{
-        CHECKPOINT_NO_CORE, CHECKPOINT_NO_DEBUG, CHECKPOINT_PRIVATE_IMAGE, Checkpoint, Image,
-    };
+    use ipc::procmgr_snapshot::{Checkpoint, Image};
     let account = req.cap(0);
     let mut image_ref = 0;
     let found = {
@@ -3204,18 +3187,6 @@ fn handle_checkpoint(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, rep
             })
             .and_then(|(entry, point)| {
                 image_ref = entry.image_ref;
-                let mut declarations = 0;
-                for (set, bit) in [
-                    (entry.no_debug, CHECKPOINT_NO_DEBUG),
-                    (entry.no_core, CHECKPOINT_NO_CORE),
-                    (entry.image_ref == 0, CHECKPOINT_PRIVATE_IMAGE),
-                ]
-                {
-                    if set
-                    {
-                        declarations |= bit;
-                    }
-                }
                 let section = Checkpoint {
                     restore_sp: point.restore_sp,
                     process_info_va: entry.process_info_va,
@@ -3229,13 +3200,17 @@ fn handle_checkpoint(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, rep
                     env_offset: 0,
                     env_bytes: 0,
                     env_count: 0,
-                    declarations,
+                    declarations: checkpoint_declarations(entry),
                     image: Image {
                         hash: entry.image_key.hash,
                         len: entry.image_key.len,
                     },
                 };
-                Ok((capture_target(entry)?, section, point.generation))
+                Ok((
+                    capture_target(&ctx.tables, entry)?,
+                    section,
+                    point.generation,
+                ))
             })
     };
     // Logged, when it is, after the table lock.
@@ -3296,6 +3271,22 @@ fn handle_checkpoint(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, rep
     drop(wait);
 }
 
+/// The declarations a checkpoint of `entry` records (`CHECKPOINT_*`).
+fn checkpoint_declarations(entry: &process::ProcessEntry) -> u64
+{
+    use ipc::procmgr_snapshot::{
+        CHECKPOINT_NO_CORE, CHECKPOINT_NO_DEBUG, CHECKPOINT_PRIVATE_IMAGE,
+    };
+    [
+        (entry.no_debug, CHECKPOINT_NO_DEBUG),
+        (entry.no_core, CHECKPOINT_NO_CORE),
+        (entry.image_ref == 0, CHECKPOINT_PRIVATE_IMAGE),
+    ]
+    .into_iter()
+    .filter(|(set, _)| *set)
+    .fold(0, |bits, (_, bit)| bits | bit)
+}
+
 /// The context a capture on this worker runs in.
 fn capture_context(ctx: &ProcmgrCtx, ipc_buf: *mut u64) -> snapshot::Context<'_>
 {
@@ -3315,8 +3306,10 @@ fn capture_context(ctx: &ProcmgrCtx, ipc_buf: *mut u64) -> snapshot::Context<'_>
 /// `OUT_OF_MEMORY` when a cap cannot be derived or the heap refuses the
 /// thread list, its step and the derive's error carried for the caller to
 /// log after the lock ([`snapshot::Failure::reported`]).
-fn capture_target(entry: &mut process::ProcessEntry)
--> Result<snapshot::Target, snapshot::Failure>
+fn capture_target(
+    tables: &process::Tables,
+    entry: &mut process::ProcessEntry,
+) -> Result<snapshot::Target, snapshot::Failure>
 {
     let derive = |cap| {
         syscall::cap_derive(cap, syscall::RIGHTS_ALL)
@@ -3328,7 +3321,7 @@ fn capture_target(entry: &mut process::ProcessEntry)
         badge: entry.badge,
         aspace,
         thread,
-        registered: registered_threads(entry)?,
+        registered: registered_threads(tables, entry)?,
         memmgr_badge: entry.memmgr_badge,
         load_bias: entry.image.load_bias,
         image: None,
@@ -3399,18 +3392,17 @@ fn reply_captured(
 
 /// The handles of `entry`'s registered threads, swept first so no thread
 /// that exited is listed, each with its `ATTACH_PROCESS` index, for a capture
-/// to record their state ([`snapshot::TargetThread::cap`]).
+/// to record their state ([`snapshot::TargetThread::cap`]). The capture reads
+/// through procmgr's own caps and hands none out.
 ///
 /// # Errors
 /// `OUT_OF_MEMORY` when the heap refuses the list.
 fn registered_threads(
+    tables: &process::Tables,
     entry: &mut process::ProcessEntry,
 ) -> Result<Vec<snapshot::TargetThread>, snapshot::Failure>
 {
-    entry.threads.sweep(
-        |t| process::thread_is_listed(t.cap),
-        process::release_registered_thread,
-    );
+    process::sweep_registry(tables, entry);
     let mut out = Vec::new();
     out.try_reserve_exact(entry.threads.len())
         .map_err(|_| snapshot::Failure::oom("threads-heap"))?;

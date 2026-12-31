@@ -29,9 +29,9 @@ device's BAR 2 (`ipc::test_fault_labels`):
   requesting the next, so devmgr's wait for that request sees the death and abandons the bind,
   and goes on binding the functions after it.
 
-[svctest](../../svctest/README.md)'s devmgr on-demand bind phase drives it. See
-[devmgr Responsibilities](../../devmgr/docs/responsibilities.md#responsibilities) for the
-bind, the settle and the withdrawal.
+[svctest](../../svctest/README.md)'s devmgr on-demand bind phase drives it. See [devmgr
+Responsibilities](../../devmgr/docs/responsibilities.md#responsibilities) for the bind and the
+settle, and its [§ Withdrawal](../../devmgr/docs/responsibilities.md#withdrawal) for the withdrawal.
 
 ---
 

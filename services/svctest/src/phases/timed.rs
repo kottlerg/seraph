@@ -47,10 +47,10 @@
 //! Nothing bounds how long the reads before the create take, so the window
 //! lasts until the restart has settled (`oom::critical_window`): the phase
 //! waits in it for the `rtc` class to answer `WITHDRAWN` at the dead driver's
-//! ordinal, the withdrawal having posted the restart, then queries the next
-//! ordinal, which waits for the restart's settle and answers `NO_DEVICE` once
-//! the create was refused and its retry queued. It queries the dead ordinal
-//! back to back, which makes it likely, not certain, that a query naming the
+//! ordinal, devmgr counting the withdrawal from then on, then queries the next
+//! ordinal, which waits for that and the restart's settle and answers
+//! `NO_DEVICE` once the create was refused and its retry queued. It queries the
+//! dead ordinal back to back, which makes it likely, not certain, that a query naming the
 //! dead driver is in flight when devmgr withdraws it and revokes its endpoint;
 //! devmgr sends that reply before the revoke, and a reply that arrives as
 //! `IPC_REPLY_TRANSFER_FAILED` fails the phase. The count of answers that named
@@ -676,12 +676,14 @@ enum Settle
 /// devmgr's withdrawal revokes the driver's endpoint; such a reply that
 /// arrives without its cap is [`Settle::TransferFailed`]. The count beside
 /// the outcome is the reads that named the dead driver, which shows whether
-/// one was made. devmgr withdraws a dead driver and posts its
-/// restart in one hold of its registry lock, and a query at an ordinal with no
-/// driver waits while a posted job runs
+/// one was made. devmgr counts the withdrawal in the hold of its registry lock
+/// that takes the dead driver out, and posts the restart in the hold that ends
+/// that count. A query at an ordinal with no driver waits for the withdrawal,
+/// at most `WITHDRAWAL_WAIT` in all, and then for the posted job
 /// (services/devmgr/docs/responsibilities.md § When a driver restarts), so
 /// that query answers once the restart has settled: `NO_DEVICE` when its
-/// create was refused, the driver when it was made. Runs inside the critical
+/// create was refused, the driver when it was made. It also answers
+/// `NO_DEVICE` when the withdrawal outlasts that bound. Runs inside the critical
 /// window: allocates nothing and logs nothing.
 fn await_settle(class: u64, dead: u64) -> (Settle, u32)
 {

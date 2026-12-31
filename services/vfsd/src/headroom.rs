@@ -10,10 +10,10 @@
 use std::os::seraph::{CSpaceHeadroom, startup_info};
 
 /// Threads that can take slots at once: the service threads, the namespace
-/// thread, a receive thread for each session wait set, the watch thread, the
+/// threads, a receive thread for each session wait set, the watch thread, the
 /// bootstrap worker and the active workers, and a restart's thread.
 const THREADS: u64 = (crate::SERVICE_THREAD_COUNT
-    + 1
+    + crate::NAMESPACE_THREAD_COUNT
     + session::MAX_SETS
     + 1
     + 1
@@ -33,11 +33,11 @@ const REQUEST_SLOTS: u64 = 4 * syscall_abi::MSG_CAP_SLOTS_MAX as u64 + 6 + 4;
 
 /// General-allocation headroom of vfsd's `CSpace` below which it tops the
 /// pool up: a request's slots for each thread that can take them while one
-/// tops up. About 680 slots.
+/// tops up. About 730 slots.
 const CSPACE_LOW_WATER: u64 = THREADS * REQUEST_SLOTS;
 
-/// Headroom a top-up funds: twice the mark, about 25 slot pages, so a top-up
-/// comes only after about 150 more sessions that each reach a driver.
+/// Headroom a top-up funds: twice the mark, about 26 slot pages, so a top-up
+/// comes only after about 160 more sessions that each reach a driver.
 const CSPACE_TOPUP_SLOTS: u64 = 2 * CSPACE_LOW_WATER;
 
 /// vfsd's `CSpace` headroom, shared by every vfsd thread.

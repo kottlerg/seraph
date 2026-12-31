@@ -136,12 +136,14 @@ impl Drop for BadgeReservation<'_>
 /// that may begin (`crate::endings`). An event of a process's holds waits on
 /// `holds`, with the lock released, for the commit of the one in flight
 /// before it, at most one kernel hold or release (`job_control::transition`).
+/// The retire thread waits on `retired` for a sweep that retired a thread.
 pub struct Tables
 {
     state: Mutex<TableState>,
     stops: Condvar,
     teardowns: Condvar,
     holds: Condvar,
+    retired: Condvar,
 }
 
 /// What [`Tables`] guards.
@@ -171,6 +173,7 @@ impl Tables
             stops: Condvar::new(),
             teardowns: Condvar::new(),
             holds: Condvar::new(),
+            retired: Condvar::new(),
         }
     }
 
@@ -237,6 +240,17 @@ impl Tables
     pub fn wake_teardowns(&self)
     {
         self.teardowns.notify_all();
+    }
+
+    /// Wait, with the lock `state` holds released, until a sweep retires a
+    /// thread ([`sweep_registry`]), and return the lock taken again. The retire
+    /// thread's alone.
+    pub fn wait_retired<'a>(&self, state: MutexGuard<'a, TableState>)
+    -> MutexGuard<'a, TableState>
+    {
+        self.retired
+            .wait(state)
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -2814,11 +2828,12 @@ pub enum Unregistered
 pub fn register_thread(
     badge: u64,
     thread_cap: u64,
-    table: &mut ProcessTable,
+    tables: &Tables,
     headroom: process_table::Headroom,
     offer: &mut process_table::PageOffer,
 ) -> Result<(), Unregistered>
 {
+    let table = &mut tables.lock().table;
     // A crash badge the thread copied from a spawner that has exited, and
     // that a sweep dropped, is still procmgr's: its kind tells it. A cap that
     // is not a Thread cap reads unbound and is refused below.
@@ -2852,9 +2867,7 @@ pub fn register_thread(
     let unwatched = entry.debugger == 0;
     if entry.threads.needs_sweep()
     {
-        entry
-            .threads
-            .sweep(|t| thread_is_listed(t.cap), release_registered_thread);
+        sweep_registry(tables, entry);
     }
     if let Err(refusal) = entry.threads.reserve_within(headroom, offer)
     {
@@ -2958,13 +2971,73 @@ pub(crate) fn at_release_priority(release: impl FnOnce())
     }
 }
 
-/// Release one registered thread: revoke the caps `ATTACH_PROCESS` derived
-/// from procmgr's, then delete procmgr's. A slot the runtime already revoked
-/// fails both calls harmlessly, its handle's generation being stale.
-pub fn release_registered_thread(thread: process_table::RegisteredThread)
+/// Release one registered thread at its process's teardown: revoke every copy
+/// of its cap, then delete it. A slot the runtime already revoked, or one the
+/// retire thread or a declaration deleted meanwhile, fails both calls
+/// harmlessly, its handle's generation being stale. It takes as long as the
+/// copies make it, so no thread that serves requests calls it.
+fn release_registered_thread(thread: process_table::RegisteredThread)
 {
     let _ = syscall::cap_revoke_all(thread.cap);
     let _ = syscall::cap_delete(thread.cap);
+}
+
+/// Take the threads of `entry` that are gone off its list, under the table lock
+/// the caller holds. The cap of one no attach handed out is deleted, which
+/// takes a time nobody chooses: what lies below it, its own process derived,
+/// and keeps. One that was lent is retired (`process_table::retire`), and the
+/// retire thread is woken to end the copies.
+pub fn sweep_registry(tables: &Tables, entry: &mut ProcessEntry)
+{
+    let retired = entry.threads.sweep(
+        |t| thread_is_listed(t.cap),
+        |t| {
+            let _ = syscall::cap_delete(t.cap);
+        },
+    );
+    if retired
+    {
+        // The one thread it wakes then waits for the lock the caller holds.
+        tables.retired.notify_one();
+    }
+}
+
+/// Make one `SYS_CAP_REVOKE` of `cap`, a lent thread's, and return whether
+/// nothing is left below it: it ended the last copy, or it failed, as for a cap
+/// a teardown or the thread's runtime has ended. Called with no lock held.
+pub fn revoke_once(cap: u64) -> bool
+{
+    syscall::cap_revoke(cap) != Err(syscall_abi::SyscallError::Interrupted as i64)
+}
+
+/// Serve one request of the declaration of the process `badge`
+/// (`DECLARE_NO_DEBUG`), once memmgr has marked it no-lend: mark it
+/// undebuggable and delete the debugger watch an attach left, then release its
+/// registered threads and unbind its main thread
+/// (`process_table::retire::declare`). The revokes run on the calling thread
+/// at its own level, with no lock held, at most
+/// `process_table::retire::DECLARE_REVOKES` of them, so one request holds its
+/// worker for a bounded time and no other. Returns the reply:
+/// `SUCCESS`, `DECLARE_MORE`, or `INVALID_BADGE` when no live process holds the
+/// badge.
+pub fn declare_no_debug(tables: &Tables, badge: u64) -> u64
+{
+    let watch = tables.lock().table.declare_no_debug(badge);
+    if let Some(watch) = watch.filter(|cap| *cap != 0)
+    {
+        let _ = syscall::cap_delete(watch);
+    }
+    process_table::retire::declare(
+        |revoked| {
+            tables
+                .lock()
+                .table
+                .declare_step(badge, revoked, unbind_declared, |cap| {
+                    let _ = syscall::cap_delete(cap);
+                })
+        },
+        revoke_once,
+    )
 }
 
 /// Bind the process `badge` names back to the crash endpoint after a
@@ -3044,12 +3117,10 @@ pub fn restore_crash_bindings(table: &mut ProcessTable, badge: u64)
         }
         release_debugger_upcall(t.cap);
     }
+    // Nothing above removes the entry.
     let Some(entry) = table.find_mut_by_badge(badge)
     else
     {
-        // Nothing above removes the entry; were it gone, its registry is
-        // released as its teardown would have.
-        release_registry(&threads);
         return;
     };
     entry.threads = threads;

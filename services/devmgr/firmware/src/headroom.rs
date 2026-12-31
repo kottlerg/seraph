@@ -48,6 +48,7 @@ pub fn registry_refusal(op: devmgr_labels::RegistryOp) -> Option<u64>
         | Op::Device
         | Op::DeclineRestart
         | Op::DeviceLocation
+        | Op::DevicePhase
         | Op::SleepStep
         | Op::WakeStep
         | Op::AbortStep => None,

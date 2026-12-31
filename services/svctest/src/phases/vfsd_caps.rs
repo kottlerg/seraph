@@ -215,9 +215,9 @@ const UNDELIVERED_LOOKUPS: usize =
 const SESSION_SLOTS: usize = 4;
 
 /// The headroom a top-up of vfsd's leaves at most: three times
-/// `CSPACE_LOW_WATER` (`services/vfsd/src/headroom.rs`), about 680 slots,
+/// `CSPACE_LOW_WATER` (`services/vfsd/src/headroom.rs`), about 730 slots,
 /// rounded up.
-const TOPUP_SLOTS: usize = 3 * 700;
+const TOPUP_SLOTS: usize = 3 * 750;
 
 /// Slots past those: a top-up's last slot page, and the endpoints to drivers
 /// and the anchors of the few sessions of the full table that have them, ten

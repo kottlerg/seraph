@@ -15,8 +15,8 @@ endpoint, the devmgr query cap, and the device's DMA capability.
 The driver checks the device's identification register, binds its interrupt to a notification of its
 own (`SYS_IRQ_REGISTER`), reports ready, and answers `ipc::test_dma_labels::INTERRUPT_PROBE`,
 `INTERRUPT_CHURN`, `FIXTURE_EXIT`, `DMA_PROBE`, `MSI_FORGE`, `DMA_STREAM_START`, `DMA_STREAM_COUNT`,
-`DMA_STREAM_STOP`, `DMA_SEND_COPY` and `INTERRUPT_COPY`. The interrupt probe has the device raise
-its interrupt (register `0x60`), waits for the notification for at most
+`DMA_STREAM_STOP`, `DMA_SEND_COPY`, `INTERRUPT_COPY` and `REGISTERS_COPY`. The interrupt probe has
+the device raise its interrupt (register `0x60`), waits for the notification for at most
 `test_dma_labels::INTERRUPT_WAIT_MS`, acknowledges it at the device (register `0x64`) and with
 `SYS_IRQ_ACK`, and reports whether it was delivered and the kind of interrupt the driver holds.
 `ipc::test_dma_labels::INTERRUPT_CHURN` has a thread of the driver raise and acknowledge the
@@ -61,11 +61,12 @@ taken for it. `DMA_STREAM_COUNT` reports the rounds that arrived and failed so f
 device address, and the faults. While a stream runs the driver refuses `DMA_PROBE`,
 `INTERRUPT_PROBE`, `INTERRUPT_CHURN` and `MSI_FORGE`. `DMA_SEND_COPY` replies with a copy of the
 driver's SEND on devmgr's DMA endpoint, through which svctest checks that endpoint's request gate.
-`INTERRUPT_COPY` replies with a copy of the driver's `Interrupt` cap, by which svctest checks that
-devmgr's withdrawal of the driver revokes it. The driver waits for every transfer by reading the
-device's command register with a sleep between reads, never a yield: it runs at the auxiliary driver
-level, above logd and svctest, and on one CPU a loop that never blocked would hold the CPU from
-them, under a stream until svctest, which it starves, stopped it.
+`INTERRUPT_COPY` replies with a copy of the driver's `Interrupt` cap, and `REGISTERS_COPY` with one
+of its registers' `Mmio` cap, by which svctest checks that devmgr's withdrawal of the driver ends
+each copy and all derived from it. The driver waits for every transfer by reading the device's
+command register with a sleep between reads, never a yield: it runs at the auxiliary driver level,
+above logd and svctest, and on one CPU a loop that never blocked would hold the CPU from them, under
+a stream until svctest, which it starves, stopped it.
 
 [svctest](../../svctest/README.md)'s DMA confinement, MSI delivery, forge, and churn, IOMMU driver
 restart, and MSI release phases reach it through the `test-dma` class (`QUERY_DEVICE`) and drive it.

@@ -282,6 +282,13 @@ devmgr works in this order:
 The IOMMU driver is sent nothing. Its units go on translating until the sleep takes them. The answer
 to the last step says whether an `rtc` driver set an alarm whose line can wake the machine.
 
+No kept driver is suspended, and no configuration saved, while a driver is still being withdrawn
+([devmgr's responsibilities.md](../services/devmgr/docs/responsibilities.md#withdrawal)
+§ Withdrawal), whether for the sleep or since a death before it: a holder of a copy of its device's
+capabilities could set the device going again. A withdrawal ends within its step unless the driver
+derived much. The next step then waits for it at most 10 s (`WITHDRAWAL_WAIT`), and is refused past
+them (`STILL_MASTER`), which aborts the sleep.
+
 devmgr waits at most 15 s for a kept driver's reply to `SUSPEND`. A refusal or a missed bound aborts
 the sleep. No kept driver is ever withdrawn for it, so the root and the swap disk need no exception.
 
@@ -392,9 +399,10 @@ and acpid's recipe takes `reserve = yes` to join them. pwrmgr is also the last r
 devmgr for the device phase one step at a time (§ Before the sleep), and devmgr answers each with
 whether another follows. No driver but the IOMMU's is started in a step, and that one from the copy
 devmgr keeps in memory. A step waits for one driver at most, for no longer than the 60 s of a
-`RESUME`, and reads no file, so the number of drivers does not enter pwrmgr's bound: it waits at
-most 180 s for one step, three times that, and takes devmgr for hung past it. Then pwrmgr aborts
-before the sleep, and after the wake it powers the machine off itself, with an abrupt end.
+`RESUME`, after the at most 10 s a withdrawal may hold it (§ Before the sleep), and reads no file,
+so the number of drivers does not enter pwrmgr's bound: it waits at most 180 s for one step, three
+times that, and takes devmgr for hung past it. Then pwrmgr aborts before the sleep, and after the
+wake it powers the machine off itself, with an abrupt end.
 
 ### Abort
 
@@ -417,9 +425,17 @@ bound of that `RESUME` is treated as in § Failure after the wake.
   (`REGION_WAIT`), sets the disk aside unread and goes on. A `MOUNT` or a `GET_SWAP_PARTITION` that
   names a partition of the disk fails until then, and each later one looks at the disk again, so the
   first after the wake finds it.
-- **A filesystem driver** waits for its disk without a bound. vfsd bounds its calls to one, and a
-  phase that holds the disk for longer than such a bound makes vfsd give up a healthy driver
-  ([#2807](https://github.com/kottlerg/seraph/issues/2807)).
+- **A filesystem driver** waits for its disk without a bound, and answers nothing meanwhile. vfsd
+  bounds its calls to one, asks devmgr when a bound has passed whether a device phase is open
+  (`devmgr_labels::QUERY_DEVICE_PHASE`, on its `block` class SEND), and then waits the phase out
+  and sends the request again with its whole bound. A lookup, a listing, a mount and an unmount so
+  see a delay alone. A change to a directory cannot be sent twice: one that the driver had already
+  taken when the phase began fails, its outcome not known, when the phase keeps its answer back past
+  vfsd's 10 s. When many requests wait at once, vfsd answers some that they are to be sent again, to
+  keep a thread for the requests that need no disk
+  ([namespace-composition.md](../services/vfsd/docs/namespace-composition.md#a-held-disk) § A held
+  disk). Services that bound their own calls to a filesystem driver do not ask, and a phase longer
+  than their bounds fails those calls ([#2817](https://github.com/kottlerg/seraph/issues/2817)).
 - **Any other driver's client** sees a restart, and recovers by the class watch as it does from a
   crash ([services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md) §
   Clients). Input that arrives during the sleep's device phases is lost.

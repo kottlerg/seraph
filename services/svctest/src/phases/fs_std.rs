@@ -70,6 +70,10 @@ pub fn phases() -> &'static [Phase]
             run: std_frame_write_interrupted_phase,
         },
         Phase {
+            name: "std_frame_write_held",
+            run: std_frame_write_held_phase,
+        },
+        Phase {
             name: "std_read_dir",
             run: std_read_dir_phase,
         },
@@ -105,6 +109,9 @@ const ONE_FILE_CHILD_ROLE: &str = "one-file-child";
 /// Role token for [`write_child_main`].
 const WRITE_CHILD_ROLE: &str = "write-child";
 
+/// Role token for [`held_write_child_main`].
+const HELD_WRITE_CHILD_ROLE: &str = "held-write-child";
+
 /// Child-mode dispatch for argv tokens this module owns. The matching arm
 /// exits through `std::process::exit`; on a miss control returns to the
 /// caller.
@@ -117,6 +124,10 @@ pub fn reentry_main(role: &str)
     if role == WRITE_CHILD_ROLE
     {
         write_child_main();
+    }
+    if role == HELD_WRITE_CHILD_ROLE
+    {
+        held_write_child_main();
     }
     if role == SILENT_CLOSE_CHILD_ROLE
     {
@@ -1452,16 +1463,20 @@ const EXTENDED_REPLIES: usize = 3;
 /// capability no `FS_WRITE` reply may carry.
 const CAPPED_WRITES: usize = 2;
 
-/// What the fake fs of [`std_frame_write_interrupted_phase`] saw of the
-/// `write-child`'s writes.
+/// The capabilities the fake fs of [`std_frame_write_held_phase`] derives below
+/// the page the first chunk lent: more than four `SYS_CAP_REVOKE`s end (256
+/// each), so one leaves most of them.
+const HELD_DERIVES: u64 = 1200;
+
+/// The writes of two chunks the `held-write-child` makes.
+const HELD_WRITES: usize = 2;
+
+/// What the fake fs of [`fake_write_fs_serve`] saw of its child's writes.
 #[derive(Default)]
 struct FakeWriteReport
 {
     /// Caps each `FS_WRITE_MEMORY` carried, in order.
     write_caps: Vec<usize>,
-    /// Whether the derivation the first write lent, which the fake kept, was
-    /// gone by the second write.
-    first_revoked: Option<bool>,
     /// `FS_CLOSE`s the open received.
     closes: usize,
     /// Whether each `FS_WRITE_MEMORY`'s page held that write's bytes
@@ -1473,6 +1488,10 @@ struct FakeWriteReport
     walks: usize,
     /// `FS_TRUNCATE`s the opens received.
     truncates: usize,
+    /// How many of the capabilities [`hold_lent_page`] kept still resolved as
+    /// each later `FS_WRITE_MEMORY` came, in order, and last once the child had
+    /// exited.
+    held_left: Vec<usize>,
 }
 
 /// The byte the `write-child`'s `index`-th write (from 0) fills its chunk
@@ -1519,12 +1538,11 @@ fn lent_page_holds(cap: u64, fill: u8) -> bool
 }
 
 /// A `File` keeps its write frame across writes, lends each write a fresh
-/// derivation revoked once the reply settles it, and abandons the frame when
-/// a call ends after the driver received it, since the driver may still copy
-/// from it. The phase serves a fake fs root to a `write-child`, which writes
-/// `/a` four times through the frame path. The fake keeps the first write's
-/// derivation and finds it revoked at the second; it leaves the third
-/// unanswered and receives again, which releases the caller with
+/// derivation, and abandons the frame when a call ends after the driver
+/// received it, since the driver may still copy from it. The phase serves a
+/// fake fs root to a `write-child`, which writes `/a` four times through the
+/// frame path. The fake leaves the third write unanswered and receives again,
+/// which releases the caller with
 /// `Interrupted` (core/kernel/docs/ipc-internals.md,
 /// `release_unreplied_caller`), after the driver received it; the
 /// child checks its write-frame memmgr calls after each step
@@ -1543,34 +1561,9 @@ fn lent_page_holds(cap: u64, fill: u8) -> bool
 /// `FS_CLOSE` reply.
 pub fn std_frame_write_interrupted_phase(_: &Caps)
 {
-    use std::os::seraph::process::CommandExt;
-
-    let ep = std::os::seraph::create_endpoint()
-        .expect("std_frame_write_interrupted: endpoint creation failed");
-    let root = syscall::cap_derive(ep, syscall::RIGHTS_EP_SEND)
-        .expect("std_frame_write_interrupted: root SEND derive failed");
-    let stop = syscall::cap_derive_badge(ep, syscall::RIGHTS_EP_SEND, FAKE_FS_STOP_BADGE)
-        .expect("std_frame_write_interrupted: stop SEND derive failed");
-
-    let server = std::thread::Builder::new()
-        .name("fake_write_fs".into())
-        .spawn(move || fake_write_fs_serve(ep))
-        .expect("std_frame_write_interrupted: fake fs thread spawn failed");
-    let status = std::process::Command::new("/system/tests/svctest")
-        .arg(WRITE_CHILD_ROLE)
-        .namespace_cap(root)
-        .status()
-        .expect("std_frame_write_interrupted: spawning write-child failed");
-
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-    unsafe { ipc::ipc_call(stop, &ipc::IpcMessage::new(0), ipc_buf) }
-        .expect("std_frame_write_interrupted: stopping the fake fs failed");
-    let report = server
-        .join()
-        .expect("std_frame_write_interrupted: fake fs thread panicked");
-    let _ = syscall::cap_delete(stop);
-    let _ = syscall::cap_delete(ep);
+    let (status, report) = run_write_child(WRITE_CHILD_ROLE, |ep| {
+        fake_write_fs_serve(ep, |msg, report| fake_write_memory(ep, msg, report))
+    });
 
     assert!(
         status.success(),
@@ -1588,11 +1581,6 @@ pub fn std_frame_write_interrupted_phase(_: &Caps)
         "each FS_WRITE_MEMORY must carry one derivation of the frame"
     );
     assert_eq!(
-        report.first_revoked,
-        Some(true),
-        "the derivation a write lent must be revoked once its reply settles it"
-    );
-    assert_eq!(
         report.contents,
         [true, true, true, true, true],
         "each FS_WRITE_MEMORY's page must hold that write's bytes and zeros after them"
@@ -1608,6 +1596,184 @@ pub fn std_frame_write_interrupted_phase(_: &Caps)
         "each truncating open must send FS_TRUNCATE, whatever size its walk read"
     );
     assert_eq!(report.closes, 3, "each open must be closed by one FS_CLOSE");
+}
+
+/// Spawn svctest as `role` on a fake fs root that `serve` answers, on a thread of
+/// its own, until the child has exited and a stop message is sent. Returns the
+/// child's exit status and what `serve` saw.
+fn run_write_child(
+    role: &str,
+    serve: impl FnOnce(u64) -> FakeWriteReport + Send + 'static,
+) -> (std::process::ExitStatus, FakeWriteReport)
+{
+    use std::os::seraph::process::CommandExt;
+
+    let ep = std::os::seraph::create_endpoint().expect("write child: endpoint creation failed");
+    let root = syscall::cap_derive(ep, syscall::RIGHTS_EP_SEND)
+        .expect("write child: root SEND derive failed");
+    let stop = syscall::cap_derive_badge(ep, syscall::RIGHTS_EP_SEND, FAKE_FS_STOP_BADGE)
+        .expect("write child: stop SEND derive failed");
+
+    let server = std::thread::Builder::new()
+        .name("fake_write_fs".into())
+        .spawn(move || serve(ep))
+        .expect("write child: fake fs thread spawn failed");
+    let status = std::process::Command::new("/system/tests/svctest")
+        .arg(role)
+        .namespace_cap(root)
+        .status()
+        .expect("write child: spawn failed");
+
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    unsafe { ipc::ipc_call(stop, &ipc::IpcMessage::new(0), ipc_buf) }
+        .expect("write child: stopping the fake fs failed");
+    let report = server.join().expect("write child: fake fs thread panicked");
+    let _ = syscall::cap_delete(stop);
+    let _ = syscall::cap_delete(ep);
+    (status, report)
+}
+
+/// A driver that keeps more below a `File`'s write frame than one
+/// `SYS_CAP_REVOKE` ends chooses neither how long a write takes nor how long the
+/// `File`'s drop does, and the `File` goes on. The fake fs derives
+/// [`HELD_DERIVES`] capabilities below the page the first chunk of the
+/// `held-write-child` lends, then answers as if it had given the page back
+/// (services/fs/docs/fs-driver-protocol.md § Label 12 forbids both). They must
+/// all be there at each later chunk: a write makes no revoke, since one that
+/// had not ended would let any derive in the system take the page the next chunk
+/// lends (core/kernel/docs/capability-internals.md § Unfinished Revokes). Once
+/// the child has dropped the `File` and exited, some must be gone and most left:
+/// the drop made one call. The child checks that its writes all succeed on one
+/// frame ([`held_write_child_main`]).
+pub fn std_frame_write_held_phase(_: &Caps)
+{
+    assert!(
+        std::os::seraph::fund_cspace_slot_budget(
+            std::os::seraph::startup_info().self_cspace,
+            HELD_DERIVES
+        ),
+        "std_frame_write_held: no slots for {HELD_DERIVES} derivations"
+    );
+    let (status, report) = run_write_child(HELD_WRITE_CHILD_ROLE, |ep| {
+        let mut held = Vec::new();
+        let mut report = fake_write_fs_serve(ep, |msg, report| {
+            Some(hold_lent_page(ep, msg, report, &mut held))
+        });
+        report.held_left.push(still_held(&held));
+        for cap in held
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        report
+    });
+    assert!(
+        status.success(),
+        "std_frame_write_held: held-write-child exited {status}; 2 = the open failed, 3 = a write \
+         was not taken whole, 4 = the writes did not make one write-frame memmgr call, 5 = the \
+         drop did not make one more"
+    );
+    assert_eq!(
+        report.write_caps,
+        [1; HELD_WRITES * 2],
+        "each chunk must lend its page"
+    );
+    // The page itself and what was derived from it.
+    let all = usize::try_from(HELD_DERIVES + 1).unwrap_or(usize::MAX);
+    let (after_drop, at_chunks) = report
+        .held_left
+        .split_last()
+        .expect("std_frame_write_held: nothing was counted");
+    assert_eq!(
+        at_chunks,
+        [all; HELD_WRITES * 2 - 1],
+        "no write may revoke what its driver kept"
+    );
+    assert!(
+        (all / 2..all).contains(after_drop),
+        "the drop must make one revoke call, and not to the last: {after_drop} left of {all}"
+    );
+}
+
+/// How many of `held` still resolve.
+fn still_held(held: &[u64]) -> usize
+{
+    held.iter()
+        .filter(|&&cap| syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).is_ok())
+        .count()
+}
+
+/// The fake fs's `FS_WRITE_MEMORY` in [`std_frame_write_held_phase`]. The first
+/// time, keep the page's capability and derive [`HELD_DERIVES`] from it, all
+/// into `held`, and answer that the chunk is written, with a zero-rights copy of
+/// `ep` in the place of the page. Later, count what is left of `held` and answer
+/// with the page, as a driver that keeps to the protocol does.
+fn hold_lent_page(
+    ep: u64,
+    msg: &ipc::IpcMessage,
+    report: &mut FakeWriteReport,
+    held: &mut Vec<u64>,
+) -> ipc::IpcMessage
+{
+    let first = report.write_caps.is_empty();
+    report.write_caps.push(msg.caps().len());
+    let taken = ipc::IpcMessage::builder(ipc::fs_errors::SUCCESS).word(0, msg.word(1));
+    let Some(&page) = msg.caps().first()
+    else
+    {
+        return taken.build();
+    };
+    if !first
+    {
+        report.held_left.push(still_held(held));
+        return taken.cap(page).build();
+    }
+    held.push(page);
+    for _ in 0..HELD_DERIVES
+    {
+        held.push(
+            syscall::cap_derive(page, syscall_abi::RIGHTS_MEM_MAP)
+                .expect("fake fs: derive below the lent page failed"),
+        );
+    }
+    let back = syscall::cap_derive(ep, 0).expect("fake fs: reply cap derive failed");
+    taken.cap(back).build()
+}
+
+/// `held-write-child`: open `/a` for writing from the fake fs root its spawner
+/// delivered, and make [`HELD_WRITES`] writes of two chunks through the frame
+/// path, the first of which the fake holds. Exit codes: 0 as expected, 2 the
+/// open failed, 3 a write did not return both chunks' bytes, 4 the writes did
+/// not make one write-frame memmgr call, 5 the drop did not make one more.
+fn held_write_child_main() -> !
+{
+    use std::io::Write;
+
+    let calls = std::os::seraph::fs::write_frame_memmgr_calls;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/a")
+        .unwrap_or_else(|_| std::process::exit(2));
+    let start = calls();
+    let page = usize::try_from(syscall_abi::PAGE_SIZE).unwrap_or(0);
+    let chunks = vec![0x5Au8; page.saturating_mul(2)];
+    for _ in 0..HELD_WRITES
+    {
+        if !matches!(f.write(&chunks), Ok(n) if n == chunks.len())
+        {
+            std::process::exit(3);
+        }
+    }
+    if calls().wrapping_sub(start) != 1
+    {
+        std::process::exit(4);
+    }
+    drop(f);
+    if calls().wrapping_sub(start) != 2
+    {
+        std::process::exit(5);
+    }
+    std::process::exit(0);
 }
 
 /// `write-child`: open `/a` for writing from the fake fs root its spawner
@@ -1719,16 +1885,14 @@ fn write_child_main() -> !
 }
 
 /// The fake fs's `FS_WRITE_MEMORY` on `/a`'s open, the `index`-th from 0:
-/// record the caps it carried, keep the first write's derivation in `kept` and,
-/// at the second, record whether it is gone. Returns the reply, whose one cap
-/// is a zero-rights copy of `ep` in the place of the page, or none for the
-/// write at [`PAGELESS_WRITE`]; `None` for the write at [`STALLED_WRITE`],
-/// which is left unanswered.
+/// record the caps it carried and what the page holds, and delete them. Returns
+/// the reply, whose one cap is a zero-rights copy of `ep` in the place of the
+/// page, or none for the write at [`PAGELESS_WRITE`]; `None` for the write at
+/// [`STALLED_WRITE`], which is left unanswered.
 fn fake_write_memory(
     ep: u64,
     msg: &ipc::IpcMessage,
     report: &mut FakeWriteReport,
-    kept: &mut u64,
 ) -> Option<ipc::IpcMessage>
 {
     let index = report.write_caps.len();
@@ -1738,23 +1902,9 @@ fn fake_write_memory(
             .first()
             .is_some_and(|&cap| lent_page_holds(cap, write_fill(index))),
     );
-    for (i, &cap) in msg.caps().iter().enumerate()
+    for &cap in msg.caps()
     {
-        if index == 0 && i == 0
-        {
-            *kept = cap;
-        }
-        else
-        {
-            let _ = syscall::cap_delete(cap);
-        }
-    }
-    if index == 1
-    {
-        report.first_revoked =
-            Some(syscall::cap_info(*kept, syscall::CAP_INFO_TAG_RIGHTS).is_err());
-        let _ = syscall::cap_delete(*kept);
-        *kept = 0;
+        let _ = syscall::cap_delete(cap);
     }
     (index != STALLED_WRITE).then(|| {
         let taken = ipc::IpcMessage::builder(ipc::fs_errors::SUCCESS).word(0, msg.word(1));
@@ -1822,19 +1972,21 @@ fn success_with_a_cap(ep: u64) -> ipc::IpcMessage
         .build()
 }
 
-/// Serve the fake fs of [`std_frame_write_interrupted_phase`] on `ep` until
-/// the spawner's stop message: `/a`'s lookup, session and open as
-/// [`fake_fs_serve`] answers them, each `FS_WRITE_MEMORY` on its open as
-/// [`fake_write_memory`] says, each `FS_WRITE` as [`fake_inline_write`] says,
-/// its first `FS_TRUNCATE` by its label alone, and a later one and its
+/// Serve the fake fs of [`run_write_child`]'s phases on `ep` until the
+/// spawner's stop message: `/a`'s lookup, session and open as
+/// [`fake_fs_serve`] answers them, each `FS_WRITE_MEMORY` on its open with what
+/// `write_memory` returns, or not at all for `None`, each `FS_WRITE` as
+/// [`fake_inline_write`] says, its first `FS_TRUNCATE` by its label alone, and a later one and its
 /// `FS_CLOSE` with a capability neither may carry, both counted. `/e` is served
 /// as `/a` is, but its walk gives it no bytes. An unanswered write's caller is
 /// released by the next receive. Anything else is refused.
-fn fake_write_fs_serve(ep: u64) -> FakeWriteReport
+fn fake_write_fs_serve(
+    ep: u64,
+    mut write_memory: impl FnMut(&ipc::IpcMessage, &mut FakeWriteReport) -> Option<ipc::IpcMessage>,
+) -> FakeWriteReport
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let mut opens = FakeFsReport::default();
-    let mut kept = 0;
     let mut report = FakeWriteReport::default();
     loop
     {
@@ -1901,7 +2053,7 @@ fn fake_write_fs_serve(ep: u64) -> FakeWriteReport
         }
         else if opcode == ipc::fs_labels::FS_WRITE_MEMORY && msg.badge == FAKE_FS_OPEN_BASE + 1
         {
-            match fake_write_memory(ep, &msg, &mut report, &mut kept)
+            match write_memory(&msg, &mut report)
             {
                 Some(reply) => reply,
                 None => continue,
@@ -1923,7 +2075,6 @@ fn fake_write_fs_serve(ep: u64) -> FakeWriteReport
         let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
         if msg.badge == FAKE_FS_STOP_BADGE
         {
-            let _ = syscall::cap_delete(kept);
             return report;
         }
     }

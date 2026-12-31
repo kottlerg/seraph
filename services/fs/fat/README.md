@@ -159,7 +159,9 @@ slow request: FS_REMOVE label=14 held=12034 ms block_time=11870 ms block_calls=2
 The bound is vfsd's bound on the driver's answer to `FS_UNMOUNT` (`FS_UNMOUNT_TIMEOUT_MS`,
 [docs/limits.md](../../../docs/limits.md)), the tightest a client puts on a call to this driver: a
 request held that long has outlasted the bound of any such call queued behind it, and an unmount
-queued behind it has timed out, so vfsd tears the mount down without the driver's cooperation.
+queued behind it has timed out, so vfsd tears the mount down without the driver's cooperation, or,
+when a system sleep held the disk, asks again
+([namespace-composition.md](../../vfsd/docs/namespace-composition.md#a-held-disk) § A held disk).
 The other bounds on a call to this driver, procmgr's on a call on a file cap and vfsd's on a
 fall-through call and on the mount probe, are 10 seconds.
 A request whose block calls took most of its time stalled in the block path, which the

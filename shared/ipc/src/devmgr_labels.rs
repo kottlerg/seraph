@@ -54,7 +54,10 @@ use crate::{
 /// whose answer would name no driver, waits until that pass and the
 /// settle of its drivers are done and is then answered from the settled
 /// drivers; so does one received once devmgr has taken the death of a
-/// driver it restarts, until the restart's settle is done. devmgr bounds the
+/// driver of the class it restarts, until the restart's settle is done, or
+/// until the dead driver's withdrawal has taken 10 s of the query's time
+/// (docs/limits.md, `WITHDRAWAL_WAIT`): it is then answered from the drivers
+/// there are, and a later start signals [`WATCH_CLASS`]. devmgr bounds the
 /// queries and acpid requests that wait, per badge ([`ACPI_CALLERS`]) and in
 /// all, and replies [`super::devmgr_errors::BUSY`] to one past the bound, which
 /// its caller sends again ([`super::devmgr_busy::call`]). A query that
@@ -628,8 +631,12 @@ pub const QUERY_HOST_BRIDGE: u64 = 30;
 /// could not hold it); [`super::devmgr_errors::OUT_OF_RESOURCES`], logged, for
 /// an add while devmgr's `CSpace` headroom is short, or once the slot's budget
 /// of adds is spent for its window (services/devmgr/docs/hotplug.md), either
-/// of which records nothing; [`super::devmgr_errors::BUSY`] past the requests
-/// devmgr admits to wait for its control thread ([`ACPI_CALLERS`]);
+/// of which records nothing; [`super::devmgr_errors::WITHDRAWING`], logged, for
+/// an add while a driver behind the slot is being withdrawn, which records
+/// nothing, and for a removal whose drivers' withdrawals run past devmgr's wait
+/// (services/devmgr/docs/hotplug.md § ACPI Hotplug), which goes on;
+/// [`super::devmgr_errors::BUSY`] past the requests devmgr admits to wait for
+/// its control thread ([`ACPI_CALLERS`]);
 /// [`super::devmgr_errors::INVALID_REQUEST`] for an unknown event or a
 /// malformed address.
 pub const ACPI_HOTPLUG: u64 = 31;
@@ -776,6 +783,71 @@ pub const WAKE_STEP: u64 = 35;
 /// Reply as [`WAKE_STEP`]'s, without
 /// [`super::devmgr_errors::NO_INTERRUPT_ROUTE`].
 pub const ABORT_STEP: u64 = 36;
+/// Query whether a system sleep holds the disks: whether a device phase
+/// ([`SLEEP_STEP`]) is open, or how long ago the last one ended. A `block`
+/// driver is kept through the phase and answers nothing of a held disk until
+/// it is resumed, so vfsd, which bounds its waits on a filesystem driver, asks
+/// here before it takes a silent one for a failed one
+/// (services/vfsd/docs/namespace-composition.md § A held disk).
+///
+/// Served on a class SEND ([`MINT_CLASS_SEND`]) of the class
+/// [`PHASE_CLASS`] alone. Request: no data. Reply
+/// ([`super::devmgr_errors::SUCCESS`]): `data[0..2]` as [`DevicePhase::words`]
+/// packs them; no cap. The phase is open from before the first driver is
+/// suspended until the last one is resumed or lost. devmgr answers it during
+/// the phase too, and never makes it wait. A class SEND of any other class is
+/// refused [`super::devmgr_errors::INVALID_REQUEST`]. The handler logs nothing,
+/// as [`QUERY_DEVICE`]'s does not.
+pub const QUERY_DEVICE_PHASE: u64 = 37;
+/// The class whose SENDs [`QUERY_DEVICE_PHASE`] is served on.
+pub const PHASE_CLASS: &str = "block";
+
+/// What [`QUERY_DEVICE_PHASE`] answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevicePhase
+{
+    /// No device phase has been open since devmgr started.
+    Never,
+    /// One is open.
+    Open,
+    /// None is open, and the last one ended `ago_ms` milliseconds before the
+    /// answer.
+    Ended
+    {
+        ago_ms: u64
+    },
+}
+
+impl DevicePhase
+{
+    /// The words of the reply that states the phase: 0, 1 or 2 for the
+    /// variants in their order, and the time since the end.
+    #[must_use]
+    pub const fn words(self) -> [u64; 2]
+    {
+        match self
+        {
+            Self::Never => [0, 0],
+            Self::Open => [1, 0],
+            Self::Ended { ago_ms } => [2, ago_ms],
+        }
+    }
+
+    /// The phase `words` state; `None` for a first word [`Self::words`] does
+    /// not produce.
+    #[must_use]
+    pub const fn from_words(words: [u64; 2]) -> Option<Self>
+    {
+        match words[0]
+        {
+            0 => Some(Self::Never),
+            1 => Some(Self::Open),
+            2 => Some(Self::Ended { ago_ms: words[1] }),
+            _ => None,
+        }
+    }
+}
+
 /// The wake source of [`SLEEP_STEP`]: a real-time clock's alarm is set and its
 /// interrupt wakes the machine.
 pub const WAKE_RTC_ALARM: u64 = 1;
@@ -955,6 +1027,8 @@ pub enum RegistryOp
     DeclineRestart,
     /// [`QUERY_DEVICE_LOCATION`].
     DeviceLocation,
+    /// [`QUERY_DEVICE_PHASE`].
+    DevicePhase,
 }
 
 /// The row of a client label: a client badge carrying `right`, and no cap.
@@ -1020,7 +1094,7 @@ const PRT_WORDS: Count = Count::exactly(36);
 const _: () = core::assert!(PRT_WORDS.most() as usize == PRT_TABLE_WORDS);
 
 /// The registry endpoint's gate rows.
-const REGISTRY_ROWS: [Row<RegistryOp>; 20] = [
+const REGISTRY_ROWS: [Row<RegistryOp>; 21] = [
     client_row(
         RegistryOp::AcpiTable,
         QUERY_ACPI_TABLE,
@@ -1116,6 +1190,7 @@ const REGISTRY_ROWS: [Row<RegistryOp>; 20] = [
     class_row(RegistryOp::WatchClass, WATCH_CLASS, 0),
     class_row(RegistryOp::DeclineRestart, DECLINE_RESTART, 1),
     class_row(RegistryOp::DeviceLocation, QUERY_DEVICE_LOCATION, 1),
+    class_row(RegistryOp::DevicePhase, QUERY_DEVICE_PHASE, 0),
 ];
 
 /// The table devmgr checks every request on the registry endpoint against:
@@ -1126,7 +1201,7 @@ const REGISTRY_ROWS: [Row<RegistryOp>; 20] = [
 pub const REGISTRY_TABLE: Table<RegistryOp, BadgeLayout> = Table::new(&REGISTRY_ROWS);
 
 /// Every label the registry endpoint serves.
-pub const REGISTRY_LABELS: [u64; 20] = [
+pub const REGISTRY_LABELS: [u64; 21] = [
     QUERY_ACPI_TABLE,
     QUERY_HOST_BRIDGE,
     SET_DRIVERS_DIR,
@@ -1147,6 +1222,7 @@ pub const REGISTRY_LABELS: [u64; 20] = [
     WATCH_CLASS,
     DECLINE_RESTART,
     QUERY_DEVICE_LOCATION,
+    QUERY_DEVICE_PHASE,
 ];
 
 const _: () = core::assert!(
@@ -1684,7 +1760,7 @@ mod tests
     type Expected = (u64, Option<Rights>, [usize; 2], [usize; 2]);
 
     /// What the registry endpoint serves, stated apart from its table.
-    fn registry_labels() -> [Expected; 20]
+    fn registry_labels() -> [Expected; 21]
     {
         use devmgr_labels::*;
         let acpi = Some(ACPI_AUTHORITY);
@@ -1729,6 +1805,7 @@ mod tests
             (WATCH_CLASS, None, [0, 0], [0, 0]),
             (DECLINE_RESTART, None, [1, 1], [0, 0]),
             (QUERY_DEVICE_LOCATION, None, [1, 1], [0, 0]),
+            (QUERY_DEVICE_PHASE, None, [0, 0], [0, 0]),
         ]
     }
 
@@ -1843,6 +1920,24 @@ mod tests
                 "label {label}"
             );
         }
+    }
+
+    // Defect caught: a phase that reads back as another one, so that a client
+    // waits for a phase that is over or gives up a driver a phase holds.
+    #[test]
+    fn a_device_phase_reads_back_as_devmgr_stated_it()
+    {
+        use devmgr_labels::DevicePhase;
+        for phase in [
+            DevicePhase::Never,
+            DevicePhase::Open,
+            DevicePhase::Ended { ago_ms: 0 },
+            DevicePhase::Ended { ago_ms: u64::MAX },
+        ]
+        {
+            assert_eq!(DevicePhase::from_words(phase.words()), Some(phase));
+        }
+        assert_eq!(DevicePhase::from_words([3, 0]), None);
     }
 
     /// What devmgr decodes of `msg`, sent on a client badge with every right:

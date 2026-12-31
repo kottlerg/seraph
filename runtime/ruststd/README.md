@@ -413,8 +413,10 @@ if HEADROOM.failure_to_report() {     // once per run of refused top-ups
   memory. A caller whose intake it does not yet bound discards the result explicitly and says so
   where it does. The body arena takes its pages from the same growth budget and lowers the capacity
   by a page's slots for each, so the page beyond the mark covers the first arena page an operation
-  takes, and a service whose operations take more (many memory splits or derivations of range
-  capabilities) counts those pages in its mark, a page's slots each.
+  takes. No greater mark covers a second, since the headroom counts the free slots of pages the
+  `CSpace` already has, which hold no body: an operation that takes more than 31 bodies
+  (`CSPACE_BODIES_PER_PAGE`; many memory splits or derivations of range capabilities) holds again
+  before each 31 of them.
 - **`failure_to_report`** answers `true` once per run of refused top-ups, to the first caller
   that asks, whichever thread's top-up was refused; a hold that finds the pool covered or tops it
   up ends the run. `hold` logs nothing, since a thread serving logd, or a driver logd writes
@@ -723,10 +725,9 @@ A `std::fs::File` write larger than the inline `FS_WRITE` threshold (504 bytes) 
 § Label 12) from a write frame: a page from memmgr, charged to the process's node, mapped writable
 in the process's own address space. A `File` takes its frame at its first such write and keeps it
 across later writes, so a write after the first makes no memmgr call. Each chunk of a write is
-copied into the frame and lent to the driver through a fresh `MAP`-only derivation, which is
-deleted once the driver's reply settles the chunk, or revoked when the driver received it, so no
-derivation outlives its chunk. The frame is unmapped, its cap deleted and its run returned to memmgr
-when the `File` drops.
+copied into the frame and lent to the driver through a fresh `MAP`-only derivation, whose handle is
+deleted once the driver's reply settles the chunk. When the `File` drops, the frame is unmapped, one
+`SYS_CAP_REVOKE` ends what the driver kept of it, its cap is deleted and its run returned to memmgr.
 
 One write holds the frame at a time. A write of the same `File` on another thread that finds it
 held takes a frame of its own, and returns it when it ends if the first is back by then. A chunk
@@ -735,9 +736,23 @@ call deadline, [Call deadline](#call-deadline)) leaves the driver free to go on 
 frame, so that frame is abandoned: it stays mapped and charged to the process until it exits, and
 the next write takes a fresh one. Only the process's budget node bounds the frames so abandoned: a
 driver that receives each call and never replies costs the writer one page per write until memmgr
-refuses the next frame's charge, and that write fails. A write that fails otherwise leaves the frame
-idle and the `File`'s. The cost is one page for each open `File` that has written through the frame
-path.
+refuses the next frame's charge, and that write fails.
+
+A driver that replies but keeps capabilities to the frame, or a mapping of it, which § Label 12
+forbids, does not choose how long the writer spends on their end. A write makes no revoke, and the
+`File` goes on with the frame: what the driver kept can read the frame and not write it, and the
+frame holds nothing but the bytes of this `File`'s writes, which go to that driver anyway. A revoke
+between two chunks would withdraw no mapping, and one that had not ended would let any derive in the
+system take the page the next chunk lends
+([capability-internals.md](../../core/kernel/docs/capability-internals.md#unfinished-revokes) §
+Unfinished Revokes). The drop's one revoke ends at most 256 capabilities. When the driver kept more,
+or a mapping, memmgr grants the page to nobody and leaves it charged to the process's node until its
+holders have dropped it ([memory-pool.md](../../services/memmgr/docs/memory-pool.md#reclamation) §
+Reclamation). So such a driver costs the writer one page for each `File` it writes through, and one
+more for each write of the `File` that is under way on another thread meanwhile.
+
+A write that fails otherwise leaves the frame idle and the `File`'s. The cost is one page for each
+open `File` that has written through the frame path.
 
 `std::os::seraph::fs::write_frame_memmgr_calls` counts the memmgr calls the calling thread has
 made for write frames, one for each frame taken and one for each returned; svctest's `std::fs`

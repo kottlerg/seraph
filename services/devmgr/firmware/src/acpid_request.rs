@@ -132,6 +132,7 @@ pub fn decode(op: RegistryOp, words: &[u64]) -> Result<Request, u64>
         | RegistryOp::WatchClass
         | RegistryOp::DeclineRestart
         | RegistryOp::DeviceLocation
+        | RegistryOp::DevicePhase
         | RegistryOp::SleepStep
         | RegistryOp::WakeStep
         | RegistryOp::AbortStep => None,

@@ -47,6 +47,8 @@ use ipc::serve::Reply;
 use syscall_abi::SyscallError;
 
 use crate::DeviceCatalog;
+use crate::ends::Room;
+use crate::withdrawal::Withdrawals;
 
 /// How long a batch's settle waits for its drivers to report ready or die,
 /// from the start of the settle (after the batch's last spawn), before the
@@ -228,27 +230,32 @@ impl DriverWatch
     }
 }
 
-/// The private driver endpoint of one spawn batch. Dropping it revokes and
-/// deletes the endpoint, so a driver's devmgr query cap stops naming a
-/// receiver devmgr no longer serves.
+/// The private driver endpoint of one spawn batch. Dropping it ends the
+/// endpoint and every copy of it ([`Room::end_endpoint`]), so a driver's devmgr
+/// query cap stops naming a receiver devmgr no longer serves.
 pub struct SettleBatch
 {
     driver_ep: u64,
+    /// Room for the endpoint's end.
+    room: Room,
 }
 
 impl SettleBatch
 {
-    /// Create a batch's private driver endpoint. Returns `None`, logged,
-    /// when it cannot be created.
-    pub fn new() -> Option<Self>
+    /// Create a batch's private driver endpoint, whose end `withdrawals` makes.
+    /// Returns `None`, logged, when it cannot be created.
+    pub fn new(withdrawals: &Withdrawals) -> Option<Self>
     {
-        let Some(driver_ep) = std::os::seraph::create_endpoint()
+        let made = withdrawals
+            .endpoint_room()
+            .and_then(|room| Some((room, std::os::seraph::create_endpoint()?)));
+        let Some((room, driver_ep)) = made
         else
         {
             std::os::seraph::log!(warn: "settle: driver endpoint not created");
             return None;
         };
-        Some(Self { driver_ep })
+        Some(Self { driver_ep, room })
     }
 
     /// The private driver endpoint, from which a driver's devmgr query cap
@@ -325,8 +332,7 @@ impl Drop for SettleBatch
 {
     fn drop(&mut self)
     {
-        let _ = syscall::cap_revoke_all(self.driver_ep);
-        let _ = syscall::cap_delete(self.driver_ep);
+        self.room.end_endpoint(self.driver_ep);
     }
 }
 

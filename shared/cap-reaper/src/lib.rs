@@ -18,5 +18,5 @@ mod queue;
 mod reap;
 mod reaper;
 
-pub use reap::{End, Reap};
+pub use reap::{End, Incomplete, Reap};
 pub use reaper::Reaper;

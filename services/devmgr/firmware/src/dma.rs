@@ -638,9 +638,9 @@ pub enum IommuBlock
 
 /// Settle the withdrawal of a device whose DMA grant was withdrawn, `block`
 /// telling whether the IOMMU now blocks it: run `stop`, devmgr's stop of the
-/// device (Bus Master Enable cleared, its driver's BAR copies revoked, the
-/// device reset), which reports whether every step confirmed, whatever
-/// `block` is. Returns what becomes of the mappings' caps: deleted when the
+/// device (Bus Master Enable cleared, the end of its driver's device caps
+/// confirmed, the device reset), which reports whether every step confirmed,
+/// whatever `block` is. Returns what becomes of the mappings' caps: deleted when the
 /// device can no longer reach its driver's frames, blocked or confirmed
 /// stopped, else kept (`docs/device-management.md` § DMA-Safe Teardown).
 pub fn settle_withdrawal(block: IommuBlock, stop: impl FnOnce() -> bool) -> WithdrawnMappings

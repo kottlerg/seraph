@@ -44,16 +44,18 @@ use firmware::pci::{BarSpan, InterruptPlan, MessagesRefused, Msi, Msix};
 use firmware::pci_records::{PciRecords, RecordState};
 use firmware::records::{PlatformRecord, PlatformRecords};
 use firmware::resource::{CarveError, Carved, SpanTable};
-use firmware::restart::{CREATE_RETRY_LIMIT, RecordId, Retries, Teardown};
+use firmware::restart::{CREATE_RETRY_LIMIT, RecordId, Retries};
 use firmware::roster::Roster;
-use firmware::withdrawal::{Taken, Withdraw};
+use firmware::withdrawal::{Class, Copies, Taken};
 use restart_budget::RestartBudget;
 use syscall_abi::PAGE_SIZE;
 
 use objsig::index::Digest;
 
 use crate::decls::{self, Binary, DriverFile, IndexUnread, Unread};
+use crate::ends::Room;
 use crate::spawn::{self, MAX_BOUND_RESOURCES};
+use crate::withdrawal::Withdrawals;
 use crate::{
     DeviceCatalog, DriverEndpoints, IrqRangeAllocator, ServedDriver, Serves, SpawnedDriver, arch,
     caps, dma, pci, settle,
@@ -1504,6 +1506,41 @@ fn granted(decl: &DriverDecl, source: Source) -> firmware::binding::Grants
     grants
 }
 
+/// Make what the start of the driver of `candidate` takes beside its device's
+/// caps, `given` of which it is given copies of: its endpoints, a copy of its
+/// binary, and room for its withdrawal; `None`, logged, nothing kept,
+/// when one part cannot be had.
+fn ready_start<'a>(
+    candidate: &'a Candidate<Binary>,
+    given: usize,
+    withdrawals: &mut Withdrawals,
+) -> Option<(DriverEndpoints, spawn::CreateSource<'a>, Room)>
+{
+    let name = candidate.decl.name.as_str();
+    let Some(endpoints) = DriverEndpoints::create(candidate.decl.kept)
+    else
+    {
+        std::os::seraph::log!(warn: "{}: not bound, no endpoints", name);
+        return None;
+    };
+    let Some(source) = candidate.binary.source_copy()
+    else
+    {
+        std::os::seraph::log!(warn: "{}: not bound, binary cap not copied", name);
+        endpoints.discard();
+        return None;
+    };
+    let Some(room) = withdrawals.promise(given.saturating_add(endpoints.count()))
+    else
+    {
+        std::os::seraph::log!(warn: "{}: not bound, no memory for its withdrawal", name);
+        let _ = syscall::cap_delete(source.cap);
+        endpoints.discard();
+        return None;
+    };
+    Some((endpoints, source, room))
+}
+
 /// Bind platform record `index`, `record`, to the driver of `candidate`:
 /// carve its resources ([`carve_platform_device`]), start the driver from a
 /// copy of its binary at the tier its source allows, deliver it the
@@ -1559,18 +1596,11 @@ fn bind_platform(
     {
         return false;
     };
-    let Some(endpoints) = DriverEndpoints::create(decl.kept)
+    let given = dev_caps.given().count();
+    let Some((endpoints, source, room)) =
+        ready_start(candidate, given, &mut carve.caps.withdrawals)
     else
     {
-        std::os::seraph::log!(warn: "{}: not bound, no endpoints", name);
-        dev_caps.release();
-        return false;
-    };
-    let Some(source) = candidate.binary.source_copy()
-    else
-    {
-        std::os::seraph::log!(warn: "{}: not bound, binary cap not copied", name);
-        endpoints.release();
         dev_caps.release();
         return false;
     };
@@ -1607,21 +1637,30 @@ fn bind_platform(
                     process_handle: child.process_handle,
                     restart,
                     declined: false,
+                    room: Some(room),
                 },
             };
-            crate::record_spawned(pass.roster, spawned, &mut carve.caps.slot_bars, ipc_buf);
+            crate::record_spawned(pass.roster, spawned, &mut carve.caps.withdrawals, ipc_buf);
         }
         spawn::DriverSpawn::Unbootstrapped(child) =>
         {
-            withdraw_platform(Some(&dev_caps), child.process_handle, ipc_buf);
-            endpoints.release();
-            dev_caps.release();
+            let driver = ServedDriver {
+                endpoints,
+                dev_caps: None,
+                platform_caps: Some(dev_caps),
+                process_handle: child.process_handle,
+                restart: None,
+                declined: false,
+                room: Some(room),
+            };
+            carve.caps.withdrawals.end(driver, ipc_buf);
         }
         // No driver was created, so no copy of the caps was derived: a
         // retry keeps them, and they are released otherwise.
         failed @ (spawn::DriverSpawn::Refused(_) | spawn::DriverSpawn::Failed) =>
         {
-            endpoints.release();
+            carve.caps.withdrawals.recall(room);
+            endpoints.discard();
             return queue_retry(candidate, restart, Some(dev_caps), failed.refusal(), pass);
         }
     }
@@ -1802,7 +1841,7 @@ fn platform_wired(
 /// The caps devmgr keeps for a platform record it bound a driver to: the
 /// resources it delivered, each the cap the driver's copy derives from, and
 /// the device's badge. A platform device has no configuration page, no DMA,
-/// and no reset: withdrawing its driver revokes the driver's copies.
+/// and no reset: withdrawing its driver ends the driver's copies.
 pub struct PlatformDeviceCaps
 {
     /// Room for [`MAX_BOUND_RESOURCES`] reserved on the heap at
@@ -1841,18 +1880,15 @@ impl PlatformDeviceCaps
         &self.resources
     }
 
-    /// Take the device from its driver, stopped by then
-    /// ([`withdraw_platform`]): revoke every copy derived from the caps
-    /// devmgr keeps.
-    fn take_from_driver(&self)
+    /// Each cap the driver was given a copy of, in the order a withdrawal ends
+    /// the copies ([`given`]).
+    pub fn given(&self) -> impl Iterator<Item = (u64, Class)>
     {
-        for resource in self.resources()
-        {
-            let _ = syscall::cap_revoke_all(resource.cap());
-        }
+        given(self.resources())
     }
 
-    /// Release every cap devmgr keeps for the device.
+    /// Release every cap devmgr keeps for the device, of which no driver holds
+    /// a copy.
     pub fn release(&self)
     {
         for resource in self.resources()
@@ -1860,6 +1896,39 @@ impl PlatformDeviceCaps
             let _ = syscall::cap_delete(resource.cap());
         }
     }
+}
+
+/// Each of `resources` with what the end of its copies holds up, in the order a
+/// withdrawal ends them: a wired interrupt line first, which a holder of a copy
+/// could keep masked for the other devices on it, then the registers, then the
+/// messages, which the device no longer signals.
+fn given(resources: &[Resource]) -> impl Iterator<Item = (u64, Class)>
+{
+    let turn = |resource: &Resource| match resource
+    {
+        Resource::Interrupt {
+            kind: InterruptKind::Wired,
+            ..
+        } => 0,
+        Resource::Mmio { .. } | Resource::IoPort { .. } => 1,
+        Resource::Interrupt { .. } => 2,
+    };
+    (0..3u8).flat_map(move |now| {
+        resources
+            .iter()
+            .filter(move |&resource| turn(resource) == now)
+            .map(move |resource| {
+                let class = if now == 1
+                {
+                    Class::Registers
+                }
+                else
+                {
+                    Class::Other
+                };
+                (resource.cap(), class)
+            })
+    })
 }
 
 /// An empty resource list with room for [`MAX_BOUND_RESOURCES`], the most a
@@ -1941,19 +2010,12 @@ fn bind_pci(
     {
         return false;
     };
-    let Some(endpoints) = DriverEndpoints::create(decl.kept)
+    let given = dev_caps.given().count();
+    let Some((endpoints, source, room)) =
+        ready_start(candidate, given, &mut carve.caps.withdrawals)
     else
     {
-        std::os::seraph::log!(warn: "{}: not bound, no endpoints", name);
-        dev_caps.release(&mut carve.caps.slot_bars);
-        return false;
-    };
-    let Some(source) = candidate.binary.source_copy()
-    else
-    {
-        std::os::seraph::log!(warn: "{}: not bound, binary cap not copied", name);
-        endpoints.release();
-        dev_caps.release(&mut carve.caps.slot_bars);
+        dev_caps.release(&mut carve.caps.withdrawals.held, Copies::Gone);
         return false;
     };
     let config = spawn::BoundSpawnConfig {
@@ -1995,21 +2057,31 @@ fn bind_pci(
                     process_handle: child.process_handle,
                     restart,
                     declined: false,
+                    room: Some(room),
                 },
             };
-            crate::record_spawned(pass.roster, spawned, &mut carve.caps.slot_bars, ipc_buf);
+            crate::record_spawned(pass.roster, spawned, &mut carve.caps.withdrawals, ipc_buf);
         }
         spawn::DriverSpawn::Unbootstrapped(child) =>
         {
-            withdraw_device(&dev_caps, child, ipc_buf);
-            endpoints.release();
-            dev_caps.release(&mut carve.caps.slot_bars);
+            dev_caps.release_token = child.release_token;
+            let driver = ServedDriver {
+                endpoints,
+                dev_caps: Some(dev_caps),
+                platform_caps: None,
+                process_handle: child.process_handle,
+                restart: None,
+                declined: false,
+                room: Some(room),
+            };
+            carve.caps.withdrawals.end(driver, ipc_buf);
         }
         // A retry carves the device again, as a restart does.
         failed @ (spawn::DriverSpawn::Refused(_) | spawn::DriverSpawn::Failed) =>
         {
-            endpoints.release();
-            dev_caps.release(&mut carve.caps.slot_bars);
+            carve.caps.withdrawals.recall(room);
+            endpoints.discard();
+            dev_caps.release(&mut carve.caps.withdrawals.held, Copies::Gone);
             return queue_retry(candidate, restart, None, failed.refusal(), pass);
         }
     }
@@ -2069,7 +2141,7 @@ fn carve_pci_device(
     )
     .is_none()
     {
-        dev.release(&mut carve.caps.slot_bars);
+        dev.release(&mut carve.caps.withdrawals.held, Copies::Gone);
         return None;
     }
     Some(dev)
@@ -2568,30 +2640,16 @@ struct Message
     data: u64,
 }
 
-/// Revoke every copy derived from `cap`, an `Interrupt` cap devmgr gave a
-/// driver a copy of, wherever the driver sent it: a holder of one could keep
-/// a shared line masked for the other devices on it, or a message target from
-/// being freed, for as long as it lived. Logged when a copy could not be
-/// revoked.
-fn revoke_interrupt(cap: u64)
-{
-    if let Err(e) = syscall::cap_revoke_all(cap)
-    {
-        std::os::seraph::log!(warn: "a copy of a device's interrupt cap not revoked, err={e}");
-    }
-}
-
-/// Release devmgr's cap `cap` on a message target: clear the target's
-/// remapping entry when remapping is on (`remap`), so the function it was
-/// given to reaches no later source through it, then revoke every copy of the
-/// cap ([`revoke_interrupt`]) and delete it, which frees the target.
+/// Release devmgr's cap `cap` on a message target, no copy of which is left:
+/// clear the target's remapping entry when remapping is on (`remap`), so the
+/// function it was given to reaches no later source through it, then delete the
+/// cap, which frees the target.
 pub fn release_message(remap: Option<&crate::intremap::InterruptRemap>, cap: u64)
 {
     if let Some(remap) = remap
     {
         let _ = remap.clear(cap);
     }
-    revoke_interrupt(cap);
     let _ = syscall::cap_delete(cap);
 }
 
@@ -2792,14 +2850,14 @@ fn give_msix(
         Ok(minted) => minted,
         Err(e) =>
         {
-            return_bar(&mut carve.caps.slot_bars, table.bar);
+            return_bar(&mut carve.caps.withdrawals.held, table.bar, Copies::Gone);
             return Err(e);
         }
     };
     if !dev.config.enable_msix(msix, &table, &messages)
     {
         delete_messages(carve.irq_range.remap.as_deref(), &messages);
-        return_bar(&mut carve.caps.slot_bars, table.bar);
+        return_bar(&mut carve.caps.withdrawals.held, table.bar, Copies::Gone);
         return Err(not_given(widened));
     }
     dev.push_bar(table.bar);
@@ -3170,8 +3228,8 @@ pub struct PciDeviceCaps
     /// The release token of the driver devmgr started for the device
     /// ([`spawn::HeldChild`]), on which alone procmgr releases the driver's
     /// held memory once the device is confirmed stopped; 0 for a driver
-    /// created with no hold, and before a spawn bootstraps.
-    /// [`withdraw_device`] consumes it.
+    /// created with no hold, and before a spawn bootstraps. The end of the
+    /// driver's withdrawal deletes it.
     pub release_token: u64,
     /// Interrupt remapping, for a device given message-signaled vectors
     /// while it is on: their entries are cleared at release.
@@ -3235,6 +3293,17 @@ impl PciDeviceCaps
         self.table
     }
 
+    /// Each cap the driver was given a copy of, or that must have none left
+    /// before the device is another driver's, in the order a withdrawal ends the
+    /// copies: its resources ([`given`]), the pages of its MSI-X table, then its
+    /// DMA capability.
+    pub fn given(&self) -> impl Iterator<Item = (u64, Class)>
+    {
+        let table = self.table.map(|table| (table.cap, Class::Registers));
+        let dma = self.dma.as_ref().map(|dma| (dma.cap(), Class::Other));
+        given(self.resources()).chain(table).chain(dma)
+    }
+
     /// Whether a withdrawal resets the function, without which it is never
     /// confirmed quiet ([`StopReset::None`]).
     pub fn resets(&self) -> bool
@@ -3262,20 +3331,19 @@ impl PciDeviceCaps
         self.dma.as_ref().is_some_and(dma::DmaGrant::confined)
     }
 
-    /// Release every cap devmgr keeps for the device: its resources, its MSI-X
-    /// table's pages, its DMA grant, and its configuration page. A device given
-    /// message-signaled vectors first has them disabled
+    /// Release every cap devmgr keeps for the device, of which no driver holds
+    /// a copy, unless one of a register cap could not be ended (`copies`): its
+    /// resources, its MSI-X table's pages, its DMA grant, and its configuration
+    /// page. A device given message-signaled vectors first has them disabled
     /// ([`FunctionConfig::disable_messages`]), so it signals none of its
     /// targets once they are freed and minted for another device, and each
     /// target's remapping entry is cleared before its cap is deleted
     /// ([`release_message`]), so a message the device writes all the same is
-    /// blocked. Every copy of an `Interrupt` cap is revoked before the cap is
-    /// deleted ([`revoke_interrupt`]). The caps on its BARs, its `Mmio`
-    /// resources' and its MSI-X table's, are deleted and their pages given back
-    /// to the held BAR pages `held` ([`return_bar`]), so the pages stay
-    /// devmgr's: a later bind carves them again, and a hotplug removal returns
-    /// them to the apertures.
-    pub fn release(&self, held: &mut SpanTable<u64>)
+    /// blocked. The caps on its BARs, its `Mmio` resources' and its MSI-X
+    /// table's, are deleted and their pages given back to the held BAR pages
+    /// `held` ([`return_bar`]), so the pages stay devmgr's: a later bind carves
+    /// them again, and a hotplug removal returns them to the apertures.
+    pub fn release(&self, held: &mut SpanTable<u64>, copies: Copies)
     {
         if self.config.cap != 0 && self.has_messages()
         {
@@ -3294,14 +3362,9 @@ impl PciDeviceCaps
                     cap,
                     kind: InterruptKind::Wired,
                     ..
-                } =>
-                {
-                    revoke_interrupt(*cap);
-                    let _ = syscall::cap_delete(*cap);
                 }
-                Resource::IoPort { cap, .. } =>
+                | Resource::IoPort { cap, .. } =>
                 {
-                    let _ = syscall::cap_revoke_all(*cap);
                     let _ = syscall::cap_delete(*cap);
                 }
                 // Released with the other BAR caps below; one not recorded
@@ -3317,7 +3380,7 @@ impl PciDeviceCaps
         }
         for &bar in &self.bars
         {
-            return_bar(held, bar);
+            return_bar(held, bar, copies);
         }
         if let Some(dma) = &self.dma
         {
@@ -3329,36 +3392,68 @@ impl PciDeviceCaps
         }
     }
 
-    /// Take the device from its driver, stopped by then
-    /// ([`withdraw_device`]), so its DMA is stopped before the driver's
-    /// frames, and the frames its mappings reach, are freed: withdraw its DMA
+    /// Silence the device of a driver that is stopped, the first part of taking
+    /// it, before the copies of its caps end ([`Self::given`]): withdraw its DMA
     /// grant ([`dma::DmaGrant::withdraw`]), so no holder of a copy maps
     /// anything more and an IOMMU, where one confines the device, blocks it;
-    /// then stop and reset the device ([`Self::stop_and_reset`]). The device
-    /// can no longer reach the driver's memory ([`Taken::unreachable`]) when
-    /// an IOMMU blocks it or it is known to be quiet. Only then does this let
-    /// go of the holds of the device's mappings and delete the Memory caps it
-    /// kept for them ([`dma::Withdrawal::release`];
-    /// `firmware::dma::settle_withdrawal` decides). Otherwise, logged,
-    /// the device may still be accessing the driver's memory and the mapped
-    /// frames, and those holds and caps stay for the boot
-    /// ([`dma::Withdrawal::quarantine`]). A device with no DMA grant is
-    /// stopped and reset all the same.
-    fn take_from_driver(&self) -> Taken
+    /// clear the function's Bus Master Enable; set its Interrupt Disable, so it
+    /// no longer asserts a line it may share; and clear its MSI Enable and MSI-X
+    /// Enable, so it signals no message-signaled interrupt. An Interrupt Disable
+    /// that is not confirmed is logged and decides nothing: quiet concerns DMA
+    /// alone.
+    pub fn silence(&self) -> Silenced
     {
-        let Some(dma) = &self.dma
+        let dma = self.dma.as_ref().map(dma::DmaGrant::withdraw);
+        let bus_master = self.config.clear_bus_master();
+        let _ = self.config.disable_interrupt();
+        let _ = self.config.disable_messages();
+        Silenced { dma, bus_master }
+    }
+
+    /// Reset the device as its driver declared, once no end of the copies of its
+    /// register caps is under way, so no holder of one sets it going again, and
+    /// settle its mappings. The device is confirmed quiet when its Bus Master
+    /// Enable read back clear, no copy of its register caps is left (`copies`),
+    /// and the reset is confirmed; one with no declared reset never is. It can
+    /// no longer reach the driver's memory ([`Taken::unreachable`]) when an
+    /// IOMMU blocks it or it is quiet. Only then does this let go of the holds of
+    /// the device's mappings and delete the Memory caps it kept for them
+    /// ([`dma::Withdrawal::release`]; `firmware::dma::settle_withdrawal`
+    /// decides). Otherwise, logged, the device may still be accessing the
+    /// driver's memory and the mapped frames, and those holds and caps stay for
+    /// the boot ([`dma::Withdrawal::quarantine`]), so the driver's frames and
+    /// those its mappings reach are freed only once its DMA has stopped. A device
+    /// with no DMA grant is reset all the same.
+    pub fn reset(&self, silenced: Silenced, copies: Copies) -> Taken
+    {
+        let Silenced { dma, bus_master } = silenced;
+        let reset = || {
+            let reset = match self.reset
+            {
+                StopReset::Virtio(reset) => reset.reset(),
+                StopReset::Flr => self.config.function_level_reset(),
+                StopReset::None =>
+                {
+                    std::os::seraph::log!(
+                        warn: "device reset skipped: the driver declares no reset"
+                    );
+                    false
+                }
+            };
+            bus_master && copies == Copies::Gone && reset
+        };
+        let Some(withdrawal) = dma
         else
         {
-            let quiet = self.stop_and_reset();
+            let quiet = reset();
             return Taken {
                 unreachable: quiet,
                 quiet,
             };
         };
-        let withdrawal = dma.withdraw();
         let mut quiet = false;
         let settled = firmware::dma::settle_withdrawal(withdrawal.block(), || {
-            quiet = self.stop_and_reset();
+            quiet = reset();
             quiet
         });
         let unreachable = match settled
@@ -3376,191 +3471,15 @@ impl PciDeviceCaps
         };
         Taken { unreachable, quiet }
     }
-
-    /// Clear the function's Bus Master Enable, revoke every cap derived from
-    /// the BAR caps devmgr keeps (the driver's copies, whose mappings the
-    /// revocation removes before it returns), set the function's Interrupt
-    /// Disable, so it no longer asserts a line it may share, clear its MSI
-    /// Enable and MSI-X Enable, so it signals no message-signaled interrupt,
-    /// revoke every copy of its interrupt caps ([`revoke_interrupt`]),
-    /// and reset the device as its driver declared, in that order. Returns
-    /// whether the device is confirmed quiet: Bus Master Enable read back
-    /// clear, every BAR copy revoked, and the reset confirmed. A device with
-    /// no declared reset is never confirmed quiet. Interrupt Disable is logged
-    /// when it is not confirmed; neither it, nor the message disable, nor the
-    /// interrupt caps' revocation decides quiet, which concerns DMA alone.
-    fn stop_and_reset(&self) -> bool
-    {
-        let bus_master_clear = self.config.clear_bus_master();
-        let mut revoked = true;
-        for resource in self.resources()
-        {
-            if let Resource::Mmio { cap, .. } = *resource
-                && syscall::cap_revoke_all(cap).is_err()
-            {
-                revoked = false;
-            }
-        }
-        if !revoked
-        {
-            std::os::seraph::log!(warn: "device reset: a BAR copy could not be revoked");
-        }
-        let _ = self.config.disable_interrupt();
-        let _ = self.config.disable_messages();
-        for resource in self.resources()
-        {
-            if let Resource::Interrupt { cap, .. } = *resource
-            {
-                revoke_interrupt(cap);
-            }
-        }
-        let reset = match self.reset
-        {
-            StopReset::Virtio(reset) => reset.reset(),
-            StopReset::Flr => self.config.function_level_reset(),
-            StopReset::None =>
-            {
-                std::os::seraph::log!(warn: "device reset skipped: the driver declares no reset");
-                false
-            }
-        };
-        bus_master_clear && revoked && reset
-    }
 }
 
-/// A driver under withdrawal: its process, the badge of its device, and what
-/// takes that device from it.
-struct Withdrawn<T>
+/// What silencing a device came to ([`PciDeviceCaps::silence`]), for its reset.
+pub struct Silenced
 {
-    child: spawn::HeldChild,
-    device_badge: u64,
-    take: T,
-    ipc_buf: *mut u64,
-}
-
-impl<T: FnMut() -> Taken> Withdraw for Withdrawn<T>
-{
-    fn stop(&mut self)
-    {
-        if self.child.process_handle != 0
-        {
-            spawn::send_destroy(self.child.process_handle, self.ipc_buf);
-        }
-    }
-
-    fn take(&mut self) -> Taken
-    {
-        (self.take)()
-    }
-
-    fn holds_memory(&self) -> bool
-    {
-        self.child.release_token != 0
-    }
-
-    fn release(&mut self) -> bool
-    {
-        let released = spawn::release_held(self.child.release_token, self.ipc_buf);
-        if released
-        {
-            std::os::seraph::log!(
-                "device {}: driver withdrawn, its memory released",
-                self.device_badge
-            );
-        }
-        released
-    }
-
-    fn quarantine(&mut self)
-    {
-        std::os::seraph::log!(
-            warn: "device {}: not confirmed quiet, driver memory held for the boot",
-            self.device_badge
-        );
-    }
-}
-
-/// Withdraw the driver `child` names, live or dead, from the device of badge
-/// `device_badge`, which `take` takes from it, in the order
-/// services/devmgr/docs/responsibilities.md § Responsibilities states
-/// ([`firmware::withdrawal::withdraw`]): destroy the driver, so it runs no
-/// more when it loses its registers, then take the device, then release its
-/// held memory when the device can no longer reach it. Both caps of `child`
-/// are consumed: without its token, a hold not released stays for the rest of
-/// the boot. Returns what the withdrawal left.
-fn withdraw_child(
-    child: spawn::HeldChild,
-    device_badge: u64,
-    take: impl FnMut() -> Taken,
-    ipc_buf: *mut u64,
-) -> Teardown
-{
-    let teardown = firmware::withdrawal::withdraw(&mut Withdrawn {
-        child,
-        device_badge,
-        take,
-        ipc_buf,
-    });
-    for cap in [child.process_handle, child.release_token]
-    {
-        if cap != 0
-        {
-            let _ = syscall::cap_delete(cap);
-        }
-    }
-    teardown
-}
-
-/// Withdraw the driver `child` names, live or dead, from the PCI device
-/// `dev_caps` holds ([`withdraw_child`],
-/// [`PciDeviceCaps::take_from_driver`]), with one reset. For a driver
-/// procmgr holds the memory of, that memory is released only when the device
-/// can no longer reach it; otherwise it stays held for the rest of the boot,
-/// since the device may still be writing it. Returns whether the device was
-/// confirmed quiet ([`PciDeviceCaps::stop_and_reset`]), which an IOMMU's
-/// block of the device does not stand in for, and whether the driver's DMA
-/// hold is released: it held none, or its held memory was released.
-pub fn withdraw_device(
-    dev_caps: &PciDeviceCaps,
-    child: spawn::HeldChild,
-    ipc_buf: *mut u64,
-) -> Teardown
-{
-    withdraw_child(
-        child,
-        dev_caps.device_badge,
-        || dev_caps.take_from_driver(),
-        ipc_buf,
-    )
-}
-
-/// Withdraw the driver of the process handle `process_handle`, live or dead,
-/// which has no PCI device, from the platform record's device `dev_caps`
-/// holds, if it has one ([`withdraw_child`],
-/// [`PlatformDeviceCaps::take_from_driver`]). The handle is consumed.
-pub fn withdraw_platform(
-    dev_caps: Option<&PlatformDeviceCaps>,
-    process_handle: u64,
-    ipc_buf: *mut u64,
-) -> Teardown
-{
-    let child = spawn::HeldChild {
-        process_handle,
-        release_token: 0,
-    };
-    let take = || {
-        if let Some(dev_caps) = dev_caps
-        {
-            dev_caps.take_from_driver();
-        }
-        // A platform device has no DMA.
-        Taken {
-            unreachable: true,
-            quiet: true,
-        }
-    };
-    let device_badge = dev_caps.map_or(0, |d| d.device_badge);
-    withdraw_child(child, device_badge, take, ipc_buf)
+    /// The mappings its DMA grant had; `None` for a device with no grant.
+    dma: Option<dma::Withdrawal>,
+    /// Whether its Bus Master Enable read back clear.
+    bus_master: bool,
 }
 
 /// A cap devmgr carved on a function's BARs: the cap with the range it
@@ -3577,22 +3496,20 @@ pub struct BarCap
 }
 
 /// Give the pages of the cap devmgr carved on a function's BARs, `bar`, back to
-/// the held BAR pages `held` (`caps::DevmgrCaps::slot_bars`): every copy
-/// derived from the cap (the driver's, and their mappings) is revoked first,
-/// then the cap is deleted, so the pages are devmgr's alone again, and a bind
-/// carves them, or a hotplug removal returns them to the apertures, once more.
-/// Their range is joined with each held span it touches inside its BAR's pages,
-/// so the BAR's pages a bind carved come back as one span, and no span reaches
-/// past the BAR, since a removal returns only a span inside a removed
-/// function's BAR (`firmware::hotplug::remove`). Not given back, logged, when a
-/// copy cannot be revoked or the table cannot grow; the pages are then lost for
-/// the boot.
-pub fn return_bar(held: &mut SpanTable<u64>, bar: BarCap)
+/// the held BAR pages `held` (`withdrawal::Withdrawals::held`) and delete the
+/// cap, of which no copy is left, unless one could not be ended (`copies`), so
+/// the pages are devmgr's alone again, and a bind carves them, or a hotplug
+/// removal returns them to the apertures, once more. Their range is joined with
+/// each held span it touches inside its BAR's pages, so the BAR's pages a bind
+/// carved come back as one span, and no span reaches past the BAR, since a
+/// removal returns only a span inside a removed function's BAR
+/// (`firmware::hotplug::remove`). Not given back, logged, when a copy may be left
+/// or the table cannot grow; the pages are then lost for the boot.
+pub fn return_bar(held: &mut SpanTable<u64>, bar: BarCap, copies: Copies)
 {
     let BarCap { carved, bar } = bar;
-    let alone = syscall::cap_revoke_all(carved.cap).is_ok();
     let _ = syscall::cap_delete(carved.cap);
-    if !(alone && held.give_back(carved.span, bar).is_ok())
+    if copies == Copies::Left || held.give_back(carved.span, bar).is_err()
     {
         std::os::seraph::log!(
             warn: "BAR pages {:#x}..{:#x} not given back",

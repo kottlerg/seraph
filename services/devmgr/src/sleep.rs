@@ -23,11 +23,11 @@ use driver_binding::decl::ClassName;
 use firmware::acpid::Address;
 use firmware::pci_records::RecordState;
 use firmware::phase::{self, Answer, Iommu, Kept, NotQuiet, Phase, Suspended};
-use firmware::resource::SpanTable;
 use firmware::restart::RecordId;
 use firmware::roster::DeathPost;
 use firmware::scan::ConfigSpace;
 use firmware::sleep::{Configuration, Refusal, Segments, Standing, StillOn};
+use firmware::withdrawal::{Clear, WITHDRAWAL_WAIT};
 use ipc::IpcMessage;
 use ipc::devmgr_errors as errors;
 use ipc::devmgr_labels::{STEP_TIMEOUT_MS, WAKE_RTC_ALARM};
@@ -36,6 +36,7 @@ use syscall_abi::{EXIT_KILLED, PAGE_SIZE};
 
 use crate::acpi::{Job, Jobs, Reply};
 use crate::hotplug::Hotplug;
+use crate::withdrawal::{Next, Start, Withdrawals};
 use crate::{MmioWindow, Registry, RegistryState, ServedDriver, bind, caps, pci, settle};
 
 /// How long a kept driver has to answer `SUSPEND`: longer than the driver's own
@@ -123,6 +124,9 @@ pub struct Machine<'a, 'c>
 pub struct SleepService
 {
     steps: mpsc::Receiver<Job<Step>>,
+    /// The step that waits for a withdrawal under way ([`Answer::Waits`]), and
+    /// since when. No other is taken meanwhile.
+    waiting: Option<(Job<Step>, Instant)>,
     open: Option<Open>,
     /// The deaths the watch reported while no IOMMU unit could be called,
     /// which a withdrawal does; handled once one can.
@@ -319,6 +323,7 @@ impl SleepService
         let (sender, steps) = mpsc::channel();
         let service = Self {
             steps,
+            waiting: None,
             open: None,
             deaths: Vec::new(),
         };
@@ -336,23 +341,29 @@ impl SleepService
         }
     }
 
-    /// How long the control thread may wait for the next step, in
-    /// milliseconds; `None` for a phase nothing can follow.
+    /// How long the control thread may wait for the next step, or for a
+    /// withdrawal the last one waits for, in milliseconds; `None` for a phase
+    /// nothing can follow.
     pub fn wait_ms(&self) -> Option<u64>
     {
         let open = self.open.as_ref().filter(|open| !open.phase.failed())?;
-        let left = Duration::from_millis(STEP_TIMEOUT_MS).saturating_sub(open.answered.elapsed());
+        let left = match &self.waiting
+        {
+            Some((_, since)) => WITHDRAWAL_WAIT.saturating_sub(since.elapsed()),
+            None => Duration::from_millis(STEP_TIMEOUT_MS).saturating_sub(open.answered.elapsed()),
+        };
         Some(u64::try_from(left.as_millis()).unwrap_or(u64::MAX))
     }
 
     /// Withdraw every served driver whose death the watch holds
-    /// ([`Registry::withdraw_deaths`]); while no IOMMU unit can be called, only
-    /// take the deaths, for a later call.
+    /// ([`Registry::withdraw_deaths`]) and go on with the withdrawals under way
+    /// ([`Registry::go_on_withdrawing`]); while no IOMMU unit can be called,
+    /// which either does, only take the deaths, for a later call.
     pub fn take_deaths(
         &mut self,
         registry: &Registry,
         watch: &settle::DriverWatch,
-        bars: &mut SpanTable<u64>,
+        withdrawals: &mut Withdrawals,
         ipc_buf: *mut u64,
     )
     {
@@ -366,28 +377,38 @@ impl SleepService
                 }
                 else
                 {
-                    registry.withdraw_dead(post, bars, ipc_buf);
+                    registry.withdraw_dead(post, withdrawals, ipc_buf);
                 }
             }
             return;
         }
         for post in core::mem::take(&mut self.deaths)
         {
-            registry.withdraw_dead(post, bars, ipc_buf);
+            registry.withdraw_dead(post, withdrawals, ipc_buf);
         }
-        registry.withdraw_deaths(watch, bars, ipc_buf);
+        registry.withdraw_deaths(watch, withdrawals, ipc_buf);
+        registry.go_on_withdrawing(withdrawals);
     }
 
-    /// Run the step posted, if any, and answer it; with none, end the phase of
-    /// an owner that was not heard for [`STEP_TIMEOUT_MS`]. Returns whether a
-    /// phase ended, so the control loop goes round for the work it held back.
+    /// Run the step that waits, else the one posted, if any, and answer it,
+    /// unless it waits for a withdrawal; with none, end the phase of an owner
+    /// that was not heard for [`STEP_TIMEOUT_MS`]. Returns whether a phase
+    /// ended, so the control loop goes round for the work it held back.
     pub fn run(&mut self, machine: &mut Machine<'_, '_>) -> bool
     {
-        if let Ok(Job { request, reply }) = self.steps.try_recv()
+        let posted = || Some((self.steps.try_recv().ok()?, Instant::now()));
+        if let Some((job, since)) = self.waiting.take().or_else(posted)
         {
-            let answer = self.step(&request, machine);
-            // A worker that is gone leaves nothing to tell.
-            let _ = reply.send(answer);
+            match self.step(&job.request, since, machine)
+            {
+                Some(answer) =>
+                {
+                    self.note_end(machine.registry);
+                    // A worker that is gone leaves nothing to tell.
+                    let _ = job.reply.send(answer);
+                }
+                None => self.waiting = Some((job, since)),
+            }
         }
         else if self.wait_ms() == Some(0)
             && let Some(open) = &mut self.open
@@ -396,6 +417,7 @@ impl SleepService
                 warn: "sleep: no step for {STEP_TIMEOUT_MS} ms, devmgr ends the device phase"
             );
             open.phase.finish_alone(&mut open.held.on(machine));
+            self.note_end(machine.registry);
         }
         // The owner has its answer before what follows the last step.
         let Some(open) = self.open.take_if(|open| open.phase.over())
@@ -407,33 +429,52 @@ impl SleepService
         true
     }
 
-    /// Take `step`, the first one opening the phase, and the answer to it.
-    fn step(&mut self, step: &Step, machine: &mut Machine<'_, '_>) -> Reply
+    /// Note a phase that is over for `QUERY_DEVICE_PHASE`, before its owner has
+    /// the last step's answer and before the withdrawn drivers are bound anew: the
+    /// disks are served again. One that failed is over too, since no step can
+    /// bring them back: a client gives its driver up as it does outside a phase.
+    fn note_end(&self, registry: &Registry)
+    {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.phase.over() || open.phase.failed())
+        {
+            registry.phase_ended();
+        }
+    }
+
+    /// Take `step`, posted at `since`, the first one opening the phase, and the
+    /// answer to it; `None` when a withdrawal under way holds it up, for at most
+    /// [`WITHDRAWAL_WAIT`].
+    fn step(&mut self, step: &Step, since: Instant, machine: &mut Machine<'_, '_>)
+    -> Option<Reply>
     {
         if self.open.is_none()
         {
             let Kind::Sleep { delay_ms } = step.kind
             else
             {
-                return Reply::status(errors::OUT_OF_ORDER);
+                return Some(Reply::status(errors::OUT_OF_ORDER));
             };
             let Some(open) = Open::new(step.badge, delay_ms, machine)
             else
             {
                 std::os::seraph::log!(warn: "sleep: refused, no driver changed");
-                return Reply::status(errors::REFUSED);
+                return Some(Reply::status(errors::REFUSED));
             };
             std::os::seraph::log!(
                 "sleep: device phase opened, drivers_kept={} drivers_withdrawn={}",
                 open.held.kept.len() as u64,
                 open.phase.to_withdraw() as u64
             );
+            machine.registry.phase_opened();
             self.open = Some(open);
         }
         let Some(open) = &mut self.open
         else
         {
-            return Reply::status(errors::OUT_OF_ORDER);
+            return Some(Reply::status(errors::OUT_OF_ORDER));
         };
         let mut on = open.held.on(machine);
         let taken = match step.kind
@@ -446,9 +487,23 @@ impl SleepService
         {
             open.answered = Instant::now();
         }
-        match taken
+        let taken = match taken
         {
-            Ok(Answer::More) => Reply::success(&[1, 0]),
+            Ok(Answer::Waits) if since.elapsed() < WITHDRAWAL_WAIT => return None,
+            Ok(Answer::Waits) => Err(open.phase.give_up()),
+            taken => taken,
+        };
+        if taken == Err(phase::Refusal::NotWithdrawn)
+        {
+            std::os::seraph::log!(
+                warn: "sleep: refused, a driver still being withdrawn after {} s",
+                WITHDRAWAL_WAIT.as_secs()
+            );
+        }
+        Some(match taken
+        {
+            // Another step follows a wait too, which ended above.
+            Ok(Answer::More | Answer::Waits) => Reply::success(&[1, 0]),
             Ok(Answer::Done { alarm }) =>
             {
                 Reply::success(&[0, if alarm { WAKE_RTC_ALARM } else { 0 }])
@@ -460,11 +515,11 @@ impl SleepService
                 phase::Refusal::OutOfOrder => errors::OUT_OF_ORDER,
                 phase::Refusal::DriverRefused => errors::DRIVER_REFUSED,
                 phase::Refusal::DriverMissed => errors::DRIVER_MISSED,
-                phase::Refusal::StillMaster => errors::STILL_MASTER,
+                phase::Refusal::StillMaster | phase::Refusal::NotWithdrawn => errors::STILL_MASTER,
                 phase::Refusal::NotSaved => errors::REFUSED,
                 phase::Refusal::NoInterruptRoute => errors::NO_INTERRUPT_ROUTE,
             }),
-        }
+        })
     }
 }
 
@@ -484,7 +539,9 @@ impl Open
             std::os::seraph::log!(warn: "sleep: the IOMMU that routes the interrupts has failed");
             return None;
         }
-        let found = match machine.registry.found()
+        let under_way = machine.carve.caps.withdrawals.restarts();
+        let caps = &*machine.carve.caps;
+        let found = match machine.registry.found(under_way)
         {
             Ok(found) => found,
             Err(Some(class)) =>
@@ -546,7 +603,9 @@ impl Open
         if self.phase.root_lost()
         {
             self.phase.finish_alone(&mut self.held.on(machine));
-            machine.registry.drop_restarts(|_| true);
+            machine
+                .registry
+                .drop_restarts(&mut machine.carve.caps.withdrawals, |_| true);
             std::os::seraph::log!(critical: "sleep: the root disk's driver is lost");
         }
         if self.held.woke
@@ -687,10 +746,10 @@ impl Moves<'_, '_, '_>
         } = &mut *self.machine;
         for &at in &gone
         {
-            registry.withdraw_at(at, &mut carve.caps.slot_bars, *ipc_buf);
+            registry.withdraw_at(at, &mut carve.caps.withdrawals, *ipc_buf);
         }
         // The device that takes a gone one's place is another one.
-        registry.drop_restarts(|record| match record
+        registry.drop_restarts(&mut carve.caps.withdrawals, |record| match record
         {
             RecordId::Pci(id) => records
                 .pci
@@ -728,12 +787,17 @@ impl phase::Machine for Moves<'_, '_, '_>
     {
         self.machine.registry.withdraw_for_sleep(
             id,
-            &mut self.machine.carve.caps.slot_bars,
+            &mut self.machine.carve.caps.withdrawals,
             self.machine.ipc_buf,
         );
     }
 
-    fn suspend(&mut self, id: u64) -> Suspended
+    fn clear(&self) -> Option<Clear>
+    {
+        self.machine.carve.caps.withdrawals.clear()
+    }
+
+    fn suspend(&mut self, id: u64, _clear: &Clear) -> Suspended
     {
         // One that died since the phase opened is handled as any death.
         let Some(driver) = self.served(id)
@@ -778,7 +842,7 @@ impl phase::Machine for Moves<'_, '_, '_>
         suspended
     }
 
-    fn quiet(&mut self) -> Result<(), NotQuiet>
+    fn quiet(&mut self, _clear: &Clear) -> Result<(), NotQuiet>
     {
         self.machine.hotplug.pause();
         let Some(mut saved) = self.save()
@@ -931,7 +995,7 @@ impl phase::Machine for Moves<'_, '_, '_>
             };
             self.machine.registry.withdraw_dead(
                 post,
-                &mut self.machine.carve.caps.slot_bars,
+                &mut self.machine.carve.caps.withdrawals,
                 self.machine.ipc_buf,
             );
         }
@@ -941,18 +1005,22 @@ impl phase::Machine for Moves<'_, '_, '_>
 
 impl Registry
 {
-    /// Every served driver, as the device phase takes it.
+    /// Every served driver, as the device phase takes it, with room for each,
+    /// and for the `under_way` ones being withdrawn, to wait for its start.
     ///
     /// # Errors
     /// The class of a driver that is not kept and that devmgr could not start
     /// again, or `None` with no memory for the list.
-    fn found(&self) -> Result<Vec<Found>, Option<ClassName>>
+    fn found(&self, under_way: usize) -> Result<Vec<Found>, Option<ClassName>>
     {
-        Self::found_in(&mut self.lock())
+        Self::found_in(&mut self.lock(), under_way)
     }
 
     /// [`Self::found`] in the state held.
-    fn found_in(state: &mut RegistryState) -> Result<Vec<Found>, Option<ClassName>>
+    fn found_in(
+        state: &mut RegistryState,
+        under_way: usize,
+    ) -> Result<Vec<Found>, Option<ClassName>>
     {
         let mut out = Vec::new();
         let dir = (state.drivers_dir_cap != 0).then(|| state.drivers_dir_path.as_bytes());
@@ -980,8 +1048,10 @@ impl Registry
                 });
             }
         }
-        // Room for each one withdrawn to wait for its start.
-        state.restarts.try_reserve(out.len()).map_err(|_| None)?;
+        // Room for each one withdrawn, before or in the phase, to wait for its
+        // start.
+        let restarts = out.len().saturating_add(under_way);
+        state.restarts.try_reserve(restarts).map_err(|_| None)?;
         Ok(out)
     }
 
@@ -1012,44 +1082,35 @@ impl Registry
 
     /// Withdraw the driver of device badge `badge`, which is not kept, and
     /// queue its start for the restart job, which runs once the phase is over.
-    /// The job is posted in the hold that takes the driver, so a query that
-    /// finds it gone waits for the new instance. The start is not charged to
-    /// the driver's restart budget: the driver did not fail.
-    fn withdraw_for_sleep(&self, badge: u64, held: &mut SpanTable<u64>, ipc_buf: *mut u64)
+    /// The withdrawal is counted in the class's list in the hold that takes the
+    /// driver, so a query that finds it gone waits for the new instance, unless
+    /// the withdrawal outlasts the query's bound. The start is not
+    /// charged to the driver's restart budget: the driver did not fail.
+    fn withdraw_for_sleep(&self, badge: u64, withdrawals: &mut Withdrawals, ipc_buf: *mut u64)
     {
         let mut state = self.lock();
-        let taken = state.served.take_dead(badge);
-        if taken.is_some()
-        {
-            Self::post(&mut state, |j| &mut j.restart);
-        }
-        drop(state);
-        let Some((Some(class), mut driver)) = taken
+        let Some((Some(class), driver)) = state.served.take_dead(badge)
         else
         {
             return;
         };
-        let (teardown, platform) = driver.withdraw_keeping_platform(held, ipc_buf);
-        match self.admit_restart(driver, teardown, platform, |_| true)
-        {
-            Ok(()) => std::os::seraph::log!(
-                "{}: driver of device {} withdrawn for the sleep",
-                class.as_str(),
-                badge
-            ),
-            Err(why) => std::os::seraph::log!(
-                critical: "{}: driver of device {} withdrawn for the sleep, not started again: {}",
-                class.as_str(),
-                badge,
-                why
-            ),
-        }
+        state.served.returns(&class);
+        drop(state);
+        let next = Next::Restart {
+            class,
+            badge,
+            start: Start::Free,
+        };
+        self.withdraw(driver, next, withdrawals, ipc_buf);
     }
 
-    /// Release the queued starts `drops` holds for by their record; the job of
-    /// an emptied queue is done, which answers the queries that wait for it.
-    fn drop_restarts(&self, drops: impl Fn(RecordId) -> bool)
+    /// Release the queued starts `drops` holds for by their record, and have none
+    /// follow the withdrawals under way it holds for; the job of an emptied queue
+    /// is done, as each of those withdrawals is, which answers the queries that
+    /// wait for it.
+    fn drop_restarts(&self, withdrawals: &mut Withdrawals, drops: impl Fn(RecordId) -> bool)
     {
+        withdrawals.drop_restarts(&drops, |class| self.returned(class, |_| ()));
         let mut state = self.lock();
         let mut dropped = Vec::new();
         let mut index = 0usize;

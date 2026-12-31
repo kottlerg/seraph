@@ -9,7 +9,10 @@
 //! Each thread the runtime spawns registers a Thread cap of its own; procmgr
 //! keeps it in the process's [`ThreadRegistry`] until the thread exits, the
 //! runtime revokes the cap when it reclaims the thread, or the process is torn
-//! down. A thread whose exception class is bound under its sender's process
+//! down. A thread whose cap an attach handed out is *lent*: a debugger may have
+//! derived any number of copies below it, so when it has exited it is *retired*,
+//! no longer listed but still held and counted, until a revoke has ended them
+//! (`crate::retire`). A thread whose exception class is bound under its sender's process
 //! badge or under any crash badge (`ProcessEntry::is_crash_binding`), as one that
 //! copied its spawner's bindings is, is rebound under a fresh crash badge
 //! ([`CrashBadges`]), so the badge of a fault message names the faulting
@@ -55,7 +58,8 @@ pub struct RegisteredThread
     /// The thread's [`Origin`], packed: `0` for [`Origin::Own`],
     /// [`UNKNOWN_OWNER`] for [`Origin::Unknown`], and the other process's
     /// badge for [`Origin::Owner`], which no process badge confuses with
-    /// either (`crate::badge_is_acceptable` refuses both).
+    /// either (`crate::badge_is_acceptable` refuses both); with it the marks
+    /// [`LENT`] and [`RETIRED`], in bits no process badge has.
     owner: u64,
 }
 
@@ -85,10 +89,14 @@ pub enum Origin
     Unknown,
 }
 
-/// The packed owner of an [`Origin::Unknown`] thread: `u64::MAX`, the
-/// init-reap correlator, which no process badge equals.
-const UNKNOWN_OWNER: u64 = u64::MAX;
-const _: () = assert!(UNKNOWN_OWNER == ipc::procmgr_labels::INIT_REAP_CORRELATOR);
+/// The packed owner of an [`Origin::Unknown`] thread: past the identity
+/// field, whose values alone are process badges.
+const UNKNOWN_OWNER: u64 = 1 << 61;
+/// The mark of a thread whose cap an attach handed out.
+const LENT: u64 = 1 << 62;
+/// The mark of a lent thread that has exited.
+const RETIRED: u64 = 1 << 63;
+const _: () = assert!(UNKNOWN_OWNER > IDENTITY_MASK);
 
 impl RegisteredThread
 {
@@ -114,12 +122,28 @@ impl RegisteredThread
     #[must_use]
     pub const fn origin(&self) -> Origin
     {
-        match self.owner
+        match self.owner & !(LENT | RETIRED)
         {
             0 => Origin::Own,
             UNKNOWN_OWNER => Origin::Unknown,
             badge => Origin::Owner(badge),
         }
+    }
+
+    /// Whether an attach handed the thread's cap out, so copies whose number
+    /// procmgr does not choose may lie below it.
+    #[must_use]
+    pub const fn is_lent(&self) -> bool
+    {
+        self.owner & LENT != 0
+    }
+
+    /// Whether the thread was lent and has exited: no attach lists it, and it
+    /// is held until its copies have ended.
+    #[must_use]
+    pub const fn is_retired(&self) -> bool
+    {
+        self.owner & RETIRED != 0
     }
 }
 
@@ -172,11 +196,15 @@ pub enum PageOffer
     Refused(u64),
 }
 
-/// The threads one process registered, in registration order: the order
-/// `ATTACH_PROCESS` lists them in, after the main thread.
+/// The threads one process registered: those listed, in registration order, the
+/// order `ATTACH_PROCESS` lists them in after the main thread, then the retired
+/// ones. The bound, the room the pages cover and the sweeps count both, so what
+/// procmgr holds for a process is what the process is counted for.
 #[derive(Debug)]
 pub struct ThreadRegistry
 {
+    /// Every retired thread lies behind every listed one ([`Self::sweep`],
+    /// [`Self::push`]).
     threads: Vec<RegisteredThread>,
     /// Slots in procmgr's `CSpace` of the pages the process paid for, each
     /// covering [`REGISTERED_THREADS_PER_PAGE`] threads past [`REGISTERED_THREADS_FREE`]. procmgr
@@ -214,25 +242,77 @@ impl ThreadRegistry
         }
     }
 
-    /// Number of registered threads, gone ones not yet swept included.
+    /// Number of listed threads: gone ones not yet swept included, retired ones
+    /// not.
     #[must_use]
     pub fn len(&self) -> usize
     {
-        self.threads.len()
+        self.threads.partition_point(|t| !t.is_retired())
     }
 
-    /// Whether no thread is registered.
+    /// Whether no thread is listed.
     #[must_use]
     pub fn is_empty(&self) -> bool
     {
-        self.threads.is_empty()
+        self.len() == 0
     }
 
-    /// The registered thread at `index`.
+    /// The listed thread at `index`.
     #[must_use]
     pub fn get(&self, index: usize) -> Option<RegisteredThread>
     {
-        self.threads.get(index).copied()
+        self.threads.get(index).copied().filter(|t| !t.is_retired())
+    }
+
+    /// Mark the listed thread at `index` lent, and return its cap for the
+    /// derive of a copy to hand out. A derive that then fails leaves a mark
+    /// nothing needs, which costs one revoke.
+    pub fn lend(&mut self, index: usize) -> Option<u64>
+    {
+        let thread = self.threads.get_mut(index).filter(|t| !t.is_retired())?;
+        thread.owner |= LENT;
+        Some(thread.cap)
+    }
+
+    /// The cap of a retired thread; `None` with none.
+    #[must_use]
+    pub fn next_retired(&self) -> Option<u64>
+    {
+        self.threads
+            .last()
+            .filter(|t| t.is_retired())
+            .map(|t| t.cap)
+    }
+
+    /// The cap of a lent thread, retired or not; `None` with none.
+    #[must_use]
+    pub fn next_lent(&self) -> Option<u64>
+    {
+        self.threads
+            .iter()
+            .rev()
+            .find(|t| t.is_lent())
+            .map(|t| t.cap)
+    }
+
+    /// Take the thread of the cap `cap` out, for its caller to delete; `None`
+    /// when it is not held any more.
+    pub fn take(&mut self, cap: u64) -> Option<RegisteredThread>
+    {
+        let at = self.threads.iter().rposition(|t| t.cap == cap)?;
+        Some(self.threads.remove(at))
+    }
+
+    /// Take every thread that was never lent out, handing each to `dropped`.
+    pub fn take_unlent(&mut self, mut dropped: impl FnMut(RegisteredThread))
+    {
+        self.threads.retain(|t| {
+            if !t.is_lent()
+            {
+                dropped(*t);
+            }
+            t.is_lent()
+        });
     }
 
     /// Whether the next registration sweeps first: the registry reached the
@@ -256,25 +336,49 @@ impl ThreadRegistry
         len >= self.sweep_at.min(full) && self.requests >= len / 2
     }
 
-    /// Drop every thread `is_live` reports gone, handing each to `dropped`
-    /// (whose cap procmgr then deletes), keep the order of the rest, and set
-    /// the next sweep at twice what is kept, at least [`FIRST_SWEEP_AT`].
+    /// Take every listed thread `is_live` reports gone off the list, keep the
+    /// order of the rest, and set the next sweep at twice what is held, at least
+    /// [`FIRST_SWEEP_AT`]. One never lent is dropped and handed to `dropped`,
+    /// whose cap procmgr then deletes; a lent one is retired. Returns whether
+    /// one was.
     pub fn sweep(
         &mut self,
         mut is_live: impl FnMut(&RegisteredThread) -> bool,
         mut dropped: impl FnMut(RegisteredThread),
-    )
+    ) -> bool
     {
-        self.threads.retain(|t| {
-            let live = is_live(t);
-            if !live
+        let mut retired = false;
+        self.threads.retain_mut(|t| {
+            if t.is_retired() || is_live(t)
             {
-                dropped(*t);
+                return true;
             }
-            live
+            if t.is_lent()
+            {
+                t.owner |= RETIRED;
+                retired = true;
+                return true;
+            }
+            dropped(*t);
+            false
         });
+        if retired
+        {
+            // Each listed thread moves forward over retired ones alone, so the
+            // listed keep their order.
+            let mut listed = 0;
+            for at in 0..self.threads.len()
+            {
+                if self.threads.get(at).is_some_and(|t| !t.is_retired())
+                {
+                    self.threads.swap(listed, at);
+                    listed = listed.saturating_add(1);
+                }
+            }
+        }
         self.sweep_at = self.threads.len().saturating_mul(2).max(FIRST_SWEEP_AT);
         self.requests = 0;
+        retired
     }
 
     /// Threads the registry may hold with the pages the process paid for.
@@ -361,14 +465,15 @@ impl ThreadRegistry
         Ok(())
     }
 
-    /// Append `thread`, after a successful [`Self::reserve`].
+    /// List `thread` last, after a successful [`Self::reserve`].
     pub fn push(&mut self, thread: RegisteredThread)
     {
         debug_assert!(self.threads.len() < REGISTERED_THREADS_MAX);
-        self.threads.push(thread);
+        self.threads.insert(self.len(), thread);
     }
 
-    /// The registered threads, in registration order.
+    /// Every thread held, the listed ones and then the retired ones, for the
+    /// teardown that releases them all.
     pub fn iter(&self) -> impl Iterator<Item = RegisteredThread> + '_
     {
         self.threads.iter().copied()
@@ -381,14 +486,15 @@ impl ThreadRegistry
         &self.pages
     }
 
-    /// The registered threads, in registration order, for `DETACH_PROCESS`
-    /// to bind each back to the crash endpoint and record its badge.
+    /// The listed threads, in registration order, for `DETACH_PROCESS` to bind
+    /// each back to the crash endpoint and record its badge: a retired one has
+    /// exited and faults no more.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut RegisteredThread>
     {
-        self.threads.iter_mut()
+        self.threads.iter_mut().take_while(|t| !t.is_retired())
     }
 
-    /// The index of the thread bound under `crash_badge`.
+    /// The index of the listed thread bound under `crash_badge`.
     #[must_use]
     pub fn position_of_crash_badge(&self, crash_badge: u64) -> Option<usize>
     {
@@ -398,26 +504,16 @@ impl ThreadRegistry
         }
         self.threads
             .iter()
-            .position(|t| t.crash_badge == crash_badge)
+            .position(|t| t.crash_badge == crash_badge && !t.is_retired())
     }
 
-    /// procmgr's cap of the thread bound under `crash_badge`.
+    /// procmgr's cap of the listed thread bound under `crash_badge`.
     #[must_use]
     pub fn cap_of_crash_badge(&self, crash_badge: u64) -> Option<u64>
     {
         self.position_of_crash_badge(crash_badge)
             .and_then(|i| self.threads.get(i))
             .map(|t| t.cap)
-    }
-
-    /// Remove and return every registered thread, for the `DECLARE_NO_DEBUG`
-    /// that releases them. The pages the process paid for stay until its
-    /// teardown ([`Self::pages`]).
-    pub fn take_all(&mut self) -> Vec<RegisteredThread>
-    {
-        self.sweep_at = FIRST_SWEEP_AT;
-        self.requests = 0;
-        core::mem::take(&mut self.threads)
     }
 }
 
@@ -515,7 +611,9 @@ mod tests
         let pages = (REGISTERED_THREADS_MAX - REGISTERED_THREADS_FREE)
             .div_ceil(REGISTERED_THREADS_PER_PAGE);
         // The pages outlive the threads of a declaration, and go at the end.
-        assert_eq!(reg.take_all().len(), REGISTERED_THREADS_MAX);
+        let mut taken = 0;
+        reg.take_unlent(|_| taken += 1);
+        assert_eq!((taken, reg.len()), (REGISTERED_THREADS_MAX, 0));
         assert_eq!(reg.pages().len(), pages);
     }
 
@@ -675,9 +773,21 @@ mod tests
     #[test]
     fn an_origin_survives_its_packing()
     {
-        for origin in [Origin::Own, Origin::Unknown, Origin::Owner(0x51)]
+        for origin in [
+            Origin::Own,
+            Origin::Unknown,
+            Origin::Owner(0x51),
+            Origin::Owner(IDENTITY_MASK),
+        ]
         {
             assert_eq!(RegisteredThread::new(5, 0, origin).origin(), origin);
+            // The marks leave it as it is.
+            let mut reg = ThreadRegistry::new();
+            reg.reserve().unwrap();
+            reg.push(RegisteredThread::new(5, 0, origin));
+            assert_eq!(reg.lend(0), Some(5));
+            assert!(reg.sweep(|_| false, |_| {}));
+            assert_eq!(reg.take(5).map(|t| t.origin()), Some(origin));
         }
     }
 
@@ -854,18 +964,79 @@ mod tests
         assert_eq!(reg.cap_of_crash_badge(0), None);
     }
 
+    /// The caps `reg` lists, in their order.
+    fn listed(reg: &ThreadRegistry) -> Vec<u64>
+    {
+        (0..reg.len()).map(|i| reg.get(i).unwrap().cap).collect()
+    }
+
+    // Defect caught: a lent thread's cap deleted by a sweep above the copies a
+    // debugger made, one never lent kept for a revoke nothing calls for, or an
+    // exited thread listed, bound back, found by its crash badge or lent again.
     #[test]
-    fn take_all_empties_the_registry_and_restarts_its_sweeps()
+    fn a_sweep_retires_the_lent_threads_that_are_gone_and_lists_none_of_them()
     {
         let mut reg = ThreadRegistry::new();
-        for i in 0..FIRST_SWEEP_AT as u64
+        for cap in 1..=6
         {
             reserve_paid(&mut reg).unwrap();
-            reg.push(thread(i + 1, 0));
+            reg.push(thread(cap, crash(cap)));
         }
-        assert_eq!(reg.take_all().len(), FIRST_SWEEP_AT);
-        assert!(reg.is_empty());
-        assert!(!reg.needs_sweep());
+        for index in [0, 2, 3]
+        {
+            assert_eq!(reg.lend(index), Some(index as u64 + 1));
+        }
+        // 1 and 3 exit lent, 2 and 6 unlent; 4 is lent and runs on.
+        let mut dropped = Vec::new();
+        assert!(reg.sweep(|t| matches!(t.cap, 4 | 5), |t| dropped.push(t.cap)));
+        assert_eq!(dropped, [2, 6]);
+        assert_eq!(listed(&reg), [4, 5]);
+        assert_eq!(reg.get(2), None);
+        assert_eq!(reg.lend(2), None);
+        assert_eq!(reg.iter_mut().count(), 2);
+        assert_eq!(reg.position_of_crash_badge(crash(1)), None);
+        assert_eq!(reg.position_of_crash_badge(crash(4)), Some(0));
+        // A thread registered now is listed after the others.
+        reserve_paid(&mut reg).unwrap();
+        reg.push(thread(7, 0));
+        assert_eq!(listed(&reg), [4, 5, 7]);
+        // The teardown finds them all; the revokes of the retired take each once.
+        assert_eq!(reg.iter().count(), 5);
+        let mut retired = Vec::new();
+        while let Some(cap) = reg.next_retired()
+        {
+            assert_eq!(reg.take(cap).map(|t| t.cap), Some(cap));
+            assert_eq!(reg.take(cap), None);
+            retired.push(cap);
+        }
+        retired.sort_unstable();
+        assert_eq!(retired, [1, 3]);
+        assert_eq!(listed(&reg), [4, 5, 7]);
+        // The one lent that runs keeps its mark and its origin.
+        assert_eq!(reg.next_lent(), Some(4));
+        assert_eq!(reg.get(0).map(|t| t.origin()), Some(Origin::Own));
+    }
+
+    // Defect caught: a process whose threads exit while a debugger grows a tree
+    // below each makes procmgr hold any number of them, past its bound.
+    #[test]
+    fn retired_threads_count_against_the_bound_until_they_are_taken()
+    {
+        let mut reg = all_paid();
+        for (index, cap) in (1..).enumerate().take(REGISTERED_THREADS_MAX)
+        {
+            reg.reserve().unwrap();
+            reg.push(thread(cap, 0));
+            reg.lend(index).unwrap();
+        }
+        assert!(reg.sweep(|_| false, |_| {}));
+        assert_eq!(reg.len(), 0);
+        assert_eq!(reg.reserve(), Err(RegisterRefusal::Limit));
+        // A second sweep retires none anew.
+        assert!(!reg.sweep(|_| false, |_| {}));
+        let cap = reg.next_retired().unwrap();
+        assert!(reg.take(cap).is_some());
+        assert_eq!(reg.reserve(), Ok(()));
     }
 
     // Defect caught: a binding read by a bit position, so a crash badge or a

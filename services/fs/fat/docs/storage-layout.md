@@ -180,8 +180,9 @@ each mutation in [crash-safety.md](crash-safety.md).
 * **Reaper** (`fs_session::ends`): a thread that ends what a client derived from its capability on a
   lent page or from its copy of a liveness cap, past the calls one request or sweep makes for that
   itself ([services/fs/session/README.md § Ends](../../session/README.md#ends)). The driver does not
-  start without it. No request waits for it, so its stack is not taken at its spawn: while memory is
-  short, what it has yet to end stays charged to the clients' nodes.
+  start without it, and it holds its stack from its start as the helpers above do
+  ([shared/cap-reaper/README.md](../../../../shared/cap-reaper/README.md)). No request waits for it:
+  while memory is short, what it has yet to end stays charged to the clients' nodes.
 
 ---
 

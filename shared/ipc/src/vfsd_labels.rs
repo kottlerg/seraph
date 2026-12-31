@@ -50,9 +50,12 @@ pub const MOUNT: u64 = 10;
 /// [`UNMOUNT_FORCE`] in the label. Reply: `SUCCESS` once the driver is
 /// gone; `BUSY` with the driver's count of live opens in `data[0]`, the
 /// mount kept, when the request lacks [`UNMOUNT_FORCE`] and a file is
-/// open; `UNAUTHORIZED` for `/`, which is never unmounted; `NOT_FOUND`
-/// for a path length the data words do not carry; `NO_MOUNT` when no
-/// mount is at the path or its unmount is already under way.
+/// open, or, with a count of 0 and the driver not asked, when a system sleep
+/// holds the disk or other unmounts wait, and vfsd kept its last free service
+/// thread; `UNAUTHORIZED` for `/`, which is
+/// never unmounted; `NOT_FOUND` for a path length the data words do not
+/// carry; `NO_MOUNT` when no mount is at the path or its unmount is already
+/// under way.
 pub const UNMOUNT: u64 = 11;
 /// [`UNMOUNT`] flag (label bit 16): unmount even while files are open.
 /// The driver ends every session, with every open made in it, which

@@ -24,8 +24,10 @@
 //!   held SEND, which can still work when the signal comes.
 //! - **The settle wait is the tracker's.** A `QUERY_DEVICE` past a withdrawn
 //!   ordinal waits until the restart's settle ends, which can take as long as
-//!   the new instance's start. The tracker thread makes it, so no thread that
-//!   calls the driver, or serves anything else, waits on it.
+//!   the new instance's start, or is answered `NO_DEVICE` when the dead
+//!   driver's withdrawal outlasts devmgr's bound, a later start signalling the
+//!   watch. The tracker thread makes it, so no thread that calls the driver, or
+//!   serves anything else, waits on it.
 //! - **Generations.** Each driver the tracker resolves takes the next
 //!   generation ([`Driver::generation`]). A user reads the current driver
 //!   with [`Device::current`] before each call, and tells a new instance from

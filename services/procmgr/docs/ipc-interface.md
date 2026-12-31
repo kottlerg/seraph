@@ -1615,13 +1615,25 @@ the runtime revokes between that sweep and the derivation of the reply's caps is
 page derived again, in at most four derivations in all. The list can change between two calls of a
 paged walk, as threads register and exit; the named thread's index is the one in the reply that
 carries it, and a caller that needs that thread's cap from a later page reads `data[6]` of that
-page's reply too. The caps are derivations of procmgr's own; procmgr's teardown of the target, and
-the runtime's reclaim of a registered thread, revoke them. A debugger that binds a listed thread's
-exception or upcall class MUST bind it under a badge of kind `procmgr_labels::DEBUGGER_BINDING`
-(kind 2, no rights) over an identity of its choice: **a debugger's binding**, by which procmgr tells
-a debugger's binding from its own crash bindings (the process badge `data[5]` returns, kind 0, and
-the crash badges, kind `THREAD_CRASH_BINDING`) and from a handler the target bound itself (§ Label
-22, § Label 24).
+page's reply too.
+
+The caps are derivations of procmgr's own, and end with it, as does whatever the caller derives from
+the caps of registered threads: a cap of the main thread ends with procmgr's teardown of the target,
+one of a registered thread with that, with the target's declaration (Label 21), with the runtime's
+reclaim of the thread, or once the thread has exited and a sweep of the registry has dropped it. A
+thread whose cap an attach derived is **lent** from before that derive. A sweep that finds it gone
+takes it off the list and retires it: procmgr's retire thread then revokes its copies, however many
+the caller made, one `SYS_CAP_REVOKE` at a time in turn with other processes' retired threads
+([README.md](../README.md) § Process Ends), so the request that swept it, and every other one, is
+served without waiting for them. The caller can find such a cap live for a while after the thread
+left the list. Until its copies have ended the thread counts against its own process's registry
+(Label 22). No attach lists it again, and no capture, restore or lookup by its crash badge finds it.
+
+A debugger that binds a listed thread's exception or upcall class MUST bind it under a badge of kind
+`procmgr_labels::DEBUGGER_BINDING` (kind 2, no rights) over an identity of its choice: **a
+debugger's binding**, by which procmgr tells a debugger's binding from its own crash bindings (the
+process badge `data[5]` returns, kind 0, and the crash badges, kind `THREAD_CRASH_BINDING`) and from
+a handler the target bound itself (§ Label 22, § Label 24).
 
 A debugger that rebinds the target's threads sends the watch with its first request. When the attach
 succeeds, procmgr keeps the watch as the target's debugger, replacing, and deleting, the one an
@@ -1650,16 +1662,18 @@ them. procmgr only reads the watched thread's state, which takes no right.
 
 `data[5]` to `data[7]`, the crash-badge form of `data[0]`, and the watch extend the reply and the
 target's domain without changing what an earlier request means: a request that carries no cap is
-answered as before, a request naming a process badge means what it meant, and a caller that
-reads only `data[0]` to `data[4]` and pages from index 0 sees the main thread first, as before,
-with the registered threads after it. Refusals, in order: `INVALID_BADGE` when no live process
-carries the badge, or no registered thread of a live process the crash badge, which covers init,
-memmgr, and procmgr, none of which procmgr created; `NOT_ATTACHABLE` when the target declared itself
-undebuggable (Label 21); `OUT_OF_MEMORY` when the cap of a thread still listed cannot be derived, or
-threads keep going through four derivations of the page, the caps already derived for the reply then
-deleted. After `NOT_ATTACHABLE`, `SPACE_HELD` when the request carries a watch and a dump holds the
-target (§ Label 64: `HOLD_FAULTED`): the debugger would take the fault the dump waits on. The
-refusal order is `process_table::attach_target`, then `ProcessEntry::takes_debugger`.
+answered as before, a request naming a process badge means what it meant, and a caller that reads
+only `data[0]` to `data[4]` and pages from index 0 sees the main thread first, as before, with the
+registered threads after it. Refusals, in order: `INVALID_BADGE` when no live process carries the
+badge, or no registered thread of a live process the crash badge, which covers init, memmgr, and
+procmgr, none of which procmgr created, or when the target's create has not been answered yet, since
+a create that is then refused releases the child on a request worker, which must not wait for what a
+debugger derived; `NOT_ATTACHABLE` when the target declared itself undebuggable (Label 21);
+`OUT_OF_MEMORY` when the cap of a thread still listed cannot be derived, or threads keep going
+through four derivations of the page, the caps already derived for the reply then deleted. After
+`NOT_ATTACHABLE`, `SPACE_HELD` when the request carries a watch and a dump holds the target (§ Label
+64: `HOLD_FAULTED`): the debugger would take the fault the dump waits on. The refusal order is
+`process_table::attach_target`, then `ProcessEntry::takes_debugger`.
 
 ### Label 21: `DECLARE_NO_DEBUG`
 
@@ -1681,30 +1695,46 @@ memmgr record, takes no mark. Then procmgr marks it; deletes the debugger watch 
 of every thread it registered (Label 22) wherever procmgr bound it (under the process badge or a
 crash badge) or a debugger did (under a debugger's binding, Label 20), and the upcall class wherever
 a debugger bound it, leaving a handler the process bound itself; releases the registered threads;
-and refuses `ATTACH_PROCESS` and `REGISTER_THREAD` on it from then on. A debugger attached at the
-declaration loses its bindings on the threads procmgr holds, the watch, and the registered threads'
-caps its attach was given, which procmgr revokes. The main thread's cap it was given keeps its
-rights, since procmgr cannot revoke it without revoking the creator's: such a debugger can still
-stop that thread and bind its classes, and nothing binds back what it binds after the declaration. A
-process sends it before it spawns a thread: a thread spawned before that copies its spawner's
-binding, and the declaration reaches it only once it is registered. One whose registration reaches
-procmgr after the declaration is unbound then (Label 22). One procmgr does not hold at the
-declaration, its runtime having sent no registration, or its registration having been refused at the
-registry's bound, for procmgr's heap or for a page of its process's account, keeps a binding: the
-one it copied, or procmgr's under the process badge when that was a debugger's (Label 22). The
-senders are the processes a stop of which would hold a debug-authority holder, which waits on them
-for its own progress: the debug port's virtio-console driver, through which the GDB stub reaches its
-host for every packet, and every debug-authority holder, so none attaches to itself. logd does not
-declare: every log call to it is bounded, so a holder that stops it waits on its own log output for
-at most that bound. Nor do the serial and framebuffer drivers: no thread of logd's but a sink's own
-writer waits on either for longer than `SINK_STALL_MS` ([logd IPC
-interface](../../logd/docs/ipc-interface.md#output-sinks) § Output sinks). Replies `SUCCESS`;
-`UNAUTHORIZED` from a process of a tree marked no-opt-out (§ Label 51), checked before anything is
-marked; `INVALID_BADGE` when the badge names no live process, or when memmgr holds no record of the
-sender, as for a process being torn down; or `OUT_OF_MEMORY` when the call to memmgr failed. Either
-failure makes no declaration: the sender stays debuggable. crashd ignores the reply, which leaves it
-bound after a failure, never lendable: its budget node is in the system reserve, whose chunks memmgr
-never evicts.
+and refuses `ATTACH_PROCESS` and `REGISTER_THREAD` on it from the mark on. A debugger attached at
+the declaration loses its bindings on the threads procmgr holds, the watch, and the registered
+threads' caps its attach was given with all it derived from them, which procmgr revokes.
+
+Each lent thread (Label 20) is revoked first, then unbound, then its cap deleted, so no debugger is
+left a cap to bind it again with; the others need no revoke; and the main thread is unbound last.
+How many capabilities the revokes end is the debugger's choice, so one request makes at most
+`process_table::retire::DECLARE_REVOKES` (16) `SYS_CAP_REVOKE` calls, at most 4096 capabilities, on
+its own worker and with no lock held, and replies `DECLARE_MORE` when a lent thread is left. The
+process is declared and refuses attaches from the first request on; the sender asks again until the
+reply is another, as `ipc::declare_no_debug` does, and the next request goes on where the last
+stopped. That ends: no debugger is given another cap, and while a revoke has not ended each derive
+in the system first ends two of the capabilities a revoke is to end
+([Syscalls](../../../core/kernel/docs/syscalls.md) § `SYS_CAP_REVOKE`). At `SUCCESS` no copy that
+procmgr handed out, or that was derived from one, is left. What the declarer gave away itself stays:
+a cap of its thread it sent elsewhere, and, below the cap of a thread no attach listed, what the
+declarer derived before it registered the thread.
+
+The main thread's cap it was given keeps its rights, since procmgr cannot revoke it without revoking
+the creator's: such a debugger can still stop that thread and bind its classes, and nothing binds
+back what it binds after the declaration. A process sends it before it spawns a thread: a thread
+spawned before that copies its spawner's binding, and the declaration reaches it only once it is
+registered. One whose registration reaches procmgr after the declaration is unbound then (Label 22).
+One procmgr does not hold at the declaration, its runtime having sent no registration, or its
+registration having been refused at the registry's bound, for procmgr's heap or for a page of its
+process's account, keeps a binding: the one it copied, or procmgr's under the process badge when
+that was a debugger's (Label 22). The senders are the processes a stop of which would hold a
+debug-authority holder, which waits on them for its own progress: the debug port's virtio-console
+driver, through which the GDB stub reaches its host for every packet, and every debug-authority
+holder, so none attaches to itself. logd does not declare: every log call to it is bounded, so a
+holder that stops it waits on its own log output for at most that bound. Nor do the serial and
+framebuffer drivers: no thread of logd's but a sink's own writer waits on either for longer than
+`SINK_STALL_MS` ([logd IPC interface](../../logd/docs/ipc-interface.md#output-sinks) § Output
+sinks). Replies `SUCCESS`; `DECLARE_MORE`, which is no failure; `UNAUTHORIZED` from a process of a
+tree marked no-opt-out (§ Label 51), checked before anything is marked; `INVALID_BADGE` when the
+badge names no live process, or when memmgr holds no record of the sender, as for a process being
+torn down, or when it ended between two requests; or `OUT_OF_MEMORY` when the call to memmgr failed.
+Either failure of a first request makes no declaration: the sender stays debuggable. crashd ignores
+the reply, which leaves it bound after a failure, never lendable: its budget node is in the system
+reserve, whose chunks memmgr never evicts.
 
 Any process may declare itself, on its own cap alone: the badge names the sender, and the process
 handle its creator holds is of kind `procmgr_labels::PROCESS_HANDLE`, on which procmgr refuses the
@@ -1755,6 +1785,15 @@ and at least half as many registrations as it holds, refused ones included, came
 sweep. A sweep therefore comes after at least half as many requests as threads it reads, so the
 sweeps cost at most two thread-state reads per request on average, and threads that are gone hold
 the bound, or the room the pages cover, for at most half as many requests as the registry holds.
+
+A sweep deletes procmgr's cap of a gone thread that no attach has listed, and nothing else: a copy
+the process derived below that cap stays, with the exited thread's object, whose memory the process
+gave the kernel for it, so procmgr pays for neither. A gone thread that is lent (Label 20) is
+retired, and keeps its place in the count, against the bound and against the pages, until the retire
+thread has ended its copies. So a debugger that grows trees below the caps of a process's threads
+can bring that process to the bound, where its next threads run unregistered, sooner while services
+keep the CPU from the retire thread. No process a debugger did not attach to is affected, and
+nothing else waits for the retire thread.
 
 The registry holds at most `procmgr_labels::REGISTERED_THREADS_MAX` (16384) threads per process
 ([docs/limits.md](../../../docs/limits.md) § Shared IPC and protocol crates); past it a thread runs

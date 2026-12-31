@@ -654,6 +654,7 @@ mod tests
 {
     use super::*;
     use crate::phase::{self, Answer, Kept, Machine, NotQuiet, Phase, Suspended};
+    use crate::withdrawal::Clear;
 
     /// A fake restarted instance: the replies it gives and the calls it saw.
     struct Fake
@@ -1166,12 +1167,17 @@ mod tests
 
         fn withdraw(&mut self, _id: u64) {}
 
-        fn suspend(&mut self, _id: u64) -> Suspended
+        fn clear(&self) -> Option<Clear>
+        {
+            Some(crate::withdrawal::clear())
+        }
+
+        fn suspend(&mut self, _id: u64, _clear: &Clear) -> Suspended
         {
             Suspended::Quiet { alarm: false }
         }
 
-        fn quiet(&mut self) -> Result<(), NotQuiet>
+        fn quiet(&mut self, _clear: &Clear) -> Result<(), NotQuiet>
         {
             Ok(())
         }

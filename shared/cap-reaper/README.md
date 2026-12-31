@@ -14,7 +14,12 @@ no such revoke to its end itself. It withdraws the client's authority in its own
 a bounded time, and hands the capabilities to a `Reaper`.
 
 `Reaper::start` starts the reaper's one thread, for the process's life, with a function `finish` of
-the server's. The server's threads share the `Reaper`:
+the server's. `Reaper::start_signalled` also takes one the thread runs after each report is there to
+take, for a server whose thread sleeps until then. Each returns once the thread holds the stack it
+runs on ([ruststd § Backed thread stacks](../../runtime/ruststd/README.md#backed-thread-stacks)): a
+reaper gives memory back, so it takes none when it first runs, which can be when memory is short,
+and the server's charge does not grow by a stack at some later time. The wait covers the thread's
+registration with procmgr. The server's threads share the `Reaper`:
 
 | Call | When |
 |---|---|
@@ -32,13 +37,22 @@ carries an end on until its capabilities have ended or a call returns `Interrupt
 unfinished end goes behind the others. A client that derived a large tree so puts one turn ahead of
 another client's end, not the tree. Any number of ends are under way at once.
 
-`finish` runs on the reaper's thread when the last capability of an end has ended. It does what must
-follow the end, such as giving an object's memory back, and returns a report for `take_done`, or
-`None`. An end counts against the promised room until `finish` returned `None` for it or its report
-is taken, so a server that bounds what it promises one client bounds what the reaper owes that
-client. Every other end waits while `finish` runs, so it waits for no client. No lock is held across
-a capability syscall, a heap allocation or `finish`, so a thread that must go on while memory is
-short may hand over an end.
+`finish` runs on the reaper's thread when the last capability of an end has ended. It is told what
+the end was of, and whether every call succeeded: when one failed (`Incomplete`), what was derived
+from its capability may be left. It does what must follow the end, such as giving an object's memory
+back, and returns a report for `take_done`, or `None`. An end counts against the promised room until
+`finish` returned `None` for it or its report is taken, so a server that bounds what it promises one
+client bounds what the reaper owes that client. Every other end waits while `finish` runs, so it
+waits for no client. No lock is held across a capability syscall, a heap allocation or `finish`, so
+a thread that must go on while memory is short may hand over an end.
+
+The crate does not serve a server whose request threads would wait for its thread at a lower level.
+The thread takes the queue's lock, which `promise`, `hand` and the others take on the server's own
+threads. A server that must run its revokes below the level of those threads, and makes the calls
+under a lock they share, would have them all wait for a thread that others keep from a CPU. procmgr
+is one ([README.md](../../services/procmgr/README.md) § Process Ends): it keeps what it owes in the
+table its lock guards, and its own thread is at the lower level for the capability syscalls alone.
+Every consumer below leaves the thread at its own level.
 
 The order of the calls, the queue's room and turns, and the thread itself are host-tested, with
 functions in place of the capability syscalls.
@@ -53,7 +67,7 @@ shared/cap-reaper/
 ├── README.md
 └── src/
     ├── lib.rs                  # Crate root: the modules and their exports
-    ├── reap.rs                 # Reap and End: the end of a few capabilities, over several turns
+    ├── reap.rs                 # Reap, End, Incomplete: the end of a few capabilities, over turns
     ├── queue.rs                # ReapQueue: the promised room, the turns, the reports
     └── reaper.rs               # Reaper: the thread, and what a server calls
 ```
@@ -64,6 +78,7 @@ shared/cap-reaper/
 
 | Consumer | Ends |
 |---|---|
+| [`services/devmgr`](../../services/devmgr/README.md) | The copies of the capabilities of a withdrawn driver's device, and the endpoints of drivers and of settle batches, each begun by the control thread |
 | [`services/drivers/virtio/blk`](../../services/drivers/virtio/blk/README.md) | The capabilities of ended regions and the endpoints of retired partition grants |
 | [`services/fs/session`](../../services/fs/session/README.md) | For each filesystem driver and the view service: the capabilities on lent pages and the liveness capabilities of ended sessions, each begun by the thread that ends it while its request or sweep has calls left |
 | [`services/logd`](../../services/logd/README.md) | The copies of the subscription tokens of an ended session's readers |

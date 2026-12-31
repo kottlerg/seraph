@@ -22,6 +22,7 @@ mod bind;
 mod caps;
 mod decls;
 mod dma;
+mod ends;
 mod headroom;
 mod hotplug;
 mod intremap;
@@ -33,6 +34,7 @@ mod settle;
 mod sleep;
 mod spawn;
 mod tables;
+mod withdrawal;
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
@@ -44,7 +46,7 @@ use firmware::resource::{CarveError, Carved, DeriveError, Span, SpanTable};
 use firmware::restart::{Decline, Teardown};
 use firmware::roster::{DeathPost, DriverState, Roster};
 use firmware::served::{Lookup, Served};
-use firmware::waits::{Kind, REGISTRY_WORKERS, Waits};
+use firmware::waits::{Kind, QueryWait, REGISTRY_WORKERS, Waits, query_wait};
 use firmware::worker_request;
 use ipc::IpcMessage;
 use ipc::badge::Badge;
@@ -52,10 +54,11 @@ use ipc::devmgr_labels::class_badge::{self, ClassBadge};
 use ipc::devmgr_labels::{DriverOp, MintRequest, RegistryOp};
 use ipc::gate::Admitted;
 use ipc::serve::Reply;
-use restart_budget::RestartBudget;
 use sleep::Devices;
 use std::os::seraph::{reserve_pages, startup_info, unreserve_pages};
+use std::time::{Duration, Instant};
 use syscall_abi::PAGE_SIZE;
+use withdrawal::{Next, Start, Withdrawals, Withdrawn};
 
 /// Declare devmgr on the core path before it serves
 /// (`procmgr_labels::DECLARE_NO_CORE`): it maps a filesystem driver's
@@ -171,6 +174,14 @@ fn main() -> !
         sleep_steps,
     ));
 
+    // The thread that ends what a driver derived from its capabilities, before
+    // the first driver, and the first settle batch, have any.
+    if !caps.withdrawals.start(watch.job_note())
+    {
+        std::os::seraph::log!(emergency: "FATAL: no reaper");
+        setup_failed();
+    }
+
     // The DMA endpoint every DMA-capable driver maps its device's buffers
     // through, served on its own thread from before the first spawn: a boot
     // driver maps its rings before it reports ready.
@@ -267,7 +278,7 @@ fn main() -> !
     loop
     {
         headroom::hold_and_report();
-        sleep.take_deaths(&registry, &watch, &mut caps.slot_bars, ipc_buf);
+        sleep.take_deaths(&registry, &watch, &mut caps.withdrawals, ipc_buf);
         let devices = sleep.devices();
         if devices == Devices::Running
         {
@@ -320,10 +331,11 @@ fn main() -> !
             watch: &mut watch,
             ipc_buf,
         });
-        sleep.take_deaths(&registry, &watch, &mut caps.slot_bars, ipc_buf);
-        // No longer than the earliest create retry is due, so it runs then
-        // whatever else wakes the thread meanwhile, or than the owner of an
-        // open device phase has for its next step; and not for a wake while a
+        sleep.take_deaths(&registry, &watch, &mut caps.withdrawals, ipc_buf);
+        // No longer than the earliest create retry, or the answer of an acpid
+        // whose eject waits, is due, so it runs then whatever else wakes the
+        // thread meanwhile, or than the owner of an open device phase has for
+        // its next step, or its last step may wait; and not for a wake while a
         // queue may still hold jobs, whose signals an earlier turn, or the
         // wait for the IOMMU driver's death, took, nor once a phase left the
         // jobs it held back.
@@ -333,7 +345,8 @@ fn main() -> !
         }
         else if sleep.devices() == Devices::Running
         {
-            registry.retry_wait_ms(now_ns())
+            let due = [registry.retry_wait_ms(now_ns()), hotplug.wait_ms()];
+            due.into_iter().flatten().min()
         }
         else
         {
@@ -428,6 +441,12 @@ fn now_ns() -> u64
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let start = START.get_or_init(std::time::Instant::now);
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// [`now_ns`] in milliseconds.
+fn now_ms() -> u64
+{
+    now_ns() / 1_000_000
 }
 
 /// Start the registry's workers and let them receive: the
@@ -612,7 +631,7 @@ fn restart_iommu_if_due(
     ipc_buf: *mut u64,
 )
 {
-    registry.take_stopped_iommu(&mut tables.caps.slot_bars, ipc_buf);
+    registry.take_stopped_iommu(&mut tables.caps.withdrawals, ipc_buf);
     let due = core::mem::take(&mut registry.lock().jobs.iommu);
     if due
     {
@@ -646,7 +665,7 @@ fn recover_iommu(
     let deadline = std::time::Instant::now().checked_add(iommu::DEATH_REPORT_WAIT);
     loop
     {
-        registry.withdraw_deaths(watch, &mut tables.caps.slot_bars, ipc_buf);
+        registry.withdraw_deaths(watch, &mut tables.caps.withdrawals, ipc_buf);
         let left = deadline.map_or(core::time::Duration::ZERO, |end| {
             end.saturating_duration_since(std::time::Instant::now())
         });
@@ -687,13 +706,13 @@ fn restart_iommu(
         {
             for (badge, _) in replayed.failed
             {
-                registry.withdraw_unconfined(badge, &mut tables.caps.slot_bars, ipc_buf);
+                registry.withdraw_unconfined(badge, &mut tables.caps.withdrawals, ipc_buf);
             }
         }
         Err(why) =>
         {
             std::os::seraph::log!(critical: "IOMMU driver not restarted: {}", why);
-            registry.fail_iommu(&mut tables.caps.slot_bars, ipc_buf);
+            registry.fail_iommu(&mut tables.caps.withdrawals, ipc_buf);
         }
     }
 }
@@ -795,14 +814,14 @@ impl firmware::iommu_restart::Rebuild for Woken<'_>
     fn withdraw(&mut self, badge: u64)
     {
         self.registry
-            .withdraw_unconfined(badge, &mut self.caps.slot_bars, self.ipc_buf);
+            .withdraw_unconfined(badge, &mut self.caps.withdrawals, self.ipc_buf);
     }
 
     fn fail_closed(&mut self, why: firmware::iommu_restart::Refusal)
     {
         std::os::seraph::log!(critical: "IOMMU driver not back after the sleep: {}", why);
         self.registry
-            .fail_iommu(&mut self.caps.slot_bars, self.ipc_buf);
+            .fail_iommu(&mut self.caps.withdrawals, self.ipc_buf);
     }
 
     fn fail(&mut self, why: firmware::iommu_restart::Refusal)
@@ -828,7 +847,7 @@ struct Jobs
     bind: bool,
     /// The restarts of served drivers that died
     /// ([`RegistryState::restarts`]) and their batches' settles; posted in
-    /// the hold that takes each death.
+    /// the hold that counts each one's withdrawal over.
     restart: bool,
     /// The restart of the IOMMU driver, whose serving instance died
     /// ([`Registry::iommu_died`]); run before every other job, whose binds
@@ -884,8 +903,10 @@ struct RegistryState
 {
     served: ServedDrivers,
     jobs: Jobs,
-    /// Jobs posted and not yet done. While it is not 0, a query whose
-    /// answer a job could still change waits for it ([`Registry::lock_settled`]).
+    /// Jobs posted and not yet done. While it is not 0, a query whose answer a
+    /// job could still change waits for it ([`Registry::lock_settled`]). A
+    /// withdrawal under way whose driver may be started again is counted in its
+    /// class's list instead (`firmware::served::Served::returns`).
     unsettled: usize,
     /// The requests that hold a worker while they wait, for a job to be done
     /// or for the control thread to answer them.
@@ -912,13 +933,15 @@ struct RegistryState
     /// `bind_dir_cap` is 0.
     bind_dir_path: DirPath,
     /// The drivers whose restart is admitted and charged, for the restart
-    /// job to start, in death order.
+    /// job to start, in the order their withdrawals ended.
     restarts: Vec<bind::RestartSource>,
     /// The driver starts whose create, or read of the driver's entry, procmgr
     /// refused with an error a later one can outlive, each held until its
     /// retry is due ([`bind::Retry`]); the control thread runs each once due
     /// (`run_jobs`) and waits no longer than the earliest is due.
     retries: firmware::restart::Retries<bind::Retry>,
+    /// The device phases of system sleeps, for `QUERY_DEVICE_PHASE`.
+    phase: firmware::phase::Record,
 }
 
 // A class name a `MINT_CLASS_SEND` request can carry is one a declaration
@@ -1003,15 +1026,16 @@ impl RegistryState
 /// sender could not be started), spawns no thread, and takes no other lock;
 /// it runs only table operations and syscalls that do not block. A worker
 /// replies with a SEND derived from a served driver's endpoint before it
-/// releases the lock (a reply does not block), so a withdrawal's revocation
-/// cannot delete the derived cap, and the slot be reused, between the
+/// releases the lock (a reply does not block), so a withdrawal's end of the
+/// endpoint cannot delete the derived cap, and the slot be reused, between the
 /// derivation and the reply. A withdrawal takes its driver out of the table
 /// under the lock, leaving its tombstone, and makes its IPC once the lock is
 /// released; no query reaches the driver from then on.
 struct Registry
 {
     state: Mutex<RegistryState>,
-    /// Signalled whenever a job is done ([`Self::finish_job`]).
+    /// Signalled whenever a job is done ([`Self::finish_job`]) or a withdrawal
+    /// a restart may follow is over ([`Self::returned`]).
     settled: Condvar,
     /// The control thread's job notification ([`settle::DriverWatch::job_note`]).
     job_note: u64,
@@ -1049,6 +1073,7 @@ impl Registry
                 bind_dir_path: DirPath::EMPTY,
                 restarts: Vec::new(),
                 retries: firmware::restart::Retries::new(),
+                phase: firmware::phase::Record::default(),
             }),
             settled: Condvar::new(),
             job_note,
@@ -1067,9 +1092,11 @@ impl Registry
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Lock the state once no posted job could change what `absent` reads:
-    /// while jobs are posted and not done and `absent` holds (the query would
-    /// answer that nothing is there), wait for a job to be done. A query
+    /// Lock the state once no posted job could change that the class at `slot`
+    /// has no driver at `ordinal`: while jobs are posted and not done and it has
+    /// none (the query would answer that nothing is there), wait for a job to be
+    /// done, and, for a bounded time in all, for the withdrawal of a driver of
+    /// the class that may be started again ([`query_wait`]). A query
     /// received after the request that posted a job sees that job's
     /// drivers, as a single receive loop that ran the job before its next
     /// receive gave it. An answer naming a driver, live or withdrawn, is
@@ -1083,11 +1110,18 @@ impl Registry
     fn lock_settled(
         &self,
         badge: u64,
-        absent: impl Fn(&RegistryState) -> bool,
+        slot: usize,
+        ordinal: Option<usize>,
     ) -> Result<MutexGuard<'_, RegistryState>, u64>
     {
+        let next = |state: &RegistryState, waited| match state.served.slot_lookup(slot, ordinal)
+        {
+            Lookup::Absent => query_wait(state.unsettled, state.served.returning(slot), waited),
+            Lookup::Live(_) | Lookup::Withdrawn => QueryWait::Answer,
+        };
+        let mut waited = Duration::ZERO;
         let mut state = self.lock();
-        if state.unsettled == 0 || !absent(&state)
+        if next(&state, waited) == QueryWait::Answer
         {
             return Ok(state);
         }
@@ -1095,12 +1129,26 @@ impl Registry
         {
             return Err(ipc::devmgr_errors::BUSY);
         }
-        while state.unsettled > 0 && absent(&state)
+        loop
         {
-            state = self
-                .settled
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            state = match next(&state, waited)
+            {
+                QueryWait::Answer => break,
+                QueryWait::Job => self
+                    .settled
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner),
+                QueryWait::Withdrawal(left) =>
+                {
+                    let since = Instant::now();
+                    let (state, _) = self
+                        .settled
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    waited = waited.saturating_add(since.elapsed());
+                    state
+                }
+            };
         }
         state.waits.leave(badge, Kind::Query);
         Ok(state)
@@ -1183,6 +1231,21 @@ impl Registry
         self.settled.notify_all();
     }
 
+    /// The withdrawal of a driver of `class` that may be started again is over,
+    /// or no start follows it any more: count it so, applying `record` to the
+    /// state in the same hold, and have the queries that wait look again.
+    fn returned(&self, class: &ClassName, record: impl FnOnce(&mut RegistryState))
+    {
+        let mut state = self.lock();
+        record(&mut state);
+        if let Some(served) = state.served.classes.get_mut(class)
+        {
+            served.returned();
+        }
+        drop(state);
+        self.settled.notify_all();
+    }
+
     /// Record the client the ready IOMMU driver is called through, so its
     /// death fails the client closed.
     fn set_iommu(&self, client: Arc<iommu::IommuClient>)
@@ -1214,11 +1277,12 @@ impl Registry
     /// Serve a settled batch: append every driver that reported its device
     /// ready to its class, in spawn order, the order the registry's instance
     /// ordinals count, with its process handle; withdraw every other driver
-    /// ([`ServedDriver::withdraw`]), which destroys one still pending (the
-    /// settle's bound elapsed before it reported ready or died). Each driver is appended in a hold of its own;
+    /// ([`Withdrawals::end`]), which destroys one still pending (the settle's
+    /// bound elapsed before it reported ready or died). Each driver is appended
+    /// in a hold of its own;
     /// a query meanwhile sees the batch's drivers appended so far, and one
     /// that finds none waits for the batch's job to be done.
-    fn serve(&self, roster: Roster<SpawnedDriver>, held: &mut SpanTable<u64>, ipc_buf: *mut u64)
+    fn serve(&self, roster: Roster<SpawnedDriver>, withdrawals: &mut Withdrawals, ipc_buf: *mut u64)
     {
         for (state, spawned) in roster.into_outcomes()
         {
@@ -1241,7 +1305,7 @@ impl Registry
                 }
             };
             std::os::seraph::log!(warn: "{}: {}", name.as_str(), why);
-            driver.withdraw(held, ipc_buf);
+            withdrawals.end(driver, ipc_buf);
         }
     }
 
@@ -1250,10 +1314,11 @@ impl Registry
     /// already withdrawn, or one destroyed when its batch timed out) changes
     /// nothing. A class's driver is then restarted when
     /// [`firmware::restart`] admits it: what the death and the registry say
-    /// is read in the hold that takes the driver out, which posts the restart
-    /// job, so a query from then on that would find no driver waits for the
-    /// restart; what the withdrawal left is read once it is done
-    /// ([`Self::admit_restart`]).
+    /// is read in the hold that takes the driver out, which counts the
+    /// withdrawal in the class's list, so a query from then on that would find
+    /// no driver waits for the restart, unless the withdrawal outlasts the
+    /// query's bound; what the withdrawal left is read once it is over
+    /// ([`Self::withdrawn`]).
     ///
     /// The restart is decided on the reason procmgr gives the driver's
     /// process (`QUERY_PROCESS` on its process handle,
@@ -1262,7 +1327,7 @@ impl Registry
     /// made outside it, since it blocks until procmgr answers; the handle
     /// stays valid between the holds, since only this thread, the control
     /// thread, withdraws a served driver and deletes its handle.
-    fn withdraw_dead(&self, post: DeathPost, held: &mut SpanTable<u64>, ipc_buf: *mut u64)
+    fn withdraw_dead(&self, post: DeathPost, withdrawals: &mut Withdrawals, ipc_buf: *mut u64)
     {
         let handle = self.lock().served.process_handle(post.badge);
         let death = firmware::restart::Death {
@@ -1288,10 +1353,11 @@ impl Registry
                 }
                 _ => Err(firmware::restart::Refusal::Exited),
             };
-            if entry.is_ok()
+            if let (Ok(()), Some((Some(class), _))) = (&entry, &taken)
             {
-                Self::post(&mut state, |j| &mut j.restart);
+                state.served.returns(class);
             }
+            drop(state);
             (taken, entry)
         };
         match taken
@@ -1307,9 +1373,9 @@ impl Registry
                     post.badge,
                     reason
                 );
-                self.iommu_died(post.badge, death, held, ipc_buf);
+                self.iommu_died(post.badge, death, withdrawals, ipc_buf);
             }
-            Some((Some(class), mut driver)) =>
+            Some((Some(class), driver)) =>
             {
                 std::os::seraph::log!(
                     warn: "{}: driver of device {} died, exit_reason={:#x}",
@@ -1317,94 +1383,131 @@ impl Registry
                     post.badge,
                     reason
                 );
-                let (teardown, kept) = if entry.is_ok()
+                let badge = post.badge;
+                let next = match entry
                 {
-                    driver.withdraw_keeping_platform(held, ipc_buf)
-                }
-                else
-                {
-                    (driver.withdraw(held, ipc_buf), None)
+                    Ok(()) => Next::Restart {
+                        class,
+                        badge,
+                        start: Start::Charged,
+                    },
+                    Err(why) =>
+                    {
+                        not_restarted(&class, badge, why);
+                        Next::Nothing
+                    }
                 };
-                let restarted = entry.and_then(|()| {
-                    self.admit_restart(driver, teardown, kept, |budget| budget.try_charge(now_ns()))
-                });
-                match restarted
-                {
-                    Ok(()) => std::os::seraph::log!(
-                        notice: "{}: driver of device {} restarting",
-                        class.as_str(),
-                        post.badge
-                    ),
-                    // A driver that stopped by its own decision, or whose consumer
-                    // declined its restart, is not a lost component.
-                    Err(
-                        why @ (firmware::restart::Refusal::Exited
-                        | firmware::restart::Refusal::Declined),
-                    ) => std::os::seraph::log!(
-                        warn: "{}: driver of device {} not restarted: {}",
-                        class.as_str(),
-                        post.badge,
-                        why
-                    ),
-                    Err(why) => std::os::seraph::log!(
-                        critical: "{}: driver of device {} not restarted: {}",
-                        class.as_str(),
-                        post.badge,
-                        why
-                    ),
-                }
-                if entry.is_ok()
-                {
-                    self.signal_jobs();
-                }
+                self.withdraw(driver, next, withdrawals, ipc_buf);
             }
             None =>
             {}
         }
     }
 
-    /// The second step of a restart [`Self::withdraw_dead`] admitted on the
-    /// death: once `driver` is withdrawn, `teardown` saying what the
-    /// withdrawal left of its device, charge its record's restart budget
-    /// through `charge` ([`firmware::restart::after_withdrawal`]) and queue it
-    /// for the restart job, with `kept`, a platform record's caps taken from the
-    /// dead instance, which a refusal releases.
+    /// Withdraw `driver`, taken out of its class, `next` following, and queue its
+    /// next start when its withdrawal is over already.
+    fn withdraw(
+        &self,
+        driver: ServedDriver,
+        next: Next,
+        withdrawals: &mut Withdrawals,
+        ipc_buf: *mut u64,
+    )
+    {
+        if let Some(withdrawn) = withdrawals.begin(driver, next, ipc_buf)
+        {
+            self.withdrawn(withdrawn);
+        }
+    }
+
+    /// Go on with the withdrawals whose drivers' copies have ended since, and
+    /// queue the next start of each driver that is to have one.
+    fn go_on_withdrawing(&self, withdrawals: &mut Withdrawals)
+    {
+        while let Some(withdrawn) = withdrawals.take_over()
+        {
+            self.withdrawn(withdrawn);
+        }
+    }
+
+    /// The withdrawal of a driver to be started again is over: queue its start
+    /// ([`Self::admit_restart`]), or log why there is none.
+    fn withdrawn(&self, withdrawn: Withdrawn)
+    {
+        let Withdrawn {
+            class,
+            badge,
+            start,
+            teardown,
+            source,
+        } = withdrawn;
+        match (self.admit_restart(&class, source, teardown, start), start)
+        {
+            (Ok(()), Start::Charged) => std::os::seraph::log!(
+                notice: "{}: driver of device {} restarting",
+                class.as_str(),
+                badge
+            ),
+            (Ok(()), Start::Free) => std::os::seraph::log!(
+                "{}: driver of device {} withdrawn for the sleep",
+                class.as_str(),
+                badge
+            ),
+            (Err(why), Start::Charged) => not_restarted(&class, badge, why),
+            (Err(why), Start::Free) => std::os::seraph::log!(
+                critical: "{}: driver of device {} withdrawn for the sleep, not started again: {}",
+                class.as_str(),
+                badge,
+                why
+            ),
+        }
+    }
+
+    /// The second step of a restart admitted when the driver was taken out of
+    /// its class: once it is withdrawn, `teardown` saying what the withdrawal
+    /// left of its device, charge its record's restart budget unless the start
+    /// is free ([`firmware::restart::after_withdrawal`]) and queue `source` for
+    /// the restart job, which is posted in the hold that counts the withdrawal
+    /// over, so no query finds the driver gone with nothing to wait for. A
+    /// refusal releases `source`.
     ///
     /// # Errors
     /// The [`firmware::restart::Refusal`].
     fn admit_restart(
         &self,
-        driver: ServedDriver,
+        class: &ClassName,
+        mut source: Option<bind::RestartSource>,
         teardown: Teardown,
-        kept: Option<bind::PlatformDeviceCaps>,
-        charge: impl FnOnce(&mut RestartBudget) -> bool,
+        start: Start,
     ) -> Result<(), firmware::restart::Refusal>
     {
-        let Some(mut source) = driver.restart
-        else
+        let mut admitted = match &mut source
         {
-            if let Some(kept) = kept
-            {
-                kept.release();
-            }
-            return Err(firmware::restart::Refusal::NotInstalled);
+            Some(source) => firmware::restart::after_withdrawal(teardown, || {
+                start == Start::Free || source.budget.try_charge(now_ns())
+            }),
+            None => Err(firmware::restart::Refusal::NotInstalled),
         };
-        source.platform = kept;
-        if let Err(why) =
-            firmware::restart::after_withdrawal(teardown, || charge(&mut source.budget))
+        self.returned(class, |state| {
+            if admitted.is_ok() && state.restarts.try_reserve(1).is_err()
+            {
+                admitted = Err(firmware::restart::Refusal::NoMemory);
+            }
+            if admitted.is_ok()
+            {
+                state.restarts.extend(source.take());
+                Self::post(state, |j| &mut j.restart);
+            }
+        });
+        if let Some(source) = source
         {
             source.release();
-            return Err(why);
         }
-        let mut state = self.lock();
-        if state.restarts.try_reserve(1).is_ok()
+        if admitted.is_ok()
         {
-            state.restarts.push(source);
-            return Ok(());
+            self.signal_jobs();
         }
-        drop(state);
-        source.release();
-        Err(firmware::restart::Refusal::NoMemory)
+        admitted
     }
 
     /// The served IOMMU driver instance of device badge `badge` died, its end
@@ -1417,7 +1520,7 @@ impl Registry
         &self,
         badge: u64,
         death: firmware::restart::Death,
-        held: &mut SpanTable<u64>,
+        withdrawals: &mut Withdrawals,
         ipc_buf: *mut u64,
     )
     {
@@ -1430,7 +1533,7 @@ impl Registry
         if let Err(why) = firmware::iommu_restart::after_death(death)
         {
             std::os::seraph::log!(critical: "IOMMU driver not restarted: {}", why);
-            self.fail_iommu(held, ipc_buf);
+            self.fail_iommu(withdrawals, ipc_buf);
             return;
         }
         if client.begin_restart(badge)
@@ -1446,7 +1549,7 @@ impl Registry
     /// Withdraw, without a restart, the served driver of the device `badge`,
     /// whose domain a restarted IOMMU driver did not rebuild, so the device
     /// is blocked.
-    fn withdraw_unconfined(&self, badge: u64, held: &mut SpanTable<u64>, ipc_buf: *mut u64)
+    fn withdraw_unconfined(&self, badge: u64, withdrawals: &mut Withdrawals, ipc_buf: *mut u64)
     {
         let taken = self.lock().served.take_dead(badge);
         if let Some((Some(class), driver)) = taken
@@ -1457,7 +1560,7 @@ impl Registry
                 class.as_str(),
                 badge
             );
-            driver.withdraw(held, ipc_buf);
+            withdrawals.end(driver, ipc_buf);
         }
     }
 
@@ -1466,7 +1569,7 @@ impl Registry
     /// ([`iommu::IommuClient::fail`]) and, once, withdraw every served
     /// driver of a device it confines, whose mappings can no longer change,
     /// one per hold of the lock.
-    fn fail_iommu(&self, held: &mut SpanTable<u64>, ipc_buf: *mut u64)
+    fn fail_iommu(&self, withdrawals: &mut Withdrawals, ipc_buf: *mut u64)
     {
         let failed = self.lock().served.note_iommu_failed();
         let Some((client, first)) = failed
@@ -1489,20 +1592,19 @@ impl Registry
                 break;
             };
             std::os::seraph::log!(warn: "{}: withdrawn, its device's IOMMU gone", class.as_str());
-            driver.withdraw(held, ipc_buf);
+            withdrawals.end(driver, ipc_buf);
         }
     }
 
     /// Withdraw the served driver of the PCI function at `address`, if a
     /// class serves one: its device is being removed from a hotplug slot.
     /// Taken out of its class in one hold of the lock, leaving its tombstone,
-    /// and withdrawn ([`ServedDriver::withdraw`]) once the lock is released,
-    /// the caps on its device's BARs given back to the held BAR pages
-    /// `held`. Returns whether a driver was withdrawn.
+    /// and withdrawn ([`Withdrawals::end`]) once the lock is released. Returns
+    /// whether a driver was taken out.
     fn withdraw_at(
         &self,
         address: (u16, u8, u8, u8),
-        held: &mut SpanTable<u64>,
+        withdrawals: &mut Withdrawals,
         ipc_buf: *mut u64,
     ) -> bool
     {
@@ -1521,7 +1623,7 @@ impl Registry
             dev,
             func
         );
-        driver.withdraw(held, ipc_buf);
+        withdrawals.end(driver, ipc_buf);
         true
     }
 
@@ -1529,14 +1631,14 @@ impl Registry
     fn withdraw_deaths(
         &self,
         watch: &settle::DriverWatch,
-        held: &mut SpanTable<u64>,
+        withdrawals: &mut Withdrawals,
         ipc_buf: *mut u64,
     )
     {
-        self.take_stopped_iommu(held, ipc_buf);
+        self.take_stopped_iommu(withdrawals, ipc_buf);
         while let Some(post) = watch.take_death()
         {
-            self.withdraw_dead(post, held, ipc_buf);
+            self.withdraw_dead(post, withdrawals, ipc_buf);
         }
     }
 
@@ -1544,7 +1646,7 @@ impl Registry
     /// want of a valid answer ([`iommu::IommuClient::take_stopped`]) as a
     /// death's: no observer posts a destroy. A death the instance posted
     /// before the destroy, already taken, leaves nothing to do.
-    fn take_stopped_iommu(&self, held: &mut SpanTable<u64>, ipc_buf: *mut u64)
+    fn take_stopped_iommu(&self, withdrawals: &mut Withdrawals, ipc_buf: *mut u64)
     {
         let client = self.lock().served.iommu_client.clone();
         if let Some(badge) = client.and_then(|c| c.take_stopped())
@@ -1553,7 +1655,7 @@ impl Registry
                 badge,
                 reason: syscall_abi::EXIT_KILLED,
             };
-            self.withdraw_dead(post, held, ipc_buf);
+            self.withdraw_dead(post, withdrawals, ipc_buf);
         }
     }
 
@@ -1647,6 +1749,7 @@ impl Registry
             RegistryOp::WatchClass => self.watch_class(req, reply),
             RegistryOp::DeclineRestart => self.decline_restart(req, reply),
             RegistryOp::DeviceLocation => self.query_device_location(req, reply),
+            RegistryOp::DevicePhase => self.query_device_phase(req, reply),
         }
     }
 
@@ -1675,9 +1778,7 @@ impl Registry
             Err(code) => return reply.set_status(code),
         };
         let ordinal = worker_request::instance_ordinal(req.words());
-        let absent =
-            |s: &RegistryState| matches!(s.served.slot_lookup(slot, ordinal), Lookup::Absent);
-        let state = match self.lock_settled(badge_of(req), absent)
+        let state = match self.lock_settled(badge_of(req), slot, ordinal)
         {
             Ok(state) => state,
             Err(code) => return reply.set_status(code),
@@ -1908,10 +2009,8 @@ impl Registry
             Err(code) => return reply.set_status(code),
         };
         let ordinal = worker_request::instance_ordinal(req.words());
-        let absent =
-            |s: &RegistryState| matches!(s.served.slot_lookup(slot, ordinal), Lookup::Absent);
         let located = {
-            let state = match self.lock_settled(badge_of(req), absent)
+            let state = match self.lock_settled(badge_of(req), slot, ordinal)
             {
                 Ok(state) => state,
                 Err(code) => return reply.set_status(code),
@@ -1941,6 +2040,54 @@ impl Registry
             }
             Err(code) => reply.set_status(code),
         }
+    }
+
+    /// `QUERY_DEVICE_PHASE`: reply whether a system sleep's device phase is
+    /// open, or when the last one ended, from the record the control thread
+    /// keeps, so no answer waits for a step of the phase. Refused on a class
+    /// SEND of another class than `block`, whose holders alone wait for a
+    /// disk. Logs nothing, as `QUERY_DEVICE` does not.
+    fn query_device_phase(&self, req: &Admitted<'_, RegistryOp>, reply: &mut Reply)
+    {
+        let ClassBadge { slot, .. } = match self.class_of(req)
+        {
+            Ok(class) => class,
+            Err(code) => return reply.set_status(code),
+        };
+        let phase = {
+            let state = self.lock();
+            state
+                .served
+                .classes
+                .name(slot)
+                .filter(|name| name.as_str() == ipc::devmgr_labels::PHASE_CLASS)
+                .map(|_| state.phase.answer(now_ms()))
+        };
+        let Some(phase) = phase
+        else
+        {
+            reply.set_status(ipc::devmgr_errors::INVALID_REQUEST);
+            return;
+        };
+        let [state, ago_ms] = phase.words();
+        reply.set(
+            IpcMessage::builder(ipc::devmgr_errors::SUCCESS)
+                .word(0, state)
+                .word(1, ago_ms)
+                .build(),
+        );
+    }
+
+    /// Note that a device phase opens, before its first step touches a driver.
+    fn phase_opened(&self)
+    {
+        self.lock().phase.opened();
+    }
+
+    /// Note that the device phase is over, or that nothing can follow it.
+    fn phase_ended(&self)
+    {
+        self.lock().phase.ended(now_ms());
     }
 
     /// `BIND_DRIVERS`: keep the directory cap it carries and the directory's
@@ -2365,7 +2512,7 @@ fn keep_ecam(caps: &mut caps::DevmgrCaps, loc: &firmware_tables::EcamLocation, e
 // ── Aperture carving ────────────────────────────────────────────────────────
 
 /// Carve a narrow `Mmio` cap of `(phys, size)`, its end rounded up to a
-/// page, out of the held BAR pages ([`caps::DevmgrCaps::slot_bars`]) that
+/// page, out of the held BAR pages ([`withdrawal::Withdrawals::held`]) that
 /// cover it, else out of whichever aperture covers it. What the covering span
 /// held below and above it stays in its table: the surrounding range may host
 /// other useful MMIO (e.g. the framebuffer lives below the ECAM in the same
@@ -2381,7 +2528,10 @@ pub fn carve_subrange(caps: &mut caps::DevmgrCaps, phys: u64, size: u64) -> Opti
 /// (`bind::PciDeviceCaps::release`).
 pub fn carve_bar(caps: &mut caps::DevmgrCaps, phys: u64, size: u64) -> Option<Carved<u64>>
 {
-    let carved = match caps.slot_bars.carve(phys, size, PAGE_SIZE, derive_mmio)
+    let carved = match caps
+        .withdrawals
+        .held
+        .carve(phys, size, PAGE_SIZE, derive_mmio)
     {
         Err(CarveError::NotCovered) => caps.apertures.carve(phys, size, PAGE_SIZE, derive_mmio),
         carved => carved,
@@ -2833,23 +2983,46 @@ impl DriverEndpoints
             .unwrap_or(0);
             if endpoints.power == 0
             {
-                endpoints.release();
+                endpoints.discard();
                 return None;
             }
         }
         Some(endpoints)
     }
 
-    /// Revoke every copy derived from each endpoint (the driver's receive
-    /// copies, every client SEND and devmgr's), then delete it.
-    fn release(&self)
+    /// How many ends the endpoints of a withdrawn driver take.
+    fn count(&self) -> usize
     {
-        for endpoint in [self.service, self.control]
+        self.owned().count()
+    }
+
+    fn owned(&self) -> impl Iterator<Item = u64>
+    {
+        [self.service, self.control]
+            .into_iter()
+            .filter(|&endpoint| endpoint != 0)
+    }
+
+    /// End each endpoint and every copy derived from it (the driver's receive
+    /// copies, every client SEND and devmgr's), so the callers queued on it
+    /// return.
+    fn end(&self, room: &mut ends::Room)
+    {
+        for endpoint in self.owned()
         {
-            if endpoint != 0
+            room.end_endpoint(endpoint);
+        }
+    }
+
+    /// Delete the endpoints of a driver that was never started, which nobody
+    /// else has a copy of.
+    fn discard(&self)
+    {
+        for cap in [self.power, self.service, self.control]
+        {
+            if cap != 0
             {
-                let _ = syscall::cap_revoke_all(endpoint);
-                let _ = syscall::cap_delete(endpoint);
+                let _ = syscall::cap_delete(cap);
             }
         }
     }
@@ -2858,13 +3031,13 @@ impl DriverEndpoints
 /// A driver the registry serves: its endpoints, which devmgr owns, for a driver
 /// bound to a PCI record the device caps devmgr carved for it, and the
 /// driver's process handle.
-struct ServedDriver
+pub struct ServedDriver
 {
-    /// The driver's endpoints, which [`Self::release`] revokes and deletes;
-    /// none for the IOMMU driver, whose service endpoints are the IOMMU
-    /// client's (`iommu::IommuClient`), deleted only once a restarted
-    /// instance commits, so no withdrawal of the driver deletes one a thread
-    /// still drains.
+    /// The driver's endpoints, which its withdrawal ends; none for the IOMMU
+    /// driver, whose service endpoints are the IOMMU client's
+    /// (`iommu::IommuClient`), deleted only once a restarted instance
+    /// commits, so no withdrawal of the driver deletes one a thread still
+    /// drains.
     endpoints: DriverEndpoints,
     dev_caps: Option<bind::PciDeviceCaps>,
     /// For a driver bound to a platform record, the caps devmgr carved for
@@ -2885,73 +3058,46 @@ struct ServedDriver
     restart: Option<bind::RestartSource>,
     /// Its consumer declined its restart (`DECLINE_RESTART`).
     declined: bool,
+    /// Room for its withdrawal, promised before its start
+    /// ([`Withdrawals::promise`]); `None` for the IOMMU driver, from which no
+    /// device and no endpoint is taken here.
+    room: Option<ends::Room>,
 }
 
 impl ServedDriver
 {
-    /// Withdraw the driver, live or dead: destroy it through its process
-    /// handle, when devmgr still keeps one, then take its device from it
-    /// ([`bind::withdraw_device`], [`bind::withdraw_platform`]); then
-    /// [`Self::release`], the caps on its device's BARs given back to the held
-    /// BAR pages `held`. Returns what the withdrawal left; a driver with no
-    /// PCI device leaves its device quiet and no DMA hold.
-    fn withdraw(&self, held: &mut SpanTable<u64>, ipc_buf: *mut u64) -> Teardown
+    /// The driver's process, as devmgr keeps it; 0 for a cap devmgr has none of.
+    fn child(&self) -> spawn::HeldChild
     {
-        let teardown = self.stop_and_take(ipc_buf);
-        self.release(held);
-        teardown
-    }
-
-    /// [`Self::withdraw`], but give the caller the caps of the driver's
-    /// platform record, taken from the driver, for the record's next one: they
-    /// cannot be carved again once released.
-    fn withdraw_keeping_platform(
-        &mut self,
-        held: &mut SpanTable<u64>,
-        ipc_buf: *mut u64,
-    ) -> (Teardown, Option<bind::PlatformDeviceCaps>)
-    {
-        let teardown = self.stop_and_take(ipc_buf);
-        let kept = self.platform_caps.take();
-        self.release(held);
-        (teardown, kept)
-    }
-
-    /// Destroy the driver and take its device from it, the first part of
-    /// [`Self::withdraw`].
-    fn stop_and_take(&self, ipc_buf: *mut u64) -> Teardown
-    {
-        let Some(dev_caps) = &self.dev_caps
-        else
-        {
-            return bind::withdraw_platform(
-                self.platform_caps.as_ref(),
-                self.process_handle,
-                ipc_buf,
-            );
-        };
-        let child = spawn::HeldChild {
+        spawn::HeldChild {
             process_handle: self.process_handle,
-            release_token: dev_caps.release_token,
-        };
-        bind::withdraw_device(dev_caps, child, ipc_buf)
+            release_token: self.dev_caps.as_ref().map_or(0, |caps| caps.release_token),
+        }
     }
 
-    /// Release what the registry holds for the driver: its endpoints
-    /// ([`DriverEndpoints::release`]), so callers queued on them return, and
-    /// the device's caps, those on a PCI device's BARs given back to `held`
-    /// (`bind::PciDeviceCaps::release`). The device's catalog entry stays, so its
-    /// badge is never recycled.
-    fn release(&self, held: &mut SpanTable<u64>)
+    /// Destroy the driver through its process handle, if it is alive, keeping
+    /// the handle.
+    fn stop(&self, ipc_buf: *mut u64)
     {
-        self.endpoints.release();
-        if let Some(dev_caps) = &self.dev_caps
+        if self.process_handle != 0
         {
-            dev_caps.release(held);
+            spawn::send_destroy(self.process_handle, ipc_buf);
         }
-        if let Some(platform) = &self.platform_caps
+    }
+
+    /// Delete the driver's process handle and its release token.
+    fn forget_process(&self)
+    {
+        let spawn::HeldChild {
+            process_handle,
+            release_token,
+        } = self.child();
+        for cap in [process_handle, release_token]
         {
-            platform.release();
+            if cap != 0
+            {
+                let _ = syscall::cap_delete(cap);
+            }
         }
     }
 }
@@ -2967,14 +3113,36 @@ struct SpawnedDriver
     driver: ServedDriver,
 }
 
+/// Log that the driver of device badge `badge`, of `class`, which died, is not
+/// started again, and why. One that stopped by its own decision, or whose
+/// consumer declined its restart, is not a lost component.
+fn not_restarted(class: &ClassName, badge: u64, why: firmware::restart::Refusal)
+{
+    use firmware::restart::Refusal;
+    let class = class.as_str();
+    if matches!(why, Refusal::Exited | Refusal::Declined)
+    {
+        std::os::seraph::log!(warn: "{}: driver of device {} not restarted: {}", class, badge, why);
+    }
+    else
+    {
+        std::os::seraph::log!(
+            critical: "{}: driver of device {} not restarted: {}",
+            class,
+            badge,
+            why
+        );
+    }
+}
+
 /// Record a spawned driver in its batch's roster, withdrawing it
-/// ([`ServedDriver::withdraw`]) when the roster cannot hold it (its room is
+/// ([`Withdrawals::end`]) when the roster cannot hold it (its room is
 /// reserved before each spawn, so only a repeated device badge, which the
 /// catalog never issues, reaches that).
 fn record_spawned(
     roster: &mut Roster<SpawnedDriver>,
     spawned: SpawnedDriver,
-    held: &mut SpanTable<u64>,
+    withdrawals: &mut Withdrawals,
     ipc_buf: *mut u64,
 )
 {
@@ -2984,7 +3152,7 @@ fn record_spawned(
             warn: "{}: device not served, driver not recorded",
             spawned.name.as_str()
         );
-        spawned.driver.withdraw(held, ipc_buf);
+        withdrawals.end(spawned.driver, ipc_buf);
     }
 }
 
@@ -3022,6 +3190,23 @@ impl ServedDrivers
         {
             (Some(served), Some(i)) => served.get(i),
             _ => Lookup::Absent,
+        }
+    }
+
+    /// The withdrawals under way of drivers of the class in table slot `slot`
+    /// that may be started again.
+    fn returning(&self, slot: usize) -> usize
+    {
+        self.classes.get_slot(slot).map_or(0, Served::returning)
+    }
+
+    /// Count the withdrawal of a driver of `class`, taken out, that may be
+    /// started again ([`Registry::returned`]).
+    fn returns(&mut self, class: &ClassName)
+    {
+        if let Some(served) = self.classes.get_mut(class)
+        {
+            served.returns();
         }
     }
 
@@ -3176,12 +3361,11 @@ impl ServedDrivers
 }
 
 /// Settle `batch` against `watch` ([`settle_roster`]) and serve its drivers
-/// ([`Registry::serve`]). A withdrawal gives its device's BAR caps back to
-/// the held BAR pages `held`.
+/// ([`Registry::serve`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the settle takes the batch, its roster, the death watch, the catalog, the registry, \
-              the held BAR pages its withdrawals give back to, and its bound"
+              the withdrawals it begins, and its bound"
 )]
 fn settle_batch(
     batch: settle::SettleBatch,
@@ -3189,7 +3373,7 @@ fn settle_batch(
     watch: &mut settle::DriverWatch,
     catalog: &DeviceCatalog,
     registry: &Registry,
-    held: &mut SpanTable<u64>,
+    withdrawals: &mut Withdrawals,
     bound: core::time::Duration,
     ipc_buf: *mut u64,
 )
@@ -3200,22 +3384,21 @@ fn settle_batch(
         watch,
         catalog,
         registry,
-        held,
+        withdrawals,
         bound,
         ipc_buf,
     );
-    registry.serve(roster, held, ipc_buf);
+    registry.serve(roster, withdrawals, ipc_buf);
 }
 
 /// Settle `batch`, whose drivers `roster` records, against `watch`:
 /// withdraw, in the served classes, every driver whose death the settle takes
-/// outside the batch, then revoke the batch's private endpoint. The caller
-/// serves the roster ([`Registry::serve`]). A withdrawal gives its device's
-/// BAR caps back to the held BAR pages `held`.
+/// outside the batch, then end the batch's private endpoint. The caller serves
+/// the roster ([`Registry::serve`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the settle takes the batch, its roster, the death watch, the catalog, the registry, \
-              the held BAR pages its withdrawals give back to, and its bound"
+              the withdrawals it begins, and its bound"
 )]
 fn settle_roster(
     batch: settle::SettleBatch,
@@ -3223,12 +3406,12 @@ fn settle_roster(
     watch: &mut settle::DriverWatch,
     catalog: &DeviceCatalog,
     registry: &Registry,
-    held: &mut SpanTable<u64>,
+    withdrawals: &mut Withdrawals,
     bound: core::time::Duration,
     ipc_buf: *mut u64,
 )
 {
-    let mut on_other_death = |post| registry.withdraw_dead(post, held, ipc_buf);
+    let mut on_other_death = |post| registry.withdraw_dead(post, withdrawals, ipc_buf);
     let end = batch.settle(watch, roster, catalog, ipc_buf, &mut on_other_death, bound);
     if end == firmware::roster::SettleEnd::TimedOut
     {
@@ -3261,7 +3444,7 @@ fn spawn_boot_drivers(
     ipc_buf: *mut u64,
 )
 {
-    let Some(batch) = settle::SettleBatch::new()
+    let Some(batch) = settle::SettleBatch::new(&caps.withdrawals)
     else
     {
         std::os::seraph::log!(warn: "boot batch: no driver spawned, no settle batch");
@@ -3297,7 +3480,7 @@ fn spawn_boot_drivers(
         watch,
         catalog,
         registry,
-        &mut caps.slot_bars,
+        &mut caps.withdrawals,
         settle::SETTLE_TIMEOUT,
         ipc_buf,
     );
@@ -3337,7 +3520,7 @@ fn spawn_dir_drivers(
     ipc_buf: *mut u64,
 )
 {
-    let Some(batch) = settle::SettleBatch::new()
+    let Some(batch) = settle::SettleBatch::new(&carve.caps.withdrawals)
     else
     {
         std::os::seraph::log!(warn: "{}: no driver spawned, no settle batch", what);
@@ -3364,7 +3547,7 @@ fn spawn_dir_drivers(
         watch,
         carve.catalog,
         registry,
-        &mut carve.caps.slot_bars,
+        &mut carve.caps.withdrawals,
         settle::SETTLE_TIMEOUT,
         ipc_buf,
     );
@@ -3392,7 +3575,7 @@ fn restart_driver(
     ipc_buf: *mut u64,
 )
 {
-    let Some(batch) = settle::SettleBatch::new()
+    let Some(batch) = settle::SettleBatch::new(&carve.caps.withdrawals)
     else
     {
         std::os::seraph::log!(critical: "{}: not restarted, no settle batch", source.name.as_str());
@@ -3421,7 +3604,7 @@ fn restart_driver(
         watch,
         carve.catalog,
         registry,
-        &mut carve.caps.slot_bars,
+        &mut carve.caps.withdrawals,
         settle::SETTLE_TIMEOUT,
         ipc_buf,
     );
@@ -3455,7 +3638,7 @@ fn retry_driver(
     ipc_buf: *mut u64,
 )
 {
-    let Some(batch) = settle::SettleBatch::new()
+    let Some(batch) = settle::SettleBatch::new(&carve.caps.withdrawals)
     else
     {
         std::os::seraph::log!(warn: "{}: create not retried, no settle batch", retry.name());
@@ -3485,7 +3668,7 @@ fn retry_driver(
         watch,
         carve.catalog,
         registry,
-        &mut carve.caps.slot_bars,
+        &mut carve.caps.withdrawals,
         settle::SETTLE_TIMEOUT,
         ipc_buf,
     );

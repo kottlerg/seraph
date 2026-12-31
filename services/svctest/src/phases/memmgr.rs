@@ -1155,7 +1155,7 @@ const RECLAIM_HAND_BADGE: u64 = 0x5702;
 const RECLAIM_STOP_BADGE: u64 = 0x5701;
 
 /// memmgr's deferred total (`QUERY_POOL_STATUS` `data[4]`), in bytes.
-fn deferred_bytes() -> u64
+pub(super) fn deferred_bytes() -> u64
 {
     let req = ipc::IpcMessage::builder(ipc::memmgr_labels::QUERY_POOL_STATUS).build();
     let reply = memmgr_call(&req, "QUERY_POOL_STATUS");

@@ -184,19 +184,26 @@ its own or devmgr withdrew it:
    processor only after every memory write the function posted before it. Conventional PCI orders a
    read's completion behind earlier posted writes the same way (PCI Local Bus Specification r3.0
    Appendix E).
-3. **Device taken and reset.** devmgr then revokes every copy of the driver's BAR capabilities, sets
-   the function's Command Interrupt Disable bit through the configuration page it keeps, revokes
-   every copy of its Interrupt capabilities, and runs the reset the driver's declaration names (the
-   VirtIO status reset, a PCI Express Function Level Reset, or none), waiting for a VirtIO reset to
-   be confirmed for at most `RESET_TIMEOUT` (5 s) and for a Function Level Reset `FLR_COMPLETION_MS`
-   (100 ms). A device whose declaration names no reset, or one the device does not offer, is never
-   confirmed quiet.
+3. **Device taken and reset.** devmgr then sets the function's Command Interrupt Disable bit through
+   the configuration page it keeps, and begins the end of every copy of the driver's BAR, Interrupt
+   and DMA capabilities. The driver, or a process it sent a copy to, derived as many as it liked, so
+   devmgr's control thread makes one bounded revoke call for each and leaves the rest to its reaper
+   thread. Once no copy of a BAR capability is left, whose holder could program the device again,
+   devmgr runs the reset the driver's declaration names (the VirtIO status reset, a PCI Express
+   Function Level Reset, or none), waiting for a VirtIO reset to be confirmed for at most
+   `RESET_TIMEOUT` (5 s) and for a Function Level Reset `FLR_COMPLETION_MS` (100 ms). A device whose
+   declaration names no reset, or one the device does not offer, is never confirmed quiet.
 4. **Memory freed.** procmgr holds back the `PROCESS_DIED` of a driver devmgr created with
    `CREATE_DMA_HOLD`, however the driver died, so memmgr keeps its frames on the driver's record,
    out of the pool. devmgr releases the hold (`RELEASE_HOLD`) only when the IOMMU blocked the
-   device, or when the Bus Master Enable read-back is clear, every BAR copy is revoked and the
+   device, or when the Bus Master Enable read-back is clear, no BAR copy is left and the
    reset is confirmed; a device that meets neither leaves the frames quarantined on that record,
    counted and never handed out again, for the rest of the boot.
+
+The device itself is given to no driver, its function not removed and the machine not put to sleep
+over it until no copy of any of the capabilities is left. A driver that derived much so delays its
+own memory and its own device, not devmgr's work for others, and a sleep or an eject for at most
+`WITHDRAWAL_WAIT` (10 s, [limits.md](limits.md)), after which devmgr refuses it.
 
 Only devmgr can release the hold. procmgr serves `RELEASE_HOLD` only on the release token the
 driver's create reply carries, a capability badged with a badge of kind
@@ -274,20 +281,20 @@ A driver programs its device only with the device address of a DMA mapping of th
   reset, leaves its mappings standing and their frames held, and its own capabilities go with its
   `CSpace`. When devmgr withdraws the device it unmaps the holds and deletes its mapping
   capabilities only once the IOMMU blocks the device, or once the Bus Master Enable read-back, the
-  BAR revocation and the reset all confirm; otherwise it keeps both for the rest of the boot,
+  end of the BAR copies and the reset all confirm; otherwise it keeps both for the rest of the boot,
   beside the driver's quarantined record.
 
-Where an IOMMU confines the device, devmgr's first act once the driver is stopped is to withdraw
-the device's DMA authorisation (§ DMA Authorisation), which blocks the device in the IOMMU (the
-IOMMU driver's `BLOCK`) before Bus Master Enable is cleared. A device the IOMMU blocks can no
-longer reach the driver's frames, so devmgr releases the hold once the block is in place, whether
-or not the Bus Master Enable read-back, the BAR revocation and the reset confirm; with no IOMMU
+Where an IOMMU confines the device, devmgr's first act once the driver is stopped is to withdraw the
+device's DMA authorisation (§ DMA Authorisation), which blocks the device in the IOMMU (the IOMMU
+driver's `BLOCK`) before Bus Master Enable is cleared. A device the IOMMU blocks can no longer reach
+the driver's frames, so devmgr releases the hold after step 3 once the block is in place, whether or
+not the Bus Master Enable read-back, the end of the BAR copies and the reset confirm; with no IOMMU
 confining the device, or a block the IOMMU driver did not complete, the release waits on all three
 as step 4 states.
 
 The steps, their owners, and their bounds are specified in
-[services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md#responsibilities)
-§ Responsibilities (the withdrawal),
+[services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md#withdrawal)
+§ Withdrawal,
 [docs/process-lifecycle.md](process-lifecycle.md#process-death) § Process Death (the held
 reclaim), and
 [services/memmgr/docs/ipc-interface.md](../services/memmgr/docs/ipc-interface.md#label-4-process_died)
@@ -295,8 +302,8 @@ reclaim), and
 virtio-pci devices also stop processing their queues when Bus Master Enable is cleared.
 
 What the boots exercise of this order is stated in
-[services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md#responsibilities)
-§ Responsibilities.
+[services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md#withdrawal)
+§ Withdrawal.
 
 ---
 
@@ -749,7 +756,7 @@ functions that share an `INTx` line are all served
 § Per-Device Capability Creation). The line of a platform record is the exception: devmgr carves
 it exclusive, keeps it, and gives the record's driver, the serial driver for the UART's line, a
 derivation it revokes when it withdraws the driver (devmgr's
-[responsibilities.md § Responsibilities](../services/devmgr/docs/responsibilities.md#responsibilities)).
+[responsibilities.md § Withdrawal](../services/devmgr/docs/responsibilities.md#withdrawal)).
 
 - **Route.** `SYS_IRQ_ROUTE` through a single-line Interrupt cap carrying `RIGHTS_IRQ_MINT` routes
   the line at its controller in the call's trigger and polarity mode, leaves it masked, and makes
@@ -958,12 +965,13 @@ init
 vfsd and the consumers svcmgr launches after handover (logd, pwrmgr, timed, entropyd, terminal)
 query devmgr's registry for their device endpoints and hardware caps, which devmgr serves only after
 initial enumeration and binding complete. A device endpoint is queried with
-`devmgr_labels::QUERY_DEVICE`, where its device sits with `devmgr_labels::QUERY_DEVICE_LOCATION`,
-and a class's changes are watched with `devmgr_labels::WATCH_CLASS`, each sent on a class SEND: a
-SEND on devmgr's registry endpoint whose badge is of the class kind and names a class slot and the
-rights the reply carries. The class and the rights come from the badge, never the message, and the
-request gate refuses a registry SEND not of the class kind ([ipc-design.md](ipc-design.md) § Request
-Contract). svcmgr mints each class SEND (`devmgr_labels::MINT_CLASS_SEND`, gated on
+`devmgr_labels::QUERY_DEVICE`, where its device sits with `devmgr_labels::QUERY_DEVICE_LOCATION`, a
+class's changes are watched with `devmgr_labels::WATCH_CLASS`, and vfsd asks with
+`devmgr_labels::QUERY_DEVICE_PHASE` whether a system sleep holds the disks, each sent on a class
+SEND: a SEND on devmgr's registry endpoint whose badge is of the class kind and names a class slot
+and the rights the reply carries. The class and the rights come from the badge, never the message,
+and the request gate refuses a registry SEND not of the class kind ([ipc-design.md](ipc-design.md) §
+Request Contract). svcmgr mints each class SEND (`devmgr_labels::MINT_CLASS_SEND`, gated on
 `CLASS_AUTHORITY`) from a class file and publishes it seed-only as `devmgr.class.<stem>` (the class
 file's name without `.class`) ([driver-binding.md](driver-binding.md) § Device Classes). The
 dependency ordering is fixed by init's bootstrap sequence (devmgr before vfsd) and by svcmgr

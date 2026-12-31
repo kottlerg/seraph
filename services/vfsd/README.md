@@ -30,8 +30,9 @@ vfsd/
 ├── session/                 # `vfsd-session` crate: pure host-tested records of the session
 │                            # minters' sessions: the session table, anchors, owners watches,
 │                            # each session's endpoints to the fs drivers it reaches, the wait
-│                            # sets of the sessions' receive sides, and what a session's end
-│                            # waits for each driver
+│                            # sets of the sessions' receive sides, what a session's end
+│                            # waits for each driver, and how a driver a sleep's hold keeps
+│                            # silent is told from a failed one
 ├── swap/                    # `vfsd-swap` crate: pure host-tested swap-partition hand-out
 ├── src/
 │   ├── main.rs              # Entry, root self-mount, service + namespace loops, MOUNT,
@@ -42,6 +43,7 @@ vfsd/
 │   ├── fallthrough.rs       # Requests on the synthetic tree the root filesystem answers
 │   ├── grants.rs            # Granting a partition to a mount and cutting a grant off
 │   ├── headroom.rs          # vfsd's own `CSpace` held above a low-water mark of slots
+│   ├── hold.rs              # What devmgr answers of a sleep's device phase, shared by every wait
 │   ├── lock.rs              # vfsd's state locks, each taken with a hold of the log lines
 │   ├── partition.rs         # Disk and partition discovery: block I/O over the gpt crate
 │   ├── restart.rs           # Restart of a dead fs driver on its own thread
@@ -70,7 +72,7 @@ vfsd/
 - **Root self-mount** — at startup, after parsing every disk's GPT,
   vfsd mounts the Seraph root partition at `/`, the ESP at `/esp`, and
   the data partition at `/data/owners` on its own initiative, before any
-  service thread begins serving. The namespace dispatcher is spawned
+  service thread begins serving. The namespace dispatchers are spawned
   first because the `/esp` and `/data/owners` mounts re-enter vfsd's namespace
   endpoint to resolve `/system/services/fs/fatfs`; service threads are spawned
   only after the mounts, so `GET_SYSTEM_ROOT_CAP` is never served
@@ -154,31 +156,27 @@ vfsd/
   [`docs/namespace-composition.md`](docs/namespace-composition.md#mount-record)),
   from which an unmount tears the driver down. Each driver's `argv[0]`
   is `fatfs:` and its mount path (`fatfs:/`, `fatfs:/data/owners`).
-- **Driver death and device loss** — vfsd's main thread, once the
-  service threads run, waits on the death queue of every mount and on a
-  watch of devmgr's `block` class. A driver's death restarts the driver
-  of its mount, revoke and re-resolve: every cap through the dead
-  instance fails closed, a new driver from the installed
-  `/system/services/fs/fatfs` serves the same partition at the same path, and
-  lookups into the mount are answered `IoError` meanwhile; once the
-  mount's restart budget (shared/restart-budget) is spent, a death tears
-  the mount down and the path falls through to the root filesystem, or, for
-  `/data/owners`, stays an empty directory (see
-  [`docs/namespace-composition.md`](docs/namespace-composition.md#driver-restart)).
-  A disk devmgr withdrew is marked removed and each mount on it torn down
-  as a forced unmount; the loss of the root mount's driver or
-  disk ends vfsd, and svcmgr shuts the system down. Once the root is
-  mounted, vfsd sends `DECLINE_RESTART` on the `block` class SEND for
-  the root disk's ordinal, so devmgr does not restart that disk's driver.
-  One request's calls to filesystem drivers are bounded together (10 s,
-  answered `IoError`). See
-  [`docs/namespace-composition.md`](docs/namespace-composition.md#driver-death-and-device-loss).
-  On both paths a vfsd logging at any level but info creates the
-  driver with its own level as the driver's `SERAPH_LOG` env entry, so
-  a driver logs at vfsd's level
-  ([init bootstrap](../init/docs/bootstrap.md) § Log levels).
-  See [`docs/namespace-composition.md`](docs/namespace-composition.md)
-  and [`docs/storage.md`](../../docs/storage.md).
+- **Driver death and device loss** — vfsd's main thread, once the service threads run, waits on the
+  death queue of every mount and on a watch of devmgr's `block` class. A driver's death restarts the
+  driver of its mount, revoke and re-resolve: every cap through the dead instance fails closed, a
+  new driver from the installed `/system/services/fs/fatfs` serves the same partition at the same
+  path, and lookups into the mount are answered `IoError` meanwhile; once the mount's restart budget
+  (shared/restart-budget) is spent, a death tears the mount down and the path falls through to the
+  root filesystem, or, for `/data/owners`, stays an empty directory (see
+  [`docs/namespace-composition.md`](docs/namespace-composition.md#driver-restart)). A disk devmgr
+  withdrew is marked removed and each mount on it torn down as a forced unmount; the loss of the
+  root mount's driver or disk ends vfsd, and svcmgr shuts the system down. Once the root is mounted,
+  vfsd sends `DECLINE_RESTART` on the `block` class SEND for the root disk's ordinal, so devmgr does
+  not restart that disk's driver. One request's calls to filesystem drivers are bounded together (10
+  s, answered `IoError`); a driver whose disk a system sleep holds is not taken for a failed one,
+  and a request waits until the sleep's device phase is over
+  ([`docs/namespace-composition.md`](docs/namespace-composition.md#a-held-disk) § A held disk). See
+  [`docs/namespace-composition.md`](docs/namespace-composition.md#driver-death-and-device-loss). On
+  both paths a vfsd logging at any level but info creates the driver with its own level as the
+  driver's `SERAPH_LOG` env entry, so a driver logs at vfsd's level ([init
+  bootstrap](../init/docs/bootstrap.md) § Log levels). See
+  [`docs/namespace-composition.md`](docs/namespace-composition.md) and
+  [`docs/storage.md`](../../docs/storage.md).
 - **GPT enumeration + mount discovery** — at startup, queries devmgr
   for every block device (`QUERY_DEVICE` on the `block` class SEND at instance ordinals 0,
   1, …, passing a `WITHDRAWN` one, until another reply is not

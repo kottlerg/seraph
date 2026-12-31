@@ -1068,9 +1068,27 @@ fn run(info_ptr: u64) -> !
     }
     logging::log(LEVEL_INFO, "procmgr started");
 
-    // Serve procmgr's bootstrap round.
+    // ── Create remaining endpoints ───────────────────────────────────────────
     //
-    // Caps:
+    // devmgr's registry endpoint and vfsd's service endpoint here, and svcmgr's
+    // bootstrap endpoint (service.rs), are retyped after the log thread's, and
+    // init's arena reserve counts them
+    // (`bootstrap::INIT_ENDPOINTS_AFTER_LOG_THREAD`). devmgr's is made before
+    // procmgr's bootstrap, which hands procmgr a SEND on it.
+
+    let Ok(devmgr_registry_ep) = syscall::cap_create_endpoint(endpoint_slab())
+    else
+    {
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: cannot create devmgr registry endpoint",
+        );
+        syscall::thread_exit();
+    };
+
+    // Serve procmgr's bootstrap rounds: four caps fill the first.
+    //
+    // Round 1 caps:
     //   [0] procmgr's own service endpoint (RECV; procmgr ipc_recv on it)
     //   [1] un-badged SEND on the log endpoint, derived in init's
     //       CSpace by `bootstrap_procmgr`. Procmgr re-derives badged
@@ -1084,6 +1102,12 @@ fn run(info_ptr: u64) -> !
     //       drops the cap. Absent when init holds no such module.
     //
     // Data: [the trust store's length in bytes], when cap [3] is present.
+    //
+    // Round 2 caps:
+    //   [0] SEND on devmgr's registry endpoint that carries `PHASE_QUERY`
+    //       alone, on which procmgr asks whether a system sleep holds the
+    //       disks (docs/power-management.md § Devices).
+    //
     // Every per-child allocation routes through memmgr.
     let Ok(pm_service_cap_for_pm) = syscall::cap_derive(procmgr_service_ep, syscall::RIGHTS_ALL)
     else
@@ -1115,18 +1139,25 @@ fn run(info_ptr: u64) -> !
         badge: pm.bootstrap_badge,
         thread: pm.thread,
     };
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    if unsafe {
-        serve_child(
-            init_bootstrap_ep,
-            &procmgr_child,
-            ipc_buf,
-            true,
-            round_caps,
-            round_data,
-        )
-    }
-    .is_err()
+    let Some(phase_query) = service::derive_phase_query(devmgr_registry_ep)
+    else
+    {
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: cannot derive procmgr's device phase cap",
+        );
+        syscall::thread_exit();
+    };
+    let served = [
+        (false, round_caps, round_data),
+        (true, &[phase_query][..], &[][..]),
+    ]
+    .into_iter()
+    .try_for_each(|(done, caps, data)| {
+        // SAFETY: ipc_buf is the registered IPC buffer page.
+        unsafe { serve_child(init_bootstrap_ep, &procmgr_child, ipc_buf, done, caps, data) }
+    });
+    if served.is_err()
     {
         logging::log(LEVEL_EMERGENCY, "FATAL: procmgr bootstrap serve failed");
         syscall::thread_exit();
@@ -1134,21 +1165,6 @@ fn run(info_ptr: u64) -> !
 
     let endpoint_cap = pm.service_ep;
 
-    // ── Create remaining endpoints ───────────────────────────────────────────
-    //
-    // These two and svcmgr's bootstrap endpoint (service.rs) are retyped after
-    // the log thread's, and init's arena reserve counts them
-    // (`bootstrap::INIT_ENDPOINTS_AFTER_LOG_THREAD`).
-
-    let Ok(devmgr_registry_ep) = syscall::cap_create_endpoint(endpoint_slab())
-    else
-    {
-        logging::log(
-            LEVEL_EMERGENCY,
-            "FATAL: cannot create devmgr registry endpoint",
-        );
-        syscall::thread_exit();
-    };
     let Ok(vfsd_service_ep) = syscall::cap_create_endpoint(endpoint_slab())
     else
     {

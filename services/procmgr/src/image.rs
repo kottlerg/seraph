@@ -29,10 +29,11 @@
 
 use crate::loader::{ScratchMapping, map_module};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
-use process_table::app_read::Deadline;
+use namespace_protocol::NsError;
+use process_table::app_read::{Deadline, call_through_phases};
 use shmem::PeerMemory;
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
-use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, PAGE_SIZE};
+use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, PAGE_SIZE, SyscallError};
 
 /// How long procmgr waits, at most, on each call it makes on a
 /// caller-supplied file cap (`FS_SESSION`, `FS_OPEN`, `FS_READ_MEMORY`,
@@ -40,7 +41,8 @@ use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, PAGE_SIZE};
 /// so a server that never answers fails the create with `IO_ERROR` once the
 /// bound passes instead of holding the request worker for good
 /// (services/procmgr/README.md § Concurrency); the request's deadline bounds
-/// what the calls take in all.
+/// what the calls take in all. Neither counts a system sleep's device phase,
+/// which holds a healthy server ([`client_call`]).
 const FILE_CAP_CALL_TIMEOUT_MS: u32 = ipc::fs_labels::FS_ANSWER_TIMEOUT_MS;
 
 /// Region ids one `RELEASE_MEMORY_CAPS` names: every data word after the
@@ -810,7 +812,10 @@ fn file_reply<const WORDS: usize, const CAPS: usize>(
 /// `deadline` when that is less (`process_table::app_read::Deadline`). A
 /// call once less than a millisecond of the deadline remains is not made,
 /// and fails as an unanswered call does (`WouldBlock`). A timeout of 0
-/// would leave the call unbounded, so none is ever passed.
+/// would leave the call unbounded, so none is ever passed. A call that a
+/// system sleep's device phase held is made again once the phase is over
+/// ([`call_through_phases`]), so `msg` carries no cap: the first sending can
+/// have moved it ([`client_call_with`]).
 ///
 /// # Safety
 /// `ipc_buf` is the calling thread's registered IPC buffer page.
@@ -821,11 +826,53 @@ pub unsafe fn client_call(
     deadline: Deadline,
 ) -> Result<IpcMessage, i64>
 {
-    let timeout = deadline
-        .call_timeout(crate::now_ns(), FILE_CAP_CALL_TIMEOUT_MS)
-        .ok_or(syscall_abi::SyscallError::WouldBlock as i64)?;
-    // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
-    unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, timeout) }
+    debug_assert_eq!(msg.caps(), []);
+    client_call_with(deadline, |timeout| {
+        // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
+        unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, timeout) }
+    })
+}
+
+/// [`client_call`] for an `NS_LOOKUP`, made again too when its server answers
+/// `Held`, as vfsd does to keep a thread free while a device phase is open. The
+/// answer is the server's word and costs it one question to devmgr: with no
+/// phase the call fails as an unanswered one does.
+///
+/// # Safety
+/// As for [`client_call`].
+pub unsafe fn client_lookup(
+    cap: u64,
+    msg: &IpcMessage,
+    ipc_buf: *mut u64,
+    deadline: Deadline,
+) -> Result<IpcMessage, i64>
+{
+    debug_assert_eq!(msg.caps(), []);
+    client_call_with(deadline, |timeout| {
+        // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
+        let reply = unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, timeout) }?;
+        if reply.label == NsError::Held.as_label()
+        {
+            crate::release_caps(reply.caps());
+            return Err(SyscallError::WouldBlock as i64);
+        }
+        Ok(reply)
+    })
+}
+
+/// [`client_call`], each sending made by `attempt`, which is given its timeout
+/// in milliseconds and mints the caps it sends.
+fn client_call_with(
+    deadline: Deadline,
+    attempt: impl FnMut(u32) -> Result<IpcMessage, i64>,
+) -> Result<IpcMessage, i64>
+{
+    call_through_phases(
+        crate::sleeps::known(),
+        deadline,
+        FILE_CAP_CALL_TIMEOUT_MS,
+        attempt,
+    )
 }
 
 /// Per-request correlation cookie for `FS_READ_MEMORY`: a random `u64` from
@@ -912,10 +959,10 @@ struct ReadSession
 
 impl ReadSession
 {
-    /// Make the sub-node on `account` ([`create_node`]), a charge-only handle to it
-    /// (`NODE_CHARGE_HANDLE`), and send it in `FS_SESSION` on `node_cap`.
-    /// Returns the session and the session cap, which the open moves to the
-    /// server. Every cap of a failure is deleted and the sub-node released.
+    /// Make the sub-node on `account` ([`create_node`]) and open the session
+    /// charged to it on `node_cap` ([`request_session`]). Returns the session
+    /// and the session cap, which the open moves to the server. Every cap of a
+    /// failure is deleted and the sub-node released.
     fn start(
         node_cap: u64,
         account: Account,
@@ -925,13 +972,7 @@ impl ReadSession
     {
         let node = create_node(account, ipc_buf)?;
         let mut session = Self { node, liveness: 0 };
-        let Some(charge) = node_call_cap(node, memmgr_labels::NODE_CHARGE_HANDLE, ipc_buf)
-        else
-        {
-            session.end(ipc_buf);
-            return Err(procmgr_errors::OUT_OF_MEMORY);
-        };
-        match request_session(node_cap, charge, ipc_buf, deadline)
+        match request_session(node_cap, node, ipc_buf, deadline)
         {
             Ok((session_cap, liveness)) =>
             {
@@ -1026,36 +1067,54 @@ fn node_call_cap(node: u64, label: u64, ipc_buf: *mut u64) -> Option<u64>
     }
 }
 
-/// `FS_SESSION` on the caller-supplied node cap `node_cap`, moving the
-/// charge-only handle `charge`: the reply's session cap and liveness cap.
-/// The handle is deleted when the kernel did not move it.
+/// `FS_SESSION` on the caller-supplied node cap `node_cap`, each sending moving
+/// a charge-only handle to the sub-node `node` of its own
+/// (`NODE_CHARGE_HANDLE`): the reply's session cap and liveness cap. A handle
+/// the kernel did not move is deleted. The server ends a session whose reply it
+/// could not deliver.
 ///
 /// # Errors
-/// [`file_reply`]'s; `IO_ERROR` when the call fails.
+/// [`file_reply`]'s; `OUT_OF_MEMORY` when memmgr makes no handle; `IO_ERROR`
+/// when the call fails.
 fn request_session(
     node_cap: u64,
-    charge: u64,
+    node: u64,
     ipc_buf: *mut u64,
     deadline: Deadline,
 ) -> Result<(u64, u64), u64>
 {
-    let msg = IpcMessage::builder(ipc::fs_labels::FS_SESSION)
-        .cap(charge)
-        .build();
-    // SAFETY: `ipc_buf` is the calling thread's registered IPC buffer.
-    let reply = unsafe { file_call(node_cap, &msg, ipc_buf, deadline) };
-    // A handle the kernel did not move (a refused call) is still ours; a
-    // moved one's slot is stale, and the delete is refused.
-    let _ = syscall::cap_delete(charge);
+    let mut charged = true;
+    let reply = client_call_with(deadline, |timeout| {
+        let Some(charge) = node_call_cap(node, memmgr_labels::NODE_CHARGE_HANDLE, ipc_buf)
+        else
+        {
+            charged = false;
+            return Err(SyscallError::OutOfMemory as i64);
+        };
+        let msg = IpcMessage::builder(ipc::fs_labels::FS_SESSION)
+            .cap(charge)
+            .build();
+        // SAFETY: `ipc_buf` is the calling thread's registered IPC buffer.
+        let reply = unsafe { ipc::ipc_call_timeout(node_cap, &msg, ipc_buf, timeout) };
+        // A handle the kernel did not move (a refused call) is still ours; a
+        // moved one's slot is stale, and the delete is refused.
+        let _ = syscall::cap_delete(charge);
+        reply
+    });
+    if !charged
+    {
+        return Err(procmgr_errors::OUT_OF_MEMORY);
+    }
     let reply = reply.map_err(|_| procmgr_errors::IO_ERROR)?;
     let ([], [session, liveness]) = file_reply(&reply)?;
     Ok((session, liveness))
 }
 
 /// Open the file a caller-transferred file node cap names in the read's session
-/// (`FS_OPEN`, moving `session_cap` in `caps[0]`), and delete the node cap.
-/// Returns the open cap every later read and the closing `FS_CLOSE` go to, so
-/// procmgr's pages and close touch no other opener's state
+/// (`FS_OPEN`, each sending moving a copy of `session_cap` in `caps[0]`), and
+/// delete both caps. The server closes an open whose reply it could not
+/// deliver. Returns the open cap every later read and the closing `FS_CLOSE` go
+/// to, so procmgr's pages and close touch no other opener's state
 /// (`fs/docs/fs-driver-protocol.md` § Label 18).
 ///
 /// # Errors
@@ -1069,12 +1128,17 @@ fn vfs_open(
     deadline: Deadline,
 ) -> Result<u64, u64>
 {
-    let msg = IpcMessage::builder(ipc::fs_labels::FS_OPEN)
-        .cap(session_cap)
-        .build();
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    let reply = unsafe { file_call(node_cap, &msg, ipc_buf, deadline) };
-    // A session cap the kernel did not move is still procmgr's.
+    let reply = client_call_with(deadline, |timeout| {
+        let sent = syscall::cap_derive(session_cap, syscall::RIGHTS_ALL)?;
+        let msg = IpcMessage::builder(ipc::fs_labels::FS_OPEN)
+            .cap(sent)
+            .build();
+        // SAFETY: ipc_buf is the registered IPC buffer page.
+        let reply = unsafe { ipc::ipc_call_timeout(node_cap, &msg, ipc_buf, timeout) };
+        // One the kernel did not move is still procmgr's.
+        let _ = syscall::cap_delete(sent);
+        reply
+    });
     let _ = syscall::cap_delete(session_cap);
     let _ = syscall::cap_delete(node_cap);
     let reply = reply.map_err(|_| procmgr_errors::IO_ERROR)?;

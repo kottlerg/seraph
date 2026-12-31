@@ -970,6 +970,7 @@ dependencies = [
  "byte-size",
  "death-set",
  "elf",
+ "held-disk",
  "ipc",
  "namespace-protocol",
  "objsig",
@@ -988,6 +989,7 @@ version = "0.1.8"
 dependencies = [
  "crypto",
  "death-set",
+ "held-disk",
  "ipc",
  "namespace-protocol",
  "objsig",

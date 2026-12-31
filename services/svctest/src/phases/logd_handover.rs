@@ -11,11 +11,12 @@
 //! threads until logd answers there. The phase requires, in logd's history:
 //!
 //! - the fixture's line, which it writes once logd has answered every one of
-//!   its threads, so the flood ran until init-logd stopped serving, with
-//!   messages taken, and no more of its lines of control characters than
-//!   init-logd's console budget lets one sender write in the time the flood
-//!   took ([`most_taken_in`]). A flood too short, or on a host too slow, to
-//!   spend the budget has nothing refused, and keeps to it all the same;
+//!   its threads, so the flood ran until init-logd stopped serving, with a
+//!   line of control characters taken, and no more of them than init-logd's
+//!   console budget lets one sender write by the time it had taken the flood's
+//!   last message ([`most_taken_in`]). A flood too short, or on a host too
+//!   slow, to spend the budget has nothing refused, and keeps to it all the
+//!   same;
 //! - logd's line of what it took over, with at least [`ENTRIES_MIN`] history
 //!   entries. Each entry is one call of the handover, so a handover whose
 //!   calls wait behind the flood's messages ends, at the first that runs out
@@ -83,8 +84,9 @@ fn logd_handover_phase(caps: &Caps)
     })
     .unwrap_or_else(|| panic!("{phase}: initflood's line gives no counts"));
     assert!(
-        taken > 0,
-        "{phase}: init-logd took none of the flood's messages and refused {refused}"
+        escapes > 0,
+        "{phase}: init-logd took {taken} of the flood's messages, none of them of control \
+         characters, and refused {refused}"
     );
     let written = escapes.saturating_mul(ESCAPES_CONSOLE_BYTES);
     let most = most_taken_in(us);

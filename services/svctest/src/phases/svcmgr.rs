@@ -284,6 +284,12 @@ fn assert_instance_recorded(path: &str, nonce: u64, phase: &str)
     );
 }
 
+/// [`assert_instance_recorded`] of the worker-fault fixture.
+pub(super) fn assert_worker_recorded(nonce: u64, phase: &str)
+{
+    assert_instance_recorded(WORKER_INSTANCE, nonce, phase);
+}
+
 /// The boot-fault fixture's token, which an instance that finds it removes
 /// before it dies (`services/fixtures/service-modes/src/crasher.rs` `BOOT_FAULT_TOKEN`, there
 /// named in the fixture's own namespace), in the state directory its recipe's
@@ -533,7 +539,7 @@ pub(super) fn probe_nonce(fixture: u64, phase: &str, what: &str) -> u64
 /// down, and until then a call can be taken by a receive the stopped instance
 /// was parked in; the teardown ends such a call with `Interrupted`, and it is
 /// made again.
-fn probe_restarted(fixture: u64, phase: &str, what: &str) -> u64
+pub(super) fn probe_restarted(fixture: u64, phase: &str, what: &str) -> u64
 {
     use ipc::restart_probe_labels as probe;
     let ipc_buf = std::os::seraph::current_ipc_buf();

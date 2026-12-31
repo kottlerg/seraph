@@ -7,8 +7,9 @@
 //! death leaves in the system log.
 //!
 //! `crashme vm` writes to the null page, a page fault memmgr cannot back;
-//! `crashme exception` executes an illegal instruction. `crashme worker`
-//! dies of the illegal instruction on a spawned thread while a sibling is
+//! `crashme exception` executes an illegal instruction, and `crashme
+//! exception-on-line` does once svctest sends it a line on stdin. `crashme
+//! worker` dies of the illegal instruction on a spawned thread while a sibling is
 //! held fault-blocked at the same instruction, so the report must tell the
 //! two apart. `crashme registry-main` and `crashme registry-worker` fault on
 //! the main thread and on a spawned one with threads registered, parked,
@@ -87,6 +88,7 @@ fn main()
     {
         "vm" => fault_here(&arg, Mode::Vm),
         "exception" => fault_here(&arg, Mode::Exception),
+        "exception-on-line" => exception_on_line(&arg),
         "worker" => worker(&arg),
         "registry-main" => registry_main(&arg),
         "registry-worker" => registry_worker(&arg),
@@ -110,9 +112,9 @@ fn main()
         _ =>
         {
             println!(
-                "usage: crashme vm|exception|worker|registry-main|registry-worker|registry-declare\
-                 |debugger-tag|live|live-no-core|live-declare|declare|forge <id>|oom-fill <ms>\
-                 |oom-touch <pages>|oom-crowd <threads> <pages>|oom-handle <pages>\
+                "usage: crashme vm|exception|exception-on-line|worker|registry-main|registry-worker\
+                 |registry-declare|debugger-tag|live|live-no-core|live-declare|declare|forge <id>\
+                 |oom-fill <ms>|oom-touch <pages>|oom-crowd <threads> <pages>|oom-handle <pages>\
                  |oom-copy <pages>|oom-forge <code>|oom-hold <pages>"
             );
             std::process::exit(2);
@@ -172,6 +174,15 @@ fn fault_here(arg: &str, mode: Mode) -> !
     std::os::seraph::log!("faulting ({arg})");
     println!("faulting ({arg})");
     outer(mode);
+}
+
+/// Print `ready`, wait for a line on stdin, and execute the illegal instruction.
+fn exception_on_line(arg: &str) -> !
+{
+    println!("ready");
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    fault_here(arg, Mode::Exception);
 }
 
 /// A thread parked until its sender drops or sends, returned once it runs.

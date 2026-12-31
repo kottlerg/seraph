@@ -496,6 +496,16 @@ pub(super) fn path_root(
     (want == vfsd_errors::SUCCESS).then(|| root_of(&reply, &what))
 }
 
+/// The `PATH_ROOT` of `session` at `path` with every right.
+pub(super) fn path_root_request(session: &Session, path: &str) -> Box<IpcMessage>
+{
+    Box::new(minter_message(&MinterRequest::PathRoot {
+        session: session.id,
+        rights: ALL,
+        path: RootPath::new(path.as_bytes()).unwrap_or_else(|| panic!("{path}: no root path")),
+    }))
+}
+
 /// The root of `owner`'s directory on `session`, asserting `OWNER_ROOT`
 /// replies `want`.
 fn owner_root(minter: u64, session: &Session, owner: OwnerId, want: u64) -> Option<u64>

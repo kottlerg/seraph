@@ -699,8 +699,8 @@ only by the test command that uses it. `crasher` and `stopsrc` are
 `restart = always`; `crasher-boot`, `crasher-worker`, `crashd`, `memhog`,
 `oomd`, `reserve-creator` and `sessiond` are `restart = on_failure`; the
 others (`svctest`, `ubench`, `crasher-once`, `debug-echo`,
-`device-sleep`, `gdb-target`, `hotplug-check`, `hotplug-check-disk` and `reboot`) are
-`restart = never`. The services outside `tests/`
+`device-sleep`, `gdb-target`, `hotplug-check`, `hotplug-check-disk`, `reboot`,
+`suspend-alarm` and `suspend-press`) are `restart = never`. The services outside `tests/`
 ship in `/system/config/svcmgr/services/` and load on every boot, except
 that the functional harness boots drop `terminal` (per
 [testing.md](../../../docs/testing.md#one-shutdown-invoking-harness-per-boot)

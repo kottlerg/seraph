@@ -19,7 +19,8 @@
 //! the S5 sleep type itself ([`power_off_now`]), with no call on acpid,
 //! which may be stuck on the dead member, and without the `\_PTS`, the
 //! event quiescing and the clearing of `WAK_STS` that acpid's `SLEEP` runs
-//! first.
+//! first. The capability over that register is the authority of the kernel's
+//! sleep call too ([`PowerOff::sleep_authority`]).
 //!
 //! Each call is bounded by [`ACPID_CALL_TIMEOUT_MS`], so an acpid that is
 //! down, or blocked, fails the request instead of holding pwrmgr and its
@@ -103,8 +104,26 @@ pub fn reboot(act: &Actuator, flush: Flush, ipc_buf: *mut u64)
 }
 
 /// The core-death power-off: the register acpid's
-/// [`acpid_labels::QUERY_SLEEP`] served, ready to write, and what is written.
-pub enum PowerOff
+/// [`acpid_labels::QUERY_SLEEP`] served, ready to write, and the capability over
+/// it, held for pwrmgr's lifetime.
+pub struct PowerOff
+{
+    register: Register,
+    cap: u64,
+}
+
+impl PowerOff
+{
+    /// The authority of the kernel's sleep call: the capability over the sleep
+    /// control register.
+    pub fn sleep_authority(&self) -> u64
+    {
+        self.cap
+    }
+}
+
+/// The register the core-death power-off writes, and what is written.
+enum Register
 {
     /// `PM1a_CNT`, the first port of the block bound to pwrmgr's main
     /// thread, and the S5 sleep type, at most `acpid_labels::SLP_TYP_MAX`.
@@ -161,19 +180,19 @@ pub fn resolve_power_off(actuator: Option<&Actuator>, ipc_buf: *mut u64) -> Opti
             return None;
         }
     };
-    let power_off = match target
+    let register = match target
     {
         Target::Pm1aCnt { port, slp_typ } if bind_ports(cap) =>
         {
-            Some(PowerOff::Pm1aCnt { port, slp_typ })
+            Some(Register::Pm1aCnt { port, slp_typ })
         }
         Target::ControlPort { port, value } if bind_ports(cap) =>
         {
-            Some(PowerOff::ControlPort { port, value })
+            Some(Register::ControlPort { port, value })
         }
         Target::ControlMemory { address, value } =>
         {
-            map_page(cap, address).map(|va| PowerOff::ControlMemory { va, value })
+            map_page(cap, address).map(|va| Register::ControlMemory { va, value })
         }
         Target::Pm1aCnt { .. } | Target::ControlPort { .. } =>
         {
@@ -181,11 +200,11 @@ pub fn resolve_power_off(actuator: Option<&Actuator>, ipc_buf: *mut u64) -> Opti
             None
         }
     };
-    if power_off.is_none()
+    if register.is_none()
     {
         std::os::seraph::log!(error: "sleep register not usable: {target}");
     }
-    power_off
+    register.map(|register| PowerOff { register, cap })
 }
 
 /// Map the `Mmio` capability `cap` over the page that holds the register at
@@ -231,9 +250,9 @@ fn map_page(cap: u64, address: u64) -> Option<u64>
 /// keeps running.
 pub fn power_off_now(power_off: &PowerOff)
 {
-    match *power_off
+    match power_off.register
     {
-        PowerOff::Pm1aCnt { port, slp_typ } =>
+        Register::Pm1aCnt { port, slp_typ } =>
         {
             // SAFETY: `port` is `PM1a_CNT`, the first port of the block acpid
             // served for it and `resolve_power_off` bound to this thread; a
@@ -247,7 +266,7 @@ pub fn power_off_now(power_off: &PowerOff)
             // state.
             unsafe { outw(port, enter) };
         }
-        PowerOff::ControlPort { port, value } =>
+        Register::ControlPort { port, value } =>
         {
             // SAFETY: `port` is `SLEEP_CONTROL_REG`, the port acpid served
             // for it and `resolve_power_off` bound to this thread; writing
@@ -255,7 +274,7 @@ pub fn power_off_now(power_off: &PowerOff)
             // § 4.8.3.7).
             unsafe { outb(port, value) };
         }
-        PowerOff::ControlMemory { va, value } =>
+        Register::ControlMemory { va, value } =>
         {
             // SAFETY: `va` is `SLEEP_CONTROL_REG` in the page acpid served for
             // it, which `resolve_power_off` mapped for pwrmgr's lifetime, so

@@ -281,13 +281,13 @@ Only public names resolve. A name whose cap carries authority is published seed-
 `vfsd.sessions`, `vfsd.sessions.test`, `memmgr.swap`, `memmgr.hold`, `logd.query`, `logd.follow`,
 `logd.control`, `logd.flush`, `logd.sessions`, `logd.sessions.test`, and each provider name whose
 badge carries a kind or rights bit, or whose SEND carries `GRANT` (today `pwrmgr.shutdown`,
-`pwrmgr.shutdown.test`, `acpid.power`, `acpid.power.test`, `timed.test`, `stopsrc.ctl.test`,
-`swapd.restore`, `sessiond.operator`, `sessiond.console`, `sessiond.shutdown` and `crashd.core`).
-`vfsd.deny` and `svcmgr.grant` carry no authority but are seed-only too: they are svctest's test
-twins, reached only through svctest's recipe. `vfsd.sessions` and `logd.sessions` are SENDs of the
-session-minter kind of vfsd and logd; sessiond's recipes seed both, and `timed` besides, and
-svctest's seeds `vfsd.sessions.test` and `logd.sessions.test`. vfsd and logd serve their
-session-minter labels on their minter kinds ([vfsd's IPC
+`pwrmgr.shutdown.test`, `pwrmgr.suspend`, `acpid.power`, `acpid.power.test`, `timed.test`,
+`stopsrc.ctl.test`, `swapd.restore`, `sessiond.operator`, `sessiond.console`, `sessiond.shutdown`
+and `crashd.core`). `vfsd.deny` and `svcmgr.grant` carry no authority but are seed-only too: they
+are svctest's test twins, reached only through svctest's recipe. `vfsd.sessions` and `logd.sessions`
+are SENDs of the session-minter kind of vfsd and logd; sessiond's recipes seed both, and `timed`
+besides, and svctest's seeds `vfsd.sessions.test` and `logd.sessions.test`. vfsd and logd serve
+their session-minter labels on their minter kinds ([vfsd's IPC
 interface](../../vfsd/docs/vfs-ipc-interface.md) § Session minter; [logd's IPC
 interface](../../logd/docs/ipc-interface.md) § Session minter), on which sessiond opens every
 session's vfsd endpoint and log endpoint. `svcmgr.grant` is a `SEND|GRANT` on svcmgr's own service

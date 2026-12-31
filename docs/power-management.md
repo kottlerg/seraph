@@ -8,37 +8,21 @@ architecture's test proves.
 
 ## Implementation Status
 
-No service asks for a sleep today. These parts of the path exist:
+Implemented on both architectures: a client that holds pwrmgr's suspend right asks for a sleep, the
+machine sleeps and wakes, and its devices come back. No recipe of the product seeds that right, so
+only the test recipes' processes ask
+([services/pwrmgr/README.md](../services/pwrmgr/README.md) § Suspend). The launch of a machine that
+can sleep is `cargo xtask run --suspend` ([build-system.md](build-system.md) § QEMU and Firmware).
 
-- The kernel's: the call, `SYS_SYSTEM_SLEEP` ([syscalls.md](../core/kernel/docs/syscalls.md)
-  § `SYS_SYSTEM_SLEEP`), with everything § The Sleep Entry, § The Monotonic Clock and § An event
-  that arrives before the sleep say the kernel does. The machine sleeps and wakes on both
-  architectures. ktest is its one caller.
-- devmgr's device phase, § Before the sleep and § After the wake. devmgr takes it on request, and
-  nothing but svctest requests it. Every kept driver suspends and resumes. The steps after the wake
-  have run only on machines that did not sleep.
-- acpid's event devices, § Wake Sources: a press of the control-method button powers the machine off
-  as the fixed button's does, on both architectures
-  ([services/acpid/README.md](../services/acpid/README.md) § Event devices). acpid's library also
-  gives which of these sources can wake the machine and the last take of § An event that arrives
-  before the sleep, which nothing calls until
-  [#1941](https://github.com/kottlerg/seraph/issues/1941).
-- The disk tier's pause, § What a client sees: swapd's requests wait in the suspended driver's
-  queue, and every process a wake runs through but acpid is a node of memmgr's system reserve
-  ([memmgr Memory Pool](../services/memmgr/docs/memory-pool.md#disk-tier) § Disk tier, **A system
-  sleep**).
+Design intent; not yet implemented:
 
-Design intent; not yet implemented: every other statement about a sleep in this document. The launch
-of a machine that can sleep exists, `cargo xtask run --suspend` ([build-system.md](build-system.md)
-§ QEMU and Firmware). The statements about what exists already (the driver restart, the IOMMU driver
-restart, the interrupt debt, S5, the power button) describe the code, and each links the document
-that owns it. § Evidence records what QEMU does, as measured with a throwaway EFI program that
-enters the sleep state itself.
+- the wall clock after a wake, § The Monotonic Clock and step 6 of § Overview: nobody has timed read
+  the clock again or logd its offset ([#72](https://github.com/kottlerg/seraph/issues/72));
+- the two test cases of § What the Tests Prove that it marks so
+  ([#1942](https://github.com/kottlerg/seraph/issues/1942)).
 
-The work left is v0.1.9's: acpid and pwrmgr
-([#1941](https://github.com/kottlerg/seraph/issues/1941)), the test cases
-([#1942](https://github.com/kottlerg/seraph/issues/1942)) and the wall clock
-([#72](https://github.com/kottlerg/seraph/issues/72)).
+§ Evidence records what QEMU does, as measured with a throwaway EFI program that enters the sleep
+state itself.
 
 ---
 
@@ -50,7 +34,7 @@ hibernation (S4), per-device runtime power states, idle states or frequency scal
 exists. S5, reset and the power button's shutdown are pwrmgr's and acpid's
 ([services/pwrmgr/README.md](../services/pwrmgr/README.md),
 [services/acpid/README.md](../services/acpid/README.md)). Each wire form and each bound's constant
-is owned by its component's documents once implemented.
+is owned by its component's documents.
 
 ---
 
@@ -394,15 +378,26 @@ without a volatile write cache
 to flush it in its `SUSPEND`.
 
 The shutdown must not depend on the disk that failed. The processes on this path (procmgr, memmgr,
-svcmgr, vfsd, devmgr, the IOMMU and `block` drivers, pwrmgr) hold no page that can be swapped out,
-and acpid's recipe takes `reserve = yes` to join them. pwrmgr is also the last resort. It asks
+svcmgr, vfsd, devmgr, the IOMMU and `block` drivers, acpid, pwrmgr) hold no page that can be swapped
+out. pwrmgr is also the last resort. It asks
 devmgr for the device phase one step at a time (§ Before the sleep), and devmgr answers each with
 whether another follows. No driver but the IOMMU's is started in a step, and that one from the copy
 devmgr keeps in memory. A step waits for one driver at most, for no longer than the 60 s of a
 `RESUME`, after the at most 10 s a withdrawal may hold it (§ Before the sleep), and reads no file,
 so the number of drivers does not enter pwrmgr's bound: it waits at most 180 s for one step, three
-times that, and takes devmgr for hung past it. Then pwrmgr aborts before the sleep, and after the
-wake it powers the machine off itself, with an abrupt end.
+times that, and takes devmgr for hung past it. Then pwrmgr aborts before the sleep. After the wake
+it powers the machine off itself, with an abrupt end, and so it does when a step of the abort is not
+answered within the same bound or finds no route for the interrupts: the devices are held, and
+nobody else brings them back. devmgr's own end of the phase, 60 s after its last answer (§ Before
+the sleep), covers an owner that went away and no more. It runs on the thread that takes the steps,
+so a devmgr that hangs in a step, or that died, never reaches it, and a phase that failed for want
+of an interrupt route has no end. The power-off needs no driver: it is the one pwrmgr holds for the
+death of a core service.
+
+That 60 s also bounds the time from devmgr's last step before the sleep to the kernel's call, during
+which acpid runs the firmware's `\_PTS`: past it devmgr would bring the devices back under a machine
+about to sleep. pwrmgr makes the call only within 45 s of that step's answer, and otherwise undoes
+the sleep.
 
 ### Abort
 
@@ -563,18 +558,22 @@ asks for a sleep type that QEMU ignores, and checks that the call is refused wit
 It proves the kernel's part of the two items below, and no more. Its launch passes `--suspend`;
 without it the machine offers no `\_S3_` and no SUSP, and the case skips.
 
-**The system.** Design intent; not yet implemented,
-[#1942](https://github.com/kottlerg/seraph/issues/1942). The suspend case is one case on both
-architectures: it asks for a sleep with a delay, the RTC's
-alarm wakes the machine, and every service answers. The abort case refuses a sleep after the device
-phase and checks that every driver serves again. What the suspend case proves differs, because of
-what QEMU's machines do:
+**The system.** svctest's `system_sleep` phase asks pwrmgr for a sleep with a delay on both
+architectures: the RTC's alarm wakes the machine, every driver serves again, and files load. On
+riscv64 it also asks for one without a delay, which pwrmgr refuses for want of a source once the
+device phase is over, so every driver goes through a real abort
+([services/svctest/README.md](../services/svctest/README.md)). The `shutdown` case adds a devmgr
+that dies at the wake, on both, and on x86-64 the button: a press that aborts, one that wakes and
+one that shuts down ([testing.md](testing.md) § Power button and § Failed wake). Design intent; not
+yet implemented, [#1942](https://github.com/kottlerg/seraph/issues/1942): a suspend case and an
+abort case of the whole system. What a sleep in a test proves differs, because of what QEMU's
+machines do:
 
-- **x86-64: a real loss of state.** QEMU resets every CPU and every device, so the case proves the
+- **x86-64: a real loss of state.** QEMU resets every CPU and every device, so a test proves the
   resume of the CPUs, the interrupt controllers, the IOMMU, the PCI configuration, the drivers and
   the clock. It proves nothing about real firmware or real devices. It boots the default OVMF
   build, not the Secure Boot one (§ Evidence).
-- **riscv64: the kernel's path and the wake.** OpenSBI's test device powers nothing down. The case
+- **riscv64: the kernel's path and the wake.** OpenSBI's test device powers nothing down. A test
   proves the call, the stop and restart of every hart, the restore of the hart's own state, which
   SUSP does lose, the wake by a device's interrupt through the APLIC and IMSIC, and the order of
   the device phases; it cannot show that a device or the IOMMU was restored, since none lost its

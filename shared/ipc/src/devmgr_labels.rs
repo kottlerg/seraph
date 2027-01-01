@@ -57,11 +57,15 @@ use crate::{
 /// driver of the class it restarts, until the restart's settle is done, or
 /// until the dead driver's withdrawal has taken 10 s of the query's time
 /// (docs/limits.md, `WITHDRAWAL_WAIT`): it is then answered from the drivers
-/// there are, and a later start signals [`WATCH_CLASS`]. devmgr bounds the
-/// queries and acpid requests that wait, per badge ([`ACPI_CALLERS`]) and in
-/// all, and replies [`super::devmgr_errors::BUSY`] to one past the bound, which
-/// its caller sends again ([`super::devmgr_busy::call`]). A query that
-/// names a served driver is answered at once.
+/// there are, and a later start signals [`WATCH_CLASS`]. A query received
+/// once devmgr has withdrawn a driver of the class for a system sleep waits,
+/// with no such limit, until the device phase is over and the settle of the
+/// driver's new instance is done; the 10 s count only while the withdrawal
+/// itself is under way. devmgr bounds the queries and acpid requests that
+/// wait, per badge ([`ACPI_CALLERS`]) and in all, and replies
+/// [`super::devmgr_errors::BUSY`] to one past the bound, which its caller
+/// sends again ([`super::devmgr_busy::call`]). A query that names a served
+/// driver is answered at once.
 ///
 /// The handler logs nothing: logd is a caller, blocked in this call
 /// outside its log loop, so a log call that waited on it here would deadlock.
@@ -638,7 +642,8 @@ pub const QUERY_HOST_BRIDGE: u64 = 30;
 /// or are under way as a system sleep's device phase opens
 /// (services/devmgr/docs/hotplug.md § ACPI Hotplug), which goes on;
 /// [`super::devmgr_errors::BUSY`] past the requests devmgr admits to wait for
-/// its control thread ([`ACPI_CALLERS`]);
+/// its control thread ([`ACPI_CALLERS`]), and for every request while the
+/// device phase of a system sleep is open;
 /// [`super::devmgr_errors::INVALID_REQUEST`] for an unknown event or a
 /// malformed address.
 pub const ACPI_HOTPLUG: u64 = 31;
@@ -922,16 +927,20 @@ pub const ACPI_AUTHORITY: Rights = Rights::bit::<5>();
 /// pwrmgr alone seeds, and svctest in its images.
 pub const SLEEP_AUTHORITY: Rights = Rights::bit::<6>();
 /// Right gating [`QUERY_DEVICE_PHASE`], and nothing else. Every holder has it
-/// alone: vfsd, for which init mints it from the devmgr-registry source it
-/// holds, and whoever seeds [`crate::published_names::DEVMGR_PHASE`], the
-/// seed-only name svcmgr publishes it as.
+/// alone: vfsd and procmgr, for which init mints it from the devmgr-registry
+/// source it holds; svcmgr, which mints its own from the source init hands it;
+/// whoever seeds [`crate::published_names::DEVMGR_PHASE`], the seed-only name
+/// svcmgr publishes it as; and each session's view service, to which sessiond,
+/// one of those, gives a copy (docs/capability-model.md).
 pub const PHASE_QUERY: Rights = Rights::bit::<7>();
 /// The threads of acpid that call devmgr, each with one request at a time: its
 /// evaluation thread and its hotplug thread. acpid makes exactly this many
 /// handles on its SEND, one per thread, and devmgr admits as many requests of
 /// one badge at a time to wait for its control thread or for a job, so an
 /// acpid that runs as built is refused [`super::devmgr_errors::BUSY`] only
-/// while other clients' requests wait.
+/// while other clients' requests wait, and, in the device phase of a system
+/// sleep, for what that phase does not serve: an [`ACPI_HOTPLUG`] throughout,
+/// and the interrupts of [`QUERY_ACPI_RESOURCES`] while the devices are asleep.
 pub const ACPI_CALLERS: usize = 2;
 
 /// Every right a client badge on the registry endpoint may carry.

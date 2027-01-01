@@ -19,7 +19,7 @@
 //! derivation, not the published name nor any consumer.
 //!
 //! A name whose cap carries authority is seed-only: `rootfs.root`, the
-//! six `devmgr.*` names, [`published_names::VFSD_MOUNT`](crate::published_names::VFSD_MOUNT),
+//! `devmgr.*` names, [`published_names::VFSD_MOUNT`](crate::published_names::VFSD_MOUNT),
 //! [`published_names::VFSD_SWAP`](crate::published_names::VFSD_SWAP),
 //! [`published_names::MEMMGR_SWAP`](crate::published_names::MEMMGR_SWAP),
 //! [`published_names::MEMMGR_HOLD`](crate::published_names::MEMMGR_HOLD),
@@ -34,9 +34,9 @@
 //! [`published_names::LOGD_SESSIONS_TEST`](crate::published_names::LOGD_SESSIONS_TEST), and
 //! each provider name whose badge has a bit from 48 to 63 set (a kind or a
 //! right) or whose entry carries `:grant` (today the entries carrying a right,
-//! `pwrmgr.shutdown`, `pwrmgr.shutdown.test`, `acpid.power`, `acpid.power.test`,
-//! `sessiond.operator`, `sessiond.console`, `sessiond.shutdown` and
-//! `crashd.core`, and the right-less
+//! `pwrmgr.shutdown`, `pwrmgr.shutdown.test`, `pwrmgr.suspend`, `acpid.power`,
+//! `acpid.power.test`, `sessiond.operator`, `sessiond.console`,
+//! `sessiond.shutdown` and `crashd.core`, and the right-less
 //! [`published_names::SWAPD_RESTORE`](crate::published_names::SWAPD_RESTORE),
 //! `timed.test` and `stopsrc.ctl.test`, which carry `:grant`) resolve only
 //! through a recipe's `seed = ...` line, and `QUERY_ENDPOINT` answers them

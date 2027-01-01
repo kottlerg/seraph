@@ -65,10 +65,12 @@ pub const RESET: u64 = 2;
 /// delivers it; one whose reply cannot be delivered (the caller died) is
 /// kept for the next `WAIT_EVENT`. A press of the fixed button that acpid had
 /// not delivered when it died stays latched in the hardware and is delivered
-/// by the restarted acpid, unless a `SLEEP` that returned cleared its status
-/// first; a press of a control-method button is lost with the acpid whose
-/// method reported it, and one signalled by an edge while no acpid runs can be
-/// lost too.
+/// by the restarted acpid, unless its status was cleared first: by a [`SLEEP`]
+/// that returned, by a [`SLEEP_PREPARE`], which takes the press it finds and
+/// keeps it in acpid's memory alone once it is refused for it, or by a
+/// [`SLEEP_LEFT`] after a wake; a press of a control-method button is lost with
+/// the acpid whose method reported it, and one signalled by an edge while no
+/// acpid runs can be lost too.
 /// One caller waits at a time: a `WAIT_EVENT` that arrives while
 /// another waits takes its place, and the earlier one is replied
 /// [`super::acpid_errors::SUPERSEDED`]. Replies

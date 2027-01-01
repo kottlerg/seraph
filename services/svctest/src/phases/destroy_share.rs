@@ -25,7 +25,7 @@
 //! The thread that measures runs at a strict-priority level
 //! ([`MEASURE_LEVEL`]), so the members do not keep it from a CPU, and a
 //! teardown's release, which runs in the fair class
-//! (`ipc::sched_policy::PROCMGR_RELEASE_PRIORITY`), does for one syscall at
+//! (`ipc::sched_policy::RELEASE_PRIORITY`), does for one syscall at
 //! most: on a machine of one CPU too, the phase sends its destroys and reads
 //! the stops while a child is torn down.
 

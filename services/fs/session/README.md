@@ -100,6 +100,12 @@ or it had no call for, goes to the process's reaper thread
 ([`shared/cap-reaper`](../../../shared/cap-reaper/README.md)), which gives a page back to memmgr
 once its capability is gone.
 
+- **The level.** A filesystem driver runs above the fair class, so its reaper makes the capability
+  syscalls at `RELEASE_PRIORITY` (20), the top of that class: a service below the driver waits for
+  one call of the revoke, and a client of the fair class shares the CPU with the rest of the tree's
+  end ([shared/cap-reaper/README.md](../../../shared/cap-reaper/README.md#the-level) § The level).
+  It gives a page back at the driver's level. The view service runs in the fair class, and its
+  reaper at the view service's level.
 - **What is done at the reply.** The record is gone, so the cookie, the open or the session names
   nothing, and the page is unmapped from the driver. A client that derived nothing has its page's
   charge back too; one that derived more than a call covers has it back once the reaper is through,

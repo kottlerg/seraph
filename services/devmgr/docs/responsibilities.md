@@ -612,7 +612,7 @@ derivation on RISC-V). Init's side of the transfer is summarized in [services/in
 | Memory (firmware tables) | Map (read-only) | Parse ACPI RSDP / Device Tree blob; broker read-only ACPI tables via `QUERY_ACPI_TABLE`; read the DMAR's VT-d units, scopes, and RMRRs on x86-64, and the RIMT's PCI IOMMUs and ID mappings on riscv64 |
 | Memory (boot modules, MODULE rounds) | As held by init | Boot-bundle driver images (virtio-blk and the IOMMU driver, `iommu-vtd` on x86-64 and `iommu-riscv` on riscv64) and any platform description table a root mount needs, untagged and held in `DevmgrCaps.modules`, and the boot-time policy (`/system/config/boot/policy.conf`), told by its name; a driver is spawned via `procmgr_labels::CREATE_PROCESS` by the declaration devmgr reads from it (above), a table is parsed, the policy is read into `DevmgrCaps::dma_confinement` and released; a module that is neither, or that fails to read, is logged and released. The IOMMU driver's module is released once devmgr has copied its image into contiguous pages it allocates, from which every restart spawns the driver |
 | svcmgr publish authority (Endpoint, SVCMGR_BUNDLE round) | Send, Grant (`PUBLISH_AUTHORITY` badge) | Register service caps in svcmgr's registry; held but unused today, reserved for future devmgr publications |
-| SchedControl (baseline, via `ProcessInfo`) | band `[1, 26]` (`sched_policy::DEVMGR_BAND_MAX`) | Place spawned drivers at their assigned levels (each driver of the boot tier from a boot module, the IOMMU driver and each PCI-bound one, at 26; every other driver, the serial, framebuffer and RTC drivers included, at 25 — the `CREATE_PRIORITY` field of each driver spawn) and set devmgr's own threads' priorities (the DMA thread at 26, the IOMMU fault-log thread at 24, through `std::os::seraph::thread::BuilderExt::spawn_at_priority`). Like every process, devmgr receives this from procmgr (`ProcessInfo.sched_control_cap`); init requests the deliberately-elevated ceiling (above devmgr's own level 24) via the create label's `CREATE_BAND_MAX` field |
+| SchedControl (baseline, via `ProcessInfo`) | band `[1, 26]` (`sched_policy::DEVMGR_BAND_MAX`) | Place spawned drivers at their assigned levels (each driver of the boot tier from a boot module, the IOMMU driver and each PCI-bound one, at 26; every other driver, the serial, framebuffer and RTC drivers included, at 25 — the `CREATE_PRIORITY` field of each driver spawn) and set devmgr's own threads' priorities (the DMA thread at 26, the IOMMU fault-log thread at 24, through `std::os::seraph::thread::BuilderExt::spawn_at_priority`; the reaper's thread at 20 for its capability syscalls, § Withdrawal). Like every process, devmgr receives this from procmgr (`ProcessInfo.sched_control_cap`); init requests the deliberately-elevated ceiling (above devmgr's own level 24) via the create label's `CREATE_BAND_MAX` field |
 
 IOMMU register regions are not pre-minted as distinct capabilities.
 `devmgr` discovers VT-d units from the DMAR, carves an `Mmio` cap for each
@@ -793,9 +793,11 @@ hotplug jobs, acpid and the system's sleep, waits for none of it. The thread giv
 each capability one bounded call (`SYS_CAP_REVOKE`, at most 256 capabilities,
 [docs/limits.md](../../../docs/limits.md)), which ends all a driver of the tree derives; what a call
 leaves, devmgr's reaper thread carries on
-([shared/cap-reaper](../../../shared/cap-reaper/README.md), `services/devmgr/src/ends.rs`), and it
-signals the control thread when an end a withdrawal waits for is done. The withdrawal is then *under
-way*: steps 1 to 4 have run, and the rest follow in later turns of the control loop. The room of the
+([shared/cap-reaper](../../../shared/cap-reaper/README.md), `services/devmgr/src/ends.rs`), in the
+fair class, below devmgr's level (that README's § The level), so a driver's copies keep no service
+from a CPU for longer than one call, and end later while services keep every CPU busy. It signals
+the control thread when an end a withdrawal waits for is done. The withdrawal is then *under way*:
+steps 1 to 4 have run, and the rest follow in later turns of the control loop. The room of the
 reaper's queue for every end a driver can owe is promised before the driver is started; a driver
 whose room cannot be had is not started, logged.
 

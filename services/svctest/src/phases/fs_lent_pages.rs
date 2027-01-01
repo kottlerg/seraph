@@ -15,7 +15,7 @@
 //! revoke, however much it derived.
 
 use std::os::seraph::{ReservedRange, current_ipc_buf, startup_info};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::bootstrap::Caps;
 use fs_session::lent::PAGES_PER_OPEN;
@@ -29,7 +29,7 @@ use crate::ipc_util::ns::ns_lookup;
 use crate::phases::fs_ipc::fatfs_slot_ceiling;
 use crate::phases::fs_sessions::{charge_handle, settles_to, sub_node};
 use crate::phases::node_handle::{node_usage, release_refused};
-use crate::phases::unmount::{assert_copies_end, derive_many};
+use crate::phases::unmount::{TREE, assert_copies_end_apart, derive_many, fund_copies};
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -589,32 +589,14 @@ fn fs_lent_pages_per_open_phase(_: &Caps)
     let _ = syscall::cap_delete(svctest);
 }
 
-/// Copies [`fs_lent_page_copies_end_apart_phase`] derives from a lent page's
-/// cap: a revoke to its end takes at least 64 calls, of at most 256
-/// capabilities each (core/kernel/docs/syscalls.md § `SYS_CAP_REVOKE`), where a
-/// request makes one.
-const DERIVED: usize = 16_384;
-
-/// The most rounds of that phase. The least time of each kind counts, and the
-/// rounds stop once the bound holds: a host that takes a CPU away for a round
-/// only adds rounds, and a driver that ends the copies itself needs svctest's
-/// own time in every one.
-const DERIVED_ROUNDS: u64 = 16;
-
-/// The release must take at most one part in this many of the time svctest's
-/// own revoke of as many copies takes. The release makes one of its 64 calls
-/// and takes one part in 15 (riscv64, emulated) to 24 (x86-64) of it, the
-/// request included, so the bound leaves a margin of over three.
-const RELEASE_SHARE: u32 = 4;
-
-/// The end of a lent page whose cap a client derived [`DERIVED`] copies from
-/// costs the driver's thread, and so its other clients, one call of the
-/// revoke: `FS_RELEASE_MEMORY` replies within one part in [`RELEASE_SHARE`] of
-/// the time svctest's own thread takes to revoke as many. Every copy ends all
-/// the same, and the page's charge leaves the session's node after them.
+/// The end of a lent page whose cap a client derived [`TREE`] copies from
+/// costs the driver's other clients, and every thread below the driver, one
+/// call of the revoke: `FS_RELEASE_MEMORY` replies while most of the copies
+/// still stand ([`assert_copies_end_apart`]). Every copy ends all the same, and
+/// the page's charge leaves the session's node after them.
 fn fs_lent_page_copies_end_apart_phase(_: &Caps)
 {
-    let what = "lent page copies";
+    let what = "fs_lent_page_copies_end_apart";
     let ipc_buf = current_ipc_buf();
     let svctest = svctest_dir_cap(ipc_buf);
     write_filled("lentcopy.bin", FREED);
@@ -626,42 +608,30 @@ fn fs_lent_page_copies_end_apart_phase(_: &Caps)
         fs_session(file, handle, ipc_buf).expect("lent page copies: FS_SESSION");
     let open = fs_open_in(file, session, ipc_buf).expect("lent page copies: FS_OPEN");
     let before = node_usage(node, what).2;
-    assert!(
-        std::os::seraph::fund_cspace_slot_budget(
-            startup_info().self_cspace,
-            CSPACE_MARGIN.saturating_add(DERIVED as u64)
-        ),
-        "{what}: funding svctest's CSpace"
-    );
+    fund_copies(TREE, what);
 
-    let (mut revoke, mut release) = (Duration::MAX, Duration::MAX);
-    let mut round = 0;
-    while round == 0 || (round < DERIVED_ROUNDS && release.saturating_mul(RELEASE_SHARE) > revoke)
-    {
-        round = round.saturating_add(1);
+    let release = move |round| {
+        let ipc_buf = current_ipc_buf();
         let (page, _) = fs_read_memory(open, 0, round, ipc_buf)
             .unwrap_or_else(|e| panic!("{what}: the read of round {round} replied {e:#x}"));
-        derive_many(page, syscall::RIGHTS_MEM_MAP, DERIVED, what);
-        let start = Instant::now();
-        syscall::cap_revoke_all(page).expect("lent page copies: svctest's own revoke");
-        revoke = revoke.min(start.elapsed());
-
-        let copies = derive_many(page, syscall::RIGHTS_MEM_MAP, DERIVED, what);
-        let start = Instant::now();
+        let mut copies = derive_many(page, syscall::RIGHTS_MEM_MAP, TREE, what);
+        let asked = Instant::now();
         let status = fs_release_memory(open, round, ipc_buf);
-        release = release.min(start.elapsed());
+        let answered = asked.elapsed();
         assert_eq!(
             status,
             ipc::fs_errors::SUCCESS,
             "{what}: FS_RELEASE_MEMORY of round {round}"
         );
-        assert_copies_end(&copies, what);
+        copies.push(page);
+        (copies, answered, ())
+    };
+    assert_copies_end_apart(what, release, move |round, ()| {
         assert!(
             settles_to(node, before, what),
             "{what}: the page of round {round} stayed charged after its copies ended"
         );
-        let _ = syscall::cap_delete(page);
-    }
+    });
     let _ = fs_close(open, ipc_buf);
     for cap in [open, session, liveness, file]
     {
@@ -670,17 +640,6 @@ fn fs_lent_page_copies_end_apart_phase(_: &Caps)
     release_refused(node, what);
     fs_remove(svctest, b"lentcopy.bin", ipc_buf).expect("lent page copies: remove");
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!(
-        "fs_lent_page_copies_end_apart: {DERIVED} copies, svctest's own revoke {} us, the release \
-         {} us, in {round} rounds",
-        revoke.as_micros(),
-        release.as_micros()
-    );
-    assert!(
-        release.saturating_mul(RELEASE_SHARE) <= revoke,
-        "{what}: the release took {release:?}, more than one part in {RELEASE_SHARE} of the \
-         {revoke:?} the revoke of {DERIVED} copies takes: the driver's thread ended them itself"
-    );
 }
 
 /// Whole pages [`image_read_fits_its_max`] reads of its file, one after

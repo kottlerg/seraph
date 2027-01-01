@@ -15,6 +15,7 @@
 
 use acpid::events::{Layout, Registers, Start};
 use acpid::power::{Derived, Place, ReducedRegister};
+use acpid::sleep::End;
 use aml::host::Width;
 use ipc::log_flush::Flush;
 use ipc::{acpid_labels, devmgr_labels};
@@ -25,6 +26,10 @@ use crate::devmgr::{CallError, Devmgr};
 /// The `_PIC` argument of the interrupt model acpid selects, the APIC
 /// model; the `_PRT` read before it is pushed as `PRT_PIC_MODE`.
 pub const APIC_MODEL: Option<u64> = Some(1);
+
+/// The kernel's sleep call takes the `SLP_TYP` values of the state's `\_Sx_`
+/// package.
+pub const SLEEP_BY_TYPE: bool = true;
 
 /// `PM1_CNT` bit 0, `SCI_EN`: the platform is in ACPI mode.
 const SCI_EN: u16 = 1;
@@ -231,6 +236,8 @@ pub struct Power
     sleep_status: Option<Register>,
     /// `RESET_REG` and its `RESET_VALUE`.
     reset: Option<(Register, u8)>,
+    /// The `SMI_CMD` port and its `ACPI_ENABLE` value ([`enable_acpi`]).
+    smi: Option<(u16, u8)>,
 }
 
 impl Power
@@ -307,7 +314,50 @@ impl Power
             sleep_control,
             sleep_status,
             reset,
+            smi: None,
         }
+    }
+
+    /// The kernel's sleep call has returned: return the platform to ACPI mode
+    /// when a wake left it in the legacy one, and, after a wake (`end`), clear
+    /// the `WAK_STS` of a hardware-reduced platform. A legacy platform's is one
+    /// of the event registers' ([`acpid::events::woke`]).
+    pub fn left_sleep(&self, end: End)
+    {
+        if let Some(pm1a) = self.pm1a
+            && !in_acpi_mode(pm1a)
+        {
+            self.switch_to_acpi(pm1a);
+        }
+        if end == End::Woke
+            && let Some(status) = self.sleep_status
+        {
+            status.write(acpid_labels::SLEEP_STATUS_WAK_STS);
+        }
+    }
+
+    /// Write `ACPI_ENABLE` to `SMI_CMD` and wait for `SCI_EN` in `pm1a`,
+    /// logging the outcome.
+    fn switch_to_acpi(&self, pm1a: Block)
+    {
+        let Some((port, value)) = self.smi
+        else
+        {
+            return std::os::seraph::log!(warn: "SCI_EN clear and no SMI_CMD to enable ACPI mode with");
+        };
+        // SAFETY: `port` is the FADT's `SMI_CMD` port, bound to the evaluation
+        // thread, the caller, by `enable_acpi`; writing `ACPI_ENABLE` to it is
+        // the switch the ACPI specification defines.
+        unsafe { outb(port, value) };
+        for _ in 0..ACPI_ENABLE_WAIT_MS
+        {
+            if in_acpi_mode(pm1a)
+            {
+                return std::os::seraph::log!("ACPI mode enabled");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::os::seraph::log!(warn: "SCI_EN still clear {ACPI_ENABLE_WAIT_MS} ms after ACPI_ENABLE");
     }
 
     /// Whether a sleep register is held, `PM1a_CNT` or `SLEEP_CONTROL_REG`,
@@ -694,50 +744,41 @@ fn fund_binding_table() -> bool
     .is_some()
 }
 
-/// Switch the platform into ACPI mode when `SCI_EN` is clear: write the
-/// FADT's `ACPI_ENABLE` value to `SMI_CMD` and wait for `SCI_EN`, read
-/// from the `PM1a` control block `power` holds. Binds `SMI_CMD` to
-/// `thread`, the calling thread. Each outcome is logged; a platform without
-/// the blocks is left as it is.
-pub fn enable_acpi(devmgr: &Devmgr, thread: u64, power: &Power)
+/// Whether the platform is in ACPI mode: `SCI_EN` of the control block `pm1a`.
+fn in_acpi_mode(pm1a: Block) -> bool
 {
-    let Some(pm1) = power.pm1a
+    // SAFETY: `pm1a.port` starts the two-port control block bound to this
+    // thread, the evaluation thread, at acquisition; the read has no side
+    // effect.
+    (unsafe { inw(pm1a.port) }) & SCI_EN != 0
+}
+
+/// Acquire `SMI_CMD` through `devmgr` into `power`, bound to `thread`, the
+/// calling thread, and switch the platform into ACPI mode when `SCI_EN` is
+/// clear: write the FADT's `ACPI_ENABLE` value to it and wait for `SCI_EN`,
+/// read from the `PM1a` control block `power` holds. The port is kept for a
+/// wake that leaves the platform in the legacy mode ([`Power::left_sleep`]).
+/// Each outcome is logged; a platform without the blocks is left as it is.
+pub fn enable_acpi(devmgr: &Devmgr, thread: u64, power: &mut Power)
+{
+    let Some(pm1a) = power.pm1a
     else
     {
         return std::os::seraph::log!(warn: "no PM1a control block");
     };
-    // SAFETY: `pm1.port` starts the two-port control block bound above; the
-    // read has no side effect.
-    let sci_en = || unsafe { inw(pm1.port) } & SCI_EN != 0;
-    if sci_en()
+    power.smi = match block(devmgr, devmgr_labels::ACPI_SMI_CMD)
+    {
+        Ok(smi) => u8::try_from(smi.value)
+            .ok()
+            .filter(|&value| value != 0 && bind_ports(thread, smi.cap))
+            .map(|value| (smi.port, value)),
+        Err(_) => None,
+    };
+    if in_acpi_mode(pm1a)
     {
         return std::os::seraph::log!("ACPI mode already enabled");
     }
-    let smi = match block(devmgr, devmgr_labels::ACPI_SMI_CMD)
-    {
-        Ok(smi) if smi.value != 0 && bind_ports(thread, smi.cap) => smi,
-        _ =>
-        {
-            return std::os::seraph::log!(warn: "SCI_EN clear and no SMI_CMD to enable ACPI mode with");
-        }
-    };
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "ACPI_ENABLE is the FADT's one-byte field"
-    )]
-    let value = smi.value as u8;
-    // SAFETY: `smi.port` is the FADT's `SMI_CMD` port, bound above; writing
-    // `ACPI_ENABLE` to it is the switch the ACPI specification defines.
-    unsafe { outb(smi.port, value) };
-    for _ in 0..ACPI_ENABLE_WAIT_MS
-    {
-        if sci_en()
-        {
-            return std::os::seraph::log!("ACPI mode enabled");
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    std::os::seraph::log!(warn: "SCI_EN still clear {ACPI_ENABLE_WAIT_MS} ms after ACPI_ENABLE");
+    power.switch_to_acpi(pm1a);
 }
 
 /// Read `width` bytes at I/O port `port`; `None` for a quadword, which

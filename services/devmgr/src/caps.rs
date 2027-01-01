@@ -63,7 +63,8 @@ pub mod kind
     pub const ACPI_REGION: u64 = 3;
     /// Round carrying the svcmgr publish-authority cap and the arch
     /// shutdown-authority cap (a full-rights `IoPort` derivation on
-    /// x86-64, a Reset-only `SbiControl` derivation on RISC-V).
+    /// x86-64, an `SbiControl` derivation with the Reset and Suspend rights
+    /// on RISC-V).
     /// One-shot, always terminal.
     pub const SVCMGR_BUNDLE: u64 = 4;
     /// Round carrying bootloader-discovered framebuffer geometry
@@ -104,7 +105,7 @@ pub struct Firmware
     pub acpi_regions: Vec<AcpiRegion>,
 
     /// Arch authority caps from the `SVCMGR_BUNDLE` round: the full-rights
-    /// `IoPort` on x86-64, the Reset-only `SbiControl` on RISC-V (see
+    /// `IoPort` on x86-64, the `SbiControl` with Reset and Suspend on RISC-V (see
     /// `arch::current::ArchCaps`).
     pub arch: crate::arch::current::ArchCaps,
 
@@ -572,8 +573,9 @@ fn bootstrap_rounds(
                 //           a zero slot indicates init's derive failed and
                 //           is treated as a bootstrap fatal).
                 // caps[1] = arch shutdown-authority cap: full-rights
-                //           IoPort derivation on x86-64, Reset-only
-                //           SbiControl derivation on RISC-V. Same slot
+                //           IoPort derivation on x86-64, SbiControl
+                //           derivation with the Reset and Suspend rights on
+                //           RISC-V. Same slot
                 //           either way; `arch::current::ArchCaps`
                 //           stores it.
                 if round.cap_count < 1 || round.caps[0] == 0

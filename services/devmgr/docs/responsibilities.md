@@ -518,8 +518,9 @@ responsibilities are:
   table tree (RSDP → XSDT). `QUERY_ACPI_TABLE` locates a table by
   signature or physical address and serves a read-only view of it (devmgr
   reads only the directory and table headers to locate it).
-  `QUERY_SHUTDOWN_DEVICE` serves the shutdown-actuator cap pwrmgr needs on
-  RISC-V, a Reset-only `SbiControl` derivation; on x86-64 it replies
+  `QUERY_SHUTDOWN_DEVICE` serves the cap pwrmgr needs on RISC-V to power off,
+  reboot and enter a system sleep, an `SbiControl` derivation with the Reset and
+  Suspend rights; on x86-64 it replies
   `NO_DEVICE`, since pwrmgr powers off and resets through acpid and devmgr
   serves it no port. On every call the cap is re-derived from the `SbiControl`
   cap devmgr holds, so nothing is consumed and a restarted pwrmgr re-acquires it cleanly.
@@ -553,11 +554,11 @@ responsibilities are:
   34 to 36) take the device phase of
   [docs/power-management.md](../../../docs/power-management.md#devices) § Devices one step at a
   time, on the control thread. They are gated on `SLEEP_AUTHORITY`, which only the seed-only
-  `devmgr.sleep` cap carries, seeded by svctest's recipes alone. From the first step to the last
-  answer devmgr runs no bind pass, restart or hotplug job, leaving each posted for the phase's end,
-  answers `ACPI_HOTPLUG` and, while no IOMMU unit may be called, the requests for the SCI and an
-  event device's interrupt with `BUSY`, and it keeps the poller off the slots from the save of the
-  configuration space on.
+  `devmgr.sleep` cap carries, seeded by pwrmgr's recipe and svctest's alone. From the first step to
+  the last answer devmgr runs no bind pass, restart or hotplug job, leaving each posted for the
+  phase's end, answers `ACPI_HOTPLUG` and, while no IOMMU unit may be called, the requests for the
+  SCI and an event device's interrupt with `BUSY`, and it keeps the poller off the slots from the
+  save of the configuration space on.
 - **Handle hotplug** — devmgr finds the PCI Express hotplug slots in the boot scan and manages
   each under a native-control grant (its host bridge's `_OSC`, or the platform description
   table's `pcie_native_hotplug`). A poller thread reads each managed slot's Slot Status every
@@ -596,9 +597,10 @@ trust-store),
 untagged: the driver images, any platform description table, and the boot-time policy; a cap-less
 `FRAMEBUFFER_INFO` round carries the framebuffer geometry (a zero base means no framebuffer); and
 the terminal `SVCMGR_BUNDLE` round carries the svcmgr publish cap and the arch shutdown-authority
-cap (a full-rights derivation of init's root `IoPort` on x86-64, a Reset-only `SbiControl`
-derivation on RISC-V). Init's side of the transfer is summarized in [services/init/docs/bootstrap.md
-§ Per-stage authority transfers](../../init/docs/bootstrap.md#per-stage-authority-transfers). See
+cap (a full-rights derivation of init's root `IoPort` on x86-64, an `SbiControl` derivation with the
+Reset and Suspend rights on RISC-V). Init's side of the transfer is summarized in
+[services/init/docs/bootstrap.md § Per-stage authority
+transfers](../../init/docs/bootstrap.md#per-stage-authority-transfers). See
 [docs/capability-model.md](../../../docs/capability-model.md) for capability type definitions and
 [docs/device-management.md](../../../docs/device-management.md) for how devmgr uses them.
 
@@ -608,7 +610,7 @@ derivation on RISC-V). Init's side of the transfer is summarized in [services/in
 | Mmio (one per boot-provided aperture) | Map, Write | Per-device BAR / register caps derived from it, over ranges devmgr gives out once, for drivers, and into each IOMMU unit's register cap (a VT-d unit's register page, a RISC-V IOMMU's BAR 0 page), which devmgr delivers to the IOMMU driver, keeping its own for a restart; the ECAM windows carved from them stay devmgr's, from which it derives the configuration page of each function devmgr binds a driver to, which devmgr keeps to write its Command register (above) |
 | Interrupt (full-rights derivation of init's root IRQ range) | Notify, Mint | Per-line Interrupt caps derived from it (`SYS_CAP_DERIVE` with a range), each routed with `SYS_IRQ_ROUTE` when derived and kept for the boot, whose derivations are delegated to drivers; mint message-signaled targets with `SYS_IRQ_MSG_ALLOC` through a copy carrying `RIGHTS_IRQ_MINT` alone, derived at startup ([docs/device-management.md](../../../docs/device-management.md#message-signaled-interrupts) § Message-Signaled Interrupts) |
 | IoPort (x86-64, full-rights derivation of init's root) | Use / carve | Carve narrow per-driver port caps (a platform record's `IoPort` resource, such as CMOS or COM1) and acpid's FADT register-block ports |
-| SbiControl (RISC-V, Reset) | Reset | Steady-state holder of the platform power-state SBI authority (init is reaped); broker a Reset-only derivation to pwrmgr for SBI SRST shutdown / reboot |
+| SbiControl (RISC-V) | Reset, Suspend | Steady-state holder of the platform power-state SBI authority (init is reaped); broker a derivation with both rights to pwrmgr for SBI SRST shutdown / reboot and the kernel's sleep call |
 | Memory (firmware tables) | Map (read-only) | Parse ACPI RSDP / Device Tree blob; broker read-only ACPI tables via `QUERY_ACPI_TABLE`; read the DMAR's VT-d units, scopes, and RMRRs on x86-64, and the RIMT's PCI IOMMUs and ID mappings on riscv64 |
 | Memory (boot modules, MODULE rounds) | As held by init | Boot-bundle driver images (virtio-blk and the IOMMU driver, `iommu-vtd` on x86-64 and `iommu-riscv` on riscv64) and any platform description table a root mount needs, untagged and held in `DevmgrCaps.modules`, and the boot-time policy (`/system/config/boot/policy.conf`), told by its name; a driver is spawned via `procmgr_labels::CREATE_PROCESS` by the declaration devmgr reads from it (above), a table is parsed, the policy is read into `DevmgrCaps::dma_confinement` and released; a module that is neither, or that fails to read, is logged and released. The IOMMU driver's module is released once devmgr has copied its image into contiguous pages it allocates, from which every restart spawns the driver |
 | svcmgr publish authority (Endpoint, SVCMGR_BUNDLE round) | Send, Grant (`PUBLISH_AUTHORITY` badge) | Register service caps in svcmgr's registry; held but unused today, reserved for future devmgr publications |

@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
 use driver_power::Failed;
-use virtio_blk::Geometry;
+use virtio_blk::{Geometry, LineBinding, LineCalls};
 use virtio_core::bootstrap::DeviceInterrupt;
 use virtio_core::pci::{ConfigError, PciTransport};
 use virtio_core::virtqueue;
@@ -189,6 +189,116 @@ pub struct Setup
     pub interrupt: DeviceInterrupt,
 }
 
+/// Bind `cap` to `notification` in `mode`; whether it is bound. One that is
+/// bound to it already stays so.
+fn register(cap: u64, notification: u64, mode: u64) -> bool
+{
+    syscall::irq_register(cap, notification, mode)
+        .inspect_err(|e| std::os::seraph::log!(error: "irq_register failed, err={e}"))
+        .is_ok()
+}
+
+/// The calls that bind a wired line to the notification.
+pub struct WiredLine
+{
+    notification: u64,
+    /// The mode the line is routed in.
+    mode: u64,
+}
+
+impl LineCalls for WiredLine
+{
+    fn derive(&mut self, line: u64) -> Option<u64>
+    {
+        syscall::cap_derive(line, syscall::RIGHTS_IRQ_NOTIFY)
+            .inspect_err(|e| {
+                std::os::seraph::log!(error: "interrupt capability not derived, err={e}");
+            })
+            .ok()
+    }
+
+    fn register(&mut self, cap: u64) -> bool
+    {
+        register(cap, self.notification, self.mode)
+    }
+
+    fn acknowledge(&mut self, cap: u64)
+    {
+        let _ = syscall::irq_ack(cap);
+    }
+
+    fn delete(&mut self, cap: u64) -> bool
+    {
+        syscall::cap_delete(cap).is_ok()
+    }
+}
+
+/// The device's interrupt as the driver binds it to its notification.
+pub enum BoundInterrupt
+{
+    /// A wired line, which other devices can share, bound while the device
+    /// serves.
+    Wired
+    {
+        line: LineBinding<WiredLine>,
+        mode: u64,
+    },
+    /// An MSI-X vector, which is the device's alone and owes no
+    /// acknowledgement, bound for good.
+    MsiX
+    {
+        cap: u64, notification: u64
+    },
+}
+
+impl BoundInterrupt
+{
+    /// `interrupt`, which devmgr delivered, not yet bound to `notification`.
+    pub const fn new(interrupt: DeviceInterrupt, notification: u64) -> Self
+    {
+        match interrupt
+        {
+            DeviceInterrupt::Wired { cap, mode } => Self::Wired {
+                line: LineBinding::new(WiredLine { notification, mode }, cap),
+                mode,
+            },
+            DeviceInterrupt::MsiX { cap } => Self::MsiX { cap, notification },
+        }
+    }
+
+    /// Bind the interrupt if it is not bound, and return it with the capability
+    /// that is, for the interrupt-service thread to acknowledge through. The
+    /// first acknowledgement is made here, which unmasks a wired line at the
+    /// controller (I/O APIC or APLIC); an MSI-X target is never masked.
+    ///
+    /// # Errors
+    /// The interrupt is not bound.
+    pub fn bind(&mut self) -> Result<DeviceInterrupt, Failed>
+    {
+        match self
+        {
+            Self::Wired { line, mode } =>
+            {
+                let cap = line.bind()?;
+                Ok(DeviceInterrupt::Wired { cap, mode: *mode })
+            }
+            Self::MsiX { cap, notification } => register(*cap, *notification, 0)
+                .then_some(DeviceInterrupt::MsiX { cap: *cap })
+                .ok_or(Failed),
+        }
+    }
+
+    /// Unbind a wired line ([`LineBinding::unbind`]).
+    fn unbind(&mut self) -> Result<(), Failed>
+    {
+        match self
+        {
+            Self::Wired { line, .. } => line.unbind(),
+            Self::MsiX { .. } => Ok(()),
+        }
+    }
+}
+
 /// The interrupt-service thread, as the service loop stops it while the device
 /// is down and starts it again.
 pub struct IsrThread
@@ -197,8 +307,9 @@ pub struct IsrThread
     pub notification: u64,
     /// The thread says here that it has stopped.
     pub stopped: Receiver<()>,
-    /// The thread waits here, stopped, for its start.
-    pub start: Sender<()>,
+    /// The thread waits here, stopped, for its start, with the interrupt it is
+    /// to serve.
+    pub start: Sender<DeviceInterrupt>,
     pub parked: bool,
 }
 
@@ -217,13 +328,14 @@ impl IsrThread
         self.parked
     }
 
-    /// Have a stopped thread serve again. An interrupt delivered meanwhile is
-    /// still pending on the notification, and is acknowledged now.
-    fn unpark(&mut self) -> bool
+    /// Have a stopped thread serve `interrupt`, which is bound again. A delivery
+    /// still pending on the notification from before the stop is served as one
+    /// with nothing behind it.
+    fn unpark(&mut self, interrupt: DeviceInterrupt) -> bool
     {
         if self.parked
         {
-            self.parked = self.start.send(()).is_err();
+            self.parked = self.start.send(interrupt).is_err();
         }
         !self.parked
     }
@@ -233,7 +345,9 @@ impl BlkRuntime<'_>
 {
     /// Take the device down for a system sleep, with no request in flight:
     /// reset it, then stop the interrupt-service thread, in that order, so no
-    /// interrupt of the device comes after the last one the thread acknowledges.
+    /// interrupt of the device comes after the last one the thread acknowledges,
+    /// then unbind a wired line, on which another device's still can
+    /// ([`LineBinding`]).
     ///
     /// # Errors
     /// The device is not quiet.
@@ -249,12 +363,20 @@ impl BlkRuntime<'_>
             std::os::seraph::log!(error: "suspend failed, interrupt-service thread not stopped");
             return Err(Failed);
         }
+        // The unbind derives a capability, which needs one slot; the derivation says
+        // whether there is one.
+        let _ = crate::headroom::hold();
+        if self.interrupt.unbind().is_err()
+        {
+            std::os::seraph::log!(error: "suspend failed, interrupt line not unbound");
+            return Err(Failed);
+        }
         Ok(())
     }
 
-    /// Set the device up again after [`Self::take_down`], and only then start
-    /// the interrupt-service thread. One that lost a request before the sleep is
-    /// reset alone, and serves no transfer after it either.
+    /// Set the device up again after [`Self::take_down`], and only then bind its
+    /// interrupt and start the interrupt-service thread. One that lost a request
+    /// before the sleep is reset alone, and serves no transfer after it either.
     ///
     /// # Errors
     /// The device does not serve as it did.
@@ -275,7 +397,13 @@ impl BlkRuntime<'_>
             std::os::seraph::log!(error: "resume failed, {e}");
             return Err(Failed);
         }
-        if !self.isr.unpark()
+        let Ok(interrupt) = self.interrupt.bind()
+        else
+        {
+            std::os::seraph::log!(error: "resume failed, interrupt not bound");
+            return Err(Failed);
+        };
+        if !self.isr.unpark(interrupt)
         {
             std::os::seraph::log!(error: "resume failed, interrupt-service thread gone");
             return Err(Failed);

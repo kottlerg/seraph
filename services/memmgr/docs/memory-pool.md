@@ -1963,7 +1963,7 @@ is the node of a process created with procmgr's reserve creation flag (`CREATE_R
 procmgr honours only from a reserve creator, as it does `CREATE_PHYS_ACCESS`. A process a reserve
 creator creates without the flag is outside the reserve, so svcmgr's services are outside it unless
 the recipe's `reserve = yes` has svcmgr pass the flag, as oomd's, sessiond's, crashd's, logd's,
-swapd's and pwrmgr's do
+swapd's, pwrmgr's and acpid's do
 ([services/svcmgr/docs/service-definitions.md](../../svcmgr/docs/service-definitions.md) §
 `reserve`). The servers a reserve service's restart reads its binary through are reserve nodes
 too: devmgr creates the block drivers in the reserve, and vfsd creates the root mount's filesystem
@@ -3002,9 +3002,8 @@ oomd go on freeing memory; only the write-out does not.
 No process a wake runs through may wait on such a fault, or be refused memory while the pool stands
 at the growth floor and nothing can leave for disk. Each is therefore a reserve node, whose chunks
 are never evicted: devmgr, svcmgr, vfsd, the root mount's filesystem driver, the `block` drivers,
-the IOMMU driver, whose next instance the wake starts, swapd and pwrmgr. memmgr and procmgr are
-reserve nodes too, and have no pager. acpid is not one yet
-([#1941](https://github.com/kottlerg/seraph/issues/1941)). The `tpm` and `rtc` drivers are kept
+the IOMMU driver, whose next instance the wake starts, swapd, acpid and pwrmgr. memmgr and procmgr
+are reserve nodes too, and have no pager. The `tpm` and `rtc` drivers are kept
 through a sleep outside the reserve: devmgr suspends them before the disks and resumes them after,
 so neither has work to do while a disk is held.
 

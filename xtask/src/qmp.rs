@@ -299,6 +299,15 @@ pub fn powerdown(socket: &Path, timeout: Duration) -> Result<String>
     client.wait_shutdown(timeout)
 }
 
+/// Press the guest's power button as [`powerdown`] does, and wait for nothing.
+pub fn press_power_button(socket: &Path) -> Result<()>
+{
+    let mut client = Client::connect(socket)?;
+    client.send(r#"{"execute":"system_powerdown"}"#)?;
+    client.read_result().context("system_powerdown")?;
+    Ok(())
+}
+
 /// Run the human monitor's `command`, for what QMP has no command of its own,
 /// and return its trimmed answer: empty from a command that has nothing to say.
 pub fn monitor(socket: &Path, command: &str) -> Result<String>

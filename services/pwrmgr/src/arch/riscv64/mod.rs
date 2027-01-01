@@ -3,16 +3,18 @@
 
 // services/pwrmgr/src/arch/riscv64/mod.rs
 
-//! RISC-V platform shutdown and reboot via the SBI SRST extension.
+//! RISC-V platform shutdown and reboot via the SBI SRST extension, and the
+//! authority of its sleep, SBI SUSP.
 //!
 //! pwrmgr owns the actuation; devmgr owns the `SbiControl` authority. At
-//! startup pwrmgr asks devmgr for a Reset-only derivation of it via
-//! [`devmgr_labels::QUERY_SHUTDOWN_DEVICE`], then forwards an SBI
-//! `system_reset` call through the kernel to M-mode firmware. The
+//! startup pwrmgr asks devmgr for a derivation of it with the Reset
+//! and Suspend rights via [`devmgr_labels::QUERY_SHUTDOWN_DEVICE`], then
+//! forwards an SBI `system_reset` call through the kernel to M-mode firmware;
+//! the kernel's sleep call takes it too. The
 //! `SbiControl` cap gates kernel-side acceptance; pwrmgr's cap-gating
 //! gates the userspace IPC. acpid serves no power request on RISC-V; its
-//! `acpid.power` seed is for the power button alone
-//! ([`crate::power_button`]).
+//! `acpid.power` seed is for the power button ([`crate::power_button`]) and
+//! the sleep ([`crate::system_sleep`]).
 
 use crate::caps::Bootstrap;
 use ipc::{IpcMessage, devmgr_errors, devmgr_labels, reply};
@@ -34,16 +36,16 @@ pub(crate) const ACTUATION_BOUND_MS: u32 = 0;
 /// serving.
 const DEVMGR_CALL_TIMEOUT_MS: u32 = 30_000;
 
-/// Resolved shutdown actuation state: a Reset-only derivation of devmgr's
-/// `SbiControl` cap, acquired once at startup and held for pwrmgr's
-/// lifetime.
+/// Resolved shutdown actuation state: a derivation of devmgr's `SbiControl` cap
+/// with the Reset and Suspend rights, acquired once at startup and held for
+/// pwrmgr's lifetime.
 #[derive(Clone, Copy)]
 pub struct Actuator
 {
     sbi_control_cap: u64,
 }
 
-/// Resolve the SBI SRST authority from devmgr through the
+/// Resolve the SBI authority from devmgr through the
 /// `devmgr.shutdown` seed, which is then deleted. Returns `None` if the seed
 /// is absent, the query fails or is not answered within
 /// [`DEVMGR_CALL_TIMEOUT_MS`], or devmgr's reply is not the one capability:
@@ -85,6 +87,15 @@ pub fn resolve(bootstrap: &Bootstrap, ipc_buf: *mut u64) -> Option<Actuator>
 pub struct PowerOff
 {
     sbi_control_cap: u64,
+}
+
+impl PowerOff
+{
+    /// The authority of the kernel's sleep call: the derivation's Suspend right.
+    pub fn sleep_authority(&self) -> u64
+    {
+        self.sbi_control_cap
+    }
 }
 
 /// The core-death power-off from `actuator`, the SRST authority resolved at

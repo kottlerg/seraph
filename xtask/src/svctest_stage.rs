@@ -1813,9 +1813,9 @@ mod tests
             (
                 PWRMGR_RECIPE,
                 &[(
-                    "provides = pwrmgr.shutdown:client+shutdown",
-                    "provides = pwrmgr.shutdown:client+shutdown pwrmgr.deny:client \
-                     pwrmgr.shutdown.test:client+shutdown:grant",
+                    "provides = pwrmgr.shutdown:client+shutdown pwrmgr.suspend:client+suspend",
+                    "provides = pwrmgr.shutdown:client+shutdown pwrmgr.suspend:client+suspend \
+                     pwrmgr.deny:client pwrmgr.shutdown.test:client+shutdown:grant",
                 )],
             ),
             (

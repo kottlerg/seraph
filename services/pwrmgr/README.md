@@ -1,6 +1,6 @@
 # pwrmgr
 
-Userspace power manager. Owns the platform shutdown and reboot path.
+Userspace power manager. Owns the platform's shutdown, reboot and system sleep.
 
 ---
 
@@ -11,18 +11,20 @@ pwrmgr/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── main.rs       # Entry, bootstrap, IPC dispatch loop, cap-gating, the core-death power-off
+    ├── main.rs       # Entry, bootstrap, the receivers' request dispatch, the core-death power-off
     ├── lib.rs        # Host-tested library: the modules below
     ├── guard.rs      # The allocation guard the core-death power-off runs under
     ├── core_death.rs # The core-death queue's entries: the member and the exit reason
     ├── power_off.rs  # The register the x86-64 core-death power-off writes, from QUERY_SLEEP
-    ├── power_button.rs # The power-button thread: acpid's WAIT_EVENT, and the power-off on a press
+    ├── power_button.rs # The power-button thread: acpid's WAIT_EVENT, and what a press does
+    ├── suspend.rs    # The order of a system sleep and its undoing; what a press means during one
+    ├── system_sleep.rs # SUSPEND: the calls on devmgr, acpid and the kernel, and their bounds
     ├── events.rs     # The power-button thread's watch: each WAIT_EVENT answer, the pause
-    ├── caps.rs       # svcmgr bootstrap: the service endpoint, four seeds, the core-death queue
+    ├── caps.rs       # svcmgr bootstrap: the service endpoint, five seeds, the core-death queue
     └── arch/
         ├── mod.rs         # Arch dispatch: `arch::current` (Actuator, resolve,
         │                  # shutdown, reboot, PowerOff,
-        │                  # resolve_power_off, power_off_now)
+        │                  # resolve_power_off, power_off_now, sleep_authority)
         ├── x86_64/mod.rs  # acpid's SLEEP(5) and RESET;
         │                  # PM1a_CNT or SLEEP_CONTROL_REG from acpid's QUERY_SLEEP
         │                  # and the S5 write
@@ -34,11 +36,11 @@ pwrmgr/
 ## Responsibilities
 
 pwrmgr owns the shutdown *interpretation*. devmgr is the hardware authority, and acpid
-([services/acpid/README.md](../acpid/README.md)) holds the ACPI registers and runs the AML;
-pwrmgr reads no table. The one hardware cap it holds of its own is for the death of a core service
-(below): on x86-64 a derivation of acpid's capability over `PM1a_CNT`, or over
-`SLEEP_CONTROL_REG` on a hardware-reduced platform. Each architecture powers
-off and reboots through one of its two seeds:
+([services/acpid/README.md](../acpid/README.md)) holds the ACPI registers and runs the AML; pwrmgr
+reads no table. The one hardware cap it holds of its own on x86-64 is for the death of a core
+service (below) and for the kernel's sleep call (§ Suspend): a derivation of acpid's capability over
+`PM1a_CNT`, or over `SLEEP_CONTROL_REG` on a hardware-reduced platform. Each architecture powers off
+and reboots through one of its two seeds:
 
 - **x86-64** — pwrmgr powers off with acpid's `SLEEP` of state S5 and reboots with acpid's `RESET`
   (the FADT's `RESET_REG`), through the `acpid.power` seed ([acpid § Power
@@ -46,11 +48,11 @@ off and reboots through one of its two seeds:
   at error level at startup and serves degraded; a harness boot still passes on its marker then, and
   only stays up until its timeout. It deletes the `devmgr.shutdown` seed at startup.
 - **RISC-V** — `devmgr_labels::QUERY_SHUTDOWN_DEVICE` on the `devmgr.shutdown` seed serves a
-  Reset-only derivation of devmgr's `SbiControl` cap
+  derivation of devmgr's `SbiControl` cap with the Reset and Suspend rights
   ([devmgr](../devmgr/docs/responsibilities.md#responsibilities)), which authorises forwarding
-  `system_reset` through the kernel to M-mode firmware. A devmgr that does not answer within 30 s
-  (`DEVMGR_CALL_TIMEOUT_MS`) leaves pwrmgr serving degraded. pwrmgr keeps the `acpid.power` seed for
-  the power button (below).
+  `system_reset` through the kernel to M-mode firmware, and the kernel's sleep call (§ Suspend). A
+  devmgr that does not answer within 30 s (`DEVMGR_CALL_TIMEOUT_MS`) leaves pwrmgr serving degraded.
+  pwrmgr keeps the `acpid.power` seed for the power button (below).
 
 pwrmgr takes each reply of acpid, devmgr and sessiond through the reply gate (`ipc::reply`): a reply
 its protocol does not allow is malformed, and every capability it delivered is deleted, so none of
@@ -67,22 +69,31 @@ It exposes a small IPC surface (`shared/ipc/src/pwrmgr_labels.rs`):
 - `REBOOT` — cold reboot the platform (the FADT's `RESET_REG` through acpid on x86-64, SBI SRST
   type 1 on RISC-V). `cargo xtask test shutdown --cause reboot` checks it on both
   ([docs/testing.md](../../docs/testing.md#reboot-shutdown-case) § Reboot).
+- `SUSPEND` — put the machine to sleep and answer once it is awake with its devices back
+  (§ Suspend).
+
+Two receivers (`WORKERS`) serve the endpoint, since a `SUSPEND` keeps its receiver for as long as
+the sleep lasts and a `SHUTDOWN` is served meanwhile. One end of the system runs at a time, whoever
+asks: a second waits until the first has failed.
 
 pwrmgr also acts on the power button, on both architectures by the same code
 (`src/power_button.rs`). A thread of its own calls acpid's `WAIT_EVENT` through `acpid.power` with
 no bound ([acpid § Events](../acpid/README.md#events)); on a press it logs
-`power button: shutting down` and powers off as `SHUTDOWN` does. A `NO_DEVICE` reply (acpid has no
+`power button: shutting down` and powers off as `SHUTDOWN` does, unless a sleep is under way
+(§ Suspend). A `NO_DEVICE` reply (acpid has no
 source that can report a press) ends the thread, logged, and pwrmgr goes on serving its labels;
 QEMU's riscv64 `virt` machine, which has no power button, gives that reply. Without the
 `acpid.power` seed, or an actuator, pwrmgr starts no thread. Whatever else ends a call (a press
 whose power-off did not take effect, acpid dying while holding it, a later `WAIT_EVENT` taking its
 place, or a reply that is malformed or names no event), the next one is made one second later
 (`WAIT_EVENT_RETRY`), so no answer of acpid's makes the thread spin; acpid keeps an event that comes
-in between, and a run of failed calls is logged once.
+in between, and a run of failed calls is logged once. After a press that a sleep dropped or that
+ended one, the next call is made after 20 ms (`PRESS_RETRY`): a press is judged when it is
+collected, so one made in the pause would else be judged once the sleep's window is over.
 `cargo xtask test shutdown --cause power-button` checks the press
 ([docs/testing.md](../../docs/testing.md#power-button-shutdown-case) § Power button) on x86-64.
 
-For both labels, on the success path the platform powers off or resets and
+For `SHUTDOWN` and `REBOOT`, on the success path the platform powers off or resets and
 no reply is delivered. A reply only arrives when the request is rejected (see
 the request gate below), when pwrmgr cannot act on it (no actuator was
 resolved at startup, so it serves degraded), when acpid refuses it or does not answer it within
@@ -140,18 +151,20 @@ compile-time check in `src/main.rs` holds the sum to half of
 `pwrmgr_labels::SHUTDOWN_ANSWER_TIMEOUT_MS` (90 s), which svcmgr waits for the answer.
 
 pwrmgr takes every request through the request gate against `pwrmgr_labels::TABLE`
-([docs/ipc-design.md](../../docs/ipc-design.md) § Request Contract): both labels need
-`pwrmgr_labels::SHUTDOWN_AUTHORITY` (right 0 of the client kind), `SHUTDOWN` carries one word and
-`REBOOT` none, and neither carries a cap. Any other request is refused `REQUEST_REFUSED`.
+([docs/ipc-design.md](../../docs/ipc-design.md) § Request Contract): `SHUTDOWN` and `REBOOT` need
+`pwrmgr_labels::SHUTDOWN_AUTHORITY` (right 0 of the client kind) and `SUSPEND` needs
+`pwrmgr_labels::SUSPEND_AUTHORITY` (right 1), neither right admitting the other's labels. `SHUTDOWN`
+and `SUSPEND` carry one word and `REBOOT` none, and none carries a cap. Any other request is refused
+`REQUEST_REFUSED`.
 
 pwrmgr owns the death of the core set, svcmgr, memmgr and procmgr
 ([docs/supervision.md](../../docs/supervision.md#core-set-and-system-death) § Core Set and System
-Death). It waits on one wait set over its service endpoint and the receive-only derivation of the
-core-death queue that svcmgr serves it (Cap flow below), on which svcmgr has bound the death
-observers of all three ([docs/supervision.md](../../docs/supervision.md#observing-the-core-set)
-§ Observing the Core Set). An entry on the queue is a core death, and pwrmgr powers the platform
-off at once, by a path that needs none of the dead member's pages and no service but a bounded wait
-on logd:
+Death). Its main thread serves no request; it waits on one wait set over the notification a failed
+wake signals (§ Suspend) and the receive-only derivation of the core-death queue that svcmgr serves
+it (Cap flow below), on which svcmgr has bound the death observers of all three
+([docs/supervision.md](../../docs/supervision.md#observing-the-core-set) § Observing the Core Set).
+An entry on the queue is a core death, and pwrmgr powers the platform off at once, by a path that
+needs none of the dead member's pages and no service but a bounded wait on logd:
 
 - svcmgr creates pwrmgr pinned (`CREATE_PINNED`), so none of its pages is demand-paged on memmgr
   or evicted by it.
@@ -185,34 +198,93 @@ on logd:
   power-off that does not take effect, or the absence of an actuator, is logged, and pwrmgr serves
   on.
 
-Without the queue, or when the wait set cannot be made, pwrmgr logs that a core death is
-unobserved and receives on its endpoint alone. `cargo xtask test shutdown --cause
-svcmgr,memmgr,procmgr` kills svcmgr, memmgr and procmgr, the last two once pwrmgr has logged that
-its power-off is armed, and checks the power-off
+Without the queue, or when the wait set cannot be made, pwrmgr logs that a core death is unobserved.
+With nothing left to wait for, the main thread is a third receiver. `cargo xtask test shutdown
+--cause svcmgr,memmgr,procmgr` kills svcmgr, memmgr and procmgr, the last two once pwrmgr has logged
+that its power-off is armed, and checks the power-off
 ([docs/testing.md](../../docs/testing.md#core-death-shutdown-case) § Core death).
+
+### Suspend
+
+`SUSPEND` puts the machine to sleep, ACPI S3 on x86-64 and SBI System Suspend on RISC-V, by the same
+code on both. [docs/power-management.md](../../docs/power-management.md) is authoritative for the
+order of a sleep and for what each party does in it; this section states pwrmgr's part.
+
+`data[0]` is the time to a timed wake in milliseconds, 0 for none. pwrmgr (`src/suspend.rs` the
+order, `src/system_sleep.rs` the calls):
+
+1. waits on logd's flush barrier, a plain flush, since the console goes down next;
+2. takes devmgr's `SLEEP_STEP` through its `devmgr.sleep` seed until devmgr reports the last, which
+   returns the wake sources the drivers set. With a delay, a sleep whose clock set no alarm is
+   refused;
+3. has acpid prepare the hardware (`SLEEP_PREPARE` through `acpid.power`), which answers the events
+   it armed and the operand of the kernel's call. Without a delay, a sleep for which neither the
+   button nor a device event was armed is refused;
+4. makes the kernel's call, `SYS_SYSTEM_SLEEP`, with its own authority: the `SbiControl` derivation
+   on RISC-V, and on x86-64 the capability over the register its core-death power-off writes. It
+   makes it only within 45 s (`ENTRY_BOUND_MS`) of devmgr's last answer, since devmgr takes a phase
+   nobody continues for 60 s for abandoned and brings the devices back;
+5. tells acpid the call is over (`SLEEP_LEFT`), takes devmgr's `WAKE_STEP` until the last, and tells
+   acpid that the devices are back (`SLEEP_DONE`).
+
+An attempt that fails before the sleep is undone from where it stood, with `ABORT_STEP` in place of
+`WAKE_STEP`. The reply tells how it ended (`pwrmgr_errors`):
+
+| Status | Meaning |
+|---|---|
+| `SUCCESS` | The machine slept and woke, and its devices are back |
+| `BUSY` | Another `SUSPEND` is under way, the system is ending, or acpid has not answered pwrmgr since its start |
+| `NO_WAKE_SOURCE` | Nothing would have ended the sleep |
+| `INTERRUPTED` | A press, another event, a `SHUTDOWN` or a `REBOOT` came before the sleep |
+| `DEVICES_REFUSED` | A driver or devmgr refused a step before the sleep |
+| `NOT_SUPPORTED` | The platform has no sleep, or pwrmgr lacks a seed or the kernel's authority |
+| `FAILED` | acpid or the kernel failed, or the root disk's driver was lost after the wake, upon which svcmgr shuts the system down |
+
+**A press during a sleep** (`Presses`). Before the kernel's call a press ends the attempt, and the
+machine stays up. From the call until one second (`PRESS_WINDOW`) after acpid has let the events go,
+a press is the one that woke the machine or came while the devices were down, and is dropped. A
+`SHUTDOWN` or a `REBOOT` ends an attempt that has not reached the call too, and goes on.
+
+**Devices that do not come back.** devmgr alone can bring them back. When it refuses a step after
+the wake or of an abort, or does not answer one within 180 s (`STEP_BOUND_MS`), pwrmgr powers the
+machine off: its main thread, to which the port is bound on x86-64, makes the core-death power-off,
+without a flush, since the disk and the console can be down. When the machine still runs a second
+later pwrmgr takes the ordinary shutdown, its end abrupt. A lost root disk is svcmgr's to act on
+([docs/power-management.md](../../docs/power-management.md) § Failure after the wake).
+
+**A pwrmgr that starts again.** Its first call on acpid is `SLEEP_DONE`, by which acpid lets go of
+what it held for a sleep the last instance did not finish; `SUSPEND` is answered `BUSY` until acpid
+has answered. devmgr ends the last instance's phase itself.
+
+svctest's `system_sleep` phase sleeps the machine through this path on both architectures, and
+`cargo xtask test shutdown --cause power-button,wake-devmgr` checks the presses and the power-off
+([docs/testing.md](../../docs/testing.md#power-button-shutdown-case) § Power button and
+[§ Failed wake](../../docs/testing.md#failed-wake-shutdown-case)).
+
 ---
 
 ## Cap flow
 
-1. svcmgr launches pwrmgr post-handover from its `pwrmgr.svc` recipe. The
-   `provides = pwrmgr.shutdown:client+shutdown` directive makes svcmgr create pwrmgr's
-   service endpoint, serve its RECV as bootstrap `cap[0]`, and publish the
-   `SHUTDOWN_AUTHORITY`-carrying SEND `pwrmgr.shutdown` into the discovery
-   registry. An svctest image and a test image stage pwrmgr's test recipe,
-   whose `provides` adds `pwrmgr.deny:client` and
-   `pwrmgr.shutdown.test:client+shutdown:grant`, so svcmgr also publishes
-   `pwrmgr.deny`, a no-right twin, and the seed-only `pwrmgr.shutdown.test`. The endpoint persists
-   across restarts. Both behaviours are specified in
-   [`provides`](../svcmgr/docs/service-definitions.md#provides).
-2. `seed = devmgr.shutdown acpid.power logd.flush sessiond.shutdown` delivers, per
+1. svcmgr launches pwrmgr post-handover from its `pwrmgr.svc` recipe. The `provides =
+   pwrmgr.shutdown:client+shutdown pwrmgr.suspend:client+suspend` directive makes svcmgr create
+   pwrmgr's service endpoint, serve its RECV as bootstrap `cap[0]`, and publish the
+   `SHUTDOWN_AUTHORITY`-carrying SEND `pwrmgr.shutdown` and the `SUSPEND_AUTHORITY`-carrying SEND
+   `pwrmgr.suspend` into the discovery registry. An svctest image and a test image stage pwrmgr's
+   test recipe, whose `provides` adds `pwrmgr.deny:client` and
+   `pwrmgr.shutdown.test:client+shutdown:grant`, so svcmgr also publishes `pwrmgr.deny`, a no-right
+   twin, and the seed-only `pwrmgr.shutdown.test`. The endpoint persists across restarts. Both
+   behaviours are specified in [`provides`](../svcmgr/docs/service-definitions.md#provides).
+2. `seed = devmgr.shutdown acpid.power logd.flush sessiond.shutdown devmgr.sleep` delivers, per
    [`seed`](../svcmgr/docs/service-definitions.md#seed), a
    `REGISTRY_QUERY_AUTHORITY | SHUTDOWN_DEVICE_AUTHORITY`-badged SEND on devmgr's registry as
    bootstrap `cap[1]`, and the `POWER_AUTHORITY`-badged SEND on acpid's endpoint as `cap[2]`, and
    the `LOG_FLUSH_AUTHORITY`-badged SEND on logd's master log endpoint as `cap[3]`, the flush
    barrier pwrmgr waits on before every power-off and reset, and the SEND on sessiond's shutdown
    endpoint carrying `sessiond_labels::SHUTDOWN_AUTHORITY` (right 1) as `cap[4]`, for `END_SESSIONS`
-   and `RESUME_SESSIONS`, which no other recipe of the default image seeds; pwrmgr is the only
-   recipe seeding the first two. RISC-V powers off and reboots through the first and x86-64 through
+   and `RESUME_SESSIONS`, which no other recipe of the default image seeds, and the
+   `SLEEP_AUTHORITY`-badged SEND on devmgr's registry as `cap[5]`, for the steps of a sleep's device
+   phase, which svctest's recipes alone seed besides; pwrmgr is the only recipe seeding the first
+   two. RISC-V powers off and reboots through the first and x86-64 through
    the second, and both watch the power button through the second (see Responsibilities). svcmgr
    publishes `acpid.power` once acpid has launched, and launches acpid before pwrmgr because pwrmgr
    seeds it ([Reconciliation](../svcmgr/docs/service-definitions.md#reconciliation)).
@@ -232,7 +304,7 @@ its power-off is armed, and checks the power-off
 4. svcmgr creates pwrmgr, the recognised shutdown actuator, pinned, and serves
    it a RECV-only derivation of the core-death queue, which the death
    observers of svcmgr's, memmgr's and procmgr's main threads and address
-   spaces post to, as bootstrap `cap[5]`, on its first launch and on every
+   spaces post to, as bootstrap `cap[6]`, on its first launch and on every
    restart
    ([`shutdown_actuator`](../svcmgr/docs/service-definitions.md#shutdown_actuator)).
    The queue is svcmgr's, so its death observers outlive every pwrmgr
@@ -260,7 +332,7 @@ service endpoint, so a `pwrmgr.shutdown` cap cached against the published
 name survives the restart (see
 [Supervision hierarchy](../svcmgr/docs/restart-protocol.md#supervision-hierarchy)).
 The restarted instance is seeded again: `acpid.power` resolves to the same endpoint, which
-outlives acpid's restarts too, and on RISC-V `QUERY_SHUTDOWN_DEVICE` re-derives the Reset-only
+outlives acpid's restarts too, and on RISC-V `QUERY_SHUTDOWN_DEVICE` re-derives the
 `SbiControl` derivation on every call from the cap devmgr holds, so nothing is consumed
 ([devmgr](../devmgr/docs/responsibilities.md#responsibilities)).
 
@@ -284,12 +356,6 @@ system continues degraded
 
 Out of scope for v0.1.0; deferred until concrete consumers exist:
 
-- **Suspend** (ACPI S3, and SBI System Suspend on RISC-V): a `SUSPEND` request
-  under a right of its own, which pwrmgr drives through devmgr's device phase
-  and the kernel's sleep entry. It is planned for v0.1.9
-  ([#1941](https://github.com/kottlerg/seraph/issues/1941)); the design is
-  [docs/power-management.md](../../docs/power-management.md) (design intent;
-  not yet implemented).
 - **Hibernate** (ACPI S4): RAM-image persistence.
 - **Runtime power management** — per-device D-states, CPU C-states / idle
   governors, frequency scaling.
@@ -323,16 +389,16 @@ There is no shared crate and no cross-reference between the two trees.
 | Document | Content |
 |---|---|
 | [docs/architecture.md](../../docs/architecture.md) | System-wide service inventory; pwrmgr's role |
-| [docs/power-management.md](../../docs/power-management.md) | The system sleep design (design intent; not yet implemented) |
+| [docs/power-management.md](../../docs/power-management.md) | The system sleep: its order, each party's part, the wake sources and the failures |
 | [docs/supervision.md](../../docs/supervision.md) | Supervision hierarchy; pwrmgr as the observer of the core set |
-| [docs/testing.md](../../docs/testing.md) | Cross-harness completion convention; harnesses request pwrmgr shutdown when they finish |
+| [docs/testing.md](../../docs/testing.md) | Cross-harness completion convention; harnesses request pwrmgr shutdown when they finish; the boots that check a press and a failed wake |
 | [shared/ipc/src/pwrmgr_labels.rs](../../shared/ipc/src/pwrmgr_labels.rs) | Authoritative IPC label definitions (`pwrmgr_labels`) |
 | [shared/ipc/src/pwrmgr_errors.rs](../../shared/ipc/src/pwrmgr_errors.rs) | Authoritative IPC error definitions (`pwrmgr_errors`) |
 | [shared/ipc/src/devmgr_labels.rs](../../shared/ipc/src/devmgr_labels.rs) | The `devmgr_labels` pwrmgr calls |
-| [services/acpid/README.md](../acpid/README.md) | Evaluates the firmware's AML; serves the power-button request pwrmgr calls, and on x86-64 its sleep, sleep-register and reset requests |
-| [services/devmgr/README.md](../devmgr/README.md) | Hardware authority; the `QUERY_SHUTDOWN_DEVICE` broker pwrmgr acquires its RISC-V cap through |
-| [services/svcmgr/README.md](../svcmgr/README.md) | Launcher + supervisor; the provider path that publishes `pwrmgr.shutdown` / `pwrmgr.deny` |
-| [services/svctest/README.md](../svctest/README.md) | Services-tier harness; seeds `pwrmgr.shutdown`, resolves the public `pwrmgr.deny` through `QUERY_ENDPOINT`, asserts the deny path, and requests the terminal shutdown |
+| [services/acpid/README.md](../acpid/README.md) | Evaluates the firmware's AML; serves the power-button request pwrmgr calls and its part of a system sleep, and on x86-64 its sleep, sleep-register and reset requests |
+| [services/devmgr/README.md](../devmgr/README.md) | Hardware authority; the `QUERY_SHUTDOWN_DEVICE` broker pwrmgr acquires its RISC-V cap through, and the device phase of a sleep |
+| [services/svcmgr/README.md](../svcmgr/README.md) | Launcher + supervisor; the provider path that publishes `pwrmgr.shutdown`, `pwrmgr.suspend` and `pwrmgr.deny` |
+| [services/svctest/README.md](../svctest/README.md) | Services-tier harness; seeds `pwrmgr.shutdown`, resolves the public `pwrmgr.deny` through `QUERY_ENDPOINT`, asserts the deny path, sleeps the machine through `pwrmgr.suspend`, and requests the terminal shutdown |
 
 ---
 

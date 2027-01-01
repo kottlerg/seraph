@@ -27,6 +27,10 @@ pub fn bind_ports(_thread: u64, _cap: u64) -> bool
     false
 }
 
+/// The kernel's sleep call takes no `SLP_TYP` on RISC-V: the firmware's SBI
+/// suspends the machine, or refuses.
+pub const SLEEP_BY_TYPE: bool = false;
+
 /// No sleep or reset register: acpid asks devmgr for none on RISC-V, whose
 /// platforms power off and reset through SBI, which pwrmgr drives, though
 /// `QUERY_ACPI_RESOURCES` serves a register in the memory space there.
@@ -69,6 +73,14 @@ impl Power
     {
         None
     }
+
+    /// A no-op: a hardware-reduced platform never leaves ACPI mode, and no
+    /// sleep register holds a wake status.
+    #[expect(
+        clippy::unused_self,
+        reason = "mirrors the x86-64 `Power`, whose methods read its blocks"
+    )]
+    pub const fn left_sleep(&self, _end: acpid::sleep::End) {}
 
     /// False, with no write: no `RESET_REG`.
     #[expect(
@@ -189,7 +201,7 @@ impl Registers for Ports
 }
 
 /// A no-op: a hardware-reduced platform is always in ACPI mode.
-pub fn enable_acpi(_devmgr: &Devmgr, _thread: u64, _power: &Power) {}
+pub fn enable_acpi(_devmgr: &Devmgr, _thread: u64, _power: &mut Power) {}
 
 /// `None`: RISC-V has no I/O-port instructions.
 ///

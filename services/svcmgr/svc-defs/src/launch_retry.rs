@@ -297,7 +297,7 @@ mod tests
 
     // Defect caught: the log sink declares no seed, so its first launch was
     // never held, and launched with no `timed` while timed's launch waited to
-    // be retried; it reads the wall clock only at its start.
+    // be retried; its round resolves `timed` only at its start.
     #[test]
     fn the_log_sink_is_held_by_a_waiting_provider_of_what_its_round_resolves()
     {

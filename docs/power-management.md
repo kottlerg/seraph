@@ -14,11 +14,6 @@ only the test recipes' processes ask
 ([services/pwrmgr/README.md](../services/pwrmgr/README.md) § Suspend). The launch of a machine that
 can sleep is `cargo xtask run --suspend` ([build-system.md](build-system.md) § QEMU and Firmware).
 
-Design intent; not yet implemented:
-
-- the wall clock after a wake, § The Monotonic Clock and step 6 of § Overview: nobody has timed read
-  the clock again or logd its offset ([#72](https://github.com/kottlerg/seraph/issues/72)).
-
 § Evidence records what QEMU does, as measured with a throwaway EFI program that enters the sleep
 state itself.
 
@@ -54,8 +49,8 @@ drivers again. A sleep runs in this order:
 5. On the wake the kernel restores the CPUs and the interrupt controllers, with every line masked,
    and the call returns. pwrmgr has acpid return the hardware to ACPI mode, where the platform has
    that mode, clear the wake status and run `\_WAK(3)`.
-6. pwrmgr asks devmgr to resume the devices (§ After the wake), then has timed read the clock again
-   and logd its wall-time offset, in that order.
+6. pwrmgr asks devmgr to resume the devices (§ After the wake). Each process that holds a wall-time
+   offset finds by itself that the machine slept, and reads the clock again (§ The Monotonic Clock).
 
 A step before the sleep that fails, and a sleep the kernel refuses, abort: the steps already taken
 are undone in the reverse order, and the request is answered with the reason.
@@ -181,10 +176,17 @@ until a consumer needs one.
   (`RESTART_WINDOW_NS`) of svcmgr, vfsd and devmgr; oomd's windows; and every settle and reply
   bound of devmgr, the ones below included.
 - **The wall clock.** timed computes the wall time from an RTC reading and the monotonic clock, so
-  its offset is stale after a wake, and so is the copy logd keeps. pwrmgr has timed read the RTC
-  again once devmgr has resumed the RTC's driver, and then logd ask timed again. A wall-time read
-  between the wake and that point is slow by the suspended time. After it, the time is as exact as
-  the RTC, one second on x86-64.
+  its offset is void after a wake, and so are the copies logd and logdisk keep. The kernel says
+  where its clock stood still: `SYS_SYSTEM_INFO(WokeAtUs)` is the clock's value at which it went on
+  after the last sleep ([syscalls.md](../core/kernel/docs/syscalls.md)), and an offset read at or
+  before it is void. Each holder asks the kernel before it uses its offset, so nobody has to be told
+  of a sleep, and none misses one by dying or by starting late. At the first request after a wake
+  timed reads the RTC again, and waits for its driver to be resumed, for at most a minute; meanwhile
+  and past that it answers that it has no wall clock, never a time it knows to be wrong
+  ([services/timed/README.md](../services/timed/README.md)). logd and logdisk ask timed again when
+  they have a line to show, and keep the offset of each stretch between two sleeps for the lines of
+  that stretch ([sinks.md](../services/logd/docs/sinks.md) § Wall time). The time read after a wake
+  is as exact as the RTC, one second on x86-64.
 
 ---
 
@@ -409,14 +411,21 @@ bound of that `RESUME` is treated as in § Failure after the wake.
 
 ### What a client sees
 
-- **A kept driver's client** sees nothing but a delay: its call waits until the driver serves again.
-  swapd is one, so from the `SUSPEND` of the swap disk's driver to its `RESUME` no page is written
-  to disk, and a process that touches a page on disk waits until the page is read after that
-  `RESUME`. vfsd bounds its own calls to a `block` driver (`BLK_ANSWER_TIMEOUT_MS`, 60 s), and
-  `virtio-blk` answers them throughout the phase, so the bound tells a failed driver from a held
-  one: a partition is registered and retired as ever, and a read of a partition table is answered
-  that the disk serves no transfer yet.
-- **The swap partition of a held disk that was not read yet** is the one exception. vfsd trusts a
+- **A kept driver's client** that bounds no call to it sees nothing but a delay: its call waits
+  until the driver serves again, whether the machine slept or the phase was aborted. swapd is one,
+  so from the `SUSPEND` of the swap disk's driver to its `RESUME` no page is written to disk, and a
+  process that touches a page on disk waits until the page is read after that `RESUME`. timed is
+  another, of the `rtc` driver: it reads the clock on a thread of its own, so a held read holds
+  timed's own clients for a minute at most (`CLOCK_WAIT`), and it reads the clock again after one,
+  since the time then says nothing of when it was read. vfsd bounds its own calls to a `block`
+  driver (`BLK_ANSWER_TIMEOUT_MS`, 60 s), and `virtio-blk` answers them throughout the phase, so the
+  bound tells a failed driver from a held one: a partition is registered and retired as ever, and a
+  read of a partition table is answered that the disk serves no transfer yet.
+- **entropyd** bounds each read of an `hwrng` driver (`READ_TIMEOUT_MS`, 2 s), so that one that
+  never answers keeps it from no other. A read that the `tpm` driver holds ends at that bound and
+  gives nothing, as one of a failed driver does, and the next pass asks again
+  ([services/entropyd/README.md](../services/entropyd/README.md)).
+- **The swap partition of a held disk that was not read yet** is an exception too. vfsd trusts a
   `block` driver less than itself, and a driver can say without end that it is held, so vfsd waits 5
   s (`REGION_WAIT`), sets the disk aside unread and goes on. A `GET_SWAP_PARTITION` for a partition
   of the disk fails until the wake, and each later one looks at the disk again, so the first after

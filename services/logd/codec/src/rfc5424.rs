@@ -7,7 +7,7 @@
 //! `<PRI>1 TIMESTAMP HOSTNAME APP-NAME PROCID - STRUCTURED-DATA BOM MSG`
 //! ([sinks.md](../../docs/sinks.md) § The rfc5424 format).
 //!
-//! TIMESTAMP is the entry's wall time once the boot wall offset is known,
+//! TIMESTAMP is the entry's wall time once the offset of its uptime is known,
 //! with the `timeQuality` element in STRUCTURED-DATA; both are the nil value
 //! `-` before it ([sinks.md](../../docs/sinks.md) § Wall time).
 

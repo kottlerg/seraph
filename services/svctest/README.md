@@ -374,7 +374,8 @@ services/svctest/
         ├── oom.rs             # Out-of-memory policy: memhog filled until oomd stops it, a
         │                      #   stop source's job stopped first, a held write resumed
         ├── timed.rs           # `SystemTime::now()` through svcmgr and timed; a timed whose RTC
-        │                      #   driver never answers it serves, no wall clock; a timed started
+        │                      #   driver never answers it serves, no wall clock; one whose driver
+        │                      #   holds the read has it read again; a timed started
         │                      #   after the RTC driver's restart serves the wall clock; the
         │                      #   RTC driver's create refused under memory pressure, retried
         ├── fair_load.rs       # timed and logd calls with no load, then under seven CPU-bound
@@ -447,6 +448,7 @@ services/svctest/
         ├── vfsd_caps.rs       # Caps a request on vfsd's namespace endpoint carries, deleted
         │                      #   whatever its label, through a synthetic intermediate; the
         │                      #   node caps of fall-through lookup replies not delivered
+        ├── wall_clock.rs      # timed's time and logd's after the machine slept, against the RTC
         ├── held_clients.rs    # What each other client of a filesystem driver does in the phase of
         │                      #   `vfsd_held_disk.rs`
         └── vfsd_held_disk.rs  # vfsd's and the other clients while the device phase of a sleep
@@ -724,16 +726,18 @@ ordinal on `caps[19]`, before the next phase kills it, since devmgr restarts no 
 that dies before its batch settles and serves it, and that driver a new process; and devmgr's line
 for a retry of its create ([devmgr
 responsibilities](../devmgr/docs/responsibilities.md#create-retry)). The `timed_rtc_answer` phase
-uses no seed: it starts three instances of timed's binary of its own, one after another, serves each
-its bootstrap round, a service endpoint and an `rtc` class SEND of the phase's, and answers its
+uses no seed: it starts four instances of timed's binary of its own, serves each its bootstrap
+round, a service endpoint and an `rtc` class SEND of the phase's, and answers its
 `QUERY_DEVICE` with a SEND on an endpoint the phase serves as the RTC driver. The first driver never
 receives timed's `RTC_GET_EPOCH_TIME`: timed must then answer `GET_WALL_TIME`
-`WALL_CLOCK_UNAVAILABLE`, once its bound on the driver's answer has passed. The second answers with
-a capability beside the time, which timed must take as no answer, and the third with the time alone,
-which timed must serve. The `timed_rtc_restart` phase kills the RTC driver (`cmos-rtc` on x86-64,
-`goldfish-rtc` on riscv64) through `caps[37]` and waits for devmgr's restart of it, then kills timed
-(its recipe's `argv = timed` names it), and requires `SystemTime::now()` to give a time between 2024
-and 2100 again: the restarted timed resolves the RTC past the withdrawn ordinal
+`WALL_CLOCK_UNAVAILABLE`, once its wait for the clock (60 s) has passed. The others run one after
+another beside that wait. One answers with a capability beside the time, which timed must take as no
+answer; one with the time alone, which timed must serve; and one holds the read for 6 s, as a kept
+driver does through a device phase, and answers each read after it at once: timed must read the
+clock again and serve its time. The `timed_rtc_restart` phase kills the RTC driver (`cmos-rtc` on
+x86-64, `goldfish-rtc` on riscv64) through `caps[37]` and waits for devmgr's restart of it, then
+kills timed (its recipe's `argv = timed` names it), and requires `SystemTime::now()` to give a time
+between 2024 and 2100 again: the restarted timed resolves the RTC past the withdrawn ordinal
 ([services/timed/README.md](../timed/README.md)). Both waits are bounded as
 [Waits on the system](#waits-on-the-system) says.
 
@@ -2033,16 +2037,19 @@ clock, which stands in a sleep. acpid's and the RTC driver's lines in logd's his
 one order, the alarm set, the events held, the driver back, the events handled again, and no line of
 a power button press may be among them. Every driver devmgr withdrew must be served again and none
 may have crashed, the block and RTC capabilities from before must still reach drivers that serve,
-and a thread that writes, syncs and reads files as in `devmgr_sleep` must lose no byte. The next
-IOMMU driver must log that it set its units up anew, and on x86_64 their interrupt remapping table
-too, and no interrupt may be refused for want of a remapping entry. A machine without an IOMMU skips
-that check in both phases. Before the sleep the phase has swapd write chunks of the `swap-fixture`
-child's region to disk, as `swap_sleep` does: the bytes on disk and the free slots must be the same
-after the wake, and the child then reads each page back with its pattern, after which none is on
-disk. On a machine without a power button, QEMU's riscv64 `virt`, the phase first asks for a sleep
-without a delay, which nothing would end: it must be refused `NO_WAKE_SOURCE` with the devices
-brought back. A machine with a button would sleep then, which the `shutdown` case tests
-([docs/testing.md](../../docs/testing.md#power-button-shutdown-case) § Power button).
+and a thread that writes, syncs and reads files as in `devmgr_sleep` must lose no byte. The wall
+clock must be read again ([`wall_clock.rs`](src/phases/wall_clock.rs)): `SystemTime::now()` must lie
+within 2 s of two reads of the RTC around it, and logd's history must hold a notice of the wall
+clock since the sleep. The next IOMMU driver must log that it set its units up anew, and on x86_64
+their interrupt remapping table too, and no interrupt may be refused for want of a remapping entry.
+A machine without an IOMMU skips that check in both phases. Before the sleep the phase has swapd
+write chunks of the `swap-fixture` child's region to disk, as `swap_sleep` does: the bytes on disk
+and the free slots must be the same after the wake, and the child then reads each page back with its
+pattern, after which none is on disk. On a machine without a power button, QEMU's riscv64 `virt`,
+the phase first asks for a sleep without a delay, which nothing would end: it must be refused
+`NO_WAKE_SOURCE` with the devices brought back. A machine with a button would sleep then, which the
+`shutdown` case tests ([docs/testing.md](../../docs/testing.md#power-button-shutdown-case) § Power
+button).
 
 ---
 

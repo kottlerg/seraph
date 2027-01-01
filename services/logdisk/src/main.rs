@@ -17,6 +17,7 @@ use ipc::IpcMessage;
 use ipc::log_query::{HistoryRequest, Walk};
 use log_follow::{Error, Follower, Slots, read_up};
 use logd_codec::settings::{HOSTNAME_ENV, HostName};
+use logd_codec::wall::WallClock;
 use logdisk::{
     FILE_BYTES_ENV, FILES_ENV, Journal, Render, Rotation, SETTINGS_ENV, Sink, default_settings,
     layout_line, settings,
@@ -37,12 +38,12 @@ const FAILED: u8 = 1;
 /// of milliseconds, which the sink then follows from the oldest entry.
 const RESUBSCRIBE_PAUSE: Duration = Duration::from_millis(10);
 
-/// How long logdisk waits for timed's answer to its one read of the wall
-/// clock, in milliseconds. timed answers nothing before devmgr has served the
-/// RTC's driver or timed's own wait for that, a minute from each start of
-/// timed's, has passed, and no line reaches the disk meanwhile. A healthy boot
-/// under full emulation has the answer within about 11 s of its start, a third
-/// of the bound.
+/// How long logdisk waits for timed's answer to a read of the wall clock, one
+/// at its start and one after each sleep of the machine, in milliseconds.
+/// timed answers nothing before devmgr has served the RTC's driver or timed's
+/// own wait for that, a minute from each start of timed's, has passed, and no
+/// line reaches the disk meanwhile. A healthy boot under full emulation has the
+/// answer within about 11 s of its start, a third of the bound.
 const WALL_CLOCK_TIMEOUT_MS: u32 = 30_000;
 
 fn main() -> ExitCode
@@ -53,9 +54,12 @@ fn main() -> ExitCode
         std::os::seraph::log!(error: "no logd.follow authority");
         return ExitCode::from(FAILED);
     }
+    let mut wall = Wall { timed, asked: None };
+    let mut clock = WallClock::new();
+    wall.refresh(&mut clock);
     let render = Render {
         settings: read_settings(),
-        wall_offset: wall_offset(timed),
+        wall: clock,
         host: read_host(),
     };
     let first = layout_line(&render.settings);
@@ -68,7 +72,7 @@ fn main() -> ExitCode
             return ExitCode::from(FAILED);
         }
     };
-    let mut sink = Sink::new(render, journal);
+    let mut sink = Sink::new(render, woke_at_us, journal);
     let Some(mut follower) = Follower::new()
     else
     {
@@ -79,7 +83,7 @@ fn main() -> ExitCode
     let mut reading = None;
     loop
     {
-        match follow_one(&mut follower, &mut reading, &mut sink, &mut call)
+        match follow_one(&mut follower, &mut reading, &mut sink, &mut wall, &mut call)
         {
             Ok(()) => (),
             Err(e) if e.ends_instance() => std::thread::sleep(RESUBSCRIBE_PAUSE),
@@ -121,39 +125,59 @@ fn uptime_us() -> u64
     syscall::system_info(SystemInfoType::ElapsedUs as u64).unwrap_or(0)
 }
 
-/// The boot wall offset, the wall time less the uptime of the same instant,
-/// from one `GET_WALL_TIME` on `timed` (`0`: absent), as logd reads it
-/// (services/logd/docs/sinks.md § Wall time); `None` while timed knows no
-/// wall time, or when the call fails or is not answered within
-/// [`WALL_CLOCK_TIMEOUT_MS`]. The SEND is deleted after the call.
-fn wall_offset(timed: u64) -> Option<u64>
+/// The uptime at which the machine last woke, microseconds, 0 for never.
+fn woke_at_us() -> u64
 {
-    if timed == 0
+    syscall::system_info(SystemInfoType::WokeAtUs as u64).unwrap_or(0)
+}
+
+/// The `timed` SEND, `0` when absent, and the last wake it was asked after.
+struct Wall
+{
+    timed: u64,
+    /// The uptime of that wake, 0 for none; `None` before the first question.
+    asked: Option<u64>,
+}
+
+impl Wall
+{
+    /// Read the wall clock into `clock`, once at the start and once after each
+    /// sleep, as logd reads it (services/logd/docs/sinks.md § Wall time). No
+    /// time is known of the stretch since the last wake while timed has none, or
+    /// when the call fails or is not answered within [`WALL_CLOCK_TIMEOUT_MS`].
+    fn refresh(&mut self, clock: &mut WallClock)
     {
-        return None;
+        while self.timed != 0 && self.asked != Some(woke_at_us())
+        {
+            self.ask(clock);
+        }
     }
-    let request = IpcMessage::new(ipc::timed_labels::GET_WALL_TIME);
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call_timeout(timed, &request, ipc_buf, WALL_CLOCK_TIMEOUT_MS) };
-    let uptime = uptime_us();
-    let _ = syscall::cap_delete(timed);
-    match reply
+
+    /// Ask timed once. An answer a sleep came before is not taken, and
+    /// [`Self::refresh`] then finds a wake not asked after.
+    fn ask(&mut self, clock: &mut WallClock)
     {
-        Ok(reply) if reply.label == ipc::timed_errors::SUCCESS =>
+        self.asked = Some(woke_at_us());
+        let asked = uptime_us();
+        let request = IpcMessage::new(ipc::timed_labels::GET_WALL_TIME);
+        let ipc_buf = std::os::seraph::current_ipc_buf();
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+        let reply =
+            unsafe { ipc::ipc_call_timeout(self.timed, &request, ipc_buf, WALL_CLOCK_TIMEOUT_MS) };
+        let uptime = uptime_us();
+        match reply
         {
-            Some(reply.word(0).saturating_sub(uptime))
-        }
-        Ok(reply) if reply.label == ipc::timed_errors::WALL_CLOCK_UNAVAILABLE => None,
-        Ok(reply) =>
-        {
-            std::os::seraph::log!(warn: "wall clock query failed err={:#x}", reply.label);
-            None
-        }
-        Err(e) =>
-        {
-            std::os::seraph::log!(warn: "wall clock query failed err={e:#x}");
-            None
+            Ok(reply) if reply.label == ipc::timed_errors::SUCCESS =>
+            {
+                clock.learn(asked, reply.word(0), uptime, woke_at_us());
+            }
+            Ok(reply) if reply.label == ipc::timed_errors::WALL_CLOCK_UNAVAILABLE =>
+            {}
+            Ok(reply) =>
+            {
+                std::os::seraph::log!(warn: "wall clock query failed err={:#x}", reply.label);
+            }
+            Err(e) => std::os::seraph::log!(warn: "wall clock query failed err={e:#x}"),
         }
     }
 }
@@ -230,6 +254,7 @@ fn follow_one(
     follower: &mut Follower,
     reading: &mut Option<Reading>,
     sink: &mut Sink<Journal>,
+    wall: &mut Wall,
     call: &mut dyn FnMut(&IpcMessage) -> Result<IpcMessage, i64>,
 ) -> Result<(), Error>
 {
@@ -260,6 +285,7 @@ fn follow_one(
     };
     loop
     {
+        wall.refresh(&mut sink.render.wall);
         let walked = read_up(&mut r.cursor, r.epoch, &unfiltered, slots, call, sink);
         report(sink);
         walked?;

@@ -325,6 +325,7 @@ fn sleep_phase(caps: &Caps)
         PHASE,
     );
     assert_iommu(caps, since, true, PHASE);
+    super::wall_clock::assert_read_again(PHASE, caps.logd_query, since, || time_of_day(rtc));
     let rounds = load.stop();
     let pages = on_disk.read_back(caps.debug_authority);
     assert_serves(

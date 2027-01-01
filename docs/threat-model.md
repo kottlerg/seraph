@@ -1961,6 +1961,12 @@ that outlives it.
   attached it, and until the commit nothing does.
 - No person is asked to prove who they are after a wake: a session open before the sleep is open
   after it. Identity enters with v0.5.0 (§ Attackers Out of Scope).
+- Any process can read when the machine last woke, on the uptime clock
+  (`SYS_SYSTEM_INFO(WokeAtUs)`), with no capability. One that ran across the wake finds it anyway,
+  from the wall time and the uptime it reads on both sides, and how long the machine slept with it,
+  which the kernel does not say; one started since learns that the machine slept and when. Accepted,
+  as the uptime itself is: it names no address, process or user
+  ([Kernel Cross-Boundary Disclosure Inventory](../core/kernel/docs/cross-boundary-disclosure.md)).
 - Firmware whose memory map omits memory it writes at a wake corrupts that memory unseen. One build
   of OVMF does so ([power-management.md](power-management.md) § Evidence).
 

@@ -106,8 +106,8 @@ logd's history entry is the record. Every sink renders from it, and the query in
   The count never wraps: logd answers a registration from a slot whose count is at `u32::MAX` as
   it answers any other, but leaves the slot's name, number and count as they are, so the slot keeps
   its last name for the rest of its life.
-- **Time.** `us` is monotonic. Wall time is `us` plus the boot wall offset (§ Wall time), applied
-  when a sink renders, so a record needs no wall clock to be kept.
+- **Time.** `us` is monotonic. Wall time is `us` plus the wall offset of its time (§ Wall time),
+  applied when a sink renders, so a record needs no wall clock to be kept.
 - **Order.** The history holds entries in receipt order, the order of `seq`, not in stamp order: a
   queued line's `us` can be earlier than that of entries retained before it. Every sink, query and
   handover reads in `seq` order, and a reader that needs the earliest or latest stamp among entries
@@ -454,8 +454,8 @@ The default console line, the same on serial and the framebuffer:
   column while the seconds are below 100000.
 - **Time.** Uptime: the seconds right-aligned to five columns, as Linux's `dmesg` writes them, wider
   past 99999 s; six digits of microseconds. With `time=wall`, an RFC 3339 UTC time with microseconds
-  in brackets, `[2026-11-25T09:01:11.123456Z]`, once the boot wall offset is known, and uptime
-  before it and for a time past 9999-12-31, which RFC 3339's four-digit year cannot show. A
+  in brackets, `[2026-11-25T09:01:11.123456Z]`, once the wall offset of its time is known, and
+  uptime before it and for a time past 9999-12-31, which RFC 3339's four-digit year cannot show. A
   `previous` entry always shows its own uptime.
 - **Level.** Every line shows its level, informational included: `EMERG`, `ALERT`, `CRIT`, `ERROR`,
   `WARN`, `NOTICE`, `INFO`, `DEBUG` (`logd_codec::level::tag`).
@@ -648,7 +648,7 @@ A sink in the `rfc5424` format writes each entry as one RFC 5424 message:
 |---|---|
 | PRI | facility × 8 + severity; the facility is 0 (kernel) for the kernel's entries, the sink's `facility` for every other |
 | VERSION | `1` |
-| TIMESTAMP | `us` plus the boot wall offset, RFC 3339 UTC with microseconds; `-` while no offset is known, for a time past 9999-12-31 and for a `previous` entry |
+| TIMESTAMP | `us` plus the wall offset of its time, RFC 3339 UTC with microseconds; `-` while no offset is known, for a time past 9999-12-31 and for a `previous` entry |
 | HOSTNAME | `LOGD_HOSTNAME` (or the external sink's own setting), `-` when unset |
 | APP-NAME | the sender's label without the instance number: its display name, `profile:name` for a sender of a session's origin, `profile:?` for one that registered no name and `?:name` for one whose origin logd no longer keeps (§ Session origin); each byte outside printable US-ASCII (33 to 126) written `_`, at most 48 bytes; `-` for an unnamed sender of the system's origin |
 | PROCID | the badge in lower-case hex; it tells instances of one name apart; `-` when the sink cannot resolve the entry's slot (§ External sinks) |
@@ -677,24 +677,35 @@ format with that field ([logdisk](../../logdisk/README.md) § Configuration).
 - svcmgr's `log_sink` round carries in slot 6 the SEND of the `timed` publication, absent when no
   recipe provides `timed` ([service-definitions.md](../../svcmgr/docs/service-definitions.md) §
   `log_sink`).
-- A helper thread of logd calls `timed_labels::GET_WALL_TIME`, with no bound, and stores the boot
-  wall offset, the wall time less the uptime of the same instant (`read_wall_clock`), then deletes
-  the SEND. timed answers from memory once it serves, which it does within about a minute of its
-  start, and answers `WALL_CLOCK_UNAVAILABLE` while devmgr has not served the RTC's driver
+- A helper thread of logd calls `timed_labels::GET_WALL_TIME`, with no bound, and stores the
+  wall offset, the wall time less the uptime of the same instant (`read_wall_clock`). timed answers
+  from memory once it serves, which it does within about a minute of its start, and answers
+  `WALL_CLOCK_UNAVAILABLE` while devmgr has not served the RTC's driver
   ([services/timed/README.md](../../timed/README.md)). So logd asks again after that answer, a
-  minute later and at most 10 times (`WALL_CLOCK_RETRIES`). timed's own log calls are served by
-  logd's owner thread, which waits on no call of logd's, so the call cannot deadlock. Neither the
-  owner thread nor the main thread calls timed.
+  minute later and at most 10 times (`WALL_CLOCK_RETRIES`), counted anew after each sleep. timed's
+  own log calls are served by logd's owner thread, which waits on no call of logd's, so the call
+  cannot deadlock. Neither the owner thread nor the main thread calls timed.
 - On the answer, logd logs one notice line giving the wall time and the uptime it corresponds to,
-  so every uptime in a capture converts:
+  so every uptime in a capture converts, up to the next sleep, after which another gives the new
+  pair:
   `[    3.201440] NOTICE [logd] wall clock 2026-11-25T09:01:11Z at uptime 3.201440`.
   The first `WALL_CLOCK_UNAVAILABLE` is logged at notice (`wall clock unavailable`), and the
   offset stays unknown until a later ask has the time; a failed call leaves it unknown and logs at
   warning. With no slot 6, the offset stays unknown and nothing is logged.
 - Until the offset is known, a sink that shows wall time shows uptime (console) or `-` (rfc5424).
   A restarted logd reads the offset again.
+- The uptime stands while the machine sleeps, so each sleep voids the offset for the entries after
+  it ([docs/power-management.md](../../../docs/power-management.md) § The Monotonic Clock). Before
+  it takes the wall time of a line, a sink reads `SYS_SYSTEM_INFO(WokeAtUs)`, the uptime of the last
+  wake. At the first line after a wake the helper thread asks timed again, as at start, its notice
+  line included; it keeps the SEND for that. Each stretch of uptime between two sleeps has the
+  offset that was read in it (`logd_codec::wall::WallClock`, which keeps the last 8): an entry from
+  before a sleep keeps its time, and one from after it shows uptime or `-` until the new offset is
+  known. logd does not see a sleep that another follows before any line is rendered: the entries
+  between the two keep the offset from before the first.
 - An external sink reads the offset from timed itself, through a `timed` seed of its own recipe,
-  and bounds the call when it writes nothing before the answer, as logdisk does (30 s).
+  after each sleep too, and bounds the call when it writes nothing before the answer, as logdisk
+  does (30 s).
 
 ---
 

@@ -256,6 +256,7 @@ pub mod vfsd_caps;
 pub mod vfsd_held_disk;
 pub mod vfsd_relay_caps;
 pub mod vfsd_sessions;
+pub mod wall_clock;
 
 /// Ordered phase list. Order encodes cross-module dependencies, and the
 /// recipe's selection, when it makes one, filters it (see the module-level

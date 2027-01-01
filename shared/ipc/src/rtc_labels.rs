@@ -11,9 +11,10 @@
 //! owns the per-board RTC and hands clients a
 //! [`READ_AUTHORITY`](crate::rtc_labels::READ_AUTHORITY)-badged SEND via
 //! [`devmgr_labels::QUERY_DEVICE`](crate::devmgr_labels::QUERY_DEVICE) on the `rtc` class. `timed` is the sole client
-//! today: it resolves the SEND once at startup, computes
+//! today: it resolves a SEND at startup and after each system sleep, computes
 //! `offset = rtc_us - kernel_monotonic_us`, and serves
-//! [`timed_labels::GET_WALL_TIME`](crate::timed_labels::GET_WALL_TIME) thereafter without further driver IPC.
+//! [`timed_labels::GET_WALL_TIME`](crate::timed_labels::GET_WALL_TIME) without further driver IPC until
+//! the next sleep.
 //!
 //! **Acquisition path**: the RTC driver binary lives on the rootfs disk
 //! under `/system/services/drivers/` and is loaded by devmgr from there. svcmgr

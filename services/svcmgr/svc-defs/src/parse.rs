@@ -168,8 +168,9 @@ fn parse_priority_value(lineno: usize, value: &str, key: &'static str) -> Result
 /// `log_sink` with `seed`/`provides`, `debug_authority`, `stop_authority`,
 /// `entropy_authority`, `pmu_authority` or `session_creator`, a
 /// `shutdown_actuator` that names no `provides` entry of the recipe of the
-/// client kind carrying a right without `:grant` (`provides::actuates`) or sits
-/// on a `restart = never` service or on one without `reserve = yes`,
+/// client kind carrying the right that admits the shutdown request without
+/// `:grant` (`provides::actuates`) or sits on a `restart = never` service or
+/// on one without `reserve = yes`,
 /// `oom_stop = yes` on a recipe the stop rule refuses
 /// (`super::stop::stop_refusal`), `stop_source` on a recipe without
 /// `provides`, with an unbadged `provides` entry, or with `restart = never`,
@@ -709,7 +710,7 @@ pub fn parse(name: &str, contents: &str) -> Result<Definition, ParseError>
 
     let shutdown_actuator = match &shutdown_name
     {
-        Some(name) => Some(check_shutdown_actuator(name, restart, &provides)?),
+        Some(entry) => Some(check_shutdown_actuator(name, entry, restart, &provides)?),
         None => None,
     };
 
@@ -917,16 +918,17 @@ const fn oom_stop_refusal(refusal: StopRefusal) -> &'static str
 
 /// Check a `shutdown_actuator = <name>` declaration against the rest of its
 /// recipe and return a copy of the `provides` entry it names: `name` is one
-/// of the recipe's own `provides` entries, of the client kind carrying a
-/// right and without `:grant` (`provides::actuates`), since svcmgr stamps
-/// that entry's badge on the SEND it calls the shutdown request through and
-/// the actuator's gate tests the right (a `:grant` entry is refused: the
-/// shutdown request moves no cap, so the actuator's name gives its seeders no
-/// `GRANT`); and the service
-/// is restarted (`restart` other than `never`), since the shutdown request
-/// needs a running actuator, whose liveness svcmgr reads from its entry, and
-/// derives the SEND from the endpoint that entry holds, before it calls.
+/// of the recipe's own `provides` entries, of the client kind carrying the
+/// right that admits the shutdown request on `service`'s endpoint and without
+/// `:grant` (`provides::actuates`), since svcmgr stamps that entry's badge on
+/// the SEND it calls the shutdown request through and the actuator's gate tests
+/// the right (a `:grant` entry is refused: the shutdown request moves no cap, so
+/// the actuator's name gives its seeders no `GRANT`); and the service is
+/// restarted (`restart` other than `never`), since the shutdown request needs a
+/// running actuator, whose liveness svcmgr reads from its entry, and derives the
+/// SEND from the endpoint that entry holds, before it calls.
 fn check_shutdown_actuator(
+    service: &str,
     name: &str,
     restart: RestartPolicy,
     provides: &[ProvidedName],
@@ -936,13 +938,14 @@ fn check_shutdown_actuator(
         p.name == name
             && !p.grant
             && p.endpoint == provides::Endpoint::Service
-            && provides::actuates(p.badge)
+            && provides::actuates(service, p.badge)
     })
     else
     {
         return Err(ParseError::InvalidValue(
             0,
-            "shutdown_actuator must name one of the recipe's provides entries granting a right",
+            "shutdown_actuator must name one of the recipe's provides entries granting the \
+             shutdown right",
         ));
     };
     if matches!(restart, RestartPolicy::Never)
@@ -1725,7 +1728,7 @@ sched_max = 12\n";
     }
 
     #[test]
-    fn a_shutdown_actuator_names_its_own_provided_name_granting_a_right()
+    fn a_shutdown_actuator_names_its_own_provided_name_granting_the_right()
     {
         let def = parse(
             "pwrmgr",
@@ -1741,8 +1744,8 @@ sched_max = 12\n";
     }
 
     // Defect guarded: an actuator name svcmgr cannot call with authority
-    // (another service's name, or a provided name without a right), which
-    // would surface only when a critical service dies.
+    // (another service's name, a provided name without a right, or one whose
+    // right admits another request), which would surface only when a critical service dies.
     #[test]
     fn a_shutdown_actuator_name_without_authority_from_the_recipe_is_rejected()
     {
@@ -1751,10 +1754,30 @@ sched_max = 12\n";
             ("x.off:client x.on:client+shutdown", "x.off"),
             ("x.off", "x.off"),
             ("x.off:client+shutdown:grant", "x.off"),
+            ("x.off:client+suspend", "x.off"),
+            ("x.off:client+shutdown x.nap:client+suspend", "x.nap"),
         ]
         {
             assert!(matches!(
                 parse("pwrmgr", &actuator_recipe(provides, name)),
+                Err(ParseError::InvalidValue(0, why)) if why.starts_with("shutdown_actuator must name")
+            ));
+        }
+    }
+
+    // Defect guarded: a right of the shutdown right's position that admits
+    // another request on another provider's endpoint taken for it.
+    #[test]
+    fn a_provider_that_serves_no_shutdown_request_has_no_actuator()
+    {
+        for (service, entry) in [
+            ("acpid", "x.off:client+power"),
+            ("crashd", "x.off:client+live-core"),
+            ("sessiond", "x.off:client+operator"),
+        ]
+        {
+            assert!(matches!(
+                parse(service, &actuator_recipe(entry, "x.off")),
                 Err(ParseError::InvalidValue(0, why)) if why.starts_with("shutdown_actuator must name")
             ));
         }

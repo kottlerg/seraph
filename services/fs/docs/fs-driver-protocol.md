@@ -324,7 +324,8 @@ not a receive side and an un-badged SEND on one endpoint
 (`SYS_ENDPOINT_BADGE` of the second through the first); `EXISTS` when
 the key names an endpoint the driver serves; `TOO_MANY_OPEN` when the
 driver serves its most per-session endpoints; `OUT_OF_MEMORY` when the
-wait set or its receive thread could not be made.
+wait set or its receive thread could not be made, or a wait set that holds a
+revoked receive side not replaced (§ Label 26).
 
 ---
 
@@ -342,13 +343,22 @@ cap minted from it, may be dead already.
 | `data[0]` | The key `FS_ADD_SESSION_ENDPOINT` named |
 
 **Reply (success)**: `label = 0`, empty body, no cap. The receive side is
-out of its wait set, both caps are deleted, and every filesystem session
+out of its wait set (below), both caps are deleted, and every filesystem session
 started on the endpoint has ended, its opens closed and its pages given
 back, a lent page's once every capability derived from it has ended, which
 can be after the reply ([§ Label 23](#label-23-fs_session), Session end).
 
 **Reply (error)**: `label = ipc::fs_errors::*`: `INVALID_ARGUMENT` for a
 zero key, `NOT_FOUND` when no endpoint has the key.
+
+**A receive side already revoked.** vfsd revokes the receive side when the driver
+has not answered within its bound, and the driver can take the request up after
+that. The kernel takes a member out of a wait set only by a live cap on it, so the
+endpoint would stay in the set, with a place there, and be reported for as long as
+a call is queued on it. A driver that waits on a wait set therefore replaces such a
+set (`ipc::wait_set::WaitSet`): the live receive sides move to a new one, and the
+old one is deleted. When memory is short for the new one, the endpoint leaves the
+set only once a later try has replaced it, or when it dies.
 
 ---
 

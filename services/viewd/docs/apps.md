@@ -116,7 +116,8 @@ store's file and its tree file, open at the store's server, and the nodes of the
   It proves nothing about a byte: each read checks the blocks it hands over as § Block checks says,
   against the nodes it checked before.
 - **A file not held.** The read opens it, with the checks of an `FS_OPEN` on its length and its
-  tree's top node, and it takes the place of the file used longest ago. A miss therefore costs an
+  tree's top node, and it takes the place of the file used longest ago, which is closed within the
+  request and its deadline. A miss therefore costs an
   opening beside the read ([docs/limits.md](../../../docs/limits.md) § Other services gives the
   measured cost). When memory for it is short the read answers `OUT_OF_MEMORY`, or
   `TOO_MANY_OPEN` when the store's server has no place for it, and the open stays good for the

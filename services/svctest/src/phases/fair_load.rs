@@ -6,8 +6,9 @@
 //! Core-service calls under fair-class load: a probe's calls to timed (the
 //! wall clock, `GET_WALL_TIME`) and to logd (a log write) with no load, then
 //! under three loads at the default fair level: [`LOAD_THREADS`] CPU-bound
-//! threads of svctest itself, then, in a child of svctest, as many threads
-//! that call logd in a loop, and both. The probe runs pinned to the last CPU,
+//! threads of svctest itself, under which the probe calls timed alone, then, in
+//! a child of svctest, as many threads that call logd in a loop, and both. The
+//! probe runs pinned to the last CPU,
 //! [`SPINNERS_ON_PROBE_CPU`] of the CPU-bound threads pinned beside it and
 //! the rest spread over the other CPUs, or every one beside it on a machine of
 //! one CPU (`svctest_fair_judge::spinner_cpu`).
@@ -39,8 +40,8 @@
 //! often D meets a call, so it bounds each call and not their median: the
 //! median and p90 of logd's calls under the mixed load are logged, not
 //! judged. Both request paths block only in IPC, the precondition of the
-//! bound. logd's calls under the CPU-bound load and every call under the
-//! flood are logged and not judged.
+//! bound. Every call under the flood, and timed's under the mixed load, are
+//! logged and not judged.
 //!
 //! The spinners pinned beside the probe are the witness that tells a call the
 //! kernel delayed by running a spinner from one it did not. They count their
@@ -64,10 +65,21 @@
 //!
 //! The bound has a term for the strict-priority work on the probe's CPU, which
 //! no thread of the fair class runs ahead of, and the phase allows nothing for
-//! it. Under the CPU-bound load the phase causes little: the record readers
-//! below, and the output of the probe's own log lines, by the serial driver and
-//! by logdisk's writes through the filesystem driver and virtio-blk. The start
-//! of a boot server is not little, and the phase keeps it out. An earlier phase
+//! it, so it keeps the two kinds of that work it would cause out of the timed
+//! calls it judges. Under the CPU-bound load it then causes the record readers'
+//! alone (below).
+//!
+//! The first kind is a log line's output, by the serial driver and by logdisk's
+//! writes through the filesystem driver and virtio-blk. At one CPU it meets most
+//! of the calls that follow a line, and so their median: the line wakes logdisk
+//! and the probe's pause wakes the probe, both behind the same spinners, so the
+//! probe runs next after logdisk, and the drivers complete the write logdisk
+//! waits for inside the probe's call. The probe therefore writes no line between the
+//! timed calls that are judged, nor between those of the quiet median they are
+//! judged by: with no load and under the CPU-bound load it calls timed alone
+//! ([`Calls::Timed`]), and its quiet calls to logd come after.
+//!
+//! The second is the start of a boot server. An earlier phase
 //! that held memory critical had oomd stop the boot servers, and sessiond
 //! starts each again 10 s later. The start makes two processes, the session's
 //! view service and its leader, in procmgr and the services its load reads
@@ -239,8 +251,8 @@ const MISS_SHARE: u64 = 4;
 /// The host stalls a run of the CPU-bound load tolerates.
 const HOST_STALLS_MAX: usize = 3;
 
-/// The probe's rounds with no load, and at most as many under each load; a
-/// round is one call to logd and one to timed.
+/// The probe's rounds with no load, to each service, and at most as many under
+/// each load (`probe`).
 const PROBE_ROUNDS: usize = 100;
 
 /// The probe's pause after each call.
@@ -371,6 +383,16 @@ struct Probe
     witness: Vec<u64>,
 }
 
+/// The services a probe calls in each of its rounds. [`Calls::Timed`] writes no
+/// log line, so no line's output runs in its calls (the module documentation).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Calls
+{
+    Timed,
+    Logd,
+    Both,
+}
+
 /// A run of the CPU-bound load: the probe's calls and the witness's rate,
 /// and the probe's window (from the end of its settle, where it was to start,
 /// to its end), its logd and timed calls, and the host holds of each CPU, by
@@ -417,16 +439,20 @@ fn fair_load_phase(caps: &Caps)
     let cpus = syscall::system_info(syscall_abi::SystemInfoType::CpuCount as u64)
         .expect("fair_load: the CPU count");
     let probe_cpu = u32::try_from(cpus.saturating_sub(1)).expect("fair_load: a CPU index");
-    let quiet = std::thread::scope(|scope| {
+    let (quiet, quiet_logd) = std::thread::scope(|scope| {
         scope
             .spawn(|| {
                 pin_self(probe_cpu);
-                probe(Instant::now(), Duration::MAX, None)
+                (
+                    probe(Instant::now(), Duration::MAX, Calls::Timed, None),
+                    probe(Instant::now(), Duration::MAX, Calls::Logd, None),
+                )
             })
             .join()
             .unwrap_or_else(|_| panic!("fair_load: the quiet probe panicked"))
     });
     report("quiet", &quiet);
+    report("quiet", &quiet_logd);
     let spun = spin_load("fair-load-spin", probe_cpu, None);
     report("fair-load-spin", &spun.probe);
     // The spinner time a kernel miss holds at most: a turn and a quarter of
@@ -444,7 +470,7 @@ fn fair_load_phase(caps: &Caps)
             .spawn(|| {
                 pin_self(probe_cpu);
                 std::thread::sleep(SETTLE);
-                probe(started, LOAD_FOR.saturating_sub(MARGIN), None)
+                probe(started, LOAD_FOR.saturating_sub(MARGIN), Calls::Both, None)
             })
             .join()
             .unwrap_or_else(|_| panic!("fair_load: the probe under {} panicked", FLOOD.role))
@@ -512,12 +538,22 @@ fn reap_load(mut child: std::process::Child, load: &Load)
 /// witness ([`SPINNERS_ON_PROBE_CPU`] of them, or every one on a machine of
 /// one CPU) and the rest spread over the other CPUs, beside the child running
 /// `callers` when given, with a record reader on every CPU, and the probe
-/// pinned to `probe_cpu`, the last CPU; log what the spinners and the readers
-/// did under `what`, and return the run.
+/// pinned to `probe_cpu`, the last CPU, which calls timed alone when no
+/// `callers` are given; log what the spinners and the readers did under
+/// `what`, and return the run.
 fn spin_load(what: &str, probe_cpu: u32, callers: Option<&Load>) -> SpinRun
 {
     let witness = AtomicU64::new(0);
     let readers = start_readers(probe_cpu);
+    // Beside callers the run judges logd's calls, alone timed's.
+    let services = if callers.is_some()
+    {
+        Calls::Both
+    }
+    else
+    {
+        Calls::Timed
+    };
     let child = callers.map(spawn_load);
     // The record's clock is the one `Instant` reads, so a record's deadline
     // less `origin_us` is its offset from `started`, to the microseconds
@@ -541,7 +577,12 @@ fn spin_load(what: &str, probe_cpu: u32, callers: Option<&Load>) -> SpinRun
             std::thread::sleep(SETTLE);
             let from = Instant::now();
             let first = witness.load(Ordering::Relaxed);
-            let calls = probe(started, LOAD_FOR.saturating_sub(MARGIN), Some(&witness));
+            let calls = probe(
+                started,
+                LOAD_FOR.saturating_sub(MARGIN),
+                services,
+                Some(&witness),
+            );
             let rate = Rate {
                 steps: witness.load(Ordering::Relaxed).saturating_sub(first),
                 over: from.elapsed(),
@@ -928,6 +969,10 @@ fn report(what: &str, probe: &Probe)
 {
     for (service, took) in [("timed", &probe.timed), ("logd", &probe.logd)]
     {
+        if took.is_empty()
+        {
+            continue;
+        }
         std::os::seraph::log!(
             "fair_load: {what}: {service} calls={} median={} us p90={} us p99={} us slowest={} us",
             took.len(),
@@ -939,10 +984,10 @@ fn report(what: &str, probe: &Probe)
     }
 }
 
-/// Up to [`PROBE_ROUNDS`] rounds, each a logd call and a timed call, each
-/// followed by [`GAP`], until `window` has passed since `from`; with a
-/// `witness`, its steps over each timed call.
-fn probe(from: Instant, window: Duration, witness: Option<&AtomicU64>) -> Probe
+/// Up to [`PROBE_ROUNDS`] rounds, each a call to logd, to timed, or to both in
+/// that order, as `calls` says, each call followed by [`GAP`], until `window`
+/// has passed since `from`; with a `witness`, its steps over each timed call.
+fn probe(from: Instant, window: Duration, calls: Calls, witness: Option<&AtomicU64>) -> Probe
 {
     let steps = || witness.map_or(0, |w| w.load(Ordering::Relaxed));
     let cap = std::os::seraph::log::acquire();
@@ -965,27 +1010,34 @@ fn probe(from: Instant, window: Duration, witness: Option<&AtomicU64>) -> Probe
         {
             break;
         }
-        let at = Instant::now();
-        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-        let reply = unsafe { ipc::ipc_call_timeout(cap, &msg, ipc_buf, log::LOG_CALL_TIMEOUT_MS) }
-            .unwrap_or_else(|e| panic!("fair_load: logd call {n} not answered ({e})"));
-        out.logd.push(at.elapsed());
-        out.logd_at.push(at);
-        if reply.label == WINDOW_FULL
+        if calls != Calls::Timed
         {
-            std::thread::sleep(Duration::from_millis(reply.word(0)));
+            let at = Instant::now();
+            // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+            let reply =
+                unsafe { ipc::ipc_call_timeout(cap, &msg, ipc_buf, log::LOG_CALL_TIMEOUT_MS) }
+                    .unwrap_or_else(|e| panic!("fair_load: logd call {n} not answered ({e})"));
+            out.logd.push(at.elapsed());
+            out.logd_at.push(at);
+            if reply.label == WINDOW_FULL
+            {
+                std::thread::sleep(Duration::from_millis(reply.word(0)));
+            }
+            std::thread::sleep(GAP);
         }
-        std::thread::sleep(GAP);
-        let before = steps();
-        let at = Instant::now();
-        let _ = std::hint::black_box(SystemTime::now());
-        out.timed.push(at.elapsed());
-        out.timed_at.push(at);
-        if witness.is_some()
+        if calls != Calls::Logd
         {
-            out.witness.push(steps().saturating_sub(before));
+            let before = steps();
+            let at = Instant::now();
+            let _ = std::hint::black_box(SystemTime::now());
+            out.timed.push(at.elapsed());
+            out.timed_at.push(at);
+            if witness.is_some()
+            {
+                out.witness.push(steps().saturating_sub(before));
+            }
+            std::thread::sleep(GAP);
         }
-        std::thread::sleep(GAP);
     }
     out
 }

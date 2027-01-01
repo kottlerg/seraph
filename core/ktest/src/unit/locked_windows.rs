@@ -279,7 +279,7 @@ impl Waiters
         }
         write_word(RECORD_WORDS, SYS_THREAD_EXIT);
         write_word(RECORD_WORDS.saturating_mul(2), u64::MAX);
-        waiters.park(ctx, count)?;
+        waiters.park(ctx, call[0], count)?;
         Ok(waiters)
     }
 
@@ -309,9 +309,9 @@ impl Waiters
     }
 
     /// Start `count` threads one by one, each pinned to `latency::waiter_cpu()`
-    /// and given a yield to park, then wait until they have parked
-    /// ([`Waiters::await_parked`]).
-    fn park(&mut self, ctx: &TestContext, count: usize) -> TestResult
+    /// and given a yield to park, then wait until they have parked in the
+    /// syscall numbered `nr` ([`Waiters::await_parked`]).
+    fn park(&mut self, ctx: &TestContext, nr: u64, count: usize) -> TestResult
     {
         for _ in 0..count
         {
@@ -327,19 +327,26 @@ impl Waiters
             thread_start(thread).map_err(|_| "locked_windows: start a waiter failed")?;
             thread_yield().ok();
         }
-        self.await_parked(ctx)
+        self.await_parked(ctx, nr)
     }
 
-    /// Wait until every waiter has parked and switched out: a sentinel thread
-    /// of the space, pinned to the waiters' CPU and started after the last of
-    /// them, enters the program at record 1 and exits. That CPU's fair queue is
-    /// one FIFO, and a waiter's blocking syscall runs to its park with
-    /// interrupts masked, so the sentinel runs only once each waiter queued
-    /// ahead of it has parked and dropped its pin on the source
-    /// (core/kernel/docs/scheduler.md § Scheduling Classes). A waiter that a tick
-    /// preempts before its syscall queues behind the sentinel and parks next.
-    fn await_parked(&self, ctx: &TestContext) -> TestResult
+    /// Wait until every waiter has parked in the syscall numbered `nr` and
+    /// switched out. Each is polled until it is blocked there, since a tick can
+    /// preempt one before its syscall, which then parks after every thread
+    /// queued meanwhile; a receive that began so late would use a capability the
+    /// case had already sent (core/kernel/docs/capability-internals.md
+    /// § Receives Through a Capability). Then a sentinel thread of the space,
+    /// pinned to the waiters' CPU, enters the program at record 1 and exits. A
+    /// waiter's blocking syscall runs to its park and the switch with interrupts
+    /// masked, so the sentinel runs there only once every waiter has dropped its
+    /// pin on the source.
+    fn await_parked(&self, ctx: &TestContext, nr: u64) -> TestResult
     {
+        for thread in self.threads.iter()
+        {
+            crate::spawn::wait_until_in_syscall(thread, nr, crate::scaled_polls(MAX_POLLS))
+                .map_err(|_| "locked_windows: a waiter did not park")?;
+        }
         let sentinel = Owned(
             cap_create_thread(ctx.memory_base, self.space, ctx.cspace_cap, 0, 0, 0)
                 .map_err(|_| "locked_windows: create the sentinel failed")?,

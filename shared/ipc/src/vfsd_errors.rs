@@ -31,8 +31,8 @@ pub const UNAUTHORIZED: u64 = 9;
 /// which stays mounted; `data[0]` carries the driver's count of live
 /// opens. Also a `MOUNT`, which mounted nothing, and an `UNMOUNT`, with 0
 /// opens and its driver not asked, that would have taken vfsd's last free
-/// service thread into a wait for a system sleep that holds the disks, and such
-/// an `UNMOUNT` while other unmounts hold every service thread but one. Also a
+/// service thread into a wait for a system sleep that holds the disks, or that
+/// came while other mounts and unmounts held every service thread but one. Also a
 /// `PATH_ROOT` or an `OWNER_ROOT` that would have taken that thread, which the
 /// minter sends again. Codes 7, 8, 10 and 255 are retired and not reused.
 pub const BUSY: u64 = 11;

@@ -314,6 +314,17 @@ struct Scope
     proof: bool,
 }
 
+impl Scope
+{
+    /// The scope of the body of `name`, a module or a type of this one.
+    fn within(&self, name: &str) -> Self
+    {
+        let mut inner = self.clone();
+        inner.module.push(name.to_owned());
+        inner
+    }
+}
+
 /// The items of one crate's sources that a harness can be made of.
 #[derive(Debug, Default)]
 struct Reader
@@ -325,14 +336,27 @@ struct Reader
     /// scope's source and module, and the first word and text of each entry
     /// of its body.
     calls: Vec<Call>,
-    /// The sources that hold an out-of-line module of proof code.
-    proof_sources: Vec<String>,
+    /// Each `mod` with no body.
+    children: Vec<Child>,
     /// What every `use` brings in, those of its items' bodies among them.
     imports: Vec<Import>,
     /// The path of each `use` that ends in `*`.
     globs: Vec<Vec<String>>,
     /// The name of every module and every item outside an `impl` and a trait.
     known: BTreeSet<String>,
+}
+
+/// A `mod` with no body, whose items a source of its own holds.
+#[derive(Debug)]
+struct Child
+{
+    /// The module that declares it.
+    parent: Vec<String>,
+    name: String,
+    /// The value of its `#[path]`, when it has one.
+    path: Option<String>,
+    /// Whether it is proof code.
+    proof: bool,
 }
 
 /// A call of a macro at item level.
@@ -364,6 +388,30 @@ fn marks_proof(attribute: &[Token<'_>]) -> bool
 fn marks_test(attribute: &[Token<'_>]) -> bool
 {
     line(attribute) == "[ cfg ( test ) ] "
+}
+
+/// The value of the `#[path = ".."]` among the attributes `whole`, an item,
+/// begins with.
+fn path_attribute<'a>(whole: &[Token<'a>]) -> Option<&'a str>
+{
+    let mut at = 0usize;
+    while whole.get(at) == Some(&Token::Mark(b'#'))
+    {
+        if let Some(
+            [
+                Token::Mark(b'['),
+                Token::Word("path"),
+                Token::Mark(b'='),
+                Token::Literal(value),
+                ..,
+            ],
+        ) = whole.get(at.saturating_add(1)..)
+        {
+            return value.strip_prefix('"')?.strip_suffix('"');
+        }
+        at = past_group(whole, at.saturating_add(1));
+    }
+    None
 }
 
 /// Whether `tokens` hold an attribute that declares a harness:
@@ -531,32 +579,25 @@ impl Reader
         {
             Head::Module(name) =>
             {
-                let mut module = scope.module.clone();
-                module.push(name.to_owned());
                 if let Some(body) = body()
                 {
-                    let scope = Scope {
-                        module,
-                        ..scope.clone()
-                    };
-                    self.read(body, &scope, Inside::Module);
+                    self.read(body, &scope.within(name), Inside::Module);
                 }
-                else if scope.proof
+                else
                 {
-                    self.proof_sources.push(module.join("/"));
+                    self.children.push(Child {
+                        parent: scope.module.clone(),
+                        name: name.to_owned(),
+                        path: path_attribute(whole).map(str::to_owned),
+                        proof: scope.proof,
+                    });
                 }
             }
             Head::Impl(name) =>
             {
                 if let Some(body) = body()
                 {
-                    let mut module = scope.module.clone();
-                    module.push(name.to_owned());
-                    let scope = Scope {
-                        module,
-                        ..scope.clone()
-                    };
-                    self.read(body, &scope, Inside::Type);
+                    self.read(body, &scope.within(name), Inside::Type);
                 }
                 // A trait's impl is reached through the type's name, as
                 // `kani::any::<T>()` reaches `T`'s `Arbitrary`.
@@ -999,8 +1040,8 @@ struct Harness
     parts: Vec<(String, String)>,
 }
 
-/// The module a source is: its file's name, or its directory's for a
-/// `mod.rs`; none for a crate's root.
+/// The module a source is that no `#[path]` names: its file's name, or its
+/// directory's for a `mod.rs`; none for a crate's root.
 fn module_of(path: &str) -> Option<&str>
 {
     let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
@@ -1012,7 +1053,8 @@ fn module_of(path: &str) -> Option<&str>
     }
 }
 
-/// The directory the out-of-line modules of a source lie in.
+/// The directory the out-of-line modules of a source lie in that no
+/// `#[path]` names.
 fn children_dir(path: &str) -> String
 {
     let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
@@ -1023,52 +1065,112 @@ fn children_dir(path: &str) -> String
     }
 }
 
+/// What the `mod` that names a source says of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Named
+{
+    /// The module the source is, when a `#[path]` leads to it: the first such
+    /// one's name, whether or not a `mod` with no `#[path]` names the source
+    /// too. The kernel's `riscv64/encoding.rs` is `riscv64_encoding` to the
+    /// x86-64 host's proofs, and `encoding` only to a riscv64 kernel.
+    module: Option<String>,
+    /// Whether it is proof code.
+    proof: bool,
+}
+
+/// Mark in `named`, one for each source of `own`, what `child`, a `mod` of
+/// the source `path`, says of the source it names. `inner` is the modules of
+/// `path`'s own body `child` lies in, and `included` whether a `#[path]` names
+/// `path`, whose own out-of-line modules then lie beside it.
+fn mark(
+    own: &[(String, String)],
+    named: &mut [Named],
+    (path, included): (&str, bool),
+    inner: &[String],
+    child: &Child,
+)
+{
+    let beside = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let mut dirs = vec![children_dir(path)];
+    if included
+    {
+        dirs.push(beside.to_owned());
+    }
+    let files: Vec<String> = match &child.path
+    {
+        // From the source's own directory, or from that of the modules around it.
+        Some(to) if inner.is_empty() => crate::embeds::resolve(path, to).into_iter().collect(),
+        Some(to) => dirs
+            .iter()
+            .filter_map(|dir| crate::embeds::resolve(&format!("{dir}/{}/_", inner.join("/")), to))
+            .collect(),
+        None => dirs
+            .iter()
+            .flat_map(|dir| {
+                let stem: Vec<&str> = std::iter::once(dir.as_str())
+                    .chain(inner.iter().map(String::as_str))
+                    .chain([child.name.as_str()])
+                    .collect();
+                let stem = stem.join("/");
+                [format!("{stem}.rs"), format!("{stem}/mod.rs")]
+            })
+            .collect(),
+    };
+    for ((source, _), named) in own.iter().zip(named)
+    {
+        if files.contains(source)
+        {
+            named.proof |= child.proof;
+            if child.path.is_some()
+            {
+                named.module.get_or_insert_with(|| child.name.clone());
+            }
+        }
+    }
+}
+
 /// Read the sources of the crate `crates` holds at `krate`, adding each to
 /// `sources`.
 fn read_crate(crates: &[Crate], krate: usize, sources: &mut Vec<Source>) -> Reader
 {
     let own = crates.get(krate).map_or(&[][..], |c| &c.sources);
     let first = sources.len();
-    let mut proof = vec![false; own.len()];
-    // A source is proof code when the module that names it is; one round for
-    // each level of modules, until no source is newly so.
+    let mut named = vec![Named::default(); own.len()];
+    // A source is the module that names it, and proof code when that is; one
+    // round for each level of modules, until no source is newly so.
     loop
     {
         let mut reader = Reader::default();
         sources.truncate(first);
-        let mut found = proof.clone();
-        for (index, (path, text)) in own.iter().enumerate()
+        let mut found = named.clone();
+        for ((path, text), named) in own.iter().zip(&named)
         {
             let read = tokens(text);
+            let module = named.module.as_deref().or_else(|| module_of(path));
             let scope = Scope {
                 source: sources.len(),
-                module: module_of(path).map(str::to_owned).into_iter().collect(),
-                proof: proof.get(index).copied().unwrap_or(false),
+                module: module.map(str::to_owned).into_iter().collect(),
+                proof: named.proof,
             };
             reader.known.extend(scope.module.iter().cloned());
             let own_module = scope.module.len();
             reader.read(&read, &scope, Inside::Module);
-            let dir = children_dir(path);
-            for module in std::mem::take(&mut reader.proof_sources)
+            for child in std::mem::take(&mut reader.children)
             {
-                let inner: Vec<&str> = module.split('/').skip(own_module).collect();
-                let stem = format!("{dir}/{}", inner.join("/"));
-                for (child, found) in own.iter().zip(&mut found)
-                {
-                    *found |=
-                        child.0 == format!("{stem}.rs") || child.0 == format!("{stem}/mod.rs");
-                }
+                let inner = child.parent.get(own_module..).unwrap_or_default();
+                let source = (path.as_str(), named.module.is_some());
+                mark(own, &mut found, source, inner, &child);
             }
             sources.push(Source {
                 path: path.clone(),
                 krate,
             });
         }
-        if found == proof
+        if found == named
         {
             return reader;
         }
-        proof = found;
+        named = found;
     }
 }
 
@@ -1858,10 +1960,11 @@ pub fn owed(root: &Path, base: &str, head: Tree<'_>) -> Result<Vec<Owed>>
 
 // ── The report ────────────────────────────────────────────────────────────────
 
-/// Whether `text` holds `word` as a whole word.
+/// Whether `text` holds `word`, the name of a fuzz target, as a whole word:
+/// a `-` is part of a name.
 pub fn names(text: &str, word: &str) -> bool
 {
-    let part = |c: char| c.is_alphanumeric() || c == '_';
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
     text.match_indices(word).any(|(at, _)| {
         let end = at.saturating_add(word.len());
         !text.get(..at).is_some_and(|t| t.ends_with(part))
@@ -2961,15 +3064,79 @@ mod tests
         }
         assert!(declared > 0 && owed.len() > declared, "{declared} declared");
         assert!(names.contains("every_compatible_walk_step_records_its_ranges"));
+        // The kernel's RISC-V encodings, which the x86-64 host proves.
+        let source = root.join("core/kernel/src/arch/riscv64/encoding.rs");
+        assert!(source.is_file());
+        let encodings: Vec<&Owed> = owed
+            .iter()
+            .filter(|o| o.why.ends_with("core/kernel/src/arch/riscv64/encoding.rs"))
+            .collect();
+        assert_ne!(encodings.len(), 0);
+        for harness in encodings
+        {
+            assert!(
+                harness.path.starts_with("riscv64_encoding::"),
+                "{}",
+                harness.path
+            );
+        }
     }
 
-    // Defect caught: a name found inside a longer one.
+    // Defect caught: a harness of a source a `#[path]` names owed by its file's
+    // name, where Kani names it by the module's, so no recorded run is its own.
+    #[test]
+    fn a_source_a_path_names_is_the_module_that_names_it()
+    {
+        let arch = (
+            "wire/src/arch/mod.rs",
+            "#[cfg(target_arch = \"riscv64\")]\n#[path = \"riscv64/mod.rs\"]\npub mod current;\n\
+             #[cfg(all(kani, not(target_arch = \"riscv64\")))]\n\
+             #[path = \"riscv64/encoding.rs\"]\nmod riscv64_encoding;\n",
+        );
+        let root = (
+            "wire/src/lib.rs",
+            "mod arch;\nmod outer { #[path = \"in.rs\"] mod inner; }\n",
+        );
+        let current = (
+            "wire/src/arch/riscv64/mod.rs",
+            "pub mod encoding;\n#[cfg(kani)]\nmod proofs { @proof\nfn lives() {} }\n",
+        );
+        let encoding = (
+            "wire/src/arch/riscv64/encoding.rs",
+            "#[cfg(kani)]\nmod proofs { @proof\nfn encodes() {} }\n\
+             #[cfg(kani)]\nmod more;\n",
+        );
+        // Beside the source, whose `#[path]` makes its directory its modules'.
+        let more = ("wire/src/arch/riscv64/more.rs", "@proof\nfn adds() {}\n");
+        let inner = (
+            "wire/src/outer/in.rs",
+            "#[cfg(kani)]\nmod proofs { @proof\nfn nests() {} }\n",
+        );
+        let sources = owned(&[root, arch, current, encoding, more, inner]);
+        let owed = changed("wire", &[], &harnesses(&crates(&sources, &[])));
+        let mut paths: Vec<&str> = owed.iter().map(|o| o.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            [
+                "current::proofs::lives",
+                "inner::proofs::nests",
+                "more::adds",
+                "riscv64_encoding::proofs::encodes",
+            ]
+        );
+    }
+
+    // Defect caught: a name found inside a longer one, a target's whose name
+    // goes on behind a `-` among them.
     #[test]
     fn a_name_is_found_as_a_whole_word()
     {
-        assert!(names("- `every_reply`: 12 s", "every_reply"));
-        assert!(names("reply::proofs::every_reply 12 s", "every_reply"));
-        assert!(!names("- `every_reply_of_words`: 12 s", "every_reply"));
-        assert!(!names("not_every_reply", "every_reply"));
+        assert!(names("- `gpt`: 12 s", "gpt"));
+        assert!(names("gpt, see #12", "gpt"));
+        assert!(!names("- `gpt_entries`: 12 s", "gpt"));
+        assert!(!names("- `objsig-app` fails on #12", "objsig"));
+        assert!(!names("- `sys-objsig` fails on #12", "objsig"));
+        assert!(names("- `objsig-app` and `objsig`", "objsig"));
     }
 }

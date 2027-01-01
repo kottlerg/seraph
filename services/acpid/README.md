@@ -195,7 +195,9 @@ Once the start-up ends, acpid arms the events:
   devmgr would tell a later acpid that it is a restart. When the events are armed,
   a handled event whose status is set is dispatched: it was latched after that clear, or by a
   dead acpid of the boot that had not handled it, since a status bit is cleared only once its
-  event is handled, by a `SLEEP`, or by an acpid that cannot take the SCI. An event latched
+  event is handled, by a `SLEEP`, by a `SLEEP_PREPARE`, which keeps a press it finds in memory
+  alone and is refused for it, by a `SLEEP_LEFT` after a wake (the button's, not a GPE's), or by an
+  acpid that cannot take the SCI. An event latched
   before one of those cleared it is not dispatched by a later acpid, even when the acpid that
   took it died before handling it.
 - acpid logs `events armed, start=... gsi=... power_button=... gpes=...` with the start, the SCI's

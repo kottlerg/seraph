@@ -30,9 +30,11 @@
 //! (`process_abi::FLOOR_NAMES`) and without which it starts, its sessions then
 //! without a wall clock, a SEND to ask devmgr for the device phases of system
 //! sleeps, seeded as `devmgr.phase` (`sleeps`), of which each view service is
-//! given a copy, and the session creator its recipe's `session_creator` key has
-//! svcmgr deliver (`procmgr_labels::SESSION_CREATOR`), on which it creates
-//! every leader, and does not start without them. On vfsd's minter (`vfsd`) it
+//! given a copy and without which it starts too, a server then given up at its
+//! bound whatever holds its disk, and the session creator its recipe's
+//! `session_creator` key has svcmgr deliver (`procmgr_labels::SESSION_CREATOR`),
+//! on which it creates every leader. It does not start without the two session
+//! minters and the session creator. On vfsd's minter (`vfsd`) it
 //! makes each session's vfsd endpoint and root, from which the session's view
 //! service composes its view, and revokes them at the session's end; it watches
 //! `/data/owners`, hangs up every session that holds owner storage when vfsd

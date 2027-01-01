@@ -49,6 +49,26 @@ pub const fn set_of(slot: u16) -> usize
     slot as usize / ENDPOINTS_PER_SET
 }
 
+/// The index slot `slot`'s receive side has in its wait set.
+#[must_use]
+pub const fn index_in_set(slot: u16) -> usize
+{
+    slot as usize % ENDPOINTS_PER_SET
+}
+
+/// The slot whose receive side has the index `index` in the wait set `set`;
+/// `None` for a set or an index past the bounds.
+#[must_use]
+pub fn slot_at(set: usize, index: usize) -> Option<u16>
+{
+    if set >= MAX_ENDPOINT_SETS || index >= ENDPOINTS_PER_SET
+    {
+        return None;
+    }
+    let first = set.checked_mul(ENDPOINTS_PER_SET)?;
+    u16::try_from(first.checked_add(index)?).ok()
+}
+
 /// The tag a filesystem session started on slot `slot`'s endpoint carries
 /// (`crate::Sessions::start_session`): the slot plus one, so that zero, a new
 /// session's tag, is the driver's service endpoint.
@@ -301,6 +321,19 @@ mod tests
         assert_eq!(set_of(slot), usize::from(slot) / ENDPOINTS_PER_SET);
         let last = u16::try_from(MAX_SESSION_ENDPOINTS - 1).unwrap();
         assert!(set_of(last) < MAX_ENDPOINT_SETS);
+    }
+
+    // Defect caught: a replaced wait set that joins another slot's receive side
+    // under a member's index, or leaves one out.
+    #[test]
+    fn a_slot_is_found_again_from_its_set_and_index()
+    {
+        for slot in 0..u16::try_from(MAX_SESSION_ENDPOINTS).unwrap()
+        {
+            assert_eq!(slot_at(set_of(slot), index_in_set(slot)), Some(slot));
+        }
+        assert_eq!(slot_at(MAX_ENDPOINT_SETS, 0), None);
+        assert_eq!(slot_at(0, ENDPOINTS_PER_SET), None);
     }
 
     // Defect caught: a tag that collides with the service endpoint's zero.

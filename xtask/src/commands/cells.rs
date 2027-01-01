@@ -1463,7 +1463,7 @@ mod tests
             "{deep}"
         );
         assert!(deep.contains("run: cargo xtask fuzz --all\n"), "{deep}");
-        assert!(read("kani.yml").contains("      max-parallel: 4\n"));
+        assert!(read("kani.yml").contains("      max-parallel: 2\n"));
         // Only release.yml runs on a tag.
         for name in ["kani-fuzz.yml", "burnin.yml", "fuzz.yml"]
         {

@@ -185,12 +185,13 @@ impl Progress
         self.began.checked_add(WAIT_BOUND).unwrap_or(self.began)
     }
 
-    /// What is left to [`deadline`](Self::deadline) in milliseconds, 0 once it
-    /// has passed: the bound of such a call as `ipc::ipc_call_timeout` takes it.
+    /// What is left to [`deadline`](Self::deadline) in milliseconds, the bound of
+    /// such a call as `ipc::ipc_call_timeout` takes it: at least 1, also once it
+    /// has passed, since that takes 0 as no bound.
     pub(super) fn left_ms(&self) -> u32
     {
         let left = WAIT_BOUND.saturating_sub(self.began.elapsed());
-        u32::try_from(left.as_millis()).unwrap_or(u32::MAX)
+        u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(1)
     }
 
     /// Give each entry of logd's history to `each`, and take a newest entry

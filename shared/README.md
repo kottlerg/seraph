@@ -22,7 +22,7 @@ Utility crates shared across components, none of them a kernel/userspace ABI;
 | [`firmware-tables/`](firmware-tables/README.md) | Decoders of the firmware tables' formats — ACPI RSDP, XSDT, MCFG and MADT structures, the FADT, DMAR remapping structures, SPCR, and the flattened device tree — shared by devmgr and the bootloader, `no_std`, no allocation |
 | [`font/`](font/README.md) | Embedded 9×20 bitmap font shared by every framebuffer console |
 | [`gdb-rsp/`](gdb-rsp/README.md) | GDB remote serial protocol — packet framing, packet parse and encode, and the target descriptions a stub serves |
-| [`held-disk/`](held-disk/README.md) | How a client that bounds its wait on a server of files tells a disk a system sleep holds from a server that does not answer, `no_std`, no allocation |
+| [`held-disk/`](held-disk/README.md) | How a client that bounds its wait on a server of files tells a disk a system sleep holds from a server that does not answer, and the one question to devmgr a client's threads share; it uses `std` |
 | [`hwrng-protocol/`](hwrng-protocol/README.md) | Wire protocol of the `hwrng` device class: the `READ(n)` label, its reply bound, and the `READ_AUTHORITY` right |
 | [`ipc/`](ipc/README.md) | IPC helpers — `IpcMessage` snapshot type, `ipc_call`/`recv`/`reply` wrappers, bootstrap protocol, and the `RecvGuard` receive-failure policy for blocking recv loops |
 | [`json/`](json/README.md) | Strict JSON value (RFC 8259): a bounded parser of untrusted text and compact and indented printers, for host tools |

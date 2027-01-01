@@ -34,9 +34,11 @@ use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 pub const SUSPEND: u64 = 1;
 
 /// Set the device up again and serve. No data word and no capability. After a
-/// refused [`SUSPEND`] the driver only serves again, and without one before it
-/// this does nothing; both reply [`SUCCESS`]. [`FAILED`] when the device does
-/// not come back.
+/// refused [`SUSPEND`] the driver only serves again, or, when the refused
+/// request left the device down, sets it up as after a carried-out one. Without
+/// a [`SUSPEND`] before it this does nothing and replies [`SUCCESS`]. [`FAILED`]
+/// when a device that was down, by a refused [`SUSPEND`] or not, does not come
+/// back.
 pub const RESUME: u64 = 2;
 
 /// The request was carried out.

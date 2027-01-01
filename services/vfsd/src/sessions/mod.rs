@@ -60,6 +60,7 @@ use ipc::vfsd_labels::{
     self, MAX_ANCHORS, Minter, MinterOp, MinterRequest, OWNERS_LOST, OWNERS_RETURNED, OwnerId,
     RootPath, SessionId, VfsdOp,
 };
+use ipc::wait_set::WaitSet;
 use ipc::{IpcMessage, fs_errors, fs_labels, memmgr_errors, memmgr_labels, ns_labels, vfsd_errors};
 use namespace_protocol::client::remint_reply;
 use namespace_protocol::driver::{self as fs_driver, DriverOp, Holder};
@@ -69,8 +70,7 @@ use namespace_protocol::{
 };
 use root_backend::{Mount, SessionRoot, SessionTree, VfsdRootBackend, WalkStart};
 use session::drivers::Drivers;
-use session::refusal::{directory_refusal, refusal_label};
-use session::sets::WaitSet;
+use session::refusal::{directory_refusal, driver_error, refusal_label};
 use session::waits::Waits;
 use session::{
     Anchor, Anchors, MAX_SESSIONS, MAX_SETS, Owners, PAGE_BYTES, SESSIONS_PER_SET, Serving, Table,
@@ -1037,7 +1037,7 @@ const fn ns_error(unreached: Unreached) -> NsError
 ///
 /// The driver's error, [`Deadline::error`] when it does not answer by
 /// `deadline`, or `IoError` when it answers as the protocol does not allow
-/// ([`remint_reply`]).
+/// ([`remint_reply`]), a `Held` included ([`driver_error`]).
 fn narrow(
     cap: u64,
     rights: NamespaceRights,
@@ -1051,7 +1051,7 @@ fn narrow(
     let reply = deadline
         .call(cap, &msg, ipc_buf)
         .map_err(|_| deadline.error())?;
-    let narrowed = remint_reply(reply.label, reply.words(), reply.caps());
+    let narrowed = remint_reply(reply.label, reply.words(), reply.caps()).map_err(driver_error);
     if narrowed.is_err()
     {
         delete_caps(reply.caps());

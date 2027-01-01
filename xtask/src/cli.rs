@@ -1213,11 +1213,13 @@ args! {
 value_enum! {
     /// A QEMU configuration whose ACPI tables `capture-acpi` captures; each is
     /// the tree's launch (`crate::qemu::build_qemu_argv`) of one architecture
-    /// with the test devices attached, plus the devices it names.
+    /// with the test devices attached, plus the devices it names, and on x86_64
+    /// with S3 offered, as `run --suspend` boots it: the DSDT of an ordinary
+    /// launch holds no `\_S3_`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum AcpiConfig
     {
-        /// q35 as the tree boots it.
+        /// q35 as `run --suspend` boots it, with S3 offered.
         X86Default,
         /// q35 with an empty PCI Express root port
         /// (`pcie-root-port,id=rp0,chassis=1,addr=0x1c`).

@@ -25,15 +25,17 @@
 //! * the IOMMU driver is the one from before, and no unit was set up anew: the
 //!   way back touches neither.
 //!
-//! Nothing is asserted before pwrmgr's answer: the serial driver is withdrawn
-//! until then, so a failure's message would reach no console.
+//! Nothing is asserted from the request until the drivers devmgr withdrew serve
+//! again: without the serial driver a failure's message reaches no console.
 
 use std::time::{Duration, Instant};
 
 use ipc::{blk_errors, blk_labels, pwrmgr_errors};
 
 use super::crash::badge_named;
-use super::devmgr_sleep::{FileLoad, assert_serves, drivers_running, live, served_before};
+use super::devmgr_sleep::{
+    FileLoad, assert_serves, await_back, drivers_running, live, served_before,
+};
 use super::process_kill::IOMMU_NAME;
 use super::procmgr::logd_newest_seq;
 use super::progress::Progress;
@@ -103,6 +105,7 @@ fn abort_phase(caps: &Caps)
 
     let (clock, day) = (Instant::now(), time_of_day(rtc));
     let (status, unset) = suspend_past_the_alarm(caps, since);
+    await_back(&before);
     let (awake, passed) = (clock.elapsed(), time_of_day(rtc).saturating_sub(day));
     assert_ne!(
         status,

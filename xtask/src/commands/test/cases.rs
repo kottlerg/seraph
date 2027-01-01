@@ -653,6 +653,8 @@ pub fn run_cell(ctx: &Context, tester: Tester, args: &TestArgs) -> Result<()>
     let lanes = check_lanes(args)?;
     if lanes > 1 && names.len() > 1
     {
+        // The lanes' own commands ask the host for their boots.
+        crate::run_record::admitted();
         let failed = super::lanes::run(ctx, tester, arch, &names, args, lanes)?;
         return cell_outcome(tester, &names, &failed);
     }
@@ -716,6 +718,22 @@ fn check_lanes(args: &TestArgs) -> Result<u32>
 /// The outcome of `tester`'s cell, which ran `names` and saw `failed` fail.
 fn cell_outcome(tester: Tester, names: &[TestCase], failed: &[String]) -> Result<()>
 {
+    for name in names.iter().map(|name| name.name())
+    {
+        let outcome = if failed.contains(&name)
+        {
+            crate::run_record::FAIL
+        }
+        else
+        {
+            crate::run_record::PASS
+        };
+        crate::run_record::part(crate::run_record::Part {
+            name,
+            outcome: outcome.to_owned(),
+            ..crate::run_record::Part::default()
+        });
+    }
     if !failed.is_empty()
     {
         bail!(

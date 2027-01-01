@@ -50,6 +50,7 @@ mod arch;
 mod argparse;
 mod benchmark;
 mod breakpoint_kill;
+mod built_from;
 mod bundle;
 mod cli;
 mod commands;
@@ -83,6 +84,7 @@ mod qemu_gdb;
 mod qmp;
 mod regex;
 mod release_note;
+mod run_record;
 mod rust_src;
 mod secure_boot;
 mod shadow_stack_check;
@@ -164,6 +166,7 @@ fn main()
         CliCommand::LintDocs(args) => commands::lint_docs::run(&ctx, args),
         CliCommand::CommitCheck(args) => commands::pr_check::run_commit_check(&ctx, args),
         CliCommand::PrCheck(args) => commands::pr_check::run_pr_check(&ctx, args),
+        CliCommand::RunsReport(args) => commands::runs_report::run(&ctx, args),
         CliCommand::CompareImages(args) => commands::compare_images::run(&ctx, args),
         CliCommand::ReviewLedger(args) => commands::review::run_ledger(&ctx, args),
         CliCommand::ReleaseScope(args) => commands::release_scope::run(&ctx, args),

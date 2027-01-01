@@ -26,6 +26,7 @@ use crate::error::{Context, Result, bail};
 use crate::cli::FuzzArgs;
 use crate::context::Context as BuildContext;
 use crate::fuzz_targets::{is_planted, target_names};
+use crate::run_record::{self, Kind, Part, Start};
 use crate::rust_src;
 use crate::util::{CI_CARGO_ENV, run_cmd, run_cmd_capture, step};
 
@@ -104,11 +105,23 @@ pub fn run(ctx: &BuildContext, args: &FuzzArgs) -> Result<()>
     {
         bail!("--replay runs one target");
     }
-    let bin_dir = build(ctx)?;
     if args.self_test
     {
-        return self_test(ctx, &bin_dir);
+        return self_test(ctx, &build(ctx)?);
     }
+    run_record::recorded(
+        ctx,
+        || Start::of_tree(ctx, Kind::Fuzz),
+        || fuzz(ctx, args, &selected),
+    )
+}
+
+/// Build the fuzz targets and run each of `selected`.
+fn fuzz(ctx: &BuildContext, args: &FuzzArgs, selected: &[String]) -> Result<()>
+{
+    // `main` had the host admit the command as a build.
+    run_record::admitted();
+    let bin_dir = build(ctx)?;
     let cap = cap(args);
     let jobs = args
         .jobs
@@ -123,7 +136,7 @@ pub fn run(ctx: &BuildContext, args: &FuzzArgs) -> Result<()>
     let ended: Vec<(String, Option<ExitStatus>)> = if selected.len() == 1 || jobs <= 1
     {
         let mut ended = Vec::new();
-        for name in &selected
+        for name in selected
         {
             step(&format!("Fuzzing {name}"));
             let status = run_capped(&mut command(name), cap, &crate::term::signal::interrupted)
@@ -156,7 +169,48 @@ pub fn run(ctx: &BuildContext, args: &FuzzArgs) -> Result<()>
             .collect::<Result<Vec<Run>>>()?;
         run_parallel(runs, jobs, cap, &crate::term::signal::interrupted)?
     };
+    for (name, status) in &ended
+    {
+        run_record::part(recorded_part(name, *status, cap, executions(args)));
+    }
     judge(&ended, cap, args.replay.as_deref())
+}
+
+/// The executions a run of `args` gives each target; `None` for one that
+/// another bound ends, or that runs given inputs alone.
+fn executions(args: &FuzzArgs) -> Option<u64>
+{
+    let counted = args.time.is_none() && args.replay.is_none() && !args.minimize;
+    counted.then(|| args.runs.unwrap_or(DEFAULT_RUNS))
+}
+
+/// The part the run of the target `name` that ended with `status` (`None` when
+/// `cap` stopped it) adds to the command's record, `count` being the
+/// executions it was asked for.
+fn recorded_part(
+    name: &str,
+    status: Option<ExitStatus>,
+    cap: Option<Duration>,
+    count: Option<u64>,
+) -> Part
+{
+    let (outcome, note) = match status.map(|status| (status, status.code()))
+    {
+        Some((_, Some(0))) => (run_record::PASS, None),
+        Some((_, Some(EXIT_FAILED))) => (run_record::FAIL, Some("a failing input".to_owned())),
+        Some((status, _)) => (run_record::FAIL, Some(status.to_string())),
+        None => (
+            run_record::FAIL,
+            Some(format!("over the {} s cap", cap.map_or(0, |c| c.as_secs()))),
+        ),
+    };
+    Part {
+        name: name.to_owned(),
+        outcome: outcome.to_owned(),
+        ms: None,
+        count,
+        note,
+    }
 }
 
 /// Judge the runs that `ended`, each a target's name and its exit status, or
@@ -853,6 +907,35 @@ mod tests
                 "{name}"
             );
         }
+    }
+
+    // Defect caught: a target that failed, or that the cap stopped, recorded
+    // as passed; and a run of fewer executions, or of none counted, recorded as
+    // one of the default count.
+    #[test]
+    fn a_target_s_record_gives_its_outcome_and_its_executions()
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        let cap = Some(Duration::from_secs(9));
+        let ended = |wait: i32| {
+            let part = recorded_part("gpt", Some(ExitStatus::from_raw(wait)), cap, Some(5));
+            (part.outcome, part.count, part.note.is_some())
+        };
+        assert_eq!(ended(0), ("PASS".to_owned(), Some(5), false));
+        assert_eq!(ended(EXIT_FAILED << 8), ("FAIL".to_owned(), Some(5), true));
+        assert_eq!(ended(9), ("FAIL".to_owned(), Some(5), true));
+        let capped = recorded_part("gpt", None, cap, None);
+        assert_eq!(capped.outcome, "FAIL");
+        assert_eq!(capped.note.as_deref(), Some("over the 9 s cap"));
+        assert_eq!(executions(&args()), Some(DEFAULT_RUNS));
+        let mut few = args();
+        few.runs = Some(5);
+        assert_eq!(executions(&few), Some(5));
+        few.time = Some(60);
+        assert_eq!(executions(&few), None);
+        let mut replay = args();
+        replay.replay = Some("x".into());
+        assert_eq!(executions(&replay), None);
     }
 
     // Defect caught: the gating run of the default count left without its

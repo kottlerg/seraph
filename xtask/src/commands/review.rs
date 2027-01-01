@@ -369,6 +369,11 @@ fn check_verdicts(out: &mut Vec<Diag>, name: &str, record: &Value)
         field(record, "/audit/verdict"),
         AUDIT_VERDICTS,
     );
+    let host_runs = field(record, "/audit/host_runs");
+    if !host_runs.is_null() && host_runs.as_str().is_none()
+    {
+        out.push(shape(name, "audit.host_runs", "is not a string"));
+    }
     if field(record, "/audit/sections").as_array().is_none()
     {
         out.push(shape(name, "audit.sections", "is not a list"));
@@ -811,6 +816,36 @@ pub fn gate_diags(records: &[Record], head: &str, since: ReadSince<'_>) -> Vec<D
         ));
     }
     out
+}
+
+/// The error of an audit the gate relies on that did not judge the host runs
+/// the report holds now: `audit.host_runs` is the digest of the report the
+/// audit read (`runs_report`), and `digest` the one of the report now. A
+/// passing proof or fuzz run that a sync owes leaves the digest as it is, so
+/// it owes no audit; a host run added, changed or dropped does
+/// (docs/conventions.md § Pre-merge review).
+pub fn host_runs_diag(
+    records: &[Record],
+    head: &str,
+    since: ReadSince<'_>,
+    digest: &str,
+) -> Option<Diag>
+{
+    let last = runs_at(records, head).ok()?.last().copied()?;
+    let (name, record) = audit_relied_on(records, last, since).ok()?;
+    let why = match field(record, "/audit/host_runs").as_str()
+    {
+        Some(judged) if judged == digest => return None,
+        Some(judged) => format!("the audit judged the report whose digest is {judged}"),
+        None => "the audit's record states no `audit.host_runs`".to_owned(),
+    };
+    Some(Diag::error(
+        "gate-host-runs-unaudited",
+        name.as_str(),
+        format!(
+            "{why}, and the digest of the PR's host runs is now {digest}; the audit is owed again"
+        ),
+    ))
 }
 
 /// The record whose audit the gate relies on: `last`, the last run at the
@@ -1791,6 +1826,43 @@ mod tests
     // Defect caught: a sync refused for want of a second audit, or an audit
     // let stand over a change of the PR's own, a failed later audit, or a sync
     // no reviewer read.
+    // Defect caught: a host run added or dropped since the audit that the gate
+    // relies on, with no reader having judged it.
+    #[test]
+    fn the_audit_the_gate_relies_on_judged_the_host_runs_the_report_holds()
+    {
+        let audited = |host_runs: Value| {
+            let mut record = passing();
+            record["audit"]["host_runs"] = host_runs;
+            (NAME.to_owned(), record)
+        };
+        let check = |records: &[Record], digest: &str| -> Vec<String> {
+            let found = host_runs_diag(records, HEAD, &|_| None, digest);
+            found.iter().map(|diag| diag.rule.to_owned()).collect()
+        };
+        let stale = ["gate-host-runs-unaudited"];
+        assert_eq!(check(&[audited(json!("ab12"))], "ab12"), [""; 0]);
+        assert_eq!(check(&[audited(json!("ab12"))], "none"), stale);
+        assert_eq!(check(&[(NAME.to_owned(), passing())], "none"), stale);
+        assert_eq!(fields(&audited(json!(7)).1), ["audit.host_runs"]);
+        // An audit that stands over syncs is the one that judged them.
+        let mut earlier = audited(json!("ab12"));
+        earlier.1["stats"]["head"] = json!("1".repeat(40));
+        earlier.1["stats"]["mode"] = json!("full");
+        let records = vec![
+            ("full-11111111.json".to_owned(), earlier.1),
+            (NAME.to_owned(), reviewer_alone(2, PASS.0, vec![])),
+        ];
+        let over = |_: &str| {
+            Some(Since {
+                synced: true,
+                syncs_only: true,
+            })
+        };
+        assert_eq!(host_runs_diag(&records, HEAD, &over, "ab12"), None);
+        assert!(host_runs_diag(&records, HEAD, &over, "none").is_some());
+    }
+
     #[test]
     fn an_audit_stands_over_syncs_alone_and_no_audit_replaces_their_reviewer_run()
     {

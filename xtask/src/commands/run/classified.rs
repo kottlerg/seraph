@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 use crate::error::{Context as _, Result, bail};
 
 use crate::arch::Arch;
+use crate::built_from;
 use crate::cli::{CrashReportExpect, RunArgs};
 use crate::context::Context as BuildContext;
 use crate::crash_log::{SysrootImages, symbolize_log};
@@ -52,6 +53,7 @@ use crate::qemu::{
 };
 use crate::qmp;
 use crate::regex::Regex;
+use crate::run_record::{self, Kind, Part, Start};
 use crate::sleep_launch::SleepLaunch;
 use crate::socket_dir::SocketDir;
 use crate::stall_record::{self, Probe, Watch};
@@ -156,6 +158,29 @@ struct RunOutcome
 /// Entry point for `cargo xtask run --runs <runs>`.
 pub fn run(ctx: &BuildContext, args: &RunArgs, runs: u32) -> Result<()>
 {
+    let start = || Start {
+        accel: Some(
+            args.launch
+                .execution()
+                .accel(args.launch.arch)
+                .name()
+                .to_owned(),
+        ),
+        alone: args.host.alone,
+        ..Start::of_image(
+            ctx,
+            Kind::Boot,
+            built_from::image_at(ctx),
+            &run_record::command_line(&ctx.root),
+        )
+    };
+    run_record::recorded(ctx, start, || staged_runs(ctx, args, runs))
+}
+
+/// Check the launch against the image, have the host admit it, and boot the
+/// runs, with the GDB stub staged for them when one is asked for.
+fn staged_runs(ctx: &BuildContext, args: &RunArgs, runs: u32) -> Result<()>
+{
     let display = validate_args(args, runs)?;
     validate_sysroot_for_launch(ctx, args.launch.arch)?;
     let harnesses = crate::sysroot::recorded_image_harnesses(ctx)?;
@@ -199,7 +224,7 @@ pub fn run(ctx: &BuildContext, args: &RunArgs, runs: u32) -> Result<()>
     ran
 }
 
-/// Boot the runs in waves of `--parallel`, after [`run`]'s staging.
+/// Boot the runs in waves of `--parallel`, after [`staged_runs`]'s staging.
 #[expect(
     clippy::too_many_lines,
     reason = "a linear dispatch-and-collect driver (wave loop, per-slot thread spawn, join, \
@@ -239,6 +264,11 @@ fn run_waves(
         std::fs::create_dir_all(dir)
             .with_context(|| format!("creating --save-logs dir {}", dir.display()))?;
     }
+    // A saved log names the commit its run counts at, if it does.
+    let commit = args
+        .save_logs
+        .as_ref()
+        .and_then(|_| built_from::image_at(ctx).commit().map(str::to_owned));
     let execution = args.launch.execution();
     let accel = execution.accel(args.launch.arch).name();
 
@@ -323,6 +353,7 @@ fn run_waves(
             let workdir = workdir.clone();
             let qemu_binary = qemu_binary.clone();
             let save_logs = args.save_logs.clone();
+            let commit = commit.clone();
             let sysroot = ctx.sysroot.clone();
             let symbols = ctx.symbols_dir();
 
@@ -514,6 +545,7 @@ fn run_waves(
                         execution,
                         run: run_id,
                         clocksource: crate::host_lock::clocksource(),
+                        commit,
                     };
                     save_log(dir, &log_path, &saved, &outcome)?;
                     kept_logs.push(dir.join(saved_log_name(&saved)));
@@ -537,7 +569,9 @@ fn run_waves(
             }));
         }
 
-        outcomes.extend(join_wave(handles)?);
+        let wave = join_wave(handles)?;
+        wave.iter().for_each(record_outcome);
+        outcomes.extend(wave);
         dispatched = dispatched.saturating_add(wave_size);
     }
 
@@ -558,6 +592,21 @@ fn run_waves(
         );
     }
     Ok(())
+}
+
+/// Add a run's outcome to the command's record.
+fn record_outcome(outcome: &RunOutcome)
+{
+    run_record::part(Part {
+        name: format!("run {}", outcome.run),
+        outcome: outcome.status.label(),
+        ms: u64::try_from(outcome.elapsed.as_millis()).ok(),
+        count: None,
+        note: outcome
+            .matched
+            .clone()
+            .filter(|_| !matches!(outcome.status, Status::Pass)),
+    });
 }
 
 struct Summary
@@ -1662,6 +1711,9 @@ struct SavedRun
     /// (`crate::host_lock::clocksource`), which a host-mode comparison
     /// requires to be `REFERENCE_CLOCKSOURCE`.
     clocksource: Option<String>,
+    /// The commit the run counts at (`built_from::image_at`), which
+    /// `bench-check` records its comparison at; `None` when it counts at none.
+    commit: Option<String>,
 }
 
 /// File name `--save-logs` gives a run's copy: `<arch>-<cpus>cpu-<run>.log`.
@@ -1681,7 +1733,8 @@ pub(crate) fn saved_log_file(arch: Arch, cpus: u32, run: u32) -> String
 fn trailer_line(saved: &SavedRun, outcome: &RunOutcome) -> String
 {
     format!(
-        "{}arch={} cpus={} accel={} icount={} run={} outcome={} wall_s={:.3} clocksource={}",
+        "{}arch={} cpus={} accel={} icount={} run={} outcome={} wall_s={:.3} clocksource={} \
+         commit={}",
         crate::timing::TRAILER_PREFIX,
         saved.arch,
         saved.cpus,
@@ -1694,7 +1747,8 @@ fn trailer_line(saved: &SavedRun, outcome: &RunOutcome) -> String
         saved.run,
         outcome.status.label().replace(' ', "_"),
         outcome.elapsed.as_secs_f64(),
-        saved.clocksource.as_deref().unwrap_or("unknown")
+        saved.clocksource.as_deref().unwrap_or("unknown"),
+        saved.commit.as_deref().unwrap_or("-")
     )
 }
 
@@ -3070,6 +3124,7 @@ mod tests
             execution: Execution::Icount,
             run: 2,
             clocksource: Some("tsc".to_string()),
+            commit: Some("0123abcd".to_string()),
         };
         let outcome = RunOutcome {
             run: 2,
@@ -3090,6 +3145,15 @@ mod tests
         assert!((t.wall_secs.unwrap() - 71.25).abs() < 1e-9);
         let run = crate::benchmark::parse_run(&text).unwrap();
         assert_eq!(run.clocksource.as_deref(), Some("tsc"));
+        assert_eq!(run.commit.as_deref(), Some("0123abcd"));
+        // A run that counts at no commit says so, and its log still reads.
+        let nowhere = SavedRun {
+            commit: None,
+            ..saved
+        };
+        let line = trailer_line(&nowhere, &outcome);
+        assert!(line.ends_with(" commit=-"), "{line}");
+        assert_eq!(crate::benchmark::parse_run(&line).unwrap().commit, None);
     }
 
     // SIGKILL (our own timeout kill, or OOM) is not a QEMU crash.

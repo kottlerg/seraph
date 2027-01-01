@@ -269,6 +269,32 @@ pub mod unix
         pub fn access(path: *const c_char, mode: c_int) -> c_int;
     }
 
+    /// `struct rusage` of a 64-bit Linux host: two `struct timeval`s, then
+    /// fourteen `long`s.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct Rusage
+    {
+        /// `ru_utime` and `ru_stime`.
+        pub times: [i64; 4],
+        /// `ru_maxrss`: the peak resident memory, in KiB.
+        pub maxrss: i64,
+        /// The thirteen counts after it.
+        pub counts: [i64; 13],
+    }
+
+    /// `RUSAGE_CHILDREN`: -1 on Linux.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pub const RUSAGE_CHILDREN: c_int = -1;
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    unsafe extern "C" {
+        /// `getrusage(2)`: writes the resource use of `who`
+        /// ([`RUSAGE_CHILDREN`]) to `usage`; 0, else -1.
+        pub fn getrusage(who: c_int, usage: *mut Rusage) -> c_int;
+    }
+
     /// `X_OK`: [`access`]'s test for permission to execute; 1 on every host
     /// this module names.
     pub const X_OK: c_int = 1;

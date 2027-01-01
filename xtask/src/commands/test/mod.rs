@@ -37,6 +37,7 @@ use crate::error::{Result, bail};
 
 use crate::cli::TestArgs;
 use crate::context::Context;
+use crate::run_record::{self, Kind, Start};
 
 /// Entry point for `cargo xtask test`.
 pub fn run(ctx: &Context, args: &TestArgs) -> Result<()>
@@ -46,15 +47,30 @@ pub fn run(ctx: &Context, args: &TestArgs) -> Result<()>
         (Some(case), _) => match &args.lane_root
         {
             Some(root) => run_lane_case(root, case, args),
-            None => cases::run_case(ctx, case, args),
+            None => recorded(ctx, args, || cases::run_case(ctx, case, args)),
         },
-        (None, Some(tester)) => cases::run_cell(ctx, tester, args),
+        (None, Some(tester)) => recorded(ctx, args, || cases::run_cell(ctx, tester, args)),
         (None, None) =>
         {
             refuse_boot_options(args)?;
             host::run(ctx, args.component)
         }
     }
+}
+
+/// Make the run `body` is, a case or a cell, and record it.
+fn recorded(ctx: &Context, args: &TestArgs, body: impl FnOnce() -> Result<()>) -> Result<()>
+{
+    let start = || Start {
+        alone: args.host.alone,
+        ..Start::of_image(
+            ctx,
+            Kind::Case,
+            crate::built_from::image_at(ctx),
+            &run_record::command_line(&ctx.root),
+        )
+    };
+    run_record::recorded(ctx, start, body)
 }
 
 /// Run `case` as one case of a cell's lane, in the lane's copy of the

@@ -35,6 +35,7 @@ use crate::error::{Context, Result, err};
 use boot_protocol::role_guids;
 
 use crate::arch::Arch;
+use crate::built_from::{self, Rootfs};
 use crate::bundle::Harness;
 use crate::context::Context as BuildContext;
 use crate::fat;
@@ -378,6 +379,11 @@ fn pack(
     // The record of the image's harnesses is written once the image is
     // complete, so a pack that fails leaves none for `run` to trust.
     crate::sysroot::forget_image_harnesses(&ctx.sysroot)?;
+    built_from::join_pack(
+        ctx,
+        Rootfs::Kept,
+        crate::run_record::command_line(&ctx.root),
+    )?;
     stage_statement(&ctx.sysroot, layout.data)?;
     // svctest's trust request enrols a root no other image carries.
     crate::svctest_stage::clear_machine_local_request(ctx)?;
@@ -1204,6 +1210,7 @@ fn host_tree(host_dir: &Path, sysroot_root: &Path, keep: Option<Keep>) -> Result
             ".harness",
             ".image-harness",
             crate::sysroot::KTEST_SELECTION_FILE,
+            crate::built_from::STAMP_FILE,
             "NvVars",
             "esp",
         ]
@@ -1933,6 +1940,7 @@ mod tests
             (".harness", b"init\n"),
             (".image-harness", b"usertest\n"),
             (".ktest-selection", b"stress::waiter_\n"),
+            (crate::built_from::STAMP_FILE, b"{}"),
         ]
         {
             let full = sysroot.join(path);
@@ -1968,6 +1976,7 @@ mod tests
             "/.harness",
             "/.image-harness",
             "/.ktest-selection",
+            "/.built-from",
             "/esp",
         ]
         {

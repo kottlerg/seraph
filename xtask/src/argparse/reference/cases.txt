@@ -13958,6 +13958,44 @@ error: unexpected argument '--file' found
 UnknownArgument
 error: unexpected argument '--file' found
 
+["runs-report"]
+ok-all runs-report head=default["HEAD"]
+
+["runs-report","-h"]
+help xtask runs-report -h
+
+["runs-report","--help"]
+help xtask runs-report -h
+
+["runs-report","--head","abc","--body-file","b.md"]
+ok runs-report head=["abc"] body_file=["b.md"]
+
+["runs-report","--body-file"]
+InvalidValue
+error: a value is required for '--body-file <FILE>' but none was supplied
+
+["runs-report","bogus"]
+UnknownArgument
+error: unexpected argument 'bogus' found
+
+["runs-report","--bogus"]
+UnknownArgument
+error: unexpected argument '--bogus' found
+
+["runs-report","--","x"]
+UnknownArgument
+error: unexpected argument 'x' found
+
+["runs-report","-h","bogus"]
+help xtask runs-report -h
+
+["runs-report","bogus","-h"]
+UnknownArgument
+error: unexpected argument 'bogus' found
+
+["help","runs-report"]
+help xtask runs-report -h
+
 ["compare-images"]
 ok-all compare-images head=default["HEAD"] host_override=default
 

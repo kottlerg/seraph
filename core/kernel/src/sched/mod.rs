@@ -6068,9 +6068,15 @@ pub unsafe fn name_wait(
         (*tcb).ipc_state = ipc;
         (*tcb).blocked_on_object = blocked_on;
     }
-    // SAFETY: tcb is the running thread, which has begun the wait `ipc`, and its
-    // sched_lock is held.
-    let _ = unsafe { heed_marks(tcb, ipc) };
+    // SAFETY: tcb is valid, and its sched_lock is held.
+    let runs = unsafe { may_run_on(tcb) };
+    // SAFETY: as above.
+    if !runs || unsafe { is_marked(tcb) }
+    {
+        // SAFETY: tcb is the running thread, which has begun the wait `ipc`, and its
+        // sched_lock is held.
+        unsafe { end_own_wait(tcb, ipc) };
+    }
     // SAFETY: paired with lock_raw above.
     unsafe { tcb_lock.unlock_raw(saved) };
 }
@@ -6107,8 +6113,14 @@ pub unsafe fn commit_named(tcb: *mut ThreadControlBlock) -> WaitCommit
 unsafe fn commit_under_lock(tcb: *mut ThreadControlBlock, ipc: thread::IpcThreadState)
 -> WaitCommit
 {
-    // SAFETY: the contract is this callee's.
-    let runs = unsafe { heed_marks(tcb, ipc) };
+    // SAFETY: tcb is valid, and its sched_lock is held (contract).
+    let runs = unsafe { may_run_on(tcb) };
+    // SAFETY: as above.
+    if !runs || unsafe { is_marked(tcb) }
+    {
+        // SAFETY: the contract is this callee's.
+        unsafe { end_own_wait(tcb, ipc) };
+    }
 
     // SAFETY: tcb is valid (contract); the word is atomic.
     if runs && unsafe { (*tcb).wait.is_awaited() }
@@ -6123,34 +6135,25 @@ unsafe fn commit_under_lock(tcb: *mut ThreadControlBlock, ipc: thread::IpcThread
     }
 }
 
-/// End the wait `ipc` of the running thread `tcb` when it has been marked for that
-/// ([`commit_wait`]), and return whether it may run on: whether it has not been
-/// marked `Exited`.
+/// Whether the running thread `tcb` has been marked, by a posted upcall or a change of
+/// its fault handler, so that it may have to end its own wait ([`end_own_wait`]).
 ///
 /// # Safety
-/// As for [`commit_under_lock`].
+/// `tcb` is a valid TCB, whose `sched_lock` the caller holds.
 #[inline]
-unsafe fn heed_marks(tcb: *mut ThreadControlBlock, ipc: thread::IpcThreadState) -> bool
+unsafe fn is_marked(tcb: *const ThreadControlBlock) -> bool
 {
-    // SAFETY: tcb is valid, and its sched_lock is held (contract).
-    let runs = unsafe { may_run_on(tcb) };
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
         reason = "two marks of one valid TCB, which its held sched_lock serialises"
     )]
     // SAFETY: tcb is valid and its sched_lock is held.
-    let marked = unsafe {
+    unsafe {
         (*tcb)
             .upcall_pending
             .load(core::sync::atomic::Ordering::Relaxed)
             || (*tcb).fault_rebound
-    };
-    if !runs || marked
-    {
-        // SAFETY: the contract is this callee's.
-        unsafe { end_own_wait(tcb, ipc) };
     }
-    runs
 }
 
 /// Whether the running thread `tcb` has not been marked `Exited`.

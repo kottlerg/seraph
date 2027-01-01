@@ -1021,7 +1021,8 @@ unsafe fn deliver_once(
 /// flight (`fault_rebound`, which [`publish_bindings`] sets under the same lock) and no
 /// reply had answered it: the end of the handler, or of its endpoint, then says
 /// nothing about the fault, which the thread delivers again under the binding current
-/// then ([`FAULT_OUTCOME_REDELIVER`]).
+/// then ([`FAULT_OUTCOME_REDELIVER`]). Only a delivery that failed reads the mark: a
+/// fault that is resumed, the common one, pays nothing for it.
 ///
 /// # Safety
 /// `tcb` must be the current CPU's running thread, with no lock held.
@@ -1031,23 +1032,44 @@ unsafe fn close_delivery(tcb: *mut ThreadControlBlock, outcome: u8) -> u8
     let sched_lock = unsafe { &(*tcb).sched_lock };
     // SAFETY: lock_raw paired with the unlock_raw below.
     let saved = unsafe { sched_lock.lock_raw() };
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "every access is to a fault-delivery marker of tcb, which the held sched_lock \
-                  serialises"
-    )]
-    // SAFETY: tcb is valid; both markers are written under the held
+    // SAFETY: tcb is valid; in_fault_delivery is written under the held
     // sched_lock.
-    let rebound = unsafe {
-        (*tcb).in_fault_delivery = false;
-        (*tcb).fault_rebound
-    };
+    unsafe { (*tcb).in_fault_delivery = false };
     // SAFETY: paired with the lock_raw above.
     unsafe { sched_lock.unlock_raw(saved) };
+    if outcome == FAULT_OUTCOME_RESUME
+    {
+        return FAULT_OUTCOME_RESUME;
+    }
     match outcome
     {
-        FAULT_OUTCOME_KILL | FAULT_OUTCOME_NO_RECEIVER if rebound => FAULT_OUTCOME_REDELIVER,
+        FAULT_OUTCOME_KILL | FAULT_OUTCOME_NO_RECEIVER =>
+        {
+            // SAFETY: tcb is the running thread, whose delivery the hold above closed.
+            unsafe { unanswered(tcb, outcome) }
+        }
         _ => outcome,
+    }
+}
+
+/// What the closed delivery of `tcb` comes to, which ended with `outcome` and without
+/// a reply ([`close_delivery`]).
+///
+/// # Safety
+/// `tcb` must be the current CPU's running thread, which has closed the delivery.
+#[cold]
+unsafe fn unanswered(tcb: *mut ThreadControlBlock, outcome: u8) -> u8
+{
+    // SAFETY: tcb is the running thread. Another thread sets the mark only while
+    // in_fault_delivery holds, under sched_lock, so the close saw the last such write
+    // in its hold, and only this thread's next delivery clears the mark.
+    if unsafe { (*tcb).fault_rebound }
+    {
+        FAULT_OUTCOME_REDELIVER
+    }
+    else
+    {
+        outcome
     }
 }
 

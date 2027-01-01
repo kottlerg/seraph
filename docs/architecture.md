@@ -137,8 +137,8 @@ Generic Event Device), and reports the power button to pwrmgr. See
 [`services/acpid/README.md`](../services/acpid/README.md).
 
 **timed**
-Wall-clock service. Resolves the platform RTC through devmgr at startup and serves
-`GET_WALL_TIME` from a fixed offset against the kernel's monotonic clock. See
+Wall-clock service. Reads the platform RTC through devmgr at startup and after each system sleep,
+and serves `GET_WALL_TIME` from its offset against the kernel's monotonic clock. See
 [`services/timed/README.md`](../services/timed/README.md).
 
 **entropyd**

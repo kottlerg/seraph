@@ -17,7 +17,7 @@ drivers-directory pass matches against that record.
 the driver's service endpoint and mints client SEND caps on
 `devmgr_labels::QUERY_DEVICE` on the `rtc` class SEND, each badged with
 `rtc_labels::READ_AUTHORITY`. The [`timed`](../../timed/README.md) service
-resolves the SEND once at startup to seed its wall-clock offset.
+resolves a SEND at startup and after each system sleep to read its wall-clock offset.
 
 ---
 

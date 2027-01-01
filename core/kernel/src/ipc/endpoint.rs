@@ -56,9 +56,9 @@ use super::source::{LevelWidth, SourceHeader, SourceShape, WaitSetLink, WaitSour
 use super::wait_set::SetPass;
 use crate::cap::cspace::NamedCap;
 use crate::cap::freed_ref::FreedRef;
-use crate::sched::WaitCommit;
 use crate::sched::thread::{IpcThreadState, ThreadControlBlock, WaitResult};
 use crate::sched::wait_word::Named;
+use crate::sched::{WaitCommit, WakeHint};
 
 // ── EndpointState ─────────────────────────────────────────────────────────────
 
@@ -426,24 +426,40 @@ unsafe fn local_receiver_table() -> Option<&'static super::recv_park::RecvParkTa
     Some(unsafe { crate::percpu::this_cpu_recv_parked() })
 }
 
+/// The wake a call owes the thread whose wait it ended. The caller MUST make it
+/// with no lock held, where `select_wake_target` places it under `hint`; until then
+/// it keeps the thread allocated.
+#[must_use = "a thread whose wait has ended runs only once it is woken"]
+#[derive(Clone, Copy)]
+pub struct CallWake
+{
+    /// The thread: its wait is over, and it is on no queue and in no slot.
+    pub thread: *mut ThreadControlBlock,
+    /// [`WakeHint::Sync`] when the caller's wait committed, so its `schedule()`
+    /// follows before any return to user mode; [`WakeHint::None`] when the wait was
+    /// over by then and the caller runs on.
+    pub hint: WakeHint,
+}
+
+/// The hint of a call's wake, by what the commit of its caller's wait found.
+const fn hint_after(commit: WaitCommit) -> WakeHint
+{
+    match commit
+    {
+        WaitCommit::Blocked => WakeHint::Sync,
+        WaitCommit::RunsOn => WakeHint::None,
+    }
+}
+
 /// What [`endpoint_call`] did with a call.
 pub enum CallRendezvous
 {
-    /// A receiver was waiting: the call ended its wait and bound it. The caller
-    /// owes it the wake, and MUST make it with `enqueue_and_wake` after moving
-    /// any caps, on the CPU `select_target_cpu` chooses under `hint`.
-    Bound
-    {
-        /// The bound receiver.
-        server: *mut ThreadControlBlock,
-        /// [`WakeHint::Sync`](crate::sched::WakeHint::Sync) when the caller's
-        /// wait committed, so its `schedule()` follows before any return to
-        /// user mode; [`WakeHint::None`](crate::sched::WakeHint::None) when
-        /// the wait was over by then and the caller runs on.
-        hint: crate::sched::WakeHint,
-    },
-    /// No receiver was waiting: the call is queued on the send queue.
-    Queued,
+    /// A receiver was waiting: the call ended its wait and bound it, and owes it the
+    /// wake, which follows the move of any caps.
+    Bound(CallWake),
+    /// No receiver was waiting: the call is queued on the send queue. With a wake,
+    /// it ended the wait of a thread at the endpoint's wait set.
+    Queued(Option<CallWake>),
     /// The endpoint has no receiver left ([`EndpointState::receivers`]): the
     /// call is refused, and nothing of the caller changed.
     NoReceiver,
@@ -452,13 +468,10 @@ pub enum CallRendezvous
 /// Bind `server`, a receiver whose wait this call has ended, to `caller` for the
 /// reply: remove a timed receive's sleep-list entry, begin the caller's wait,
 /// publish the reply binding with the caller's turn, and commit the wait as
-/// `parked_state`, until `deadline` when that is not zero. Returns the hint the
-/// server's wake takes: [`WakeHint::Sync`](crate::sched::WakeHint::Sync) when the
-/// caller is blocked, so its `schedule()` follows before any return to user mode,
-/// else [`WakeHint::None`](crate::sched::WakeHint::None), in which case the
-/// commit has taken the caller off the server again
-/// ([`commit_wait`](crate::sched::commit_wait)). The message is copied after, once
-/// any endpoint lock is released ([`copy_message`]).
+/// `parked_state`, until `deadline` when that is not zero. Returns the wake the
+/// server is owed: with [`WakeHint::None`] the commit has taken the caller off the
+/// server again ([`commit_wait`](crate::sched::commit_wait)). The message is copied
+/// after, once any endpoint lock is released ([`copy_message`]).
 ///
 /// The end of its wait made the server the call's alone: it is off every queue and
 /// out of every slot, and the wake it is owed keeps it allocated. It may not yet
@@ -474,7 +487,7 @@ unsafe fn bind_server(
     caller: *mut ThreadControlBlock,
     parked_state: IpcThreadState,
     deadline: u64,
-) -> crate::sched::WakeHint
+) -> CallWake
 {
     // SAFETY: the call ended server's wait, and has not woken it; no sleep-list
     // lock is held.
@@ -519,10 +532,10 @@ unsafe fn bind_server(
         unsafe { crate::ipc::arm_timed_park(caller, deadline) };
     }
     // SAFETY: caller is the running thread, and has begun the wait that this names.
-    match unsafe { crate::sched::commit_wait(caller, parked_state, server.cast::<u8>()) }
-    {
-        WaitCommit::Blocked => crate::sched::WakeHint::Sync,
-        WaitCommit::RunsOn => crate::sched::WakeHint::None,
+    let commit = unsafe { crate::sched::commit_wait(caller, parked_state, server.cast::<u8>()) };
+    CallWake {
+        thread: server,
+        hint: hint_after(commit),
     }
 }
 
@@ -534,7 +547,8 @@ unsafe fn bind_server(
 /// thread waits as `parked_state` ([`bind_server`]). Returns
 /// [`CallRendezvous::Queued`] if no receiver was waiting: the calling thread,
 /// its message left in its `ipc_msg` for the receive that binds it, waits as
-/// `BlockedOnSend` on the send queue. With either answer it goes to
+/// `BlockedOnSend` on the send queue. With either answer the caller makes the wake
+/// it carries, if any ([`CallWake`]), goes to
 /// `schedule()`, and then finishes the wait
 /// ([`finish_wait`](crate::ipc::finish_wait)), which may be over by its commit.
 /// Returns [`CallRendezvous::NoReceiver`], before touching the caller or
@@ -597,7 +611,7 @@ pub unsafe fn endpoint_call(
         {
             // SAFETY: caller is the running thread, interrupts are off, and this
             // call ended server's wait.
-            let hint = unsafe { bind_server(server, caller, parked_state, deadline) };
+            let wake = unsafe { bind_server(server, caller, parked_state, deadline) };
             // SAFETY: the flags saved above, on this CPU.
             unsafe { crate::arch::current::cpu::restore_interrupts(irq) };
             // SAFETY: caller is the running thread, whose staged ipc_msg only
@@ -605,7 +619,7 @@ pub unsafe fn endpoint_call(
             // keeps, cannot run before that; it is not the caller (a running
             // thread is in no slot).
             unsafe { copy_message(caller, server) };
-            return CallRendezvous::Bound { server, hint };
+            return CallRendezvous::Bound(wake);
         }
     }
     // SAFETY: the flags saved above, on this CPU.
@@ -675,7 +689,7 @@ pub unsafe fn endpoint_call(
     {
         // SAFETY: caller is the running thread, with interrupts off under ep.lock,
         // and is on no queue; this call ended server's wait.
-        let hint = unsafe { bind_server(server, caller, parked_state, deadline) };
+        let wake = unsafe { bind_server(server, caller, parked_state, deadline) };
         // SAFETY: paired with lock_raw above.
         unsafe { ep.header.lock.unlock_raw(saved) };
         // The message goes to the server after the lock: its ipc_msg is this
@@ -685,7 +699,7 @@ pub unsafe fn endpoint_call(
         // run before that; it is not the caller (a running thread is on no receive
         // queue and in no slot).
         unsafe { copy_message(caller, server) };
-        return CallRendezvous::Bound { server, hint };
+        return CallRendezvous::Bound(wake);
     }
 
     // The queue has linked the caller, but only holders of ep.lock read that, and
@@ -701,10 +715,19 @@ pub unsafe fn endpoint_call(
     // Notify a registered wait set of every call queued, not only the one
     // that made the send queue non-empty: each arrival wakes one of the
     // threads waiting on the set (core/kernel/docs/ipc-internals.md
-    // § Readiness Notification).
+    // § Readiness Notification). The wake comes after the commit, which decides
+    // its hint, and after ep.lock.
     let mut set = SetPass::new();
-    // SAFETY: ep.lock is held, and no lock ordered after it.
-    if past == Past::More || unsafe { set.hold(ep.link.get()) }
+    let told = if past == Past::More
+    {
+        Past::More
+    }
+    else
+    {
+        // SAFETY: ep.lock is held, and no lock ordered after it.
+        unsafe { set.hold_unwoken(ep.link.get()) }
+    };
+    if told == Past::More
     {
         let call = QueuedCall {
             caller,
@@ -720,10 +743,25 @@ pub unsafe fn endpoint_call(
     let blocked_on = core::ptr::from_mut::<EndpointState>(ep).cast::<u8>();
     // SAFETY: caller is the running thread, and has begun the wait that this names.
     // With either answer it goes to schedule().
-    let _ = unsafe { crate::sched::commit_wait(caller, IpcThreadState::BlockedOnSend, blocked_on) };
+    let commit =
+        unsafe { crate::sched::commit_wait(caller, IpcThreadState::BlockedOnSend, blocked_on) };
     // SAFETY: paired with lock_raw above.
     unsafe { ep.header.lock.unlock_raw(saved) };
-    CallRendezvous::Queued
+    queued_telling(told, commit)
+}
+
+/// The answer of a call that is queued, whose arrival found `told` at the endpoint's
+/// wait set and whose caller's wait `commit` committed.
+fn queued_telling(told: Past, commit: WaitCommit) -> CallRendezvous
+{
+    CallRendezvous::Queued(match told
+    {
+        Past::Ended(thread) => Some(CallWake {
+            thread,
+            hint: hint_after(commit),
+        }),
+        Past::Nobody | Past::More => None,
+    })
 }
 
 /// A call that has queued its caller and goes on past threads whose waits are over:
@@ -765,7 +803,7 @@ impl QueuedCall
         // SAFETY: caller is the running thread, and has begun the wait that this
         // names; no thread's lock is held.
         unsafe { crate::sched::name_wait(self.caller, IpcThreadState::BlockedOnSend, ep.cast()) };
-        loop
+        let told = loop
         {
             // SAFETY: ep.lock is held with these flags, and no other lock; the
             // caller's reference keeps the endpoint.
@@ -775,7 +813,7 @@ impl QueuedCall
             // With no receiver left, the drain that follows that ends this wait.
             if !wait.is_queued() || !state.has_receiver()
             {
-                break;
+                break Past::Nobody;
             }
             if let Some(pass) = &mut self.receivers
             {
@@ -794,17 +832,18 @@ impl QueuedCall
                 }
             }
             // SAFETY: ep.lock is held, and no lock ordered after it.
-            if !unsafe { self.set.hold(state.link.get()) }
+            let found = unsafe { self.set.hold_unwoken(state.link.get()) };
+            if found != Past::More
             {
-                break;
+                break found;
             }
-        }
+        };
         // SAFETY: caller is the running thread, whose wait this named. With either
         // answer it goes to schedule().
-        let _ = unsafe { crate::sched::commit_named(self.caller) };
+        let commit = unsafe { crate::sched::commit_named(self.caller) };
         // SAFETY: this is the flags of the last hold.
         unsafe { lock.unlock_raw(saved) };
-        CallRendezvous::Queued
+        queued_telling(told, commit)
     }
 
     /// Give the call to `server`, whose wait it has ended: the caller leaves the
@@ -835,12 +874,12 @@ impl QueuedCall
         let _ = unsafe { crate::ipc::finish_wait(caller) };
         // SAFETY: caller is the running thread, on no queue and with its wait
         // finished, interrupts are off, and this call ended server's wait.
-        let hint = unsafe { bind_server(server, caller, self.parked_state, self.deadline) };
+        let wake = unsafe { bind_server(server, caller, self.parked_state, self.deadline) };
         // SAFETY: the flags saved above, on this CPU.
         unsafe { crate::arch::current::cpu::restore_interrupts(irq) };
         // SAFETY: as in endpoint_call.
         unsafe { copy_message(caller, server) };
-        CallRendezvous::Bound { server, hint }
+        CallRendezvous::Bound(wake)
     }
 }
 

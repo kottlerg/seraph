@@ -882,6 +882,49 @@ pub(crate) unsafe fn finish_call<F: CallFinish>(f: &mut F, passed: Option<F::Pas
     unsafe { f.schedule() };
 }
 
+/// The wake a `SYS_IPC_CALL` owes, of the server it bound or of the thread at the
+/// endpoint's wait set that it is queued for. A blocked caller's `schedule()` follows
+/// before any return to user mode ([`WakeHint::Sync`]), so the thread may run here,
+/// and a pass on this CPU is reserved for that `schedule()` to switch to
+/// ([`wake_passing`](crate::sched::wake_passing)).
+///
+/// # Safety
+/// `wake` is what this syscall's `endpoint_call` returned, and no lock is held. A
+/// returned reservation goes to [`finish_call`], which settles it (`schedule_passing`,
+/// or `link_passed_now` before a last release's teardown), with interrupts disabled
+/// until then.
+///
+/// [`WakeHint::Sync`]: crate::sched::WakeHint::Sync
+#[inline]
+pub(crate) unsafe fn wake_called_passing(
+    wake: crate::ipc::endpoint::CallWake,
+) -> Option<crate::sched::PassedThread>
+{
+    let crate::ipc::endpoint::CallWake { thread, hint } = wake;
+    debug_assert_eq!(
+        // SAFETY: thread is a valid TCB, kept by the wake it is owed (contract).
+        unsafe { (*thread).magic },
+        crate::sched::thread::TCB_MAGIC
+    );
+    // SAFETY: as above; a Sync hint's caller is this running thread, blocked.
+    let target = unsafe { crate::sched::select_wake_target(thread, None, hint) };
+    debug_assert!(target.cpu < crate::sched::MAX_CPUS);
+    if hint == crate::sched::WakeHint::Sync && target.link == crate::sched::WakeLink::Front
+    {
+        // SAFETY: thread is a valid TCB, owed this wake; target, a pass, came from
+        // select_wake_target with Sync, this thread blocked; the reservation is the
+        // contract's.
+        unsafe { crate::sched::wake_passing(thread, target) }
+    }
+    else
+    {
+        // SAFETY: thread is a valid TCB, owed this wake; target came from
+        // select_wake_target.
+        unsafe { crate::sched::enqueue_and_wake_at(thread, target) };
+        None
+    }
+}
+
 /// The kernel's [`CallFinish`]: `sys_ipc_call`'s endpoint pin.
 #[cfg(not(test))]
 struct KernelCallFinish
@@ -1087,61 +1130,34 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
         )
     };
 
-    // The server the wake below reserved for this thread's dispatch, if any.
-    let mut passed = None;
-    if let crate::ipc::endpoint::CallRendezvous::Bound {
-        server: woken_server,
-        hint,
-    } = result
+    let owed = match result
     {
-        // The server was already blocked in recv: endpoint_call completed the
-        // rendezvous. Move any caps in this caller's context before waking the
-        // server, so its resumed recv only publishes the results and never
-        // re-derives this caller from reply_tcb (which an event from outside or a
-        // dealloc of the caller can clear to null or free). See
-        // `deliver_call_caps`.
-        // SAFETY: tcb is the running caller; woken_server is a valid TCB, kept by
-        // the wake it is owed, which follows below, and holds
-        // the message endpoint_call copied; endpoint_call released ep.lock, so
-        // no lock is held.
-        unsafe {
-            deliver_call_caps(tcb, woken_server);
-        }
-        // Enqueue the server and yield so it can run.
-        debug_assert_eq!(
-            // SAFETY: woken_server returned by endpoint_call; is valid TCB.
-            unsafe { (*woken_server).magic },
-            crate::sched::thread::TCB_MAGIC
-        );
-        // A blocked caller makes the hint Sync: this thread's schedule() below
-        // follows before any return to user mode, so the server may run here,
-        // and a pass here is reserved for that schedule() to switch to.
-        // SAFETY: woken_server returned by endpoint_call; is valid TCB; a Sync
-        // hint's caller is this running thread, blocked.
-        let target = unsafe { crate::sched::select_wake_target(woken_server, None, hint) };
-        debug_assert!(target.cpu < crate::sched::MAX_CPUS);
-        if hint == crate::sched::WakeHint::Sync && target.link == crate::sched::WakeLink::Front
+        crate::ipc::endpoint::CallRendezvous::Bound(wake) =>
         {
-            // SAFETY: woken_server is a valid TCB, owed this wake; target, a pass,
-            // came from select_wake_target with Sync, this thread blocked; a
-            // reservation goes to finish_call below, which settles it
-            // (schedule_passing, or link_passed_now before a last release's teardown)
-            // with interrupts disabled from the reservation until then.
-            passed = unsafe { crate::sched::wake_passing(woken_server, target) };
+            // The server was already blocked in recv: endpoint_call completed the
+            // rendezvous. Move any caps in this caller's context before waking the
+            // server, so its resumed recv only publishes the results and never
+            // re-derives this caller from reply_tcb (which an event from outside or a
+            // dealloc of the caller can clear to null or free). See
+            // `deliver_call_caps`.
+            // SAFETY: tcb is the running caller; wake.thread is the server, a valid
+            // TCB kept by the wake it is owed, which follows below, and holds
+            // the message endpoint_call copied; endpoint_call released ep.lock, so
+            // no lock is held.
+            unsafe { deliver_call_caps(tcb, wake.thread) };
+            Some(wake)
         }
-        else
-        {
-            // SAFETY: woken_server is a valid TCB; target came from
-            // select_wake_target.
-            unsafe { crate::sched::enqueue_and_wake_at(woken_server, target) };
-        }
-    }
-    else if let crate::ipc::endpoint::CallRendezvous::NoReceiver = result
-    {
+        // A thread that waits at the endpoint's wait set receives this call once
+        // it runs.
+        crate::ipc::endpoint::CallRendezvous::Queued(wake) => wake,
         // No thread can receive on the endpoint again; no wait began, and `slot`'s
         // pin drops on return.
-        return Err(SyscallError::NoReceiver);
-    }
+        crate::ipc::endpoint::CallRendezvous::NoReceiver => return Err(SyscallError::NoReceiver),
+    };
+    // The thread the wake reserved for this thread's dispatch, if any.
+    // SAFETY: endpoint_call returned the wake, made here once, with no lock held; a
+    // reservation goes to finish_call below, with interrupts disabled until then.
+    let passed = owed.and_then(|wake| unsafe { wake_called_passing(wake) });
 
     // Release the endpoint pin before the yield (the pin-before-park rule of
     // `PinnedCap`): what names this thread for its wait now keeps it reachable, and

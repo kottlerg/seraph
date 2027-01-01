@@ -178,18 +178,21 @@ skipping levels, risks deadlock.
    `event_queue_post`, `waitset_notify`, and `endpoint_call`) end the wait of the longest-waiting
    thread, take it off the queue and leave its result under the source lock, RELEASE the source
    lock, then call `enqueue_and_wake` — releasing first bounds source-lock hold-time
-   (`waitset_notify` and `waitset_add`'s ready-at-add wake release `ws.lock` while the notifying or
-   registering source's lock stays held as its outer lock, which rule 2 orders). A reply takes no
-   source lock: `endpoint_reply` takes the caller off the server's `reply_tcb` by a
-   compare-and-exchange and ends its wait by its word (`endpoint::end_call`), and `sys_ipc_reply`,
-   or `sys_ipc_reply_recv` after its receive, leaves the result and calls `enqueue_and_wake`. An
-   event from outside ends the wait under the thread's own lock, or the timer under its sleep-list
-   lock, and wakes the thread after it has taken it off its queue (rule 7). Between the exchange
-   that ended a wait and the wake, the thread's word says that a wake is owed
-   ([wait-protocol.md](wait-protocol.md) § The Pin): nobody frees the TCB, and the thread itself, if
-   it is still on its way to the commit of that wait, blocks for the wake. A committed wait has one
-   legal continuation, whatever the commit answered: `schedule()`, which alone consumes the link of
-   a wake that has come. A return to user mode without it strands that link (#352).
+   (`waitset_notify` and `waitset_add`'s ready-at-add release `ws.lock` and wake the set's thread
+   while the notifying or registering source's lock stays held as its outer lock, which rule 2
+   orders; a call, and a fault delivery, wake the thread that their arrival found at the set as they
+   wake a receiver they bound, after the endpoint's lock: the wake follows the commit of the
+   caller's wait, which that lock covers). A reply takes no source lock: `endpoint_reply` takes the
+   caller off the server's `reply_tcb` by a compare-and-exchange and ends its wait by its word
+   (`endpoint::end_call`), and `sys_ipc_reply`, or `sys_ipc_reply_recv` after its receive, leaves
+   the result and calls `enqueue_and_wake`. An event from outside ends the wait under the thread's
+   own lock, or the timer under its sleep-list lock, and wakes the thread after it has taken it off
+   its queue (rule 7). Between the exchange that ended a wait and the wake, the thread's word says
+   that a wake is owed ([wait-protocol.md](wait-protocol.md) § The Pin): nobody frees the TCB, and
+   the thread itself, if it is still on its way to the commit of that wait, blocks for the wake. A
+   committed wait has one legal continuation, whatever the commit answered: `schedule()`, which
+   alone consumes the link of a wake that has come. A return to user mode without it strands that
+   link (#352).
 
    A wait with a deadline arms its sleep-list entry before its commit (`arm_timed_park`), in the
    source-lock critical section that commits it. The multi-waiter drains — the endpoint's drain
@@ -1517,11 +1520,12 @@ classification at step 2 is the "enqueue requires not-live" gate; it is mutually
 `schedule()`'s `Ready→Running` dispatch flip and `commit_wait`'s `Running→Blocked` commit because
 all three contend for the same per-TCB `sched_lock`. See Lock Hierarchy rules 8 and 9.
 
-**The direct switch.** A pass made by a waker that blocks in the same syscall on the CPU k it
-runs on (`WakeHint::Sync`, `WakeLink::Front` on k: a call that binds a parked receiver, and a
-`SYS_IPC_REPLY_RECV` whose receive parks) is reserved for the waker's dispatch instead of linked
-(`sched::wake_passing`, then `sched::schedule_passing`, `core/kernel/src/sched/mod.rs`). The two
-paths, the link with `schedule()` and the direct switch, run the CPU's threads in the same order.
+**The direct switch.** A pass made by a waker that blocks in the same syscall on the CPU k it runs
+on (`WakeHint::Sync`, `WakeLink::Front` on k: a call that binds a parked receiver, one that queues
+and ends the wait of a thread at the endpoint's wait set, and a `SYS_IPC_REPLY_RECV` whose receive
+parks) is reserved for the waker's dispatch instead of linked (`sched::wake_passing`, then
+`sched::schedule_passing`, `core/kernel/src/sched/mod.rs`). The two paths, the link with
+`schedule()` and the direct switch, run the CPU's threads in the same order.
 
 - **The reservation.** `wake_passing` runs producer steps 1 and 2. When the CPU `locked_link_cpu`
   reads under `sched_lock` is k and the level it reads there is fair (`links_front_here`: the link
@@ -1676,61 +1680,62 @@ on, are [scheduler.md](scheduler.md) § Service Call Latency's.
 **The synchronous wake (rule 3).** A wake passes `WakeHint::Sync` only when its waker is the thread
 running on this CPU, its wait committed in the same syscall, and its `schedule()` follows before any
 return to user mode: the call rendezvous (`sys_ipc_call` after `endpoint_call`) and the fault
-delivery (`ipc::fault`'s `deliver_once`), each when `CallRendezvous::Bound` carries `hint: Sync`,
-which `endpoint_call` sets only when its wait committed (`WaitCommit::Blocked`), and the reply of a
-`SYS_IPC_REPLY_RECV` whose receive parked (`sys_ipc_reply_recv`'s deferred wake, when `receive_on`
-returns `Received::Parked`, which `endpoint_recv` reports only for a committed wait). A call whose
-wait another event ended before the commit passes `WakeHint::None`: its waker runs on, and a
-recipient left queued behind it would wait out its slice while another CPU idles. Under `Sync`, a
-woken thread the pass did not take, an RT thread whenever k is eligible, is placed on k when k is
-eligible and the guard holds:
+delivery (`ipc::fault`'s `deliver_once`), each when the wake its `CallRendezvous` carries
+(`CallWake`, of the receiver the call bound, or of the thread whose wait at the endpoint's wait set
+the queued call ended) has `hint: Sync`, which `endpoint_call` sets only when its wait committed
+(`WaitCommit::Blocked`), and the reply of a `SYS_IPC_REPLY_RECV` whose receive parked
+(`sys_ipc_reply_recv`'s deferred wake, when `receive_on` returns `Received::Parked`, which
+`endpoint_recv` reports only for a committed wait). A call whose wait another event ended before the
+commit passes `WakeHint::None`: its waker runs on, and a recipient left queued behind it would wait
+out its slice while another CPU idles. Under `Sync`, a woken thread the pass did not take, an RT
+thread whenever k is eligible, is placed on k when k is eligible and the guard holds:
 
 - **k queues no thread but its idle thread** (`PerCpuScheduler::has_queued_thread` is false). An
   RT recipient is not placed ahead of a lower RT or fair thread queued on k: that thread would
   wait behind it while the recipient's own CPU idles, and one pinned to k has no pull
   to bound the wait.
 -  **The woken thread does not outrank the waker** (`run_queue::outranks` on the two `priority`
-  values: one run queue above the other), **or its latest receive was a `SYS_IPC_REPLY_RECV`'s and
-  the waker can leave k** (the waker's `cpu_affinity` `AFFINITY_ANY`,
-  `WakerMobility` through `WakeView::waker_can_move`, read only when the woken thread outranks the
-  waker; then `serves_reply_recv`, read only when, in addition, the waker can move). A fair waker's
-  reply wake returns it to k, by its affinity or its sticky `resident_cpu`; a recipient that
-  outranks it and serves a backlog without parking would hold it off past any slice, since slice
-  expiry never hands the CPU to a lower RT level or from an RT thread to a fair one
-  ([scheduler.md](scheduler.md) § Time Slice Policy). An RT waker's plain reply wake goes by rank
-  (the RT rule, below): it leaves k when the recipient runs there at the waker's level or above. At
-  or below the waker, the recipient is preempted by the reply wake or shares k with the waker within
-  one slice; at the waker's level, a recipient serving a backlog without parking holds a fair
-  waker's `SYS_IPC_REPLY` wake that long, sends an RT waker's to another CPU, and holds an unpinned
-  caller's `SYS_IPC_REPLY_RECV` wake only while it runs on (below). That is why the second branch
-  admits a recipient that outranks the waker: a `SYS_IPC_REPLY_RECV` wakes its caller after its
-  receive, with `Sync` when the receive parks, onto k with the server gone, and with `WakerRuns`
-  when it runs on, which `wake_replied` places with k excluded when the server outranks an RT caller
-  (below), and which passes a fair caller behind the server, as it would on any CPU the server ran
-  on. A waker that cannot leave k is not admitted: one with hard affinity, which rule 1 returns to
-  k ahead of any exclusion, so that it would wait behind a recipient serving a backlog there. When
-  the recipient outranks such a waker, the other rules place it with k excluded, as
-  `select_target_cpu_excluding` excludes a CPU, the RT rule's preferred pick included, so the
-  recipient's preferred CPU being k (where it last ran beside an unpinned caller) does not return it
-  there. A thread in a fault delivery is a waker like any other: its handler's reply wakes it as a
-  caller's, a `SYS_IPC_REPLY_RECV`'s after its receive, and only a refused `FAULT_REPLY_REDIRECT`
-  wakes it inside the reply, with `WakeHint::None`, as a failed transfer wakes a caller
-  (`finish_reply`). The waker's `cpu_affinity` is read without a lock,
-  as a placement hint, as the woken
-  thread's is; an affinity change racing the call misjudges one placement, which the pull bounds.
-  The bit is the recipient's own prediction of how it replies, written by the thread itself
-  (`receive_on`, Relaxed) before its receive can link it on the recv queue or publish it in its
-  CPU's parked-receiver slot: true from `sys_ipc_reply_recv`, false from `sys_ipc_recv`. The call
-  that wakes it claimed it, which orders the write before the guard's Relaxed read: a dequeue under
-  `ep.lock`, whose release after the link the dequeue acquired, or a claim of its slot record, an
-  AcqRel compare-and-swap that reads the record's SeqCst publish, with or without `ep.lock`. A
-  recipient that received through `SYS_IPC_REPLY_RECV` and answers with `SYS_IPC_REPLY` after all
-  wakes that caller as any plain reply does, with `WakerRuns`: a fair caller is passed on k, an RT
-  caller it outranks goes to the other rules with k excluded, and any other RT caller by the RT rule
-  ([scheduler.md](scheduler.md) § Thread Assignment). On the `Sync` wake of a `SYS_IPC_REPLY_RECV`
-  whose receive parked, the woken thread is the caller and the bit its own latest receive's; the
-  waker, parked in a receive, awaits no reply wake that the woken thread could hold off on k, so the
-  bit decides nothing the rank check protects there.
+   values: one run queue above the other), **or its latest receive was a `SYS_IPC_REPLY_RECV`'s and
+   the waker can leave k** (the waker's `cpu_affinity` `AFFINITY_ANY`, `WakerMobility` through
+   `WakeView::waker_can_move`, read only when the woken thread outranks the waker; then
+   `serves_reply_recv`, read only when, in addition, the waker can move). A fair waker's reply wake
+   returns it to k, by its affinity or its sticky `resident_cpu`; a recipient that outranks it and
+   serves a backlog without parking would hold it off past any slice, since slice expiry never hands
+   the CPU to a lower RT level or from an RT thread to a fair one ([scheduler.md](scheduler.md) §
+   Time Slice Policy). An RT waker's plain reply wake goes by rank (the RT rule, below): it leaves k
+   when the recipient runs there at the waker's level or above. At or below the waker, the recipient
+   is preempted by the reply wake or shares k with the waker within one slice; at the waker's level,
+   a recipient serving a backlog without parking holds a fair waker's `SYS_IPC_REPLY` wake that
+   long, sends an RT waker's to another CPU, and holds an unpinned caller's `SYS_IPC_REPLY_RECV`
+   wake only while it runs on (below). That is why the second branch admits a recipient that
+   outranks the waker: a `SYS_IPC_REPLY_RECV` wakes its caller after its receive, with `Sync` when
+   the receive parks, onto k with the server gone, and with `WakerRuns` when it runs on, which
+   `wake_replied` places with k excluded when the server outranks an RT caller (below), and which
+   passes a fair caller behind the server, as it would on any CPU the server ran on. A waker that
+   cannot leave k is not admitted: one with hard affinity, which rule 1 returns to k ahead of any
+   exclusion, so that it would wait behind a recipient serving a backlog there. When the recipient
+   outranks such a waker, the other rules place it with k excluded, as `select_target_cpu_excluding`
+   excludes a CPU, the RT rule's preferred pick included, so the recipient's preferred CPU being k
+   (where it last ran beside an unpinned caller) does not return it there. A thread in a fault
+   delivery is a waker like any other: its handler's reply wakes it as a caller's, a
+   `SYS_IPC_REPLY_RECV`'s after its receive, and only a refused `FAULT_REPLY_REDIRECT` wakes it
+   inside the reply, with `WakeHint::None`, as a failed transfer wakes a caller (`finish_reply`).
+   The waker's `cpu_affinity` is read without a lock, as a placement hint, as the woken thread's is;
+   an affinity change racing the call misjudges one placement, which the pull bounds. The bit is the
+   recipient's own prediction of how it replies, written by the thread itself (`receive_on`,
+   Relaxed) before its receive can link it on the recv queue or publish it in its CPU's
+   parked-receiver slot: true from `sys_ipc_reply_recv`, false from `sys_ipc_recv`. The call that
+   wakes it claimed it, which orders the write before the guard's Relaxed read: a dequeue under
+   `ep.lock`, whose release after the link the dequeue acquired, or a claim of its slot record, an
+   AcqRel compare-and-swap that reads the record's SeqCst publish, with or without `ep.lock`; for a
+   thread at the endpoint's wait set, a dequeue under `ws.lock`, which the thread took to wait after
+   its latest receive. A recipient that received through `SYS_IPC_REPLY_RECV` and answers with
+   `SYS_IPC_REPLY` after all wakes that caller as any plain reply does, with `WakerRuns`: a fair
+   caller is passed on k, an RT caller it outranks goes to the other rules with k excluded, and any
+   other RT caller by the RT rule ([scheduler.md](scheduler.md) § Thread Assignment). On the `Sync`
+   wake of a `SYS_IPC_REPLY_RECV` whose receive parked, the woken thread is the caller and the bit
+   its own latest receive's; the waker, parked in a receive, awaits no reply wake that the woken
+   thread could hold off on k, so the bit decides nothing the rank check protects there.
 
 **The waker that runs on.** A reply after which the server runs on passes `WakeHint::WakerRuns`: a
 `SYS_IPC_REPLY`, the reply of a `SYS_IPC_REPLY_RECV` whose receive did not park (it bound a queued

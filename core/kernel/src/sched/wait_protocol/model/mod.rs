@@ -262,8 +262,8 @@ pub enum Do
     /// Look on for a partner for this thread, which is linked at the endpoint and
     /// runs. A receive names the caller it answered.
     Meet(Option<T>),
-    /// Commit the wait of this caller, which looked for a server or told the wait
-    /// set in further holds.
+    /// Commit the wait of this caller, which was over, or with a server, when it
+    /// looked for one in a further hold.
     CommitQueued,
 
     // ── The end of an object ──
@@ -1139,9 +1139,15 @@ impl Model
             {
                 return Err(Broken::HeldRuns);
             }
-            let parks = th
-                .todo
-                .has(|step| matches!(step, Do::ParkReceive(_) | Do::Meet(_) | Do::CommitQueued));
+            let parks = th.todo.has(|step| {
+                matches!(
+                    step,
+                    Do::ParkReceive(_)
+                        | Do::Meet(_)
+                        | Do::PastInSet(On::Endpoint, _)
+                        | Do::CommitQueued
+                )
+            });
             // After a timeout, and after a wait that it ended itself, the thread
             // leaves its queue. Any other end from outside does it at once.
             let quits = th.told == Some(Told::Interrupted) && th.run != Run::Blocked && !th.refused;

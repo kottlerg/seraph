@@ -600,6 +600,11 @@ impl Kernel
             }
             Event::Call(cpu, server) => self.call(cpu, server),
             Event::CallUnsaved(cpu, server) => self.call_unsaved(cpu, server),
+            Event::CallAtSet(cpu, server) =>
+            {
+                self.queue_call(self.running(cpu), server);
+                self.wake_called(cpu, server);
+            }
             Event::Receive(cpu) =>
             {
                 let server = self.running(cpu);
@@ -730,14 +735,27 @@ impl Kernel
         let caller = self.running(cpu);
         if self.places[server] != Place::Receives
         {
-            // SAFETY: the CPU's running thread, a live test TCB.
-            unsafe { turn::lend_turn_out(self.tcbs[caller]) };
-            self.senders[server].push_back(caller);
-            self.block(caller, Place::Sends(server));
+            self.queue_call(caller, server);
             self.schedule(cpu, Requeue::IfRunnable, None);
             return;
         }
         self.bind_parked(caller, server);
+        self.wake_called(cpu, server);
+    }
+
+    /// The queueing of the running `caller` in `endpoint_call`.
+    fn queue_call(&mut self, caller: Tid, server: Tid)
+    {
+        // SAFETY: a CPU's running thread, a live test TCB.
+        unsafe { turn::lend_turn_out(self.tcbs[caller]) };
+        self.senders[server].push_back(caller);
+        self.block(caller, Place::Sends(server));
+    }
+
+    /// `wake_called_passing`, of the server a call bound or of the thread at the
+    /// set that it queued for, and the caller's `schedule()`.
+    fn wake_called(&mut self, cpu: usize, server: Tid)
+    {
         let view = Woken {
             k: self,
             tcb: self.tcbs[server],

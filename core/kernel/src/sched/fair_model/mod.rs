@@ -240,6 +240,9 @@ pub enum Event
     /// still saves: its CPU takes the server without a link, hands it back,
     /// and idles.
     CallUnsaved(usize, Tid),
+    /// The running thread calls a server that waits at a wait set its endpoint
+    /// is in: the call queues, and its wake passes the server.
+    CallAtSet(usize, Tid),
     /// The running thread receives on its endpoint.
     Receive(usize),
     /// The running thread receives without parking: with a caller queued it
@@ -996,6 +999,10 @@ impl Model
                     && self.wake_link(server, cpu, WakeHint::Sync, Waker::Caller) == WakeLink::Front
                     && self.pass_runs_next(cpu)
             }
+            Event::CallAtSet(cpu, server) =>
+            {
+                runner(cpu).is_some() && self.threads[server].place == Place::Waits
+            }
             Event::Reply(cpu) | Event::ReplyReceive(cpu) =>
             {
                 runner(cpu).is_some_and(|t| self.threads[t].binding.is_some())
@@ -1057,6 +1064,12 @@ impl Model
                 self.bind_parked(caller, server);
                 self.run(cpu, None);
                 self.pass(server, cpu);
+            }
+            Event::CallAtSet(cpu, server) =>
+            {
+                self.queue_call(self.runner(cpu), server);
+                let passed = self.wake_called(cpu, server, place);
+                self.switch(cpu, Leaves::Blocked, passed);
             }
             Event::Receive(cpu) =>
             {
@@ -1298,24 +1311,34 @@ impl Model
         let caller = self.runner(cpu);
         if self.threads[server].place != Place::Receives
         {
-            self.lend(caller);
-            self.threads[server].senders.push_back(caller);
-            self.threads[caller].place = Place::Sends(server);
+            self.queue_call(caller, server);
             self.switch(cpu, Leaves::Blocked, None);
             return;
         }
         self.bind_parked(caller, server);
-        let passed = if self.wake_link(server, cpu, WakeHint::Sync, Waker::Caller)
-            == WakeLink::Front
-        {
-            Some(server)
-        }
-        else
-        {
-            self.wake(server, place);
-            None
-        };
+        let passed = self.wake_called(cpu, server, place);
         self.switch(cpu, Leaves::Blocked, passed);
+    }
+
+    /// The running `caller` queues on `server`'s endpoint, with the turn it
+    /// lends.
+    fn queue_call(&mut self, caller: Tid, server: Tid)
+    {
+        self.lend(caller);
+        self.threads[server].senders.push_back(caller);
+        self.threads[caller].place = Place::Sends(server);
+    }
+
+    /// The wake a call on `cpu` owes `server`: the pass that the caller's
+    /// switch takes, or a wake at a tail.
+    fn wake_called(&mut self, cpu: usize, server: Tid, place: PlaceTail<'_>) -> Option<Tid>
+    {
+        if self.wake_link(server, cpu, WakeHint::Sync, Waker::Caller) == WakeLink::Front
+        {
+            return Some(server);
+        }
+        self.wake(server, place);
+        None
     }
 
     /// The running `caller` binds the parked `server`, on its turn.

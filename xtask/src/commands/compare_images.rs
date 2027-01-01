@@ -58,7 +58,7 @@ use crate::arch::Arch;
 use crate::built_from::At;
 use crate::cli::CompareImagesArgs;
 use crate::context::{Context as BuildContext, Profile};
-use crate::run_record::{self, Kind, Start};
+use crate::run_record::{self, Kind, Source, Start};
 use crate::util::{run_cmd, run_cmd_capture, step};
 
 /// Bytes of the ELF64 file header. A `PT_LOAD` segment that starts at file
@@ -1195,11 +1195,7 @@ pub fn run(ctx: &BuildContext, args: &CompareImagesArgs) -> Result<()>
     };
     // It compares two commits and nothing of the tree, so it counts at the
     // head it was given.
-    let start = || Start {
-        at: At::Commit(head.clone()),
-        reads_tree: false,
-        ..Start::of_tree(ctx, Kind::Images)
-    };
+    let start = || Start::of(Kind::Images, Source::Given(At::Commit(head.clone())));
     run_record::recorded(ctx, start, || compare(ctx, args, &base, &head))
 }
 

@@ -265,9 +265,12 @@ impl<'a> Launch<'a>
     {
         let record = self.listed.get(index)?;
         let later = self.listed.get(index.saturating_add(1)..)?;
+        // A part the user stopped says nothing, as one QEMU's crash ended.
         let crash = |part: &Part| {
-            part.outcome
-                .starts_with(crate::commands::run::classified::QEMU_CRASH_LABEL)
+            part.outcome == UNFINISHED
+                || part
+                    .outcome
+                    .starts_with(crate::commands::run::classified::QEMU_CRASH_LABEL)
         };
         let failed = || record.parts.iter().filter(|part| part.outcome != PASS);
         if record.outcome == PASS || later.is_empty()
@@ -285,7 +288,7 @@ impl<'a> Launch<'a>
         // Whether a failure was of a timing check is for a reader, so only a
         // hang is replaced here.
         let hung = failed().next().is_some() && failed().all(|p| p.outcome == "HANG" || crash(p));
-        (record.beside && hung && later.iter().any(|r| r.alone))
+        (record.beside && hung && later.iter().any(|r| r.alone && !r.beside))
             .then_some("its `--alone` re-run, since it hung beside another QEMU")
     }
 
@@ -678,6 +681,12 @@ mod tests
         UNFINISHED.clone_into(&mut unfinished.outcome);
         assert_eq!(standing(vec![unfinished.clone(), pass(2)]), [""; 0]);
         assert_eq!(standing(vec![unfinished]), ["1-7"]);
+        let mut stopped = ended(1, at, "FAIL");
+        stopped.parts.push(Part {
+            outcome: UNFINISHED.to_owned(),
+            ..Part::default()
+        });
+        assert_eq!(standing(vec![stopped, pass(2)]), ["1-7"]);
         let mut images = ended(1, at, "FAIL");
         images.kind = Kind::Images;
         assert_eq!(standing(vec![images]), [""; 0]);

@@ -1788,6 +1788,7 @@ mod tests
             path: "reply::proofs::every_reply".to_owned(),
             name: "every_reply".to_owned(),
             why: "changed in shared/ipc/src/reply.rs".to_owned(),
+            sharing: 1,
         };
         assert!(owing(Some("abc"), vec![proof]).contains(
             "==> local proof runs owed: 1\n  ipc reply::proofs::every_reply: changed in \

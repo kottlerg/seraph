@@ -1180,6 +1180,10 @@ fn admit_command(ctx: &Context, host: &HostArgs, request: &Request) -> Result<Ad
         &probe_host,
         &crate::term::signal::interrupted,
     )?;
+    if matches!(request, Request::Boot { qemus, .. } if *qemus > 1)
+    {
+        crate::run_record::side_by_side();
+    }
     crate::run_record::admitted();
     Ok(admission)
 }

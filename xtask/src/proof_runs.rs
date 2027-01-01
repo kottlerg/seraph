@@ -1298,6 +1298,10 @@ pub struct Owed
     pub name: String,
     /// What the change did to it.
     pub why: String,
+    /// How many harnesses of the package have a path in the crate that can end
+    /// in this one's, itself included: Kani names each by that path, which the
+    /// sources' modules give only the end of.
+    pub sharing: usize,
 }
 
 impl Owed
@@ -1319,6 +1323,11 @@ impl Owed
 fn changed(package: &str, base: &[Harness], head: &[Harness]) -> Vec<Owed>
 {
     let same = |a: &Harness, b: &Harness| a.module == b.module && a.name == b.name;
+    let full = |harness: &Harness| {
+        let mut path = harness.module.clone();
+        path.push(harness.name.clone());
+        path
+    };
     let mut owed = Vec::new();
     for harness in head
     {
@@ -1336,13 +1345,14 @@ fn changed(package: &str, base: &[Harness], head: &[Harness]) -> Vec<Owed>
         {
             continue;
         };
-        let mut path = harness.module.clone();
-        path.push(harness.name.clone());
+        let path = full(harness);
+        let sharing = head.iter().filter(|h| full(h).ends_with(&path)).count();
         owed.push(Owed {
             package: package.to_owned(),
             path: path.join("::"),
             name: harness.name.clone(),
             why,
+            sharing,
         });
     }
     owed
@@ -2039,6 +2049,30 @@ mod tests
             ("lib/wire/src/parse.rs", PARSE),
         ];
         assert_eq!(owes(&base, &moved, [&[], &[]]), NONE);
+    }
+
+    // Defect caught: an owed harness whose path another harness of the crate,
+    // which the change does not owe, ends in, so that a proof of the other one
+    // is taken for it.
+    #[test]
+    fn an_owed_harness_counts_every_one_its_path_can_name()
+    {
+        let harness = |module: &[&str], name: &str, text: &str| Harness {
+            source: format!("{}.rs", module.join("/")),
+            module: module.iter().map(|m| (*m).to_owned()).collect(),
+            name: name.to_owned(),
+            parts: vec![(name.to_owned(), text.to_owned())],
+        };
+        let others = [
+            harness(&["log", "proofs"], "trips", "1"),
+            harness(&["log", "proofs"], "round_trips", "1"),
+            harness(&["log"], "trips", "1"),
+        ];
+        let base = [others.as_slice(), &[harness(&["proofs"], "trips", "1")]].concat();
+        let head = [others.as_slice(), &[harness(&["proofs"], "trips", "2")]].concat();
+        let owed = changed("ipc", &base, &head);
+        let found: Vec<(&str, usize)> = owed.iter().map(|o| (o.path.as_str(), o.sharing)).collect();
+        assert_eq!(found, [("proofs::trips", 2)]);
     }
 
     // Defect caught: a harness a macro declares left out, one entry's change

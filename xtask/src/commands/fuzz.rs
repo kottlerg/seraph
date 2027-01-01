@@ -26,7 +26,7 @@ use crate::error::{Context, Result, bail};
 use crate::cli::FuzzArgs;
 use crate::context::Context as BuildContext;
 use crate::fuzz_targets::{is_planted, target_names};
-use crate::run_record::{self, Kind, Part, Start};
+use crate::run_record::{self, Kind, Part, Source, Start};
 use crate::rust_src;
 use crate::util::{CI_CARGO_ENV, run_cmd, run_cmd_capture, step};
 
@@ -111,7 +111,7 @@ pub fn run(ctx: &BuildContext, args: &FuzzArgs) -> Result<()>
     }
     run_record::recorded(
         ctx,
-        || Start::of_tree(ctx, Kind::Fuzz),
+        || Start::of(Kind::Fuzz, Source::Tree),
         || fuzz(ctx, args, &selected),
     )
 }

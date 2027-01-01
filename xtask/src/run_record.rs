@@ -25,7 +25,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use json::{Value, json};
 
-use crate::built_from::{self, At, Stamp, join, same_build, strings, tree_at};
+use crate::built_from::{self, At, join, strings, tree_at};
 use crate::context::Context as BuildContext;
 use crate::error::{Context as _, Result};
 use crate::host_lock;
@@ -338,73 +338,67 @@ pub fn command_line(root: &Path) -> String
 
 // ── Recording ─────────────────────────────────────────────────────────────────
 
+/// Where a command takes what it runs from, which says where its run counts.
+#[derive(Clone, Debug)]
+pub enum Source
+{
+    /// It compiles the checkout's tree while it runs.
+    Tree,
+    /// It boots the sysroot's images ([`built_from::image_at`]).
+    Image,
+    /// Neither: the command knows where its run counts.
+    Given(At),
+}
+
 /// What a command says of its run before it starts.
 #[derive(Clone, Debug)]
 pub struct Start
 {
     pub kind: Kind,
-    /// Where the run counts, as known when it starts.
-    pub at: At,
-    /// Whether the command compiles what it runs from the tree while it runs,
-    /// so a tree that changed meanwhile makes the run count nowhere.
-    pub reads_tree: bool,
-    pub image: Option<Image>,
+    pub source: Source,
     pub accel: Option<String>,
     pub alone: bool,
 }
 
 impl Start
 {
-    /// A run of `kind` that compiles what it runs from the checkout's tree.
-    pub fn of_tree(ctx: &BuildContext, kind: Kind) -> Self
+    /// A run of `kind` of what `source` names.
+    pub fn of(kind: Kind, source: Source) -> Self
     {
         Self {
             kind,
-            at: tree_at(&ctx.root),
-            reads_tree: true,
-            image: None,
-            accel: None,
-            alone: false,
-        }
-    }
-
-    /// A run of `kind` that boots the sysroot's images, at `at`, where
-    /// [`built_from::image_at`] says they count.
-    pub fn of_image(ctx: &BuildContext, kind: Kind, at: At, command: &str) -> Self
-    {
-        let Stamp {
-            builds, mut packs, ..
-        } = built_from::stamp(&ctx.sysroot).unwrap_or(Stamp {
-            at: at.clone(),
-            builds: Vec::new(),
-            packs: Vec::new(),
-        });
-        // A case packs its own image, which an earlier run of the same case
-        // did too: what it boots is the same.
-        packs.retain(|pack| pack != command);
-        let harnesses = crate::sysroot::recorded_image_harnesses(ctx).unwrap_or_default();
-        Self {
-            kind,
-            at,
-            reads_tree: false,
-            image: Some(Image {
-                builds,
-                packs,
-                harnesses: harnesses.iter().map(|h| h.name().to_owned()).collect(),
-            }),
+            source,
             accel: None,
             alone: false,
         }
     }
 }
 
+/// The image in the sysroot of `ctx`, which the command line `command` boots.
+fn image_of(ctx: &BuildContext, command: &str) -> Image
+{
+    let (builds, mut packs) =
+        built_from::stamp(&ctx.sysroot).map_or_default(|stamp| (stamp.builds, stamp.packs));
+    // A case packs its own image, which an earlier run of the same case did
+    // too: what it boots is the same.
+    packs.retain(|pack| pack != command);
+    let harnesses = crate::sysroot::recorded_image_harnesses(ctx).unwrap_or_default();
+    Image {
+        builds,
+        packs,
+        harnesses: harnesses.iter().map(|h| h.name().to_owned()).collect(),
+    }
+}
+
 /// The process's record while its command runs.
 struct Open
 {
-    root: PathBuf,
+    ctx: BuildContext,
     store: PathBuf,
     record: Record,
-    reads_tree: bool,
+    source: Source,
+    /// Whether a run of the sysroot's images compiled from the tree too.
+    compiled: bool,
     /// Whether the record is on disk: the host admitted the command.
     written: bool,
 }
@@ -435,7 +429,8 @@ pub fn store(root: &Path) -> Option<PathBuf>
 
 /// Make the run `body` is, and record it. `start` is asked only where a
 /// record is written. The record is on disk from the host's admission
-/// ([`admitted`]) on; a command the host refuses leaves none.
+/// ([`admitted`]) on, when where the run counts is read, since the wait for
+/// it can be long; a command the host refuses leaves none.
 ///
 /// # Errors
 /// As `body`. A record that cannot be written is a warning: it takes nothing
@@ -453,17 +448,17 @@ pub fn recorded(
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
         *open() = Some(Open {
-            root: ctx.root.clone(),
+            ctx: BuildContext::at(ctx.root.clone()),
             store,
             record: Record {
                 id: format!("{nanos}-{}", std::process::id()),
                 kind: start.kind,
                 command: command_line(&ctx.root),
-                at: start.at,
+                at: At::Nowhere("the host did not admit it".to_owned()),
                 launcher: crate::affected::git(&ctx.root, &["rev-parse", "HEAD"])
                     .ok()
                     .map(|head| head.trim().to_owned()),
-                image: start.image,
+                image: None,
                 accel: start.accel,
                 clocksource: None,
                 beside: false,
@@ -473,7 +468,8 @@ pub fn recorded(
                 peak_mib: None,
                 parts: Vec::new(),
             },
-            reads_tree: start.reads_tree,
+            source: start.source,
+            compiled: false,
             written: false,
         });
     }
@@ -493,11 +489,40 @@ pub fn admitted()
 {
     if let Some(opened) = open().as_mut().filter(|opened| !opened.written)
     {
-        opened.record.beside = !host_lock::running_qemus().is_empty();
+        opened.locate();
+        opened.record.beside |= !host_lock::running_qemus().is_empty();
         opened.write();
         opened.written = true;
-        prune(&opened.root, &opened.store, SystemTime::now());
+        prune(&opened.ctx.root, &opened.store, SystemTime::now());
     }
+}
+
+/// Say that the process's own QEMUs run side by side, if it has a record.
+pub fn side_by_side()
+{
+    note(|record| record.beside = true);
+}
+
+/// Say that the process compiled some of what it runs from the tree, if it has
+/// a record: a tree that changed meanwhile makes the run count nowhere.
+pub fn compiled_from_tree()
+{
+    if let Some(opened) = open().as_mut()
+    {
+        opened.compiled = true;
+    }
+}
+
+/// Say that the process's run counts at no commit, for `reason`, if it has a
+/// record that counts at one.
+pub fn counts_nowhere(reason: &str)
+{
+    note(|record| {
+        if record.at.commit().is_some()
+        {
+            record.at = At::Nowhere(reason.to_owned());
+        }
+    });
 }
 
 /// Change the process's record, if it has one.
@@ -512,7 +537,29 @@ pub fn note(change: impl FnOnce(&mut Record))
 /// Add `part` to the process's record, if it has one.
 pub fn part(part: Part)
 {
-    note(|record| record.parts.push(part));
+    note(|record| {
+        let part = as_ended(part, record.kind, Ending::now());
+        record.parts.push(part);
+    });
+}
+
+/// `part` of a run of `kind`, or the same part unfinished when it can have
+/// failed because the user stopped the command: the interrupt kills what runs,
+/// so only an outcome it cannot cause stands after it, a verdict read from a
+/// boot's log or its clock, or a proof Kani refuted.
+fn as_ended(mut part: Part, kind: Kind, ending: Ending) -> Part
+{
+    let own = match kind
+    {
+        Kind::Boot => matches!(part.outcome.as_str(), FAIL | "HANG" | "RESET"),
+        Kind::Proof => part.outcome == "FAILED",
+        Kind::Case | Kind::Fuzz | Kind::Images | Kind::Bench => false,
+    };
+    if ending == Ending::Interrupted && part.outcome != PASS && !own
+    {
+        UNFINISHED.clone_into(&mut part.outcome);
+    }
+    part
 }
 
 /// Keep `text`, a report too long for a pull request's body, beside the
@@ -533,6 +580,49 @@ pub fn attach(text: &str)
 
 impl Open
 {
+    /// Read where the run counts, and the image it boots.
+    fn locate(&mut self)
+    {
+        self.record.at = match &self.source
+        {
+            Source::Tree => tree_at(&self.ctx.root),
+            Source::Image => built_from::image_at(&self.ctx),
+            Source::Given(at) => at.clone(),
+        };
+        if matches!(self.source, Source::Image)
+        {
+            self.record.image = Some(image_of(&self.ctx, &self.record.command));
+        }
+    }
+
+    /// Leave the run to count nowhere when what it ran changed since
+    /// [`Open::locate`]. A boot is checked as it copies its image
+    /// (`run --runs`), so a build after that takes nothing from it.
+    fn relocate(&mut self)
+    {
+        let record = &mut self.record;
+        if matches!(self.source, Source::Image) && record.kind != Kind::Boot
+        {
+            let now = built_from::stamp(&self.ctx.sysroot);
+            let built = record.image.as_ref().map(|image| &image.builds);
+            let now = match now
+            {
+                Some(stamp) if Some(&stamp.builds) == built => stamp.at,
+                _ => At::Nowhere("the sysroot was built again".to_owned()),
+            };
+            record.at = join(&self.ctx.root, &record.at, &now, "while it ran");
+        }
+        if self.compiled || matches!(self.source, Source::Tree)
+        {
+            record.at = join(
+                &self.ctx.root,
+                &record.at,
+                &tree_at(&self.ctx.root),
+                "the tree changed while it ran",
+            );
+        }
+    }
+
     /// Write the record with how the command ended, `result`.
     fn close(&mut self, result: &Result<()>, ending: Ending)
     {
@@ -552,25 +642,8 @@ impl Open
         record.detail = record
             .detail
             .take()
-            .map(|detail| without_host_paths(&detail, &self.root, home.as_deref()));
-        if self.reads_tree
-        {
-            let now = tree_at(&self.root);
-            let same = match (record.at.commit(), now.commit())
-            {
-                (Some(then), Some(now)) => same_build(&self.root, then, now),
-                _ => false,
-            };
-            if !same
-            {
-                record.at = join(
-                    &self.root,
-                    &record.at,
-                    &now,
-                    "the tree changed while it ran",
-                );
-            }
-        }
+            .map(|detail| without_host_paths(&detail, &self.ctx.root, home.as_deref()));
+        self.relocate();
         self.write();
         if let At::Nowhere(reason) = &self.record.at
         {
@@ -636,7 +709,7 @@ impl Ending
 
 /// State in `record` how its command ended. One that failed before any part of
 /// it ended ran nothing it could be judged by, except a case, which has parts
-/// only in a cell.
+/// only in a cell. One the user stopped failed when a part had.
 fn outcome(record: &mut Record, result: &Result<()>, ending: Ending)
 {
     let ended = !record.parts.is_empty() || record.kind == Kind::Case;
@@ -644,6 +717,14 @@ fn outcome(record: &mut Record, result: &Result<()>, ending: Ending)
     {
         Ok(()) => PASS,
         Err(_) if ended && ending == Ending::OfItself => FAIL,
+        Err(_)
+            if record
+                .parts
+                .iter()
+                .any(|part| part.outcome != PASS && part.outcome != UNFINISHED) =>
+        {
+            FAIL
+        }
         Err(_) => UNFINISHED,
     };
     outcome.clone_into(&mut record.outcome);
@@ -902,12 +983,100 @@ pub(crate) mod tests
             (FAIL.to_owned(), why.clone())
         );
         assert_eq!(after(&ran, &fail(), Ending::Interrupted).0, UNFINISHED);
+        let mut failed = ran.clone();
+        failed.parts[0].outcome = "HANG".to_owned();
+        assert_eq!(after(&failed, &fail(), Ending::Interrupted).0, FAIL);
         assert_eq!(
             after(&nothing, &fail(), Ending::OfItself),
             (UNFINISHED.to_owned(), why)
         );
         nothing.kind = Kind::Case;
         assert_eq!(after(&nothing, &fail(), Ending::OfItself).0, FAIL);
+    }
+
+    // Defect caught: a failure a re-run would be taken to replace, since the
+    // user stopped the set after it; and a run the interrupt itself ended
+    // recorded as a failure.
+    #[test]
+    fn an_interrupt_leaves_only_the_failures_it_cannot_cause()
+    {
+        let ended = |kind, outcome: &str, ending| {
+            let part = Part {
+                outcome: outcome.to_owned(),
+                ..Part::default()
+            };
+            as_ended(part, kind, ending).outcome
+        };
+        for (kind, outcome, after) in [
+            (Kind::Boot, PASS, PASS),
+            (Kind::Boot, FAIL, FAIL),
+            (Kind::Boot, "HANG", "HANG"),
+            (Kind::Boot, "ERR rc=130", UNFINISHED),
+            (Kind::Case, FAIL, UNFINISHED),
+            (Kind::Proof, "FAILED", "FAILED"),
+            (Kind::Proof, "FAILED (no verdict)", UNFINISHED),
+        ]
+        {
+            assert_eq!(
+                ended(kind, outcome, Ending::Interrupted),
+                after,
+                "{outcome}"
+            );
+            assert_eq!(ended(kind, outcome, Ending::OfItself), outcome);
+        }
+    }
+
+    // Defect caught: an image built again, or a tree edited, while a command
+    // waited for the host or ran, whose run counts at the commit read first.
+    #[test]
+    fn a_run_counts_where_what_it_ran_was_when_it_ran()
+    {
+        let repo = Repo::new("relocate");
+        let ctx = repo.ctx();
+        let build = |command: &str| {
+            let building =
+                built_from::begin_build(&ctx, built_from::Installs::Every, command.to_owned());
+            built_from::end_build(&ctx, building.unwrap()).unwrap();
+        };
+        let open = |kind, source: Source| {
+            let mut opened = Open {
+                ctx: repo.ctx(),
+                store: store(&repo.0).unwrap(),
+                record: boot(1, "abc"),
+                source,
+                compiled: false,
+                written: true,
+            };
+            opened.record.kind = kind;
+            opened.locate();
+            opened
+        };
+        let first = At::Commit(repo.commit());
+        build("build");
+        // What the sysroot holds at the admission is what counts.
+        let mut case = open(Kind::Case, Source::Image);
+        assert_eq!(case.record.at, first);
+        case.relocate();
+        assert_eq!(case.record.at, first);
+        build("build --release");
+        case.relocate();
+        assert!(case.record.at.reason().unwrap().contains("built again"));
+        // A tree edited meanwhile matters to what compiles from it alone.
+        let mut case = open(Kind::Case, Source::Image);
+        let mut compiled = open(Kind::Case, Source::Image);
+        compiled.compiled = true;
+        let mut tree = open(Kind::Fuzz, Source::Tree);
+        repo.put("lib.rs", "// edited\n");
+        for (opened, counts) in [
+            (&mut case, true),
+            (&mut compiled, false),
+            (&mut tree, false),
+        ]
+        {
+            assert_eq!(opened.record.at, first);
+            opened.relocate();
+            assert_eq!(opened.record.at == first, counts);
+        }
     }
 
     // Defect caught: a store that grows without bound, or a prune that takes

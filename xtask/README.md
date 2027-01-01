@@ -3261,18 +3261,20 @@ cargo xtask runs-report [--head REV] [--body-file FILE]
 | `--body-file` | | Write the block into this file of the body, in place of the one it holds or at the end of its `## Validation` section, instead of printing it |
 
 **Records.** Each of these commands writes a record of its run: `run --runs`, `test <case>` and
-`test --cell`, `fuzz` (`--list` and `--self-test` aside), `kani` (`--list` aside),
-`compare-images`, and `bench-check --mode host`, which also keeps its whole report. The unit tests
-and `lint-docs` write none, since CI runs both. A record is a JSON file in `seraph-runs/` of the git
-common directory, which every worktree of the checkout shares and which outlives a worktree. It
-holds the command line, the commit the run counts at, the image's own build and pack commands and
-harnesses, the accelerator, the clocksource, whether another QEMU ran, the outcome, and each thing
-the command ran (a boot, a case, a target, a harness, a cell, a measurement off its baseline) with
-its outcome, its time and what its kind adds: a target's executions, a harness's unwind bound and
-the run's peak resident memory. The record is written when the host admits the command, with the
-outcome `UNFINISHED`, and again when the command ends, so a killed run shows. A command the host
-refuses leaves none, nor does a CI runner. A run that an interrupt ended, or that failed before
-anything it runs had ended, stays `UNFINISHED`.
+`test --cell`, `fuzz` (`--list` and `--self-test` aside), `kani` (`--list` aside), `compare-images`,
+and `bench-check --mode host`, which also keeps its whole report. The unit tests and `lint-docs`
+write none, since CI runs both. A record is a JSON file in `seraph-runs/` of the git common
+directory, which every worktree of the checkout shares and which outlives a worktree. It holds the
+command line, the commit the run counts at, the image's own build and pack commands and harnesses,
+the accelerator, the clocksource, whether another QEMU ran beside it, one of the command's own
+included, the outcome, and each thing the command ran (a boot, a case, a target, a harness, a cell,
+a measurement off its baseline) with its outcome, its time and what its kind adds: a target's
+executions, a harness's unwind bound and the run's peak resident memory. The record is written when
+the host admits the command, with the outcome `UNFINISHED`, and again when the command ends, so a
+killed run shows. A command the host refuses leaves none, nor does a CI runner. A run that an
+interrupt ended, or that failed before anything it runs had ended, stays `UNFINISHED`; one that an
+interrupt ended after a run of the set had failed by its log or its timeout, or a harness was
+refuted, is a failure.
 
 A command that writes a record first removes each one older than 30 days that no open pull request
 can need: one that counts at no commit, or at a commit `origin/master` holds, or at one no branch
@@ -3283,10 +3285,13 @@ For a fuzz or proof run that is `HEAD`, when no tracked file differs from it as 
 and as it ends. For a boot it is the commit the image was built from, which `build` and `mkdisk`
 record in `sysroot/.built-from`: one commit for the whole image, each `--component` build and each
 pack included, with no tracked file changed, and a checkout that still holds the same build inputs
-when it boots. `compare-images` counts at its `--head`, and `bench-check` at the commit every log's
-trailer names. Markdown that no build embeds is no build input, so neither a commit nor an edit of
-it matters. A run that fails any of these counts at no commit: the command says why as it ends, and
-`runs-report` names it on stderr and leaves it out.
+when it boots. Both are read once the host admits the command, and a boot whose image was built or
+packed again before it took its copy counts nowhere, as does a case whose sysroot was built again
+while it ran, or that compiles a bootloader from a tree that changed. `compare-images` counts at its
+`--head`, and `bench-check` at the commit every log's trailer names. Markdown that no build embeds
+is no build input, so neither a commit nor an edit of it matters. A run that fails any of these
+counts at no commit: the command says why as it ends, and `runs-report` names it on stderr and
+leaves it out.
 
 **The report.** It holds the runs that count at the branch's own commits, the first parents of the
 head that `origin/master` does not hold, grouped by launch: one command line on one image, as its
@@ -3329,8 +3334,8 @@ It runs every `commit-check` rule on the PR's commits (`origin/<base>..<head>`),
 | `pr-validated-sync` | error | No sync between the validated head and the PR head resolved a conflict in code: git's merge of its two parents reports a conflict in no file but Markdown that no build embeds (§ Syncing with `master`). The error names the sync and the files; the validation set is owed again at the synced head. |
 | `pr-runs-report` | error | The body holds one runs report, equal to what `cargo xtask runs-report` makes now of the records of the PR head's own commits (§ `cargo xtask runs-report`). Line ends and trailing blanks are not compared. The records are those of the clone the command runs in. |
 | `pr-runs-failed` | warning | No run the report lists failed, hung or stayed unfinished with no other run's outcome standing for it. The reader confirms that each one named blocks nothing the change owes ([docs/testing.md](../docs/testing.md) § Coverage tiers, Hangs at oversubscription). An image comparison that found differences is not one. |
-| `pr-proof-runs` | error | Each harness whose local run the change from the merge base to the PR head owes, as `cargo xtask cells` lists them (§ `cargo xtask cells`; docs/conventions.md § PR-body checklist discipline), has a recorded passing run at a commit of the branch since which the harness, with all it is read with, has not changed, by the PR or by a sync. A harness is matched by its package and the end of its path, and two the selection cannot tell apart need two proved harnesses. |
-| `pr-fuzz-runs` | error | Each fuzz target the change from the merge base to the PR head owes, as `cargo xtask cells` lists them, has a recorded passing run of at least the default count at a commit of the branch since which the PR's own change, read as `pr-validated-head` reads it, does not reach the target. When its run failed there and a line of the `## Validation` prose names the target and an Issue, it is a warning: the reader confirms that the Issue records the failure and that the change did not make it ([docs/testing.md](../docs/testing.md) § Fuzzing, Predating defects). The selection reads a work tree, so the PR's head must be checked out in a worktree of the clone; the rule warns when it is not. |
+| `pr-proof-runs` | error | Each harness whose local run the change from the merge base to the PR head owes, as `cargo xtask cells` lists them (§ `cargo xtask cells`; docs/conventions.md § PR-body checklist discipline), has a recorded passing run at a commit of the branch since which the harness, with all it is read with, has not changed, by the PR or by a sync. A harness is matched by its package and the end of its path, so one whose path can end another's of the package, owed or not, needs as many proved harnesses as share it. |
+| `pr-fuzz-runs` | error | Each fuzz target the change from the merge base to the PR head owes, as `cargo xtask cells` lists them, has a recorded passing run of at least the default count at a commit of the branch since which the PR's own change, read as `pr-validated-head` reads it, does not reach the target. When its run failed there and a line of the `## Validation` prose names the target and an Issue, it is a warning: the reader confirms that the Issue records the failure and that the change did not make it ([docs/testing.md](../docs/testing.md) § Fuzzing, Predating defects). The selection reads a work tree, so the PR's head must be checked out in a worktree of the clone, and the rule fails when it is not. |
 | `pr-milestone` | error | The pull request carries no milestone (§ Milestones). |
 | `pr-closes-rolling` | error | The PR closes no rolling follow-up Issue (§ Follow-up Issues). |
 | `pr-refs-rolling` | error | Every rolling follow-up Issue the body references with `Refs` is open and carries the current milestone: it is the rolling Issue of its scope in that milestone, not a rolling Issue of an earlier milestone with the same title, which step 7 of § Release Production closed after moving its open items on. |

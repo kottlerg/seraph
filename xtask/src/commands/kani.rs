@@ -33,7 +33,7 @@ use crate::affected::{self, Input, Workspace};
 use crate::cli::KaniArgs;
 use crate::context::Context as BuildContext;
 use crate::error::{Context, Result, bail, err};
-use crate::run_record::{self, Kind, Start};
+use crate::run_record::{self, Kind, Source, Start};
 use crate::util::step;
 
 /// The inputs of every crate's verification beside those of every build
@@ -882,7 +882,7 @@ pub fn run(ctx: &BuildContext, args: &KaniArgs) -> Result<()>
     }
     run_record::recorded(
         ctx,
-        || Start::of_tree(ctx, Kind::Proof),
+        || Start::of(Kind::Proof, Source::Tree),
         || verify_crates(ctx, args, &crates),
     )
 }

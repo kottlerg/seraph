@@ -26,7 +26,7 @@ use crate::built_from::At;
 use crate::cli::BenchCheckArgs;
 use crate::commands::ktest_timing::{accel_settings, first_line, host_cpu};
 use crate::context::Context as BuildContext;
-use crate::run_record::{self, Kind, Part, Start};
+use crate::run_record::{self, Kind, Part, Source, Start};
 
 /// Entry point for `cargo xtask bench-check`.
 pub fn run(ctx: &BuildContext, args: &BenchCheckArgs) -> Result<()>
@@ -80,11 +80,7 @@ pub fn run(ctx: &BuildContext, args: &BenchCheckArgs) -> Result<()>
 /// few of them would fill.
 fn record(ctx: &BuildContext, runs: &[RunLog], rows: &[Row], text: &str) -> Result<()>
 {
-    let start = || Start {
-        at: runs_at(runs),
-        reads_tree: false,
-        ..Start::of_tree(ctx, Kind::Bench)
-    };
+    let start = || Start::of(Kind::Bench, Source::Given(runs_at(runs)));
     run_record::recorded(ctx, start, || {
         run_record::admitted();
         let mut verdicts: BTreeMap<&str, usize> = BTreeMap::new();

@@ -635,7 +635,9 @@ gives the PR-level linear view.
   it is made again after each run, and `cargo xtask pr-check` fails when it is not what the records
   give. A run counts at the commit that holds what it ran (the one its image was built from, for a
   boot), when no tracked file differed from that commit but Markdown that no build embeds. One that
-  counts at no commit of the branch is not in the report and is not evidence.
+  counts at no commit of the branch is not in the report and validates nothing of the PR. A run a
+  rule asks for at the merge base (a performance purpose's second set, a fuzz failure shown to
+  predate the change) is of another commit: the prose gives its command, its commit and its outcome.
 - The prose of that section MUST say which local host runs
   [testing.md](testing.md#coverage-tiers) § Coverage tiers owes (each
   boundary run, the memory variation, and each device cell: the storage cells,

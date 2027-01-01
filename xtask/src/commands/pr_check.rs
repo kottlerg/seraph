@@ -1472,8 +1472,7 @@ fn check_proof_runs(
                         .is_some_and(|before| before.is_empty() || before.ends_with("::"))
                 })
                 .collect();
-            let sharing = owed.iter().filter(|other| same(other, proof)).count();
-            proved.len() < sharing || changed.iter().any(|other| same(other, proof))
+            proved.len() < proof.sharing || changed.iter().any(|other| same(other, proof))
         });
     }
     Ok(left
@@ -1624,11 +1623,11 @@ fn fuzz_diags(
     let Some(checkout) = checkout_at(root, head)
     else
     {
-        return Ok(vec![Diag::warning(
+        return Ok(vec![Diag::error(
             "pr-fuzz-runs",
             short(head),
             "no worktree has the PR's head checked out, which the fuzz selection reads, so the \
-             fuzz runs the change owes were not checked",
+             fuzz runs the change owes cannot be checked; check it out in one",
         )]);
     };
     let selector = FuzzSelector::load(&checkout)?;
@@ -5461,6 +5460,7 @@ mod tests
             path: path.to_owned(),
             name: path.rsplit("::").next().unwrap().to_owned(),
             why: "changed".to_owned(),
+            sharing: 1,
         }
     }
 
@@ -5520,15 +5520,16 @@ mod tests
     #[test]
     fn harnesses_that_share_a_path_owe_as_many_proofs()
     {
-        let owed = [
-            owed_proof("ipc", "proofs::trips"),
-            owed_proof("ipc", "proofs::trips"),
-        ];
+        // The change need not owe both: a proof of the other is none of it.
+        let owed = [proof_runs::Owed {
+            sharing: 2,
+            ..owed_proof("ipc", "proofs::trips")
+        }];
         let none = |_: &str| Ok(Vec::new());
         let one = local_run(1, Kind::Proof, "new", "ipc log::proofs::trips");
         let two = local_run(2, Kind::Proof, "new", "ipc reply::proofs::trips");
         let left = check_proof_runs(&owed, std::slice::from_ref(&one), none).unwrap();
-        assert_eq!(left.len(), 2);
+        assert_eq!(left.len(), 1);
         assert_eq!(
             check_proof_runs(&owed, &[one, two], none).unwrap(),
             Vec::new()

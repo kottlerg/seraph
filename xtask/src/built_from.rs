@@ -263,8 +263,6 @@ fn forget(sysroot: &Path) -> Result<()>
 #[derive(Debug)]
 pub struct Building
 {
-    /// The tree the build started from.
-    tree: At,
     /// What the stamp becomes; `None` for a partial build of a sysroot that
     /// had none.
     stamp: Option<Stamp>,
@@ -300,7 +298,7 @@ pub fn begin_build(ctx: &BuildContext, installs: Installs, command: String) -> R
     let stamp = if installs == Installs::Every
     {
         Some(Stamp {
-            at: tree.clone(),
+            at: tree,
             builds: vec![command],
             packs: Vec::new(),
         })
@@ -314,7 +312,7 @@ pub fn begin_build(ctx: &BuildContext, installs: Installs, command: String) -> R
         })
     };
     forget(&ctx.sysroot)?;
-    Ok(Building { tree, stamp })
+    Ok(Building { stamp })
 }
 
 /// End the build `building` started, which succeeded: write its stamp.
@@ -328,15 +326,12 @@ pub fn end_build(ctx: &BuildContext, building: Building) -> Result<()>
     {
         return Ok(());
     };
-    if tree_at(&ctx.root) != building.tree
-    {
-        stamp.at = join(
-            &ctx.root,
-            &stamp.at,
-            &At::Nowhere("the tree changed while it was built".to_owned()),
-            "its build",
-        );
-    }
+    stamp.at = join(
+        &ctx.root,
+        &stamp.at,
+        &tree_at(&ctx.root),
+        "the tree changed while it was built",
+    );
     stamp.write(&ctx.sysroot)
 }
 
@@ -536,6 +531,26 @@ pub(crate) mod tests
         // A partial build of a sysroot without a stamp gives it none.
         build(&ctx, Installs::Component, "build --component init");
         assert_eq!(stamp(&ctx.sysroot), None);
+    }
+
+    // Defect caught: a build during which the tree changed counted at the
+    // commit it started from, and one during which Markdown was committed
+    // counted nowhere.
+    #[test]
+    fn a_build_counts_when_no_file_it_reads_changed_meanwhile()
+    {
+        let repo = Repo::new("meanwhile");
+        let ctx = repo.ctx();
+        let first = repo.commit();
+        for (file, counts) in [("notes.md", true), ("lib.rs", false)]
+        {
+            let building = begin_build(&ctx, Installs::Every, "build".to_owned()).unwrap();
+            repo.put(file, "// changed\n");
+            repo.commit();
+            end_build(&ctx, building).unwrap();
+            let at = stamp(&ctx.sysroot).unwrap().at;
+            assert_eq!(at == At::Commit(first.clone()), counts, "{file}: {at:?}");
+        }
     }
 
     // Defect caught: a component of one commit built over a sysroot of

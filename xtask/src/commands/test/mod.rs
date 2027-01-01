@@ -37,7 +37,7 @@ use crate::error::{Result, bail};
 
 use crate::cli::TestArgs;
 use crate::context::Context;
-use crate::run_record::{self, Kind, Start};
+use crate::run_record::{self, Kind, Source, Start};
 
 /// Entry point for `cargo xtask test`.
 pub fn run(ctx: &Context, args: &TestArgs) -> Result<()>
@@ -63,12 +63,7 @@ fn recorded(ctx: &Context, args: &TestArgs, body: impl FnOnce() -> Result<()>) -
 {
     let start = || Start {
         alone: args.host.alone,
-        ..Start::of_image(
-            ctx,
-            Kind::Case,
-            crate::built_from::image_at(ctx),
-            &run_record::command_line(&ctx.root),
-        )
+        ..Start::of(Kind::Case, Source::Image)
     };
     run_record::recorded(ctx, start, body)
 }

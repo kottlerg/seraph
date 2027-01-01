@@ -3083,8 +3083,8 @@ by Identical images above quotes the command's verdict line and gives the head i
 PR's own diff does not change, that HANGs (outlives its `--timeout` budget) or fails with a defect
 an open Issue for that boundary already names is not the PR's defect: the preserved log is recorded
 on the open Issue for that boundary, or on a new Issue when that boundary has none, and the run
-does not block the PR. The PR body gives the link to that record beside the run's row in its runs
-report.
+does not block the PR. The prose of the PR body's `## Validation` section names the run and gives
+the link to that record.
 Any other HANG or failure of a run the PR does not owe (a memory-variation or device-cell HANG or
 failure, or a boundary failure no open Issue for that boundary names), and any HANG or failure of a
 run the PR owes, blocks the PR. Of a run that ran beside another QEMU and HANGs or fails a timing

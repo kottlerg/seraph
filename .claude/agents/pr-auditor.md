@@ -258,7 +258,8 @@ claims.
    at the merge.
 
    Local proof and fuzz runs: `pr-check` decides them
-   (`pr-proof-runs`, `pr-fuzz-runs`), and each error it prints is a FAIL. A
+   (`pr-proof-runs`, `pr-fuzz-runs`), and each error it prints is a FAIL,
+   one that says the fuzz runs cannot be checked included. A
    `pr-fuzz-runs` warning is a target whose run failed and for which the body
    names an Issue: FAIL unless that Issue records the defect and the body
    shows the same run failing at the merge base (`docs/testing.md` § Fuzzing,

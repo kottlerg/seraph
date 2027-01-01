@@ -459,9 +459,10 @@ address-space one with `ipc::pwrmgr_labels::CORE_DEATH_ADDRESS_SPACE` ORed in, s
 which end it is. svcmgr keeps
 the queue's original and delivers a derivation carrying only the receive right to the shutdown
 actuator, pwrmgr, in the bootstrap round of each of its launches
-([`shutdown_actuator`](../services/svcmgr/docs/service-definitions.md#shutdown_actuator)). pwrmgr
-waits on that queue beside its service endpoint, in one wait set; an entry on it is a core death,
-and pwrmgr powers the platform off at once (§ Core Set and System Death;
+([`shutdown_actuator`](../services/svcmgr/docs/service-definitions.md#shutdown_actuator)). pwrmgr's
+main thread, which serves no request, waits on that queue beside the notification of a failed wake,
+in one wait set, while threads of their own serve its endpoint; an entry on it is a core death, and
+pwrmgr powers the platform off at once (§ Core Set and System Death;
 [services/pwrmgr/README.md](../services/pwrmgr/README.md#responsibilities)). A queue svcmgr cannot
 create, an observer it cannot bind, or a wait set pwrmgr cannot make, is logged at error level, and
 the deaths it would carry then go unobserved; svcmgr keeps the queue when one of its binds holds.

@@ -2784,8 +2784,8 @@ per tier and per cell, the wall time between the stamps ktest prints (a cell's s
 the run below them. Across widths it reports, per architecture, the 16- and 128-CPU times, their
 ratio `R`, and `R/F`, the ratio over the width factor `F` (8). Within a width it compares each log
 with the baseline of its architecture and width under `xtask/baselines/ktest-timing/`, whose header
-records the commit and the reference host's CPU, kernel, QEMU, and accelerator settings (KVM's
-module parameters on x86_64), and warns when the host running the comparison differs. A row is
+records the commit and the reference host's CPU, kernel, QEMU, accelerator settings (KVM's module
+parameters on x86_64), and clocksource, and warns when one differs in the comparison. A row is
 flagged when `R/F`, or its ratio to the baseline, exceeds 1.5 and its time exceeds the expected one
 (`F` times the base, or the baseline's) by at least 1 s; the cells are listed by that ratio, highest
 first. Every cell makes the same attempts at both widths, so `R` is the growth of the cell's whole

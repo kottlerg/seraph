@@ -2734,7 +2734,7 @@ cargo xtask ktest-timing --write-baseline FILE [--commit REV] LOG
 |---|---|---|
 | `LOG...` | | Print each log's table: its tiers, its cells in log order with their outcome, then the whole-run rows |
 | `--base`, `--wide` | | Cross-width comparison of two logs of one architecture: per row the base and wide times, their ratio `R`, and `R/F` with `F` = wide CPUs / base CPUs |
-| `--baseline` | | Same-width comparison of the one `LOG` with a baseline file of its architecture and width (refused otherwise): per row the baseline and log times and their ratio. A `WARNING:` line heads the report for each of the baseline's `host-cpu`, `host-kernel`, `qemu`, and `accel` values that differs from this host's |
+| `--baseline` | | Same-width comparison of the one `LOG` with a baseline file of its architecture and width (refused otherwise): per row the baseline and log times and their ratio. A `WARNING:` line heads the report for each of the baseline's `host-cpu`, `host-kernel`, `qemu`, `accel`, and `clocksource` values that differs from this host's, the clocksource from the one the `LOG`'s trailer records |
 | `--write-baseline` | | Write the one `LOG`'s timing to `FILE` in the format below |
 | `--commit` | `HEAD` | The commit the `LOG` ran at, recorded by `--write-baseline` |
 | `--threshold` | `1.5` | Flag a row whose normalised ratio (`R/F`, or the ratio to the baseline) exceeds this |
@@ -2782,6 +2782,7 @@ bootloader). The `FLAG` column comes first; the table ends with the count of fla
 | `host-kernel` | `uname -sr` |
 | `qemu` | The first line of `qemu-system-<arch> --version` |
 | `accel` | The trailer's accelerator; for `kvm`, also the `kvm`, `kvm_intel`, and `kvm_amd` module parameters that move cross-CPU timing (`halt_poll_ns`, `enable_apicv`, `enable_ipiv`, `ept`, `ple_gap`, `ple_window`, `avic`, `npt`, `pause_filter_count`, `pause_filter_thresh`, those the host has) |
+| `clocksource` | The clocksource the host kernel kept time on, as the trailer records it; `unknown` when it records none. A file written before the key existed has none, which the comparison warns of |
 | `boot`, `ktest`, `wall` | The three whole-run times in seconds, or `-` |
 
 The host values are read when the file is written, so a baseline is written on the host that ran

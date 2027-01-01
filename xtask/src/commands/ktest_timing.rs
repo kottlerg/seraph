@@ -167,7 +167,8 @@ const TIMING_INERT_PATHS: [&str; 4] = [
 ];
 
 /// The host keys of `crate::timing::HOST_KEYS` for the host this runs on and
-/// the architecture and accelerator of `timing`.
+/// the architecture, accelerator and clocksource of `timing`. The clocksource
+/// is the trailer's, since a host can change it after the run.
 fn host_headers(timing: &Timing) -> Result<Vec<(String, String)>>
 {
     let arch = match timing.arch.as_deref()
@@ -189,6 +190,13 @@ fn host_headers(timing: &Timing) -> Result<Vec<(String, String)>>
             first_line(arch.qemu_binary(), &["--version"]),
         ),
         ("accel".to_string(), accel_settings(&accel)),
+        (
+            "clocksource".to_string(),
+            timing
+                .clocksource
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string()),
+        ),
     ])
 }
 

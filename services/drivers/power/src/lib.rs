@@ -283,7 +283,11 @@ impl<T, P: Power<T>> Kept for Control<T, P>
 }
 
 /// Start the thread that serves `endpoint`, the driver's control endpoint
-/// (`driver_binding::resources::SLOT_CONTROL`), through `control`.
+/// (`driver_binding::resources::SLOT_CONTROL`), through `control`. It starts the
+/// process's log sender first: a hook logs before the reply that devmgr bounds,
+/// under the gate its clients' requests need, and so must not wait for logd
+/// (`runtime/ruststd/README.md` § Held log lines). A driver that fails its setup
+/// after this call ends through [`setup_failed`].
 ///
 /// # Errors
 /// No endpoint was delivered (`endpoint` is 0), or the thread was not
@@ -297,6 +301,7 @@ where
     {
         return Err(std::io::ErrorKind::NotFound.into());
     }
+    std::os::seraph::log::send_from_thread();
     std::thread::Builder::new()
         .name("power".into())
         .spawn(move || -> ! {
@@ -320,6 +325,16 @@ where
             }
         })
         .map(|_| ())
+}
+
+/// End the process with `EXIT_SETUP_FAILED` after a setup failure its caller
+/// logged (docs/supervision.md § Setup Failure): through `std::process::exit`,
+/// since the log sender [`start`] began can still hold the line, which a bare
+/// thread exit or `ipc::setup_failure::exit` would lose.
+#[cfg(target_os = "seraph")]
+pub fn setup_failed() -> !
+{
+    std::process::exit(ipc::setup_failure::EXIT_SETUP_FAILED.cast_signed())
 }
 
 #[cfg(test)]

@@ -26,17 +26,26 @@ answers through it. [`cmos`](../cmos/README.md), [`goldfish-rtc`](../goldfish-rt
   list) on a thread that does nothing else, so a `SUSPEND` is taken while the service loop is busy.
   Each request passes the gate table `driver_power_labels::TABLE`. A driver that was given no
   control endpoint, or whose thread does not start, fails its setup.
+- **Log sender.** `start` starts the process's log sender
+  ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md#log-sender) § Log sender), since a
+  hook logs before the reply devmgr bounds, and under the gate: a line logged while logd is down
+  then delays neither the reply, out of which the delay to the wake runs, nor the clients behind the
+  gate. A driver that fails its setup after `start` ends through `setup_failed`, which drains the
+  sender.
 - **`Kept::begin`, `Power::begin`.** The control thread calls it once, before it takes a request,
   for what only that thread can hold: `cmos` binds its I/O ports to it.
 - **Alarm.** `alarm::Alarm` is the hooks of a clock's driver, over the clock's registers
   (`AlarmClock`) and its interrupt line (`Line`; `WakeLine` on Seraph). `SUSPEND` turns the clock's
   interrupts off, acknowledges the line, and sets the alarm last, so an alarm that passes from then
-  on leaves the line owing an acknowledgement, on which the kernel refuses the sleep. `RESUME`
-  turns the alarm off and logs whether it had passed and whether the line's notification was
-  signalled. The signal shows an interrupt of the line only when the sleep ended before the kernel
-  stopped a CPU for it: a CPU that starts again signals its receivers whatever their devices did
-  ([docs/device-management.md](../../../docs/device-management.md) § Interrupt Delivery), so after a
-  wake it is always there. A clock without a line suspends without an alarm.
+  on leaves the line owing an acknowledgement, on which the kernel refuses the sleep. `RESUME` turns
+  the alarm off and logs whether the clock holds the alarm's match and, only when it does, whether
+  the line's notification was signalled. No match held (`wake alarm: no match held`) means that the
+  alarm has not passed, or that the clock was reset in the sleep the alarm ended, as QEMU resets a
+  PC's, and says nothing of the line. The signal shows an interrupt of the line only when the sleep
+  ended before the kernel stopped a CPU for it: a CPU that starts again signals its receivers
+  whatever their devices did ([docs/device-management.md](../../../docs/device-management.md) §
+  Interrupt Delivery), so after a wake it is always there. A clock without a line suspends without
+  an alarm.
 
 The gate, the answers and the alarm's order are host-tested. The thread makes the syscalls and
 compiles only for the Seraph targets.

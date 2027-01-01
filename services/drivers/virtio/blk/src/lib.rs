@@ -592,10 +592,12 @@ impl Region
     /// The device address and byte length of a transfer of `block_count`
     /// blocks at byte `offset` in the region, which is mapped.
     ///
-    /// Returns `None` when the region is not mapped, when `offset` is not a multiple of
-    /// the logical block size, when the count is refused by [`Geometry::transfer_len`], or when
+    /// Returns `None` when `offset` is not a multiple of the logical block
+    /// size, when the count is refused by [`Geometry::transfer_len`], or when
     /// the run passes the region's end; the driver answers each with
-    /// `blk_errors::INVALID_MEMORY_CAP`.
+    /// `blk_errors::INVALID_MEMORY_CAP`. Returns `None` for a region that is
+    /// not mapped too, which the driver answers with [`Mapping::state`] before it
+    /// asks for a span.
     #[must_use]
     pub fn span(&self, geometry: Geometry, offset: u64, block_count: u64) -> Option<(u64, u32)>
     {

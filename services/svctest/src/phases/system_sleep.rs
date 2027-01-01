@@ -128,34 +128,43 @@ pub(super) fn assert_served_again(caps: &Caps, since: u64, before: &[Before], dr
     assert_none_crashed(caps, since, drivers);
 }
 
+/// What the RTC driver's lines on its alarm begin with.
+const ALARM_LINE: &str = "wake alarm: ";
+
 /// Assert that the lines of the RTC driver, of acpid's hold of the events and
-/// of pwrmgr's presses in logd's history after `since` begin as `expected`, in
-/// that order, with no other among them. `phase` names the phase.
+/// of pwrmgr's presses in logd's history after `since` begin as `expected`, with
+/// no other among them: the RTC driver's in that order, and the others' in
+/// theirs. The RTC driver's log sender sends its lines, so they are waited for,
+/// and they can reach logd after lines the others logged later. `phase` names
+/// the phase.
 pub(super) fn assert_sleep_lines(query: u64, since: u64, expected: [&str; 4], phase: &str)
 {
-    let starts = [
-        &b"wake alarm: "[..],
-        b"sleep: S",
-        b"sleep: over",
-        b"power button: ",
-    ];
-    // The history is read newest first.
-    let mut lines: Vec<String> = logd_history_with(query, None, |entry| {
-        (entry.seq > since && starts.iter().any(|start| entry.bytes.starts_with(start)))
-            .then(|| String::from_utf8_lossy(entry.bytes).into_owned())
-    })
-    .into_iter()
-    .flatten()
-    .collect();
+    let starts = [ALARM_LINE, "sleep: S", "sleep: over", "power button: "];
+    let mut lines: Vec<String> = Vec::new();
+    let waited = Progress::new(query).until(Duration::from_millis(50), |_| {
+        lines = logd_history_with(query, None, |entry| {
+            let line = String::from_utf8_lossy(entry.bytes);
+            (entry.seq > since && starts.iter().any(|start| line.starts_with(start)))
+                .then(|| line.into_owned())
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        (lines.len() >= expected.len()).then_some(())
+    });
+    // The history is read newest first. The sorts keep each side's order.
     lines.reverse();
+    lines.sort_by_key(|line| line.starts_with(ALARM_LINE));
+    let mut expected = expected;
+    expected.sort_by_key(|start| start.starts_with(ALARM_LINE));
     assert!(
         lines.len() == expected.len()
             && lines
                 .iter()
                 .zip(expected)
                 .all(|(line, start)| line.starts_with(start)),
-        "{phase}: the alarm set, the events held, the RTC driver back, the events handled again, \
-         and no press: {lines:?}, not {expected:?}"
+        "{phase}: the events held and handled again, the alarm set and the RTC driver back, \
+         and no press: {lines:?}, not {expected:?} ({waited:?})"
     );
 }
 

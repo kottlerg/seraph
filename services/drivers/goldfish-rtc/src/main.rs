@@ -220,14 +220,14 @@ fn main() -> !
     if let Err(e) = driver_power::start(device.endpoints.control, control)
     {
         std::os::seraph::log!(error: "power thread not started, {e}");
-        syscall::thread_exit();
+        driver_power::setup_failed();
     }
 
     // SAFETY: ipc_buf is the registered IPC buffer page.
     if let Err(e) = unsafe { ipc::report_driver_ready(device.endpoints.devmgr_query, ipc_buf) }
     {
         std::os::seraph::log!(error: "DRIVER_READY failed, {e}");
-        syscall::thread_exit();
+        driver_power::setup_failed();
     }
     service_loop(device.endpoints.service, ipc_buf, &clock);
 }

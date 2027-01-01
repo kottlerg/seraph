@@ -124,11 +124,13 @@ fn log_started(start: Start, iommus: u64)
 /// (`procmgr_labels::DECLARE_NO_CORE`): devmgr maps a filesystem driver's
 /// transfer buffers through it, and the mount waits for that, so a core written
 /// while it is held can wait on it. A refusal leaves its core to the crash
-/// service's dump bound. `ipc_buf` is the calling thread's registered IPC
-/// buffer.
-fn declare_no_core(procmgr: u64, ipc_buf: *mut u64)
+/// service's dump bound.
+///
+/// # Safety
+/// `ipc_buf` is the calling thread's registered IPC buffer.
+unsafe fn declare_no_core(procmgr: u64, ipc_buf: *mut u64)
 {
-    // SAFETY: the caller passes this thread's registered IPC buffer.
+    // SAFETY: the caller's contract.
     let _ = unsafe {
         ipc::ipc_call(
             procmgr,
@@ -161,7 +163,8 @@ fn main() -> !
     )]
     let ipc_buf = info.ipc_buffer.cast::<u64>();
 
-    declare_no_core(info.procmgr_endpoint, ipc_buf);
+    // SAFETY: ipc_buf is this thread's registered IPC buffer.
+    unsafe { declare_no_core(info.procmgr_endpoint, ipc_buf) };
 
     // SAFETY: ipc_buf is this thread's registered IPC buffer.
     let list = match unsafe { driver_binding::resources::receive(info.creator_endpoint, ipc_buf) }

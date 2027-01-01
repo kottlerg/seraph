@@ -116,10 +116,9 @@ under the lock and before the reply, so each driver starts its log sender at its
 (`std::os::seraph::log::send_from_thread`,
 [runtime/ruststd/README.md](../../../../runtime/ruststd/README.md#log-sender) § Log sender): the
 line is queued, and no reply waits on logd. A driver whose sender cannot be started sends its lines
-as it logs them, warned once. A setup failure ends the driver through
-`std::process::exit`, which drains the sender first
-([docs/supervision.md](../../../../docs/supervision.md#setup-failure) § Setup Failure). Everything
-but the two loops is host-tested over a fake backend.
+as it logs them, warned once. A setup failure ends the driver through `std::process::exit`, which
+drains the sender first ([docs/supervision.md](../../../../docs/supervision.md#setup-failure)
+§ Setup Failure). Everything but the two loops is host-tested over a fake backend.
 
 ---
 

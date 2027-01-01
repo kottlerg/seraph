@@ -3321,7 +3321,8 @@ run of the launch, and a `HANG` beside another QEMU by a later `--alone` one. Ev
 stands, one a later run passed included.
 
 The last line, `Host runs digest:`, is a digest of the rows an audit judges, the boots, cases,
-benchmark and image comparisons, and each standing failure of any kind, or `none`. The audit's
+benchmark and image comparisons, and each fuzz or proof run that did not pass, one a later run
+passed included, or `none`. The audit's
 record states it (§ `cargo xtask review-ledger`), and the merge gate compares the two
 (`gate-host-runs-unaudited`).
 

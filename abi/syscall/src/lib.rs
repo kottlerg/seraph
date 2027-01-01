@@ -131,7 +131,7 @@ pub const fn cap_handle_gen(handle: u64) -> u32
 // ── Retype costs ──────────────────────────────────────────────────────────────
 
 // The raw bytes the kernel debits from a Memory cap's retype budget for one
-// sub-page kernel object of a fixed size: the 24-byte object wrapper plus the
+// sub-page kernel object of a fixed size: the 32-byte object wrapper plus the
 // object's state (`cap::retype::dispatch_for` in core/kernel/src/cap/retype.rs,
 // which uses these constants and pins them to the real sizes with const
 // assertions). A userspace slab allocator sizes its request from them; the

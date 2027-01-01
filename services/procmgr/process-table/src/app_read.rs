@@ -12,12 +12,16 @@
 //! its sender chose.
 
 use alloc::vec::Vec;
+use core::time::Duration;
+
+use held_disk::{Next, Waiter};
 use namespace_protocol::NsError;
 use objsig::app::MAX_LISTINGS;
 use objsig::app::store::LISTING_PREFIX;
 use objsig::app::{Digest, ROOT_MAX, ident};
 use objsig::enrol::Pin;
 use objsig::{Role, RoleSet, Signed, Usage, trailer};
+use syscall_abi::SyscallError;
 
 // The wire bound on a `READ_APP_FILE` path is the seal format's: a longer
 // bound would admit paths no seal lists, a shorter one refuse paths a seal
@@ -27,7 +31,7 @@ const _: () = assert!(ipc::procmgr_labels::READ_APP_FILE_PATH_MAX == ident::PATH
 /// How long one app request, or one request on a signed statement
 /// (`OPEN_INDEX`, `READ_MEMBER`, `TRUST_EXTEND`), may wait, in all, on the
 /// servers its caps name: 30 s from its start. Each call it makes on them is
-/// given what remains, at most `per_call_ms` ([`Deadline::call_timeout`]), so a
+/// given what remains, at most `per_call_ms` ([`Deadline::call`]), so a
 /// client whose server answers slowly holds a request worker for this long at
 /// most.
 pub const APP_REQUEST_DEADLINE_MS: u64 = 30_000;
@@ -46,36 +50,125 @@ const _: () = assert!(SEAL_OBJECT_MAX < 256 * 1024);
 pub const SEAL_CACHE_LEN: usize = 8;
 
 /// The deadline of one request: when its calls on servers its sender chose
-/// must stop.
+/// must stop, a system sleep's device phase not counted. It counts from the
+/// later of the request's start and the end of the last phase procmgr knows of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Deadline
 {
-    /// The time, on procmgr's clock in nanoseconds, the request must end by.
-    end_ns: u64,
+    /// The request's start, on procmgr's clock.
+    began: Duration,
+    bound: Duration,
 }
 
 impl Deadline
 {
     /// A deadline that has passed, so no call is made under it: what the
     /// read of a boot module, which calls no server, is given.
-    pub const PASSED: Self = Self { end_ns: 0 };
+    pub const PASSED: Self = Self {
+        began: Duration::ZERO,
+        bound: Duration::ZERO,
+    };
 
     /// The deadline `ms` milliseconds after `now_ns`.
     #[must_use]
     pub const fn after(now_ns: u64, ms: u64) -> Self
     {
         Self {
-            end_ns: now_ns.saturating_add(ms.saturating_mul(1_000_000)),
+            began: Duration::from_nanos(now_ns),
+            bound: Duration::from_millis(ms),
         }
     }
 
-    /// The timeout of a call made at `now_ns`, in milliseconds: `per_call_ms`,
-    /// or what remains of the deadline when that is less. `None` when less
-    /// than a millisecond remains, so the call is not made.
+    /// The bounds of a call made at `now`, of at most `per_call_ms`, when the
+    /// last phase procmgr knows of ended at `ended`.
     #[must_use]
-    pub fn call_timeout(&self, now_ns: u64, per_call_ms: u32) -> Option<u32>
+    pub fn call(&self, now: Duration, per_call_ms: u32, ended: Option<Duration>) -> CallBounds
     {
-        call_timeout_within(self.end_ns.saturating_sub(now_ns), per_call_ms)
+        let began = self.began.max(ended.unwrap_or_default());
+        let left = self.bound.saturating_sub(now.saturating_sub(began));
+        let left_ns = u64::try_from(left.as_nanos()).unwrap_or(u64::MAX);
+        let timeout_ms = call_timeout_within(left_ns, per_call_ms);
+        if timeout_ms == Some(per_call_ms)
+        {
+            CallBounds {
+                timeout_ms,
+                began: now,
+                bound: Duration::from_millis(u64::from(per_call_ms)),
+            }
+        }
+        else
+        {
+            CallBounds {
+                timeout_ms,
+                began,
+                bound: self.bound,
+            }
+        }
+    }
+}
+
+/// The bounds of one call on a server a sender chose ([`Deadline::call`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallBounds
+{
+    /// The call's timeout: `None` when less than a millisecond of the request's
+    /// deadline remains, so the call is not made.
+    pub timeout_ms: Option<u32>,
+    /// The start and the length of the bound that ends the call, the call's own
+    /// or the request's: what a phase must have overlapped for the server not to
+    /// be given up.
+    pub began: Duration,
+    pub bound: Duration,
+}
+
+/// What [`call_through_phases`] knows of the device phases of system sleeps.
+pub trait Phases: Waiter
+{
+    /// The latest end of a phase that devmgr stated.
+    fn ended(&self) -> Option<Duration>;
+}
+
+impl Phases for held_disk::Sleeps
+{
+    fn ended(&self) -> Option<Duration>
+    {
+        Self::ended(self)
+    }
+}
+
+/// Make `attempt`, a call given its timeout in milliseconds, within
+/// `per_call_ms` and `deadline`, and make it again when a bound ended it
+/// (`WouldBlock`) in whose time a device phase was open, an open one waited out
+/// first (`held_disk::expired`). A call may so be carried out twice, the first
+/// time with its answer lost: `attempt` makes each sending complete by itself.
+/// An answer that is `held`, which gives back what it carries, is asked for again
+/// until `deadline` passes (`held_disk::held_off`).
+///
+/// # Errors
+/// `attempt`'s; `WouldBlock` once the server is given up.
+pub fn call_through_phases<T>(
+    phases: &impl Phases,
+    deadline: Deadline,
+    per_call_ms: u32,
+    held: impl Fn(&T) -> bool,
+    mut attempt: impl FnMut(u32) -> Result<T, i64>,
+) -> Result<T, i64>
+{
+    const UNANSWERED: i64 = SyscallError::WouldBlock as i64;
+    loop
+    {
+        let call = deadline.call(phases.now(), per_call_ms, phases.ended());
+        let answer = call.timeout_ms.map_or(Err(UNANSWERED), &mut attempt);
+        let next = match &answer
+        {
+            Ok(reply) if held(reply) => held_disk::held_off(phases, call.began, call.bound),
+            Err(UNANSWERED) => held_disk::expired(phases, call.began, call.bound),
+            _ => return answer,
+        };
+        if !matches!(next, Next::Again { .. })
+        {
+            return answer.and(Err(UNANSWERED));
+        }
     }
 }
 
@@ -437,6 +530,8 @@ impl SealCache
 #[cfg(test)]
 mod tests
 {
+    use core::cell::Cell;
+
     use super::*;
     use objsig::{Arch, Attributes, RecordSpec, encode_trailer, split};
 
@@ -447,11 +542,207 @@ mod tests
     fn each_call_is_given_what_remains_of_the_deadline_at_most()
     {
         let deadline = Deadline::after(1_000_000_000, APP_REQUEST_DEADLINE_MS);
-        assert_eq!(deadline.call_timeout(1_000_000_000, 10_000), Some(10_000));
-        assert_eq!(deadline.call_timeout(26_000_000_000, 10_000), Some(5_000));
-        assert_eq!(deadline.call_timeout(30_999_999_999, 10_000), None);
-        assert_eq!(deadline.call_timeout(40_000_000_000, 10_000), None);
-        assert_eq!(Deadline::PASSED.call_timeout(0, 10_000), None);
+        let timeout = |deadline: Deadline, now_ns| {
+            deadline
+                .call(Duration::from_nanos(now_ns), 10_000, None)
+                .timeout_ms
+        };
+        assert_eq!(timeout(deadline, 1_000_000_000), Some(10_000));
+        assert_eq!(timeout(deadline, 26_000_000_000), Some(5_000));
+        assert_eq!(timeout(deadline, 30_999_999_999), None);
+        assert_eq!(timeout(deadline, 40_000_000_000), None);
+        assert_eq!(timeout(Deadline::PASSED, 0), None);
+    }
+
+    /// A clock with one device phase, which each call, question and pause moves.
+    struct OnePhase
+    {
+        now: Cell<Duration>,
+        phase: (Duration, Duration),
+        ended: Cell<Option<Duration>>,
+    }
+
+    impl OnePhase
+    {
+        fn new(from_s: u64, to_s: u64) -> Self
+        {
+            Self {
+                now: Cell::new(Duration::ZERO),
+                phase: (Duration::from_secs(from_s), Duration::from_secs(to_s)),
+                ended: Cell::new(None),
+            }
+        }
+
+        fn open(&self) -> bool
+        {
+            self.phase.0 <= self.now.get() && self.now.get() < self.phase.1
+        }
+
+        /// A call on a server that answers `after`, or never, when the phase is
+        /// closed.
+        fn call(&self, timeout_ms: u32, after: Option<Duration>) -> Result<(), i64>
+        {
+            let end = self.now.get() + Duration::from_millis(u64::from(timeout_ms));
+            let from = if self.open()
+            {
+                self.phase.1
+            }
+            else
+            {
+                self.now.get()
+            };
+            let answered = after.map(|after| from + after).filter(|&answered| {
+                let held = from < self.phase.0 && self.phase.0 < answered;
+                !held && answered <= end
+            });
+            self.now.set(answered.unwrap_or(end));
+            answered.map(|_| ()).ok_or(SyscallError::WouldBlock as i64)
+        }
+    }
+
+    impl Waiter for OnePhase
+    {
+        fn now(&self) -> Duration
+        {
+            self.now.get()
+        }
+
+        fn phase(&self, _since: Duration) -> held_disk::Phase
+        {
+            self.now.set(self.now.get() + Duration::from_millis(1));
+            if self.open()
+            {
+                return held_disk::Phase::Open;
+            }
+            if self.now.get() < self.phase.1
+            {
+                return held_disk::Phase::Unknown;
+            }
+            self.ended.set(Some(self.phase.1));
+            held_disk::Phase::Ended { at: self.phase.1 }
+        }
+
+        fn may_stay(&self) -> bool
+        {
+            true
+        }
+
+        fn pause(&self)
+        {
+            self.now.set(self.now.get() + held_disk::POLL);
+        }
+    }
+
+    impl Phases for OnePhase
+    {
+        fn ended(&self) -> Option<Duration>
+        {
+            self.ended.get()
+        }
+    }
+
+    // Defect caught: a create or an app's read failed while a sleep holds the
+    // disk of a healthy server; its deadline spent on the phase, so the calls
+    // after it are not made; or a stuck server waited for past its bound.
+    #[test]
+    fn a_read_outlasts_a_device_phase_and_a_stuck_server_does_not()
+    {
+        let ms = Duration::from_millis;
+        let deadline = Deadline::after(0, APP_REQUEST_DEADLINE_MS);
+        let call = |world: &OnePhase, after| {
+            call_through_phases(
+                world,
+                deadline,
+                10_000,
+                |()| false,
+                |timeout| world.call(timeout, after),
+            )
+        };
+        // Held from its first second to its 78th, longer than the deadline.
+        let world = OnePhase::new(1, 78);
+        for _ in 0..4
+        {
+            assert_eq!(call(&world, Some(ms(5_000))), Ok(()));
+        }
+        assert!(world.now.get() < Duration::from_secs(78) + ms(21_000));
+        // No phase: the call's bound, then what is left of the deadline.
+        let quiet = OnePhase::new(1_000, 1_001);
+        for ends in [10, 20, 30, 30]
+        {
+            assert!(call(&quiet, None).is_err());
+            assert!(quiet.now.get() >= Duration::from_millis(ends * 1_000 - 10));
+            assert!(quiet.now.get() < Duration::from_secs(ends) + ms(10));
+        }
+        // A server stuck across a phase is given up one call's bound after it.
+        let held = OnePhase::new(1, 78);
+        assert!(call(&held, None).is_err());
+        assert!(held.now.get() >= Duration::from_secs(88));
+        assert!(held.now.get() < Duration::from_secs(89));
+    }
+
+    // Defect caught: a call that failed for another reason than its bound made
+    // again, or one made at all under a deadline that has passed.
+    #[test]
+    fn only_an_unanswered_call_is_made_again()
+    {
+        let world = OnePhase::new(0, 5);
+        let calls = Cell::new(0);
+        let refused = SyscallError::InvalidCapability as i64;
+        let made = |deadline| {
+            call_through_phases(
+                &world,
+                deadline,
+                10_000,
+                |()| false,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    Err::<(), i64>(refused)
+                },
+            )
+        };
+        assert_eq!(made(Deadline::after(0, 30_000)), Err(refused));
+        assert_eq!(calls.get(), 1);
+        world.now.set(Duration::from_secs(6));
+        assert_eq!(made(Deadline::PASSED), Err(SyscallError::WouldBlock as i64));
+        assert_eq!(calls.get(), 1);
+    }
+
+    // Defect caught: a lookup its server answered `Held` failed because the phase
+    // ended before the question to devmgr or just after the call, though the
+    // server asked for it again; or a server that always answers so holding the
+    // request past its deadline.
+    #[test]
+    fn an_answer_that_is_held_is_asked_for_again_within_the_deadline()
+    {
+        let ms = Duration::from_millis;
+        let end = Duration::from_secs(5);
+        let made = |world: &OnePhase, admits: Option<Duration>| {
+            let deadline = Deadline::after(
+                u64::try_from(world.now.get().as_nanos()).unwrap(),
+                APP_REQUEST_DEADLINE_MS,
+            );
+            call_through_phases(
+                world,
+                deadline,
+                10_000,
+                |held| *held,
+                |_| {
+                    world.now.set(world.now.get() + ms(1));
+                    Ok(admits.is_none_or(|admits| world.now.get() < admits))
+                },
+            )
+        };
+        for before in [0, 1, 50, 99, 3_000]
+        {
+            let world = OnePhase::new(1, 5);
+            world.now.set(end.checked_sub(ms(before)).unwrap());
+            assert_eq!(made(&world, Some(end)), Ok(false), "{before}");
+            assert!(world.now.get() < end + ms(300), "{before}");
+        }
+        let world = OnePhase::new(1_000, 1_001);
+        assert_eq!(made(&world, None), Err(SyscallError::WouldBlock as i64));
+        assert!(world.now.get() >= ms(APP_REQUEST_DEADLINE_MS - 200));
+        assert!(world.now.get() < ms(APP_REQUEST_DEADLINE_MS) + ms(200));
     }
 
     // Defect caught: a server that answers each call just within its own

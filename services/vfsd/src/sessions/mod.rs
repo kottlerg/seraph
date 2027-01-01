@@ -69,7 +69,7 @@ use namespace_protocol::{
 };
 use root_backend::{Mount, SessionRoot, SessionTree, VfsdRootBackend, WalkStart};
 use session::drivers::Drivers;
-use session::refusal::refusal_label;
+use session::refusal::{directory_refusal, refusal_label};
 use session::sets::WaitSet;
 use session::waits::Waits;
 use session::{
@@ -815,7 +815,8 @@ fn path_root(
             anchor_cap(rt, id, path.as_bytes(), rights, &deadline, buf).map_err(|why| match why
             {
                 Some(Unreached::Limit) => vfsd_errors::TABLE_FULL,
-                Some(Unreached::Failed | Unreached::Held) | None => vfsd_errors::NOT_FOUND,
+                Some(Unreached::Held) => vfsd_errors::BUSY,
+                Some(Unreached::Failed) | None => vfsd_errors::NOT_FOUND,
             })
         }),
     }
@@ -972,8 +973,9 @@ const fn walk_failure(error: NsError) -> Option<Unreached>
         | NsError::InvalidCookie
         | NsError::Evicted
         | NsError::IoError
-        | NsError::NotSupported => Some(Unreached::Failed),
-        NsError::Busy => Some(Unreached::Held),
+        | NsError::NotSupported
+        | NsError::Busy => Some(Unreached::Failed),
+        NsError::Held => Some(Unreached::Held),
     }
 }
 
@@ -1025,7 +1027,7 @@ const fn ns_error(unreached: Unreached) -> NsError
     {
         Unreached::Limit => NsError::OutOfResources,
         Unreached::Failed => NsError::IoError,
-        Unreached::Held => NsError::Busy,
+        Unreached::Held => NsError::Held,
     }
 }
 
@@ -1110,7 +1112,8 @@ fn owner_directory(
     let owners = enter(rt, id, OWNERS_PATH, &deadline, ipc_buf).map_err(|why| match why
     {
         Some(Unreached::Limit) => vfsd_errors::TABLE_FULL,
-        Some(Unreached::Failed | Unreached::Held) => vfsd_errors::IO_ERROR,
+        Some(Unreached::Held) => vfsd_errors::BUSY,
+        Some(Unreached::Failed) => vfsd_errors::IO_ERROR,
         None => vfsd_errors::NO_MOUNT,
     })?;
     drop(deadline);
@@ -1134,23 +1137,24 @@ fn owner_directory(
     }
     let narrowed = narrow(dir, rights, &Deadline::start(&rt.hold), ipc_buf);
     let _ = syscall::cap_delete(dir);
-    narrowed.map_err(|_| vfsd_errors::IO_ERROR)
+    narrowed.map_err(directory_refusal)
 }
 
 /// The directory `name` in the directory `parent` addresses, made when
 /// absent: a full-rights driver cap on it, or `IO_ERROR` when the driver
 /// refuses, answers something else, or does not answer within
 /// [`FALLTHROUGH_TIMEOUT_MS`], which bounds its walks and its creation
-/// together. A creation sent again after a sleep finds what the first made.
+/// together, and `BUSY` when the request was given up to keep a thread free. A
+/// creation sent again, after a sleep or by the whole request made again, finds
+/// what the first made.
 fn directory_in(rt: &VfsdRuntime, parent: u64, name: &[u8], ipc_buf: *mut u64) -> Result<u64, u64>
 {
     let deadline = &Deadline::start(&rt.hold);
-    let failed = |_: NsError| vfsd_errors::IO_ERROR;
     match crate::walk_root_mount_path(parent, name, deadline, ipc_buf)
     {
         Err(NsError::NotFound) =>
         {}
-        found => return found.map_err(failed),
+        found => return found.map_err(directory_refusal),
     }
     let name_len = u64::try_from(name.len()).map_err(|_| vfsd_errors::IO_ERROR)?;
     let mkdir = IpcMessage::builder(fs_labels::FS_MKDIR | (name_len << 16))
@@ -1158,7 +1162,7 @@ fn directory_in(rt: &VfsdRuntime, parent: u64, name: &[u8], ipc_buf: *mut u64) -
         .build();
     let reply = deadline
         .call(parent, &mkdir, ipc_buf)
-        .map_err(|_| vfsd_errors::IO_ERROR)?;
+        .map_err(|_| directory_refusal(deadline.error()))?;
     match ipc::reply::take::<1, 1>(&reply, &[fs_errors::EXISTS])
     {
         Ok(([kind], [cap])) if kind == NodeKind::Dir as u64 => Ok(cap),
@@ -1171,7 +1175,7 @@ fn directory_in(rt: &VfsdRuntime, parent: u64, name: &[u8], ipc_buf: *mut u64) -
         // requests: the directory is there.
         Err(Fault::Refused(_)) =>
         {
-            crate::walk_root_mount_path(parent, name, deadline, ipc_buf).map_err(failed)
+            crate::walk_root_mount_path(parent, name, deadline, ipc_buf).map_err(directory_refusal)
         }
         Err(Fault::Malformed) => Err(vfsd_errors::IO_ERROR),
     }
@@ -1814,7 +1818,7 @@ impl Unanswered
                 );
                 NsError::IoError
             }
-            Self::Held => NsError::Busy,
+            Self::Held => NsError::Held,
             Self::Unsent => NsError::IoError,
             Self::Unreached(unreached) => ns_error(unreached),
             Self::Absent => NsError::NotFound,

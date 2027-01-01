@@ -455,9 +455,14 @@ mod tests
         let start = 5_000_000_000;
         let end = start + FILE_REQUEST_DEADLINE_MS * 1_000_000;
         let other = file_deadline(other(3), start, u64::MAX);
-        assert_eq!(other.call_timeout(start, PER_CALL_MS), Some(PER_CALL_MS));
-        assert_eq!(other.call_timeout(end - 5_000_000, PER_CALL_MS), Some(5));
-        assert_eq!(other.call_timeout(end, PER_CALL_MS), None);
+        let timeout = |at| {
+            other
+                .call(core::time::Duration::from_nanos(at), PER_CALL_MS, None)
+                .timeout_ms
+        };
+        assert_eq!(timeout(start), Some(PER_CALL_MS));
+        assert_eq!(timeout(end - 5_000_000), Some(5));
+        assert_eq!(timeout(end), None);
         let fatal = |len| file_deadline(Standing::Fatal, start, len);
         let given = |ms: u64| Deadline::after(start, ms);
         assert_eq!(fatal(1), given(FILE_REQUEST_DEADLINE_MS + 40));

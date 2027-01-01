@@ -269,23 +269,23 @@ tree creator when it has one (§ The machine scope), from the profile, with no s
 ([Supervision](supervision.md) § Late-Launch Rule). Each runs in the session's services node, with
 the session's log source:
 
-- **The view service.** One per session, created before the leader on the four endpoints
-  sessiond makes for it (§ Per-session endpoints), which it takes by name in one named round, and
-  initialised by sessiond's `INIT` ([services/viewd/README.md](../services/viewd/README.md)). It
-  holds the session's in-memory trees, `/temp`, `/runtime`, the leader's `/scratch` and each job's,
-  and the owner storage of a `persist = none` profile, which `INIT` asks for with
-  `VIEW_OWNER_IN_MEMORY`; each is charged to a node of the session (§ Attribution) and ends with the
-  view service, a job's with its job. It composes the
-  session namespace from the owner's storage, the session's vfsd roots, its spaces and the sets the
-  profile lists, and installs the view of each child the leader's jobs launch, through the view
-  installer sessiond hands it (`ADOPT_LEADER`) once the leader is made ([Namespace
+- **The view service.** One per session, created before the leader on the four endpoints sessiond
+  makes for it (§ Per-session endpoints), which it takes by name in one named round with the SEND
+  it asks devmgr for a sleep's device phase on, and initialised by sessiond's `INIT`
+  ([services/viewd/README.md](../services/viewd/README.md)). It holds the session's in-memory
+  trees, `/temp`, `/runtime`, the leader's `/scratch` and each job's, and the owner storage of a
+  `persist = none` profile, which `INIT` asks for with `VIEW_OWNER_IN_MEMORY`; each is charged to a
+  node of the session (§ Attribution) and ends with the view service, a job's with its job. It
+  composes the session namespace from the owner's storage, the session's vfsd roots, its spaces and
+  the sets the profile lists, and installs the view of each child the leader's jobs launch, through
+  the view installer sessiond hands it (`ADOPT_LEADER`) once the leader is made ([Namespace
   Model](namespace-model.md) § Views;
   [services/viewd/docs/launch.md](../services/viewd/docs/launch.md)). sessiond installs the root
   `INIT` replies as the leader's at its create, which follows `INIT`. sessiond resolves the
   profile's app and entry on the view service (`RESOLVE_APP`), creates the leader from the answer
-  through `CREATE_FROM_APP`, and installs its view through a view installer it mints over the leader
-  (`INSTALL_VIEW`): the root, the app's tree the view serves as `/apps/<identifier>` as its bundle,
-  and by name sessiond's named capabilities, the view service's resolver and a copy of each
+  through `CREATE_FROM_APP`, and installs its view through a view installer it mints over the
+  leader (`INSTALL_VIEW`): the root, the app's tree the view serves as `/apps/<identifier>` as its
+  bundle, and by name sessiond's named capabilities, the view service's resolver and a copy of each
   capability the session holds on a server-session endpoint. sessiond observes the view service's
   handle; its death hangs up the session, which ends after the profile's `hangup_grace`, and it is
   never restarted alone.
@@ -356,16 +356,18 @@ machine root and reads nothing of the statement.
 sessiond refuses, and logs, a statement whose index's `sequence` is below the floor (§ The
 configuration reader) or below the mark, the highest `sequence` a session of this boot was started
 on; an open that passes both raises the mark ([Signing](signing.md) § Scopes, The statement's
-`sequence`). sessiond passes the view service the handle in `INIT` and closes the handle once `INIT`
-is answered. The view service reads the machine set through the handle
-([services/viewd/docs/view.md](../services/viewd/docs/view.md)), and nothing it answers changes what
-a later session is given. A process holds at most `INDEX_HANDLES_PER_PROCESS` (2) verified-index
-handles ([limits.md](limits.md)), so a session's open holds one of two permits from `OPEN_INDEX` to
-`INIT`'s reply, and a third open waits for one. The walk to the statement's directory, on a
-filesystem whose driver may not answer, is bounded by `STATE_TIMEOUT_MS` (10 s), as a read or a
-write of the floor's record is, so it gives its permit back. A statement procmgr refuses, or a
-refused `TRUST_EXTEND`, is logged, and the session runs on the boot store alone: its creates are
-made on the session creator and its view composes no machine set.
+`sequence`). sessiond passes the view service the handle in `INIT` and closes the handle once
+`INIT` is answered. The view service reads the machine set through the handle
+([services/viewd/docs/view.md](../services/viewd/docs/view.md)), and nothing it answers changes
+what a later session is given. A process holds at most `INDEX_HANDLES_PER_PROCESS` (2)
+verified-index handles ([limits.md](limits.md)), so a session's open holds one of two permits from
+`OPEN_INDEX` to `INIT`'s reply, and a third open waits for one. The walk to the statement's
+directory, on a filesystem whose driver may not answer, is bounded by `STATE_TIMEOUT_MS` (10 s), a
+system sleep's device phase not counted
+([services/sessiond/README.md](../services/sessiond/README.md) § A held disk), as a read or a write
+of the floor's record is, so it gives its permit back. A statement procmgr refuses, or a refused
+`TRUST_EXTEND`, is logged, and the session runs on the boot store alone: its creates are made on
+the session creator and its view composes no machine set.
 
 ---
 
@@ -383,16 +385,17 @@ not depend on the statement is affected. The image's console profile starts befo
 sessiond's read at boot runs on a thread of its own after the image's boot profiles start, and not
 at all under the services-layer hold, so the console never waits for it.
 
-**Lifecycle and budget.** sessiond makes a node of `READER_PAGES_MAX` (1024) pages under its own and
-creates the reader on the session-creator capability, charged to that node ([Limits](limits.md)
+**Lifecycle and budget.** sessiond makes a node of `READER_PAGES_MAX` (1024) pages under its own
+and creates the reader on the session-creator capability, charged to that node ([Limits](limits.md)
 states how the bound is sized). sessiond opens the statement's verified index (`OPEN_INDEX`) and
 allocates the record buffer, `BUFFER_SIZE` bytes (25 pages: a header page, one page for each of up
 to `PROFILES_MAX` (16) profiles and one for each of up to `SPACES_MAX` (8) spaces), charged to the
 reader's node. It hands the reader two caps in one named round, marked `DONE`, of a round endpoint
 of the reader's run: a copy of the verified-index handle (`READER_INDEX_NAME`) and the buffer's cap
 with map and write rights (`READER_RECORDS_NAME`). The reader exits 0 once its header is written;
-any other exit, a crash, the deadline `READER_DEADLINE_MS` (10000 ms) or oomd's stop refuses the
-statement, logged. On every outcome sessiond deletes its buffer cap and releases the reader's node.
+any other exit, a crash, the deadline `READER_DEADLINE_MS` (10000 ms, counted the same way) or
+oomd's stop refuses the statement, logged. On every outcome sessiond deletes its buffer cap and
+releases the reader's node.
 
 **Caps and output.** The reader reads the index (procmgr's `READ_INDEX`), then each file the index
 lists under `profiles/` with the suffix `.profile`, in index order, up to `PROFILES_MAX`, through

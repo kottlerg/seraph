@@ -278,6 +278,28 @@ pub(super) fn cores() -> BTreeSet<String>
         .collect()
 }
 
+/// Assert that `status` is a fault's, and that the illegal instruction left one
+/// core, whole and right ([`check_core`]), that is not in `before`.
+pub(super) fn assert_new_core(before: &BTreeSet<String>, status: ExitStatus, phase: &str)
+{
+    assert!(
+        is_fault_exit(status),
+        "{phase}: {status}: not a fault class"
+    );
+    let new: Vec<String> = cores().difference(before).cloned().collect();
+    let [name] = new.as_slice()
+    else
+    {
+        panic!("{phase}: expected one new core in {CORE_DIR}, found {new:?}");
+    };
+    let path = format!("{CORE_DIR}/{name}");
+    let core = std::fs::read(&path).unwrap_or_else(|e| panic!("{phase}: reading {path}: {e}"));
+    if let Err(why) = check_core(&core, "exception")
+    {
+        panic!("{phase}: {path}: {why}");
+    }
+}
+
 /// A little-endian integer of `N` bytes at `offset` in `bytes`.
 fn le<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], String>
 {

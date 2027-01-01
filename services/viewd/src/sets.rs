@@ -24,6 +24,7 @@ use viewd_compose::rules::{self, SessionGrants};
 use viewd_compose::{Composer, Notice, RootScope, Roots, View};
 
 use crate::apps::{Unread, read_bounded};
+use crate::bound::{Bound, CALL_TIMEOUT_MS};
 
 /// The composition of a session's sets, with each set's install path and
 /// store directory, by the set's index, and the roots it asked about, with
@@ -162,14 +163,20 @@ fn read_set(composer: &mut Composer, roots: &mut Roots, set: usize, path: &str) 
                 // Never past the length the signed set gives the listing, so
                 // the file's server does not choose what is read.
                 let len = usize::try_from(reference.len).unwrap_or(usize::MAX);
-                let bytes = read_bounded(directory.as_bytes(), &format!("{name}.{index}"), len)
-                    .map_err(|why| match why
-                    {
-                        Unread::Failed => refused(&format_args!("{listing_path} does not read")),
-                        Unread::TooLong => refused(&format_args!(
-                            "{listing_path} is longer than the set states"
-                        )),
-                    })?;
+                let bound = Bound::start(CALL_TIMEOUT_MS);
+                let bytes = read_bounded(
+                    &bound,
+                    directory.as_bytes(),
+                    &format!("{name}.{index}"),
+                    len,
+                )
+                .map_err(|why| match why
+                {
+                    Unread::Failed => refused(&format_args!("{listing_path} does not read")),
+                    Unread::TooLong => refused(&format_args!(
+                        "{listing_path} is longer than the set states"
+                    )),
+                })?;
                 let listing = Listing::open(&bytes, &parsed.contents, index)
                     .map_err(|e| refused(&format_args!("{listing_path}: {e:?}")))?;
                 for row in &listing.items()

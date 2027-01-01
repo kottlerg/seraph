@@ -34,7 +34,8 @@ A core is named `<seq>-<owner>-<label>.core`:
 
 crashd writes a core as `<seq>-<owner>-<label>.core.part` and renames it to its name once every byte
 is written, so a file named `.core` is complete. A `.part` that a dump left, cancelled or failed, is
-deleted by the next dump.
+deleted by the next dump, or by the same one when a system sleep has it write the core again
+([operation.md](operation.md) § A sleep during a core), under the same number.
 
 Two byte budgets bound what the directory holds:
 

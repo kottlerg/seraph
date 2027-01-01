@@ -111,7 +111,7 @@ use crate::tree::Viewd;
 // calls it makes and however late its server answers each, so a walk a
 // server holds frees its place within one bound; the protocol's wait covers
 // two, a freed place taken once by another launch first.
-const _: () = assert!(vl::BUSY_WAIT_MS >= 2 * crate::walk::CALL_TIMEOUT_MS as u64);
+const _: () = assert!(vl::BUSY_WAIT_MS >= 2 * crate::bound::CALL_TIMEOUT_MS as u64);
 
 // The tickets' bounds are the protocol's, and a session holds at most a
 // job's quota for each job it holds.
@@ -438,7 +438,7 @@ impl Launches
     /// Run `walk`, the walk to a child's working directory, for a launch of
     /// the job `by_job` names once the jobs threads' walks admit it, or for
     /// the leader's, `None`, at once: its outcome, or `None` when it was not
-    /// admitted and not run, which the launch answers `CWD_BUSY`.
+    /// admitted and not run, which the launch answers [`cwd_not_admitted`].
     fn walk_cwd<T>(&self, by_job: Option<u32>, walk: impl FnOnce() -> T) -> Option<T>
     {
         let Some(job) = by_job
@@ -465,15 +465,16 @@ impl Launches
     /// decodes and its badge resolves and before the launch calls procmgr, so
     /// that a launcher that sends it again while other walks wait costs the
     /// jobs threads one short request each time. A launch the later steps would
-    /// refuse or refer is therefore answered `CWD_BUSY` first, and meets that
-    /// answer once a walk ends. The admission of the walk itself still decides
-    /// for a launch that reaches it: a place taken meanwhile refuses it there.
+    /// refuse or refer is therefore answered [`cwd_not_admitted`] first, and
+    /// meets that answer once a walk ends. The admission of the walk itself
+    /// still decides for a launch that reaches it: a place taken meanwhile
+    /// refuses it there.
     ///
     /// # Errors
     ///
-    /// `CWD_BUSY` for a working directory outside the tmpfs trees, of a
-    /// job's launch, that its job's or the session's walks in flight would
-    /// not admit.
+    /// `CWD_BUSY`, or `CWD_HELD` while a sleep holds the disks, for a working
+    /// directory outside the tmpfs trees, of a job's launch, that its job's or
+    /// the session's walks in flight would not admit.
     fn check_walk(&self, cwd: Option<&[u8]>, by_job: Option<u32>) -> Result<(), u64>
     {
         let (Some(path), Some(job)) = (cwd, by_job)
@@ -493,7 +494,7 @@ impl Launches
         }
         else
         {
-            Err(viewd_errors::CWD_BUSY)
+            Err(cwd_not_admitted())
         }
     }
 
@@ -677,6 +678,20 @@ fn mint(endpoint: u64, rights: ipc::badge::Rights, job: u32, view: u32) -> Resul
     Ok((original, copy))
 }
 
+/// The code a launch whose walk to its working directory is not admitted is
+/// answered with.
+fn cwd_not_admitted() -> u64
+{
+    if crate::bound::is_held()
+    {
+        viewd_errors::CWD_HELD
+    }
+    else
+    {
+        viewd_errors::CWD_BUSY
+    }
+}
+
 /// The code a launch answers the refusal `refusal` with.
 const fn refusal_code(refusal: &Refusal<'_>) -> u64
 {
@@ -760,7 +775,14 @@ pub(crate) fn adopt_leader(
     {
         return Err(viewd_errors::INVALID_ARGUMENT);
     };
-    let outcome = adopted(viewd, admitted, [installer, query], ipc_buf)
+    // What is read keeps neither capability, so it is read again when a sleep's
+    // device phase outlasted the deadline.
+    let bound = crate::bound::Bound::start(vl::ADOPT_DEADLINE_MS);
+    let outcome = bound
+        .run(
+            |_| true,
+            || adopted(viewd, admitted, [installer, query], ipc_buf),
+        )
         .and_then(|adopted| viewd.launches().adopt(installer, adopted));
     let _ = syscall::cap_delete(query);
     if outcome.is_err()
@@ -1771,10 +1793,10 @@ fn install(
 ///
 /// # Errors
 ///
-/// `CWD_ABSENT` for a working directory the view does not hold, `CWD_BUSY` when
-/// its walk, or a forward of it, is not admitted, `IO_ERROR` when the walk
-/// fails, and those of `calls::install`, each with whether the child's observer
-/// was bound.
+/// `CWD_ABSENT` for a working directory the view does not hold, `CWD_BUSY` or
+/// `CWD_HELD` when its walk, or a forward of it, is not admitted, `IO_ERROR`
+/// when the walk fails, and those of `calls::install`, each with whether the
+/// child's observer was bound.
 fn staged_install(
     viewd: &Viewd,
     (installer, child): (u64, calls::Child),
@@ -1823,15 +1845,23 @@ fn staged_install(
         },
         Some(path) => match viewd.launches().walk_cwd(
             by_job.filter(|_| crate::tree::may_wait_outside(path)),
-            || crate::walk::directory(root, path, crate::LEADER_RIGHTS, ipc_buf),
+            || {
+                let bound = crate::bound::Bound::start(crate::bound::CALL_TIMEOUT_MS);
+                crate::walk::directory(&bound, root, path, crate::LEADER_RIGHTS, ipc_buf)
+            },
         )
         {
             Some(Ok(cap)) => Some(cap),
             // Not admitted among the jobs threads' walks, or among the
             // launch views' forwards once it reached the child's view.
-            None | Some(Err(crate::walk::Unreached::Busy)) =>
+            None => return Err(fail(&staged, cwd_not_admitted())),
+            Some(Err(crate::walk::Unreached::Busy)) =>
             {
                 return Err(fail(&staged, viewd_errors::CWD_BUSY));
+            }
+            Some(Err(crate::walk::Unreached::Held)) =>
+            {
+                return Err(fail(&staged, viewd_errors::CWD_HELD));
             }
             Some(Err(crate::walk::Unreached::Absent)) =>
             {

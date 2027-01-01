@@ -101,6 +101,10 @@ pub const TMPFS_NAME: &str = "viewd.tmpfs";
 /// trees (`/apps/<identifier>`) and from which it mints their node, open
 /// and session caps.
 pub const APPS_NAME: &str = "viewd.apps";
+/// The name under which sessiond gives the view service its SEND on devmgr's
+/// registry that carries `devmgr_labels::PHASE_QUERY` alone, on which it asks
+/// whether a system sleep holds the disks when a server of files does not answer.
+pub const PHASE_NAME: &str = "viewd.phase";
 /// The name under which a session's leader finds, in its granted table, which
 /// sessiond's install of its view fills, a SEND of the [`RESOLVER`] kind on
 /// its view service's request endpoint.
@@ -226,7 +230,8 @@ pub const JOB_BADGE: u64 = 4;
 /// walk the view service does not admit while other walks wait on servers, its
 /// bound on the launches' walks checked once the request decodes and its badge
 /// resolves, before any refusal or referral that needs procmgr or the
-/// composition, which may be sent again for [`BUSY_WAIT_MS`], `NOT_ADMITTED`
+/// composition, which may be sent again for [`BUSY_WAIT_MS`], `CWD_HELD` for
+/// the same while a sleep holds the disks those walks wait for, `NOT_ADMITTED`
 /// for a cap that is no launcher handle of procmgr's, one revoked or without
 /// Send or a right above, or one procmgr does not confirm as an unstarted child
 /// of the leader's tree whose view no install holds, an agent's
@@ -362,7 +367,7 @@ pub const ADD_VOLUME: u64 = 10;
 /// badge's view's own app or an agent of a process of it, `STALE_JOB` for a badge whose job or view has
 /// ended, `NOT_ADMITTED` for a launcher handle procmgr does not confirm as
 /// for [`LAUNCH_VIEW`], `CWD_REFUSED` for a working directory under `/self`
-/// and `CWD_ABSENT` and `CWD_BUSY` as for [`LAUNCH_VIEW`], `LIMIT` when
+/// and `CWD_ABSENT`, `CWD_BUSY` and `CWD_HELD` as for [`LAUNCH_VIEW`], `LIMIT` when
 /// the job holds its `PROCESSES_PER_JOB` places, as for [`LAUNCH_VIEW`],
 /// `INSTALL_REFUSED`,
 /// `IO_ERROR` and `OUT_OF_MEMORY`.
@@ -475,7 +480,9 @@ pub const REFERRAL_TIMEOUT_MS: u64 = 5000;
 /// view service did not admit while other calls wait on servers, pausing
 /// [`busy_pause`] between attempts: a [`LAUNCH_VIEW`] or an
 /// [`INHERIT_VIEW`] refused `CWD_BUSY`, and a walk of a launch view answered
-/// `Busy` (`shared/namespace-protocol/README.md` § Errors). Twice the view
+/// `Busy` (`shared/namespace-protocol/README.md` § Errors). Refused `CWD_HELD` or
+/// answered `Held`, the client counts it again from that answer, however often:
+/// a sleep's device phase, not a server, then holds the places. Twice the view
 /// service's bound on one call it makes to a server, a walk ending at the
 /// first call its server does not answer, so that a call a stalled server
 /// holds frees its place within it (`docs/limits.md`). A freed place goes to

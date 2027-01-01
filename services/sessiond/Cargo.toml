@@ -17,6 +17,8 @@ test = false
 cap-reaper = { path = "../../shared/cap-reaper" }
 # The death queues and the wait set the service threads wait on.
 death-set = { path = "../../shared/death-set" }
+# The rule for a wait that a system sleep's device phase outlasts.
+held-disk = { path = "../../shared/held-disk" }
 ipc = { path = "../../shared/ipc" }
 # The namespace rights of the roots sessiond has vfsd mint.
 namespace-protocol = { path = "../../shared/namespace-protocol" }

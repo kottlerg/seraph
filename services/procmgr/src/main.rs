@@ -39,6 +39,7 @@ mod process;
 mod request;
 mod restore;
 mod retained;
+mod sleeps;
 mod snapshot;
 mod trust;
 mod trust_store;
@@ -61,7 +62,8 @@ use request::Request;
 use std::os::seraph::startup_info;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// Init → procmgr bootstrap plan (one round on procmgr's creator endpoint):
+/// Init → procmgr bootstrap plan (two rounds on procmgr's creator endpoint).
+/// Round 1:
 ///   caps[0]: service endpoint (procmgr receives requests on this)
 ///   caps[1]: un-badged SEND copy of the system log endpoint. Procmgr
 ///            keeps it and derives from it the badged SEND it installs as
@@ -82,6 +84,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 ///   caps[3]: map-only Memory cap on the `trust-store` boot module, with
 ///            data[0] the store's length in bytes ([`trust_store`]).
 ///            Absent when init holds no store; procmgr then stops.
+/// Round 2:
+///   caps[0]: SEND on devmgr's registry endpoint that carries
+///            `devmgr_labels::PHASE_QUERY` alone, on which procmgr asks
+///            whether a system sleep holds the disks ([`sleeps`]).
 struct InitBootstrap
 {
     service_ep: u64,
@@ -89,6 +95,7 @@ struct InitBootstrap
     registry_ep: u64,
     /// The trust store's Memory cap and length in bytes.
     trust_store: Option<(u64, u64)>,
+    phase_query: u64,
 }
 
 fn bootstrap_from_init(creator_ep: u64, ipc_buf: *mut u64) -> Option<InitBootstrap>
@@ -99,7 +106,13 @@ fn bootstrap_from_init(creator_ep: u64, ipc_buf: *mut u64) -> Option<InitBootstr
     }
     // SAFETY: caller passes the registered IPC buffer page.
     let round = unsafe { ipc::bootstrap::request_round(creator_ep, ipc_buf) }.ok()?;
-    if round.cap_count < 1 || !round.done
+    if round.cap_count < 1 || round.done
+    {
+        return None;
+    }
+    // SAFETY: as above.
+    let round2 = unsafe { ipc::bootstrap::request_round(creator_ep, ipc_buf) }.ok()?;
+    if round2.cap_count < 1 || !round2.done
     {
         return None;
     }
@@ -123,6 +136,7 @@ fn bootstrap_from_init(creator_ep: u64, ipc_buf: *mut u64) -> Option<InitBootstr
         },
         trust_store: (round.cap_count >= 4 && round.data_words >= 1)
             .then(|| (round.caps[3], round.data[0])),
+        phase_query: round2.caps[0],
     })
 }
 
@@ -148,6 +162,7 @@ fn main() -> !
     {
         syscall::thread_exit();
     };
+    sleeps::start(boot.phase_query);
 
     // The trust store, copied and parsed once (docs/signing.md § Trust
     // Store); without one that parses procmgr stops, and creates no process.
@@ -379,14 +394,12 @@ pub(crate) fn uptime_us() -> Option<u64>
     syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).ok()
 }
 
-/// Monotonic time since the first call, in nanoseconds, for the
-/// recent-exits retention window. Saturates
+/// Monotonic time since procmgr's start, in nanoseconds, for the
+/// recent-exits retention window and the deadlines on file servers. Saturates
 /// rather than wraps (a `u64` of nanoseconds covers about 584 years).
 pub(crate) fn now_ns() -> u64
 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let start = START.get_or_init(std::time::Instant::now);
-    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    u64::try_from(sleeps::clock_start().elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// `WaitSet` badge for procmgr's death event queues, all of them.

@@ -170,7 +170,7 @@ pub(super) const UNFORCED: u64 = 0;
 
 /// An `UNMOUNT` request for `path` with the label flags `flags`
 /// ([`FORCED`] or [`UNFORCED`]), carrying `path_len` as stated.
-fn unmount_request(path: &[u8], path_len: u64, flags: u64) -> ipc::IpcMessage
+pub(super) fn unmount_request(path: &[u8], path_len: u64, flags: u64) -> ipc::IpcMessage
 {
     ipc::IpcMessage::builder(ipc::vfsd_labels::UNMOUNT | flags)
         .word(0, path_len)

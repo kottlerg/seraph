@@ -81,6 +81,7 @@ procmgr/
 │   │                           #   threads, the retire thread for exited threads' caps
 │   ├── request.rs              # A request the gate admitted, as its handlers read it
 │   ├── client_wait.rs          # The bound on requests that wait on their senders' servers
+│   ├── sleeps.rs               # What the threads know of system sleeps' device phases
 │   ├── restore.rs              # CREATE_RESTORE: the reads of a checkpoint's object, the
 │   │                           #   new process's bootstrap surfaces and regions
 │   ├── job_control.rs          # STOP, CONTINUE, STOP_SELF, OBSERVE, INTERRUPT,
@@ -235,8 +236,8 @@ procmgr/
   `CONFIGURE_TREE`'s `TREE_LOG_SOURCE` round, which every child of
   theirs inherits; install the slot at `ProcessInfo.log_send_cap`, at
   `START` for a process created on a session creator or a tree creator. The
-  un-badged source cap arrives in procmgr's bootstrap round from
-  init. Children call `seraph::log!` directly through the seeded
+  un-badged source cap arrives in the first of procmgr's two bootstrap
+  rounds from init. Children call `seraph::log!` directly through the seeded
   cap; no `GET_LOG_CAP` discovery roundtrip. See
   [docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Runtime
   fields (parent-chosen, per-process).

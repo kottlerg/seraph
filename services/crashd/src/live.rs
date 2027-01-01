@@ -18,7 +18,9 @@
 //! a time, lays the core out within the per-core budget from the object's
 //! layout and thread records, writes it to the core directory as a crash core
 //! is written, and releases the object. The whole runs under the dump's bound
-//! ([`dump::DUMP_BOUND`]), the release under its own ([`RELEASE_BOUND`]).
+//! ([`dump::DUMP_BOUND`]), the release under its own ([`RELEASE_BOUND`]). A core
+//! the device phase of a system sleep cut off is written again from the object
+//! ([`dump::written`]), and the snapshot is not taken again.
 
 use std::fs::File;
 use std::time::{Duration, Instant};
@@ -27,6 +29,7 @@ use core_file::layout;
 use core_file::notes::{Auxv, Cause, Process, Thread};
 use core_file::snapshot::{Snapshot, SnapshotError};
 use core_file::store::Owner;
+use held_disk::Wait;
 use ipc::gate::{Admitted, gate};
 use ipc::procmgr_snapshot::{ENTRIES_MAX, ENTRY_BYTES, HEADER_BYTES};
 use ipc::{
@@ -93,6 +96,23 @@ enum Fail
     NotWritten(&'static str),
     /// The bound passed.
     TimedOut,
+}
+
+impl Fail
+{
+    /// Why a core that ended `outcome` was not written.
+    const fn of(outcome: &Outcome) -> Self
+    {
+        match outcome
+        {
+            Outcome::Failed(why) => Self::NotWritten(why),
+            Outcome::Cancelled => Self::TimedOut,
+            Outcome::NotNamed | Outcome::Written { .. } =>
+            {
+                Self::NotWritten("the core was not named")
+            }
+        }
+    }
 }
 
 /// Serve the request `msg` from crashd's live-core endpoint and reply to it:
@@ -233,20 +253,52 @@ fn log(name: &[u8], ended: &Result<Written, Fail>)
 /// [`Fail::TimedOut`].
 fn write(name: &[u8], account: u64, authority: u64, ipc_buf: *mut u64) -> Result<Written, Fail>
 {
-    let (ended, cancelled) =
-        std::os::seraph::with_call_deadline(deadline_in(dump::DUMP_BOUND), || {
-            let ended = capture(name, account, authority, ipc_buf);
-            (ended, expired())
-        });
-    match ended
+    let wait = crate::sleeps::wait(dump::DUMP_BOUND);
+    let captured = dump::within(&wait, || match capture(name, account, authority, ipc_buf)
     {
-        Err(Fail::NotWritten(_) | Fail::NotFound) if cancelled => Err(Fail::TimedOut),
+        Err(Fail::NotWritten(_) | Fail::NotFound) if expired() => Err(Fail::TimedOut),
         other => other,
+    })?;
+    let outcome = write_object(&captured, &wait, ipc_buf);
+    let Captured {
+        process,
+        object,
+        layout,
+        ..
+    } = captured;
+    let complete = object.complete;
+    drop(layout);
+    object.release(ipc_buf);
+    match outcome
+    {
+        Outcome::Written { name, seq, bytes } => Ok(Written {
+            process,
+            file: name,
+            seq,
+            bytes,
+            complete,
+        }),
+        Outcome::NotNamed | Outcome::Failed(_) | Outcome::Cancelled => Err(Fail::of(&outcome)),
     }
 }
 
-/// The live core's steps, in order.
-fn capture(name: &[u8], account: u64, authority: u64, ipc_buf: *mut u64) -> Result<Written, Fail>
+/// A process's snapshot, checked, and what else its core is made from.
+struct Captured
+{
+    /// The process badge.
+    process: u64,
+    /// The name `LIST_PROCESSES` lists.
+    name: Vec<u8>,
+    /// The owner the core is filed under.
+    owner: Owner,
+    object: Object,
+    /// The object's layout, and the window that holds it.
+    layout: (Snapshot, Window),
+    auxv: Option<Auxv>,
+}
+
+/// The live core's steps before its file, in order.
+fn capture(name: &[u8], account: u64, authority: u64, ipc_buf: *mut u64) -> Result<Captured, Fail>
 {
     let (process, listed) = match find_process(name, authority, ipc_buf)
     {
@@ -267,34 +319,27 @@ fn capture(name: &[u8], account: u64, authority: u64, ipc_buf: *mut u64) -> Resu
     let owner = crate::report_owner(reporter, ipc_buf);
     delete_caps(&[reporter.unwrap_or(0)]);
     let object = snapshot(process, account, authority, ipc_buf)?;
-    let complete = object.complete;
-    let outcome = match read_layout(&object, ipc_buf)
+    let checked = read_layout(&object, ipc_buf)
+        .map_err(|outcome| Fail::of(&outcome))
+        .and_then(|layout| {
+            let auxv = vet(process, layout.0.load_bias(), authority, ipc_buf)?;
+            Ok((layout, auxv))
+        });
+    match checked
     {
-        Ok(layout) => match vet(process, layout.0.load_bias(), authority, ipc_buf)
-        {
-            Ok(auxv) => write_object(&object, &layout, process, &listed, owner, auxv, ipc_buf),
-            Err(fail) =>
-            {
-                drop(layout);
-                object.release(ipc_buf);
-                return Err(fail);
-            }
-        },
-        Err(outcome) => outcome,
-    };
-    object.release(ipc_buf);
-    match outcome
-    {
-        Outcome::Written { name, seq, bytes } => Ok(Written {
+        Ok((layout, auxv)) => Ok(Captured {
             process,
-            file: name,
-            seq,
-            bytes,
-            complete,
+            name: listed,
+            owner,
+            object,
+            layout,
+            auxv,
         }),
-        Outcome::Failed(why) => Err(Fail::NotWritten(why)),
-        Outcome::Cancelled => Err(Fail::TimedOut),
-        Outcome::NotNamed => Err(Fail::NotWritten("the core was not named")),
+        Err(fail) =>
+        {
+            object.release(ipc_buf);
+            Err(fail)
+        }
     }
 }
 
@@ -514,20 +559,10 @@ fn attach_refusal(code: u64) -> &'static str
     }
 }
 
-/// Lay out and write the core of `object`, the snapshot of the process
-/// `process` named `name`, filed under `owner`, whose checked layout
-/// `layout` holds, with the auxiliary vector `auxv`.
-fn write_object(
-    object: &Object,
-    layout: &(Snapshot, Window),
-    process: u64,
-    name: &[u8],
-    owner: Owner,
-    auxv: Option<Auxv>,
-    ipc_buf: *mut u64,
-) -> Outcome
+/// Lay out the core of `captured`, and write it within `wait`.
+fn write_object(captured: &Captured, wait: &Wait<'_>, ipc_buf: *mut u64) -> Outcome
 {
-    let (snap, window) = layout;
+    let (snap, window) = &captured.layout;
     let records = match snap.threads(window.bytes(), CORE_THREADS_MAX)
     {
         Ok(records) => records,
@@ -555,18 +590,21 @@ fn write_object(
         )
         .collect();
     let process = Process {
-        pid: u32::try_from(process & u64::from(u32::MAX)).unwrap_or(0),
-        name,
+        pid: u32::try_from(captured.process & u64::from(u32::MAX)).unwrap_or(0),
+        name: &captured.name,
         cause: Cause::Live,
-        auxv,
+        auxv: captured.auxv,
     };
     let core = match dump::lay_out(&process, &threads, snap.runs(), &first)
     {
         Ok(core) => core,
         Err(outcome) => return outcome,
     };
-    dump::write_core(&core, name, owner, |file| {
-        write_loads(file, &core, object, snap, ipc_buf)
+    let mut seq = None;
+    dump::written(wait, || {
+        dump::write_core(&core, &captured.name, captured.owner, &mut seq, |file| {
+            write_loads(file, &core, &captured.object, snap, ipc_buf)
+        })
     })
 }
 

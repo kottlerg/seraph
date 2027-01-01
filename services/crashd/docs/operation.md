@@ -10,18 +10,22 @@ request, bounds that handling, and what it cannot report.
 
 1. crashd declares itself undebuggable to procmgr (`DECLARE_NO_DEBUG`), so no debug-authority
    holder stops it and its own threads are not bound to the endpoint it receives on.
-2. Its bootstrap round delivers four caps: the `RECV` on its live-core endpoint, which its recipe's
+2. Its bootstrap round delivers five caps: the `RECV` on its live-core endpoint, which its recipe's
    `provides = crashd.core:client+live-core:grant` has svcmgr create ([Live Core](#live-core)); the
-   two seeds of its recipe's `seed = logd.flush memmgr.hold`, a `LOG_FLUSH_AUTHORITY`-badged `SEND`
-   on logd's master log endpoint that carries logd's flush barrier and no other authority ([logd IPC
-   interface](../../logd/docs/ipc-interface.md#flush-barrier) § Flush barrier), which step 6 of [Per
-   Fault](#per-fault) waits on, and a `HOLD_AUTHORITY`-badged `SEND` on memmgr's endpoint that
-   carries the registration of the [Hold](#hold) and nothing else past what every process may ask;
-   and a `DEBUG_AUTHORITY`-badged `SEND|GRANT` on procmgr, which its recipe's `debug_authority =
-   yes` has svcmgr mint ([`.svc` Service Definitions](../../svcmgr/docs/service-definitions.md) §
-   `provides`, § `seed`, § `debug_authority`). Without the authority it reports nothing and exits;
-   without the endpoint it logs a warning and writes no live core; without the first seed it
-   declines each fault without waiting for the log, and without the second it holds none.
+   three seeds of its recipe's `seed = logd.flush memmgr.hold devmgr.phase`, a
+   `LOG_FLUSH_AUTHORITY`-badged `SEND` on logd's master log endpoint that carries logd's flush
+   barrier and no other authority ([logd IPC
+   interface](../../logd/docs/ipc-interface.md#flush-barrier) § Flush barrier), which step 6 of
+   [Per Fault](#per-fault) waits on, and a `HOLD_AUTHORITY`-badged `SEND` on memmgr's endpoint that
+   carries the registration of the [Hold](#hold) and nothing else past what every process may ask,
+   and a `PHASE_QUERY`-badged `SEND` on devmgr's registry, which answers only whether a system
+   sleep holds the disks ([Bounds](#bounds)); and a `DEBUG_AUTHORITY`-badged `SEND|GRANT` on
+   procmgr, which its recipe's `debug_authority = yes` has svcmgr mint ([`.svc` Service
+   Definitions](../../svcmgr/docs/service-definitions.md) § `provides`, § `seed`, §
+   `debug_authority`). Without the authority it reports nothing and exits; without the endpoint it
+   logs a warning and writes no live core; without the first seed it declines each fault without
+   waiting for the log, without the second it holds none, and without the third a sleep longer than
+   a core's bound cuts the core off.
 3. It reads its core-dump policy from the `CORE_DUMP` entry of its environment and logs it
    ([Core Dump](#core-dump)), the core directory's budget from `CORE_DIR_BYTES`, a number of bytes
    at most `CORE_DIR_BYTES_MAX`, logging a warning when it cuts one to that or one does not parse,
@@ -352,7 +356,7 @@ A dump follows the lines of the block logd took within the report's bound (step 
    instruction and of each thread's stack pointer up, an equal share of the per-core budget each, so
    memmgr restores each chunk it evicted there, the ones the layout keeps first (a chunk on disk the
    swap service restores, crashd pausing and asking again after each pending reply, at most
-   `ipc::PENDING_TRIES` pauses, about a second, over the whole dump), then
+   `ipc::PENDING_TRIES` pauses, about a second, over the dump's steps 5 to 7), then
    lists the address space's pages (`SYS_THREAD_LIST_PAGES`), reads the image's ELF header at the
    load bias for the core's `NT_AUXV`, and lays the core out within the per-core budget.
 6. It deletes the `.part` files earlier dumps left, and cores by owner until the new one fits
@@ -363,6 +367,9 @@ A dump follows the lines of the block logd took within the report's bound (step 
    made resident through procmgr and read again, under the dump's bound of step 5: its pauses count
    against the same `ipc::PENDING_TRIES`, and once the dump's deadline has passed no page is asked
    for (`ipc::read_mem_resident_bounded`).
+
+Steps 5 to 7 are taken again when the device phase of a system sleep cut them off
+([A sleep during a core](#a-sleep-during-a-core)).
 
 The hold stays: the decline that follows ends the process, whose faulting thread alone leaves the
 hold, to its end ([docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop, Capture
@@ -439,7 +446,8 @@ Its steps, in order, under the dump's bound ([Bounds](#bounds)):
    line on that `SEND`, deletes the `.part` files and cores by owner as step 6 of
    [Core Dump](#core-dump) does, and writes the core under its `.part` name
    from the object's pages, a window of 64 pages (`WINDOW_PAGES`) attached at a time, and renames
-   it.
+   it. The deleting and the writing are done again when the device phase of a system sleep cut them
+   off ([A sleep during a core](#a-sleep-during-a-core)).
 8. It releases the object (`OBJECT_RELEASE`). Every path after a snapshot was taken releases it
    before the reply, a refusal and a request past its bound included, under a bound of the release's
    own (`RELEASE_BOUND`), so no live core leaves the capture charged to the account. The handle is a
@@ -520,8 +528,9 @@ holds a fault of memmgr's and memmgr waits on no thread it serves. The calls of 
 
 A hold's deadline is therefore passed by at most 16 s, or 21 s when a logd instance ends with the
 report's lines. A fault that memmgr redirects while crashd writes a core or a live core waits on the
-hold endpoint until that ends, at most the dump's bound, 60 s, and for a live core the release's 10
-s, before its hold begins, since the choice to write was made with nothing held.
+hold endpoint until that ends, at most the dump's bound, 60 s, from the end of the last device phase
+that overlapped it, and for a live core the release's 10 s, before its hold begins, since the choice
+to write was made with nothing held.
 
 Finishing the block after the decline has one deadline for all its calls. It is 5 s (`OWED_BOUND`),
 as long as the log library waits for one message to be taken (`LOG_CALL_TIMEOUT_MS`,
@@ -545,25 +554,50 @@ and for at most 15 s when a logd instance ended with the report's lines. The nex
 crashd's endpoints meanwhile, each with its thread held at it, and none is lost.
 
 A dump runs under a call deadline of its own, 60 s (`DUMP_BOUND`), after the report's and outside
-it, and so does a live core ([Live Core](#live-core)), which delays the faults that arrive meanwhile
-by at most that bound and, for the release of its snapshot, 10 s more (`RELEASE_BOUND`). Its calls,
-the attach, the process list, the resident requests, and the runtime's file-system calls, each carry
-the time left, and the one it waits in ends at the deadline: crashd's own end `WouldBlock`, and the
-runtime's file calls fail `TimedOut`. crashd then starts no further request, writes no core, logs
-`not written: timed out`, and declines. What the dump leaves: a request the driver had received
-before the deadline may still be carried out (a write lands, a file is created); the core file's
-close, as it is dropped, is not sent past the deadline: the runtime keeps the open and sends its
-close at crashd's next file open or at its exit
+it, and so does a live core ([Live Core](#live-core)), which delays the faults that arrive
+meanwhile by at most that bound and, for the release of its snapshot, 10 s more (`RELEASE_BOUND`).
+The bound does not count the device phase of a system sleep ([A sleep during a
+core](#a-sleep-during-a-core)). Its calls, the attach, the process list, the resident requests, and
+the runtime's file-system calls, each carry the time left, and the one it waits in ends at the
+deadline: crashd's own end `WouldBlock`, and the runtime's file calls fail `TimedOut`. crashd then
+starts no further request, writes no core, logs `not written: timed out`, and declines. What the
+dump leaves: a request the driver had received before the deadline may still be carried out (a
+write lands, a file is created); the core file's close, as it is dropped, is not sent past the
+deadline: the runtime keeps the open and sends its close at crashd's next file open or at its exit
 ([runtime/ruststd](../../../runtime/ruststd/README.md) § Call deadline), and until then that open
 stays in crashd's session with the driver, its records charged to crashd's own node ([fs driver
 protocol](../../fs/docs/fs-driver-protocol.md) § Label 23: `FS_SESSION`); the `.part` file stays,
 and the next dump deletes it (step 6 of [Core Dump](#core-dump)); and the process stays held until
-the decline ends it. The dump holds it for no longer than its bound, so the bound is the most a dump
-delays the process's teardown and crashd's next fault, which crashd then handles with no deadline
-left set. It covers a core of the per-core budget, 2 MiB (`CORE_BYTES_MAX`), at half the slowest
-rate measured writing through the FAT driver, about 75 KB/s on a riscv64 debug build under QEMU,
-where each 4 KiB write allocates a cluster: the 0.9 MiB core of crashme's `worker` mode took 8 s to
-12 s on debug builds of both architectures.
+the decline ends it. With no sleep, the dump holds it for no longer than its bound, so the bound is
+the most a dump delays the process's teardown and crashd's next fault, which crashd then handles
+with no deadline left set. It covers a core of the per-core budget, 2 MiB (`CORE_BYTES_MAX`), at
+half the slowest rate measured writing through the FAT driver, about 75 KB/s on a riscv64 debug
+build under QEMU, where each 4 KiB write allocates a cluster: the 0.9 MiB core of crashme's
+`worker` mode took 8 s to 12 s on debug builds of both architectures.
+
+### A sleep during a core
+
+While the device phase of a system sleep lasts, no filesystem driver can write its disk
+([docs/power-management.md](../../../docs/power-management.md) § Devices), and a core's file calls
+wait or fail. When the file part of a core fails, crashd asks devmgr whether a phase overlapped it
+(`devmgr.phase`, [shared/held-disk](../../../shared/held-disk/README.md)). If one did, crashd waits
+for its end and writes the core again from the first byte, with the whole `DUMP_BOUND` counted from
+that end; if none did, or devmgr does not answer within 5 s, the core is given up. Any failure
+counts, since crashd does not tell apart what a held disk made fail.
+
+Only the file is written again. The process stays held as it was, its threads' registers are read
+once, and a live core's snapshot is taken once and released once, last. The core keeps its sequence
+number, so a later attempt deletes the `.part` file of the one before and writes the same names; and
+when the directory already holds the complete core of that number and size, the rename was carried
+out with its answer lost, and the core is written.
+
+What bounds the attempts: a phase makes a core be written again once at most (`held_disk::judge`),
+devmgr bounds the length of each phase, only a holder of `SLEEP_AUTHORITY` opens one, and an attempt
+lasts at most `DUMP_BOUND`. So the process stays held, and the faults that arrive meanwhile wait,
+until at most `DUMP_BOUND` after the end of the last phase that overlapped the core. Nothing that
+ends a phase waits for crashd without a bound of its own: a driver that faults during a phase meets
+devmgr's bounds on a driver's answer, and a devmgr that faults answers no question, so crashd gives
+the core up after 5 s and serves that fault.
 
 ---
 

@@ -401,7 +401,9 @@ pub(crate) unsafe fn deadline_call(
 
 /// The pauses between the attempts of a request the view service does not
 /// admit while other calls wait on servers: a launch refused `CWD_BUSY`, and a
-/// path walk answered `Busy` (`viewd_labels::busy_pause`).
+/// path walk or a listing answered `Busy` (`viewd_labels::busy_pause`). One
+/// refused because a system sleep holds the disks, `CWD_HELD` or `Held`, is
+/// waited for as long as the sleep lasts.
 pub(crate) struct BusyWait {
     started: crate::time::Instant,
     pause: u64,
@@ -415,9 +417,13 @@ impl BusyWait {
 
     /// Pause before the request is sent again; `false`, at once, when it is
     /// not to be: `viewd_labels::BUSY_WAIT_MS` have passed since the start, or
-    /// the next pause would reach the thread's call deadline, so that the
+    /// since the last refusal that was for a sleep, as this one is when `held`,
+    /// or the next pause would reach the thread's call deadline, so that the
     /// refusal, not the deadline, ends the request.
-    pub(crate) fn pause(&mut self) -> bool {
+    pub(crate) fn pause(&mut self, held: bool) -> bool {
+        if held {
+            self.started = crate::time::Instant::now();
+        }
         let ms = |d: crate::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         let left = call_time_left().map(ms);
         let Some(pause) =

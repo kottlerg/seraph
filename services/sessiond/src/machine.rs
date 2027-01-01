@@ -28,6 +28,7 @@
 //!
 //! A profile refused is logged and the others go on, as image profiles do.
 
+use held_disk::Wait;
 use sessiond_config::launch;
 use sessiond_config::policy::{self, MachineConfig, Policy};
 use sessiond_config::profile::{self, Profile};
@@ -62,7 +63,7 @@ pub enum Unjudged
 /// Judge the records of `buffer`, a private copy of the reader's, of the
 /// statement of `sequence` verified under the root `pin`, beside the image
 /// profiles of `loaded`, sessiond holding the test seeds `held` (bit `i` for
-/// `sessiond_labels::TEST_SEEDS[i]`), each new owner recorded in `registry`:
+/// `sessiond_labels::TEST_SEEDS[i]`), each new owner recorded through `owners`:
 /// its profile records, then its space records (`crate::spaces::statement`).
 ///
 /// # Errors
@@ -72,7 +73,7 @@ pub fn judge(
     buffer: &[u8; BUFFER_SIZE],
     (sequence, pin): (u64, &[u8; PIN_LEN]),
     held: u8,
-    registry: &mut Registry,
+    owners: &mut Owners<'_>,
 ) -> Result<Judged, Unjudged>
 {
     let (header, rest) = buffer
@@ -107,7 +108,7 @@ pub fn judge(
             (&image, &policy, &machine),
             (rest, count),
             (source, held),
-            registry,
+            owners,
         )
     }
     else
@@ -132,7 +133,7 @@ pub fn judge(
         admitted: machine.admits_section("spaces"),
         source,
     };
-    let (spaces, _) = crate::spaces::statement(&judged, (slots, counts.spaces), registry);
+    let (spaces, _) = crate::spaces::statement(&judged, (slots, counts.spaces), owners);
     Ok(Judged {
         machine: Machine {
             records,
@@ -147,7 +148,7 @@ pub fn judge(
 /// Judge the first `count` profile records of `rest`, the buffer past its
 /// header, beside the image profiles `image` of `loaded`, under image
 /// policy `policy` and its `machine` admission, each new owner keyed by
-/// `source` and recorded in `registry`, sessiond holding the test seeds
+/// `source` and recorded through `owners`, sessiond holding the test seeds
 /// `held`: the records taken, and the indices
 /// of the machine boot profiles in start order.
 fn judge_profiles(
@@ -155,7 +156,7 @@ fn judge_profiles(
     (image, policy, machine): (&[Profile<'_>], &Policy<'_>, &MachineConfig<'_>),
     (rest, count): (&[u8], usize),
     (source, held): (Source, u8),
-    registry: &mut Registry,
+    owners: &mut Owners<'_>,
 ) -> (Vec<Record>, Vec<usize>)
 {
     let judge = Judge {
@@ -173,7 +174,7 @@ fn judge_profiles(
         .take(count)
         .enumerate()
     {
-        if let Some(admitted) = judge.admit(index, chunk, &taken, registry)
+        if let Some(admitted) = judge.admit(index, chunk, &taken, owners)
             && taken.try_reserve(1).is_ok()
         {
             taken.push(admitted);
@@ -200,13 +201,13 @@ impl Judge<'_>
 {
     /// The profile of the record `chunk`, the `index`th, with its owner,
     /// when it is admitted beside `taken`, each new owner recorded in
-    /// `registry`; `None`, logged, otherwise.
+    /// the registry of `owners`; `None`, logged, otherwise.
     fn admit<'b>(
         &self,
         index: usize,
         chunk: &'b [u8; RECORD_SIZE],
         taken: &[(Profile<'b>, OwnerId)],
-        registry: &mut Registry,
+        owners: &mut Owners<'_>,
     ) -> Option<(Profile<'b>, OwnerId)>
     {
         let decoded = match record::decode(chunk)
@@ -269,7 +270,7 @@ impl Judge<'_>
             label,
             source: self.source,
         };
-        match owner(registry, key)
+        match owner(owners, key)
         {
             Ok(Attached::Recorded(owner)) => Some((profile, owner)),
             Ok(Attached::Made(owner)) =>
@@ -312,18 +313,31 @@ impl core::fmt::Display for Unowned
     }
 }
 
-/// The owner of `key` that `registry` records, or a new one drawn at
-/// random that it records, writing its file, which waits on the filesystem
-/// for as long as the caller's call deadline lets it.
+/// The owner registry, and the wait that a batch of new owners' writes has
+/// together, since whoever makes the batch holds the registry's lock until the
+/// last is made.
+pub struct Owners<'a>
+{
+    pub registry: &'a mut Registry,
+    pub writes: Wait<'static>,
+}
+
+/// The owner of `key` that the registry of `owners` records, or a new one drawn
+/// at random that it records, writing its file within the batch's wait. The write
+/// is of the same bytes over the same file each time, so it may be made twice
+/// (`crate::state`).
 ///
 /// # Errors
 /// [`Unowned`].
-pub fn owner(registry: &mut Registry, key: Key) -> Result<Attached, Unowned>
+pub fn owner(owners: &mut Owners<'_>, key: Key) -> Result<Attached, Unowned>
 {
     let fresh = draw_owner().ok_or(Unowned::NoDraw)?;
+    let Owners { registry, writes } = owners;
     registry
         .attach(key, fresh, |file| {
-            crate::state::write(sessiond_owners::PATH, file)
+            writes.run(crate::sleeps::unread, || {
+                crate::state::write(sessiond_owners::PATH, file)
+            })
         })
         .map_err(Unowned::Registry)
 }

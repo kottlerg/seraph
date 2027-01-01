@@ -56,6 +56,7 @@
 //! buffer.
 
 mod apps;
+mod bound;
 mod launch;
 mod machine;
 mod resolve;
@@ -68,7 +69,7 @@ mod walk;
 use ipc::gate::{Admitted, REQUEST_REFUSED, Refusal, gate};
 use ipc::serve::{Reply, next_request};
 use ipc::viewd_labels::{
-    self as vl, APPS_NAME, Endpoint, NAMESPACE_NAME, REQUEST_NAME, TMPFS_NAME, ViewOp,
+    self as vl, APPS_NAME, Endpoint, NAMESPACE_NAME, PHASE_NAME, REQUEST_NAME, TMPFS_NAME, ViewOp,
 };
 use ipc::{IpcMessage, viewd_errors};
 use namespace_protocol::{NamespaceRights, NodeId};
@@ -76,7 +77,7 @@ use namespace_protocol::{NamespaceRights, NodeId};
 use crate::tree::Viewd;
 
 /// The threads that receive on the namespace endpoint: a walk may wait on a
-/// forward for up to [`walk::CALL_TIMEOUT_MS`], and a launch view's are
+/// forward for up to [`bound::CALL_TIMEOUT_MS`], and a launch view's are
 /// admitted so that one job holds at most
 /// `viewd_compose::forwards::FORWARDS_PER_JOB` of them and the leader's
 /// walks always find one.
@@ -113,6 +114,7 @@ const _: () = assert!(viewd_compose::launch::ENTRIES < vl::PATHS_MAX);
 fn main() -> !
 {
     std::os::seraph::log::register_name(b"viewd");
+    bound::learn_phases(std::os::seraph::bootstrap_cap(PHASE_NAME));
     let (Some(request), Some(namespace), Some(tmpfs), Some(apps)) = (
         std::os::seraph::bootstrap_cap(REQUEST_NAME),
         std::os::seraph::bootstrap_cap(NAMESPACE_NAME),
@@ -285,14 +287,7 @@ fn answer(
         }
         (ViewOp::AdoptLeader, Some(viewd)) =>
         {
-            // The answer is due within `ADOPT_DEADLINE_MS`: every call the
-            // adopt makes is bounded by what remains of it.
-            let now = std::time::Instant::now();
-            let due = std::time::Duration::from_millis(u64::from(vl::ADOPT_DEADLINE_MS));
-            let outcome =
-                std::os::seraph::with_call_deadline(now.checked_add(due).unwrap_or(now), || {
-                    launch::adopt_leader(viewd, admitted, ipc_buf)
-                });
+            let outcome = launch::adopt_leader(viewd, admitted, ipc_buf);
             reply.set_status(outcome.err().unwrap_or(viewd_errors::SUCCESS));
         }
         (ViewOp::Referrals, Some(viewd)) => referrals_into(admitted, viewd, reply),

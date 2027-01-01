@@ -782,7 +782,7 @@ fn dispatch_service_request(
 /// those of a request that falls through, made with no lock held. For one
 /// request they end by one [`Deadline`], which waits out a sleep that holds the
 /// root filesystem's disk while another of the threads is free: so a request
-/// the tree answers alone, and one refused with `Busy`, are served meanwhile.
+/// the tree answers alone, and one refused with `Held`, are served meanwhile.
 ///
 /// The threads share that lock and the calls' [`hold::Hold`], and nothing else
 /// that changes. [`fallthrough::serve`] makes its calls on the calling
@@ -2346,7 +2346,7 @@ pub(crate) fn next_instance() -> u64
 /// `NotFound` for an empty path, or when a component names another entry than
 /// a directory; the driver's own error when it refuses a request; `IoError`
 /// when a request is not answered in time, or its reply is not one the protocol
-/// allows; `Busy` when the request is [`Deadline::refused`].
+/// allows; `Held` when the request is [`Deadline::refused`].
 fn walk_root_mount_path(
     root_mount_cap: u64,
     path: &[u8],

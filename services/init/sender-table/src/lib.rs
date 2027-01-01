@@ -242,6 +242,9 @@ pub struct SenderTable<const N: usize>
     next_evict: usize,
     /// The most any evicted sender owes: nothing until the first eviction.
     evicted: Budget,
+    /// The lines the evicted senders had left off the console with no line
+    /// counting them.
+    evicted_left_out: u64,
     names: NameCounters<[NameCount; NAME_COUNTERS]>,
 }
 
@@ -262,6 +265,7 @@ impl<const N: usize> SenderTable<N>
             slots: [SenderSlot::empty(); N],
             next_evict: 0,
             evicted: Budget::new(),
+            evicted_left_out: 0,
             names: NameCounters::new([NameCount::EMPTY; NAME_COUNTERS]),
         }
     }
@@ -323,6 +327,9 @@ impl<const N: usize> SenderTable<N>
         if let Some(slot) = self.slots.get_mut(victim)
         {
             self.evicted = self.evicted.max(slot.budget);
+            self.evicted_left_out = self
+                .evicted_left_out
+                .saturating_add(u64::from(slot.left_out));
             slot.claim(badge, self.evicted, &mut self.names);
         }
         (victim, true)
@@ -444,13 +451,14 @@ impl<const N: usize> SenderTable<N>
         slot.settle(written, now_us, out);
     }
 
-    /// The lines left off the console that no line has counted yet.
+    /// The lines left off the console that no line has counted yet, an evicted
+    /// sender's among them.
     #[must_use]
     pub fn left_out(&self) -> u64
     {
-        self.slots
-            .iter()
-            .fold(0, |sum, s| sum.saturating_add(u64::from(s.left_out)))
+        self.slots.iter().fold(self.evicted_left_out, |sum, s| {
+            sum.saturating_add(u64::from(s.left_out))
+        })
     }
 
     /// Record the stored form of `requested` (`logd_codec::instance::stored_name`)
@@ -872,6 +880,27 @@ mod tests
         now += BURST_BYTES * US_PER_BYTE;
         assert_eq!(t.window_full(7, now), None);
         assert_eq!(t.window_full(300, now), None);
+    }
+
+    // Defect caught: lines left off the console that no line ever counts, as
+    // the eviction of their sender drops its count.
+    #[test]
+    fn an_eviction_keeps_the_count_of_the_lines_left_off()
+    {
+        let mut t = SenderTable::<1>::new();
+        while t.window_full(7, 0).is_none()
+        {
+            let _ = send(&mut t, 7, &b"x\n".repeat(FULL / 2), 0);
+        }
+        let idx = named(&mut t, 7, b"a");
+        t.announce(idx, 0, &mut |_| {});
+        assert_eq!(t.left_out(), 1);
+        let paid = 2 * BURST_BYTES * US_PER_BYTE;
+        let _ = send(&mut t, 8, b"y\n", paid);
+        assert!(t.slots().iter().all(|s| s.badge() == 8));
+        assert_eq!(t.left_out(), 1);
+        let _ = send(&mut t, 9, b"z\n", paid);
+        assert_eq!(t.left_out(), 1);
     }
 
     // Defect caught: a boot service's lines refused. A crash report block of

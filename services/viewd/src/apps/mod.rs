@@ -16,14 +16,14 @@
 //!
 //! An app's tree is its seal's lines ([`trees`]): at its first reach procmgr
 //! verifies the seal (`READ_APP_FILE` of the reserved path `seal`, which no
-//! seal lists, so its `NOT_IN_SEAL` answers that the seal verified), and
-//! viewd reads the seal's body back from the store, checked against the row's seal hash, so
-//! its lines are those procmgr verified. A file is served only as the
-//! line it names commits it ([`files`]): each read reads its block into
-//! memory viewd alone maps and hands it over only once the block's path in
-//! the file's hash tree, the nodes of the tree file the store keeps beside
-//! it, checks up to the line's root (`viewd_apps::FileCheck`); `FS_OPEN`
-//! checks the tree file's length and top node.
+//! seal lists, so its `NOT_IN_SEAL` answers that the seal verified), and viewd
+//! reads the seal's body back from the store, checked against the row's seal
+//! hash, so its lines are those procmgr verified. A file is served only as the
+//! line it names commits it ([`files`]): each read reads its block into memory
+//! viewd alone maps and hands it over only once the block's path in the file's
+//! hash tree, the nodes of the tree file the store keeps beside it, checks up
+//! to the line's root (`viewd_apps::FileCheck`); `FS_OPEN` checks the tree
+//! file's length and top node.
 //!
 //! Every request passes the request gate on
 //! `namespace_protocol::driver::TABLE` before a handler sees it, then
@@ -38,8 +38,8 @@
 //!
 //! # Threads and locks
 //!
-//! One thread serves the endpoint, each request within
-//! `viewd_apps::REQUEST_DEADLINE_MS`; the namespace threads only mint the
+//! One thread serves the endpoint, each request's reads of the store within one
+//! [`Bound`] of `viewd_apps::REQUEST_DEADLINE_MS`; the namespace threads only mint the
 //! roots ([`Apps::root`]), which reads no lock. The sessions, with the
 //! pages they lend, and the trees each sit under a lock, and no handler takes
 //! one with the other held. The files held open are the apps thread's own.
@@ -64,8 +64,8 @@ use viewd_apps::{Action, AppNode, Held};
 
 use self::files::Reader;
 use self::trees::Trees;
+use crate::bound::Bound;
 use crate::tmpfs::pages::Pages;
-use crate::walk;
 
 /// Left by the donation-end thread when memmgr signals the end of a donation
 /// (`crate::start_donation_end`); the apps thread takes it after a turn.
@@ -213,16 +213,13 @@ impl Apps
             };
             guard.on_success();
             // A store's server that does not answer holds the thread to the
-            // request's deadline, and fails that request alone.
-            let (undo, passed) = walk::within(viewd_apps::REQUEST_DEADLINE_MS, || {
-                let undo = self.answer(&msg, (&mut sweeps, &mut reader), &mut reply);
-                (undo, walk::call_left().is_zero())
-            });
-            pending = undo;
-            if passed
+            // request's bound, and fails that request alone.
+            let bound = Bound::start(viewd_apps::REQUEST_DEADLINE_MS);
+            pending = self.answer(&msg, (&mut sweeps, &mut reader), &bound, &mut reply);
+            if bound.left().is_zero()
             {
-                // The log drops a line past the deadline, so what the request
-                // logged at its failure is lost; this line stands for it.
+                // The log drops a line past the deadline of a read, so what the
+                // read logged at its failure is lost; this line stands for it.
                 std::os::seraph::log!(
                     warn: "apps: a request was ended at its deadline of {} ms",
                     viewd_apps::REQUEST_DEADLINE_MS
@@ -293,6 +290,7 @@ impl Apps
         &self,
         msg: &IpcMessage,
         (sweeps, reader): (&mut SweepSchedule, &mut Reader),
+        bound: &Bound,
         reply: &mut Reply,
     ) -> Option<Undo>
     {
@@ -325,6 +323,7 @@ impl Apps
             admitted: &admitted,
             node,
             rights,
+            bound,
         };
         match (viewd_apps::action(admitted.op(), Held::of(&holder)), open)
         {
@@ -336,7 +335,7 @@ impl Apps
             (Action::Namespace(op), _) =>
             {
                 namespace_protocol::dispatch_request(
-                    &mut backend::Backend { apps: self },
+                    &mut backend::Backend { apps: self, bound },
                     &NodeRequest::resolved(op, request.node, &admitted),
                     self.endpoint,
                     reply,
@@ -418,6 +417,8 @@ struct Request<'a, 'm>
     admitted: &'a Admitted<'m, DriverOp>,
     node: NodeId,
     rights: NamespaceRights,
+    /// The bound of its reads of the store.
+    bound: &'a Bound,
 }
 
 impl fs_session::Driver for Apps

@@ -535,13 +535,15 @@ the namespace rights, an empty path, one longer than 240 bytes or than its data 
 is not absolute or holds an invalid component; `UNAUTHORIZED` for `/data/owners` and below, and for
 any other spelling of `/data` or of `/data/owners`, since only `OWNER_ROOT` reaches an owner's
 directory; `NOT_FOUND` when no directory is at the path, a component of it is another spelling of a
-name the synthetic tree shows, the mount the path meets is
-being restarted, the walk or the narrowing to the rights fails otherwise or goes unanswered within
-vfsd's bound, or the session's endpoint to its driver cannot be made; `TABLE_FULL` when the session
-holds 16 anchors, or reaches 8 drivers and the path needs another, or the driver serves its most
-per-session endpoints or answers the walk or the narrowing `OutOfResources`, or vfsd's `CSpace`
-cannot be topped up for the anchor or that endpoint, or its reaper has no room for the endpoint's
-end; `IO_ERROR` when the mint fails.
+name the synthetic tree shows, the mount the path meets is being restarted, the walk or the
+narrowing to the rights fails otherwise or goes unanswered within vfsd's bound, or the session's
+endpoint to its driver cannot be made; `TABLE_FULL` when the session holds 16 anchors, or reaches 8
+drivers and the path needs another, or the driver serves its most per-session endpoints or answers
+the walk or the narrowing `OutOfResources`, or vfsd's `CSpace` cannot be topped up for the anchor or
+that endpoint, or its reaper has no room for the endpoint's end; `BUSY` while a system sleep holds
+the disks and vfsd keeps its last free service thread, for the minter to send the request again
+([namespace-composition.md](namespace-composition.md#a-held-disk) § A held disk); `IO_ERROR` when
+the mint fails.
 
 ---
 
@@ -554,9 +556,11 @@ creates it with `files/` and `settings/` first; a directory that lacks either is
 ([docs/filesystem-layout.md](../../../docs/filesystem-layout.md) § Owners). The root is an anchor.
 
 **Reply**: `SUCCESS` with `caps[0]` the root; `NO_SESSION`; `INVALID_ARGUMENT`; `NO_MOUNT` while no
-mount is at `/data/owners`; `TABLE_FULL`, as for `PATH_ROOT`; `IO_ERROR` when the session's endpoint
-to the driver cannot be made, its mount begins a restart meanwhile, the driver refuses or does not
-answer a lookup or a creation within vfsd's bound, or the narrowing or the mint fails.
+mount is at `/data/owners` or its unmount is under way; `TABLE_FULL` and `BUSY`, as for
+`PATH_ROOT`, a `BUSY` one having made some of the directories or none; `IO_ERROR` when the
+session's endpoint to the driver cannot be made, its mount begins a restart meanwhile, the driver
+refuses or does not answer a lookup or a creation within vfsd's bound, or the narrowing or the mint
+fails.
 
 ---
 

@@ -2922,22 +2922,22 @@ the larger of three times the measured run on the reference host and that run pl
 to a minute, the rule the disk variations' budget follows; a change to these boots' times re-derives
 them. The measured runs of svctest, at b43c89747 with no other QEMU on the host, are 910 s at
 riscv64 16 harts, 428 s at x86_64 16 vCPUs, and 439 s at x86_64 128 vCPUs; they made no system
-sleep, so each budget counts on top of its run the up to 27 s that svctest's `system_sleep` phase
-adds. Those of usertest are 20 s at riscv64 16 harts, at f74636161, and, at 595875201, 4.5 s at
-x86_64 16 vCPUs and 6.9 s at x86_64 128 vCPUs. The first measured ubench run re-derives that boot's
-provisional budget. The svctest times and the x86_64 usertest times were taken on a host keeping
-time on the acpi_pm clocksource.
+sleep, so each budget counts on top of its run the up to 41 s that svctest's `system_sleep_abort`
+and `system_sleep` phases add. Those of usertest are 20 s at riscv64 16 harts, at f74636161, and, at
+595875201, 4.5 s at x86_64 16 vCPUs and 6.9 s at x86_64 128 vCPUs. The first measured ubench run
+re-derives that boot's provisional budget. The svctest times and the x86_64 usertest times were
+taken on a host keeping time on the acpi_pm clocksource.
 
 ```sh
 # Userspace boundary boots, svctest (clean between architectures):
 cargo xtask build --arch riscv64
 cargo xtask mkdisk --arch riscv64 --repack-only --svctest ci
-cargo xtask run --arch riscv64 --cpus 16 --runs 1 --timeout 2820 --test-devices --suspend \
+cargo xtask run --arch riscv64 --cpus 16 --runs 1 --timeout 2880 --test-devices --suspend \
     --crash-reports reports
 cargo xtask clean
 cargo xtask build
 cargo xtask mkdisk --repack-only --svctest ci
-cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 1380 --test-devices --suspend \
+cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 1440 --test-devices --suspend \
     --crash-reports reports
 cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 1440 --test-devices --suspend \
     --crash-reports reports
@@ -3369,10 +3369,10 @@ to a pull request without a judgement call; the release host runs boot it whatev
 pull requests touched, as they boot the boundary set. At 8192 MiB every byte count sized by RAM is
 past 2^32 as well, and real hardware has that much RAM. Its budget, 3240 s, is the larger of three
 times its riscv64 boot on the reference host (1034 s at b43c89747, with no other QEMU on the host,
-which kept time on the acpi_pm clocksource, and the up to 27 s of the system sleep that boot did not
-make) and that time plus 100 s, rounded up to a minute, the rule the disk variations' budget
-follows; a change to that boot's time re-derives it. The x86_64 boot, under KVM, takes 434 s there
-without the sleep.
+which kept time on the acpi_pm clocksource, and the up to 41 s of svctest's `system_sleep_abort` and
+`system_sleep` phases, which that boot did not run) and that time plus 100 s, rounded up to a
+minute, the rule the disk variations' budget follows; a change to that boot's time re-derives it.
+The x86_64 boot, under KVM, takes 434 s there without those phases.
 
 ```sh
 # Large-memory cell, per architecture (clean between architectures):

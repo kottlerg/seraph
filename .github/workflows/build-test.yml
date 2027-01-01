@@ -432,7 +432,8 @@ jobs:
         # into `classes/`, and the svctest cell's boot attaches the test devices
         # (`--test-devices`, below) the test-only drivers bind. It also offers a
         # sleep (`--suspend`): svctest's system_sleep phase sleeps the machine and
-        # wakes it by the clock's alarm.
+        # wakes it by the clock's alarm, and its system_sleep_abort phase asks for
+        # a sleep that the kernel refuses.
         run: |
           case "${{ matrix.tester }}" in
             svctest)
@@ -467,30 +468,31 @@ jobs:
         # booted the ktest cells), with two exceptions. The x86_64 release
         # ktest cell's worst there was 141.0 s, and it keeps the higher worst
         # of the 174 build-test runs from 2026-11-17 22:44 to 2026-11-18 15:28
-        # UTC. The svctest cells' worsts are of the two passing runs of
-        # 2027-01-01 00:34 and 01:05 UTC, heads a8bdf5050 and 3aa0670e2, which
-        # are the first to hold the disks for 65 s (svctest's vfsd_held_disk).
-        # The worsts leave out what the sleeps add, which the budgets hold:
-        # 10 s on the ktest cells (integration::system_sleep_wakes, two), and
-        # up to 27 s on the svctest cells (svctest's system_sleep).
+        # UTC. The svctest cells' worsts are of the passing runs of 2027-01-01
+        # from 05:52 to 07:55 UTC, heads dff15912d to 795248584, which hold
+        # svctest's sleep of the machine; 14 s are added to the passes of all
+        # but the last, for the refused sleep (system_sleep_abort) and the
+        # pages on the swap disk in the sleep, which only the last made. The
+        # ktest cells' worsts leave out the 10 s of their two sleeps
+        # (integration::system_sleep_wakes), which their budgets hold.
         run: |
           case "${{ matrix.arch }}-${{ matrix.profile }}-${{ matrix.tester }}" in
-            riscv64-debug-svctest)    budget=2340 ;;  # worst pass 738.0 s
+            riscv64-debug-svctest)    budget=3060 ;;  # worst pass 1008.0 s
             riscv64-debug-usertest)   budget=360 ;;   # worst pass 104.7 s
             riscv64-debug-ktest)      budget=420 ;;   # worst pass 121.1 s
-            riscv64-release-svctest)  budget=1920 ;;  # worst pass 612.2 s
+            riscv64-release-svctest)  budget=2220 ;;  # worst pass 720.6 s
             riscv64-release-usertest) budget=180 ;;   # worst pass 59.6 s
             riscv64-release-ktest)    budget=300 ;;   # worst pass 82.6 s
-            x86_64-debug-svctest)     budget=2160 ;;  # worst pass 676.6 s
+            x86_64-debug-svctest)     budget=2280 ;;  # worst pass 753.9 s
             x86_64-debug-usertest)    budget=240 ;;   # worst pass 69.4 s
             x86_64-debug-ktest)       budget=540 ;;   # worst pass 167.0 s
-            x86_64-release-svctest)   budget=1620 ;;  # worst pass 501.0 s
+            x86_64-release-svctest)   budget=1920 ;;  # worst pass 638.1 s
             x86_64-release-usertest)  budget=180 ;;   # worst pass 43.3 s
             x86_64-release-ktest)     budget=600 ;;   # worst pass 175.8 s
             *) echo "no budget for this cell" >&2; exit 1 ;;
           esac
           # The svctest boot attaches the test devices its devmgr phases drive, and
-          # offers the sleep its system_sleep phase takes.
+          # offers the sleep its system_sleep and system_sleep_abort phases ask for.
           test_devices=
           if [ "${{ matrix.tester }}" = "svctest" ]; then
             test_devices="--test-devices --suspend"

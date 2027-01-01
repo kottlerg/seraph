@@ -172,8 +172,7 @@ under its sender's name, the first after the restart included
   or that sink is stalled, unserved or off, `FLUSH_PENDING` with a retry hint while lines are
   unwritten, and `FLUSH_GONE` for the token of a logd instance that has ended. It is served only on
   a SEND badged `LOG_FLUSH_AUTHORITY`, which svcmgr mints from its master-log source and publishes
-  seed-only as `logd.flush`; pwrmgr and acpid wait on it before every power-off and reset but the
-  one pwrmgr makes after a sleep whose devices did not come back, and pwrmgr before a sleep, with
+  seed-only as `logd.flush`; pwrmgr and acpid wait on it before every power-off and reset, with
   `ORDERLY` before a `SHUTDOWN` without `SHUTDOWN_AFTER_FAILURE`, a `REBOOT` or the power button,
   which also clears the persistent store, and pwrmgr with `RESUME` when such an end returns, which
   reopens it, and crashd before it declines a fault and after it, when a token of an ended instance

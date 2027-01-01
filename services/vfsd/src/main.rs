@@ -94,8 +94,8 @@ use crate::partition::{BlockCalls, BlockFault, Unread};
 ///
 /// A request that waits for a filesystem driver waits out a sleep that holds
 /// the driver's disk only while another thread is free ([`hold::Hold`]), so of
-/// these threads at most three do, and at most three have asked a driver to
-/// unmount, which is waited for whatever the others do.
+/// these threads at most three do. At most three have asked a driver to unmount
+/// or begun a `MOUNT`, which are waited for whatever the others do.
 const SERVICE_THREAD_COUNT: usize = 4;
 
 /// Number of threads that recv on the namespace endpoint. Two may wait on the
@@ -717,7 +717,7 @@ fn service_loop(rt: &'static VfsdRuntime) -> !
     }
 
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
-    hold::serve_as(hold::Server::Service);
+    hold::serve_as(session::hold::Server::Service);
     // The other service threads (`SERVICE_THREAD_COUNT`) receive on the
     // service endpoint too.
     let mut reply = Reply::pooled();
@@ -799,7 +799,7 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
     }
 
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
-    hold::serve_as(hold::Server::Namespace);
+    hold::serve_as(session::hold::Server::Namespace);
     // The other namespace threads (`NAMESPACE_THREAD_COUNT`) receive on the
     // namespace endpoint too.
     let mut reply = Reply::pooled();
@@ -1489,29 +1489,35 @@ fn handle_mount_request(
         };
 
     // The driver of a new mount is read from the root filesystem and reads its
-    // own volume, so a mount waits a sleep out before it starts.
-    if !Deadline::start(&rt.hold).clear()
+    // own volume, so a mount waits a sleep out before it starts, and every wait it
+    // then makes counts as one place, kept to its end: once it has begun it is not
+    // given up for the others' sake, with a part of it done.
+    let place = Deadline::start(&rt.hold);
+    if !(place.clear() && place.keep())
     {
-        std::os::seraph::log!(warn: "MOUNT refused: a sleep holds the disks");
+        std::os::seraph::log!(warn: "MOUNT refused: no thread to wait for the disks with");
         reply.set_status(ipc::vfsd_errors::BUSY);
         return;
     }
-    let answer = match do_mount(rt, ipc_buf, role, path)
-    {
-        Ok(0) => IpcMessage::new(ipc::vfsd_errors::SUCCESS),
-        Ok(cap) => IpcMessage::builder(ipc::vfsd_errors::SUCCESS)
-            .cap(cap)
-            .build(),
-        Err(label) => IpcMessage::new(label),
-    };
+    let answer = hold::on_own(|| {
+        let answer = match do_mount(rt, ipc_buf, role, path)
+        {
+            Ok(0) => IpcMessage::new(ipc::vfsd_errors::SUCCESS),
+            Ok(cap) => IpcMessage::builder(ipc::vfsd_errors::SUCCESS)
+                .cap(cap)
+                .build(),
+            Err(label) => IpcMessage::new(label),
+        };
 
-    // Once a root is up, read the storage statement and auto-mount the ESP
-    // and the data partitions, as the self-mount does. Best-effort: a
-    // failure does not propagate into the root mount's reply.
-    if matches!(role, MountRole::Root) && answer.label == ipc::vfsd_errors::SUCCESS
-    {
-        after_root_mount(rt, ipc_buf);
-    }
+        // Once a root is up, read the storage statement and auto-mount the ESP
+        // and the data partitions, as the self-mount does. Best-effort: a
+        // failure does not propagate into the root mount's reply.
+        if matches!(role, MountRole::Root) && answer.label == ipc::vfsd_errors::SUCCESS
+        {
+            after_root_mount(rt, ipc_buf);
+        }
+        answer
+    });
 
     // The caller's root cap is minted for it and kept by no one (the mount
     // record keeps the driver's endpoint), so a reply that is not delivered

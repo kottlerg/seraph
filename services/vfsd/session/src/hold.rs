@@ -8,14 +8,22 @@
 //!
 //! What waits a device phase out is a thread that serves clients, so an
 //! endpoint's threads are counted ([`Places`]) and its last free one never does.
+//! [`Server`] says which endpoint's a wait counts against, and [`on_own`] has the
+//! further waits of a request that keeps its place count against none.
 //!
 //! A request whose call the bound ended is sent again, and the first one may have
 //! been carried out with its answer lost: [`added`], [`ended`] and [`unmounted`]
-//! read what the driver answers a second one.
+//! read what the driver answers a second one. A walk is made again the same way,
+//! and [`walk`] tells one given up for the others' sake from one that failed.
+
+use core::cell::Cell;
 
 use held_disk::Sending;
 use ipc::fs_errors;
 use ipc::fs_labels::{EndpointReply, UnmountReply};
+use namespace_protocol::NsError;
+
+use crate::refusal::driver_error;
 
 /// The threads of one endpoint, and how many of them are in a request that
 /// waits for filesystem drivers.
@@ -112,6 +120,88 @@ impl Places
     }
 }
 
+/// Which requests a thread serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Server
+{
+    /// One of the service endpoint's.
+    Service,
+    /// One of the namespace endpoint's.
+    Namespace,
+    /// Those of neither: a session wait set's thread, a restart's, and the main
+    /// thread. No other thread waits behind it, so it may wait a phase out. Also
+    /// one of the service endpoint's for the rest of a request whose place is kept
+    /// ([`on_own`]).
+    Own,
+}
+
+impl Server
+{
+    /// Of the `service` endpoint's and the `namespace` endpoint's, the one a wait
+    /// of this thread counts against; `None` for a thread of neither.
+    pub fn counted<T>(self, service: T, namespace: T) -> Option<T>
+    {
+        match self
+        {
+            Self::Service => Some(service),
+            Self::Namespace => Some(namespace),
+            Self::Own => None,
+        }
+    }
+}
+
+/// Carry out the rest of a request that keeps its place ([`Places::keep`]) as
+/// `rest`, whose waits that place covers: until it returns, the thread that
+/// `serving` is of waits as [`Server::Own`], so none of them takes a place of its
+/// own or is refused one.
+pub fn on_own<T>(serving: &Cell<Server>, rest: impl FnOnce() -> T) -> T
+{
+    let served = serving.replace(Server::Own);
+    let came_to = rest();
+    serving.set(served);
+    came_to
+}
+
+/// Make the walk `attempt` again after an `IoError` or a `Held` for as long as
+/// `again`, asked with that error, says so; `refused` is whether it was the
+/// request that was given up, to keep a thread free.
+///
+/// # Errors
+///
+/// The walk's. `Held` for a request that was given up, and for no other: one
+/// that `attempt` still came to at its end is a server's own, which says nothing
+/// of a sleep ([`driver_error`]).
+pub fn walk<T>(
+    mut attempt: impl FnMut() -> Result<T, NsError>,
+    mut again: impl FnMut(NsError) -> bool,
+    refused: impl Fn() -> bool,
+) -> Result<T, NsError>
+{
+    loop
+    {
+        match attempt()
+        {
+            Err(error @ (NsError::IoError | NsError::Held)) =>
+            {
+                if !again(error)
+                {
+                    return Err(
+                        if refused()
+                        {
+                            NsError::Held
+                        }
+                        else
+                        {
+                            driver_error(error)
+                        },
+                    );
+                }
+            }
+            walked => return walked,
+        }
+    }
+}
+
 /// Whether the driver holds the endpoint an `FS_ADD_SESSION_ENDPOINT` offered,
 /// by its answer. A key is offered once, so `EXISTS` to one sent again says
 /// that the first was carried out.
@@ -150,6 +240,104 @@ mod tests
     use held_disk::send;
 
     use super::*;
+
+    /// Whether a wait for a driver that a thread serving `serving` begins in an open
+    /// phase goes on.
+    fn waits(serving: &Cell<Server>, service: &RefCell<Places>) -> bool
+    {
+        let unshared = RefCell::new(Places::new(2));
+        serving
+            .get()
+            .counted(service, &unshared)
+            .is_none_or(|places| {
+                let mut places = places.borrow_mut();
+                places.enter() && places.stay()
+            })
+    }
+
+    /// Whether a request of the service endpoint that keeps its place may begin.
+    fn begins(service: &RefCell<Places>) -> bool
+    {
+        let mut places = service.borrow_mut();
+        places.enter() && places.keep()
+    }
+
+    // Defect caught: a mount whose later waits are counted nowhere, so every
+    // thread is held through a phase, or each against the endpoint again, so one
+    // that has begun is given up half done.
+    #[test]
+    fn a_request_that_keeps_its_place_waits_on_it_to_its_end()
+    {
+        let service = RefCell::new(Places::new(4));
+        let serving = Cell::new(Server::Service);
+        assert!(
+            begins(&service) && begins(&service),
+            "two others have begun"
+        );
+        assert!(begins(&service), "a third leaves one thread");
+        let came_to = on_own(&serving, || {
+            for _ in 0..10
+            {
+                assert!(waits(&serving, &service), "a begun mount was given up");
+            }
+            // The one thread left is refused any wait.
+            let fourth = Cell::new(Server::Service);
+            assert!(!waits(&fourth, &service), "the last free thread waits");
+            7
+        });
+        assert_eq!(came_to, 7);
+        assert_eq!(
+            serving.get(),
+            Server::Service,
+            "its next request is counted"
+        );
+        service.borrow_mut().leave_kept();
+        assert!(waits(&serving, &service), "the place is free again");
+    }
+
+    // Defect caught: a driver that answers `Held` of its own accord, with no sleep
+    // open, whose walk ends as one given up for a sleep, which the client sends
+    // again in place of ending.
+    #[test]
+    fn a_walk_a_driver_answers_held_ends_as_a_failure_at_its_bound()
+    {
+        let mut walks = 0;
+        let mut left = 3;
+        let walked: Result<(), _> = walk(
+            || {
+                walks += 1;
+                Err(NsError::Held)
+            },
+            |error| {
+                assert_eq!(error, NsError::Held);
+                left -= 1;
+                left > 0
+            },
+            || false,
+        );
+        assert_eq!(walked, Err(NsError::IoError));
+        assert_eq!(walks, 3);
+    }
+
+    // Defect caught: a walk given up to keep a thread free that reads as a failed
+    // driver, or one that goes on past its answer.
+    #[test]
+    fn a_walk_given_up_is_held_and_an_answered_one_is_its_answer()
+    {
+        for error in [NsError::IoError, NsError::Held]
+        {
+            let walked: Result<(), _> = walk(|| Err(error), |_| false, || true);
+            assert_eq!(walked, Err(NsError::Held));
+        }
+        let mut answers = [Err(NsError::IoError), Err(NsError::Held), Ok(7)].into_iter();
+        assert_eq!(walk(|| answers.next().unwrap(), |_| true, || false), Ok(7));
+        let absent: Result<(), _> = walk(
+            || Err(NsError::NotFound),
+            |_| panic!("asked again"),
+            || false,
+        );
+        assert_eq!(absent, Err(NsError::NotFound));
+    }
 
     // Defect caught: the last thread of an endpoint counted as free, or a place
     // kept by a request that is over.

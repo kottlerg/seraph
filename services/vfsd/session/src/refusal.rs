@@ -46,6 +46,23 @@ pub const fn refusal_label(request: u64, error: NsError) -> u64
     }
 }
 
+/// The error vfsd takes a driver's answer `error` for. `Held` is vfsd's own word,
+/// for a request it gives up to keep a thread free, which a session minter reads
+/// as `BUSY` and sends again ([`directory_refusal`]), so a driver that answers it
+/// has answered as the protocol does not allow: `IoError`.
+#[must_use]
+pub const fn driver_error(error: NsError) -> NsError
+{
+    if matches!(error, NsError::Held)
+    {
+        NsError::IoError
+    }
+    else
+    {
+        error
+    }
+}
+
 /// The code of an `OWNER_ROOT` for which a step in the owner's directories
 /// ended with `error`: `BUSY`, on which the minter sends it again, for one given
 /// up to keep a thread free while a sleep holds the disks, and `IO_ERROR` for
@@ -109,6 +126,22 @@ mod tests
                 refusal_label(label, NsError::IoError),
                 NsError::IoError.as_label()
             );
+        }
+    }
+
+    // Defect caught: a driver whose own `Held` reaches the minter as `BUSY`, so
+    // that the open of an owner's session waits on it as on a sleep.
+    #[test]
+    fn a_driver_s_held_is_a_failure_and_not_a_sleep()
+    {
+        assert_eq!(driver_error(NsError::Held), NsError::IoError);
+        assert_eq!(
+            directory_refusal(driver_error(NsError::Held)),
+            vfsd_errors::IO_ERROR
+        );
+        for error in [NsError::NotFound, NsError::Busy, NsError::OutOfResources]
+        {
+            assert_eq!(driver_error(error), error);
         }
     }
 

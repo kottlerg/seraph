@@ -51,8 +51,8 @@ pub const MOUNT: u64 = 10;
 /// gone; `BUSY` with the driver's count of live opens in `data[0]`, the
 /// mount kept, when the request lacks [`UNMOUNT_FORCE`] and a file is
 /// open, or, with a count of 0 and the driver not asked, when a system sleep
-/// holds the disk or other unmounts wait, and vfsd kept its last free service
-/// thread; `UNAUTHORIZED` for `/`, which is
+/// holds the disk or other mounts and unmounts are under way, and vfsd kept its
+/// last free service thread; `UNAUTHORIZED` for `/`, which is
 /// never unmounted; `NOT_FOUND` for a path length the data words do not
 /// carry; `NO_MOUNT` when no mount is at the path or its unmount is already
 /// under way.

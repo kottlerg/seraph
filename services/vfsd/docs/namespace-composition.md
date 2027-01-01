@@ -731,7 +731,10 @@ later.
   back from each answer and it moves by a few milliseconds.
 - A walk of a path ends with `IoError` both when its bound passes and when the driver answers that,
   so vfsd asks devmgr after either, and makes the walk again when a phase was open during it. A walk
-  that vfsd's own namespace answers `Held` is made again until the bound ends.
+  that vfsd's own namespace answers `Held` is made again until the bound ends, and then ends with
+  `IoError`. A `Held` of the driver's own is `IoError` to vfsd too. So `PATH_ROOT` and
+  `OWNER_ROOT`, which their minter sends again after a `BUSY`, are answered that only when vfsd
+  refused the request itself (**The threads**, below), and no driver can say that a sleep holds it.
 
 A driver that is stuck is therefore given up once its bound has passed since the last phase that
 overlapped the wait, and devmgr has answered. Neither a filesystem driver nor a disk can stretch
@@ -760,7 +763,7 @@ past the bound, is answered `IoError` or `IO_ERROR`, and whether it was carried 
 for any driver that does not answer in time.
 
 A `MOUNT` waits an open phase out before it starts, since the driver's binary is read from the root
-filesystem, and its probe follows the rule.
+filesystem, and its walks, its wait for the driver's process and its probe follow the rule.
 
 **The threads.** A phase may last longer than a client should wait for a request that needs no
 driver, so the requests that wait for one never hold all of an endpoint's threads
@@ -771,15 +774,18 @@ namespace endpoint into a wait for a phase is refused instead.
 |---|---|
 | `NS_LOOKUP`, `NS_FORWARD`, `NS_READDIR` on the namespace endpoint | `NsError::Held`; std sends a walk or a listing again |
 | `UNMOUNT` | `BUSY` with 0 open files, the mount kept, its driver not asked |
-| `MOUNT` | `BUSY`, nothing mounted |
+| `MOUNT` | `BUSY`, nothing mounted and nothing begun |
 | `PATH_ROOT`, `OWNER_ROOT` | `BUSY`; sessiond sends it again |
 | `END_SESSION`, `RESET_SESSIONS` | not refused; the driver is not told, as one that does not answer |
 
 An `UNMOUNT` whose driver was asked is not refused any more: a mount restored under a driver that
 then exits would be taken for one that died. It keeps its place until the driver answers, exits or
-is given up, and vfsd asks a driver only while at most two others of the service endpoint's four
-threads keep theirs (`Places::keep`), so with every thread taken there is always a request to give
-up. An `UNMOUNT` past that is answered as in the table, phase or not.
+is given up. Nor is a `MOUNT` that has begun: its caller could not tell what of it was done. It
+keeps one place from there to its end, for all its waits, those of the auto-mounts after a root
+mount included. vfsd asks a driver to unmount, and begins a `MOUNT`, only while at most two others
+of the service endpoint's four threads keep theirs (`Places::keep`), so with every thread taken
+there is always a request to give up. An `UNMOUNT` or a `MOUNT` past that is answered as in the
+table, phase or not.
 
 Requests that are still within their bound when a phase opens can hold every thread until the first
 bound passes, as behind any driver that does not answer. The receive thread of a session wait set

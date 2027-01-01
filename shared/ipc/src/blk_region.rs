@@ -35,8 +35,10 @@ use crate::blk_labels::{
 
 /// How long, in milliseconds, a wait looks for a signal before it asks the
 /// driver. A signal ends the look at once, so the round decides only how late a
-/// client finds that its driver died, against one call a round while devmgr does
-/// not answer. A tuning value that bounds no capacity.
+/// client finds what no signal tells: that its driver died, or that a device a
+/// system sleep held serves again. Against that stands one call a round while
+/// devmgr does not answer or a sleep holds the device. A tuning value that bounds
+/// no capacity.
 pub const ROUND_MS: u64 = 1000;
 
 /// What one look at a region's liveness Notification found.

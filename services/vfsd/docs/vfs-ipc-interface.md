@@ -217,8 +217,9 @@ the namespace protocol's name rule rejects, or that may be another spelling of a
 it ([`namespace-composition.md`](namespace-composition.md#spellings-of-one-entry)), the tree already
 holding `MAX_MOUNTS` (1023) mounts, or `MAX_NODES` (4096) nodes of which too few are vacant
 ([`namespace-composition.md`](namespace-composition.md#synthetic-root-state)), or no memory to grow
-the tree, and `BUSY` with nothing mounted when a system sleep holds the disks and the other service
-threads are taken).
+the tree, and `BUSY` with nothing mounted or begun when a system sleep holds the disks and the other
+service threads are taken, or when three other requests are mounting or waiting for a driver to
+unmount). A `MOUNT` refused `BUSY` succeeds after the sleep, or once one of those has ended.
 
 A `MOUNT` sent while a system sleep holds the disks waits until it no longer does
 ([`namespace-composition.md`](namespace-composition.md#a-held-disk) § A held disk).
@@ -278,10 +279,10 @@ lent with, until the client unmaps it
 
 **Reply (success)**: `label = vfsd_errors::SUCCESS` (0), once the driver is gone.
 
-**Reply (busy)**: `label = vfsd_errors::BUSY` (11), `data[0]` = the driver's count of live
-opens; the mount is kept. The count is 0 when the driver was not asked: a system sleep holds the
-disk, and the request would have kept the last free service thread, or three other unmounts wait for
-their drivers. It succeeds after the sleep, or once one of those has ended.
+**Reply (busy)**: `label = vfsd_errors::BUSY` (11), `data[0]` = the driver's count of live opens;
+the mount is kept. The count is 0 when the driver was not asked: a system sleep holds the disk, and
+the request would have kept the last free service thread, or three other requests are mounting or
+waiting for a driver to unmount. It succeeds after the sleep, or once one of those has ended.
 
 **Reply (error)**: `label = vfsd_errors::*` (`UNAUTHORIZED` for `/`, `NOT_FOUND` for an invalid path
 length, `NO_MOUNT` when no mount is at the path, its unmount is already under way or its driver is

@@ -150,14 +150,17 @@ impl Halves
     }
 
     /// End the driver's service of the endpoint: once this returns, the driver
-    /// takes no call on it. The calls that wait on it fail once `reaper` has
-    /// deleted the half, in the turn it gets there.
+    /// takes no call on it, and the calls that wait on it have failed. One revoke
+    /// covers a driver's one cap. Of a driver that derived more than a call covers,
+    /// `reaper` ends the rest, and the calls fail in the turn it gets there. What
+    /// `keeps` keeps is let go of here when the half has ended here.
     pub fn end_service(self, reaper: &Reaper, keeps: Keeps)
     {
-        // One call covers a driver's one cap. A driver that derived more than a
-        // call covers leaves the rest to the reaper.
-        let _ = syscall::cap_revoke(self.receive);
-        reaper.hand(Reap::new(keeps, [(self.receive, End::Revoke)]));
+        let ended = reaper.begin(Reap::new(keeps, [(self.receive, End::Revoke)]));
+        if let Some((Some(run), _)) = ended
+        {
+            sessions::let_go(run, std::os::seraph::current_ipc_buf());
+        }
     }
 
     /// End every cap a client holds on the endpoint, and the driver's to mint

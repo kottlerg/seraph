@@ -162,7 +162,8 @@ pub trait Kept
     fn suspend(&mut self, wake_delay: Option<u64>, bound: Duration) -> Suspend;
 
     /// Answer a `RESUME`: set a suspended device up and serve; after a refused
-    /// `SUSPEND` only serve, and without one do nothing.
+    /// `SUSPEND` only serve, or set up a device it left down too; and without one
+    /// do nothing.
     ///
     /// # Errors
     /// The device does not come back.

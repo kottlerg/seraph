@@ -524,11 +524,13 @@ which vfsd then deletes, so that neither is in the other's subtree:
 To end an endpoint, vfsd revokes the receive half itself, one call that reaches
 the driver's one cap: a receive the driver waits in ends, and it can start no
 other, so from then on it takes no request on the endpoint, whatever caps on it
-still stand. One it took before may still finish. It hands both halves to its
-reaper ([`shared/cap-reaper`](../../../shared/cap-reaper/README.md)), one thread
-that carries the revoke of each on in turns and deletes it. A call that waits on
-the endpoint fails when the receive half is deleted, and a cap a client holds is
-gone when the revoke of the clients' half has reached it. A client that derived
+still stand. One it took before may still finish. It then deletes that half, on
+the same thread, and every call that waits on the endpoint fails. Of a driver that
+derived more from its cap than the one call covers, it hands the half to its
+reaper ([`shared/cap-reaper`](../../../shared/cap-reaper/README.md)) instead, and the
+calls fail when that has deleted it. The reaper, one thread that carries each
+revoke on in turns, always gets the clients' half, and a cap a client holds is
+gone when its revoke has reached it. A client that derived
 a large tree so delays the other ends by one turn each time, and no request. The
 reaper makes those revokes in the fair class, below vfsd's level, so a tree
 keeps no service from a CPU for longer than one call ([shared/cap-reaper § The
@@ -627,7 +629,7 @@ waits up to the bound for each.
 `OPEN_SESSION` takes as the receive side only an endpoint cap with `RECEIVE`. The minter can still
 revoke it, at any time, and the kernel takes a member out of a wait set only by a live cap on it:
 the endpoint then stays in the set, with a place there, and is reported for as long as a call is
-queued on it. Such a set is *stray* (`session::sets::WaitSet`), and vfsd replaces it: the set's
+queued on it. Such a set is *stray* (`ipc::wait_set::WaitSet`), and vfsd replaces it: the set's
 receive thread before its next wait, when a receive finds the receive side gone, and an
 `OPEN_SESSION` before a session joins the set, when an ended session's receive side could not be
 taken out. The receive side of each open session that still has one moves from the old set to a new
@@ -683,17 +685,19 @@ request served for an ended session reaches no row.
   or its reaper has no room for the endpoint's end (§ Revocation), is answered
   `NsError::OutOfResources`, and `PATH_ROOT` and `OWNER_ROOT` `TABLE_FULL`; any other failure to
   make the endpoint is answered `IoError`.
-- **End.** The session's end (`END_SESSION`, `RESET_SESSIONS`) hands each clients' half to
-  the reaper, which ends every capability minted for the session wherever it went, then calls each
+- **End.** The session's end (`END_SESSION`, `RESET_SESSIONS`) hands each clients' half to the
+  reaper, which ends every capability minted for the session wherever it went, then calls each
   driver (`FS_END_SESSION_ENDPOINT`), a request's calls to one driver within one bound together, and
   none again in the request after one failed, then ends the receive half of each endpoint
-  ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Bounds). The reply so says that no driver takes
-  a request of the session any more, not that every capability of it is gone, nor that a driver
-  which did not answer has finished the request it holds. The end of each half holds the
-  session's run, and the thread that ends the last of them gives it back, so the run stays charged
-  to the session's node until the reaper is done. An endpoint a driver was not told of leaves the
-  driver's wait set as it dies, but keeps its slot of the driver's `MAX_SESSION_ENDPOINTS` until
-  that driver dies.
+  ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Bounds). A driver that takes the request up only
+  after that finds its receive side revoked, and replaces the wait set it was in
+  ([fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md) § Label 26). The reply so says that
+  no driver takes a request of the session any more, not that every capability of it is gone, nor
+  that a driver which did not answer has finished the request it holds. The end of each half holds
+  the session's run, and the thread that ends the last of them gives it back, so the run stays
+  charged to the session's node until the reaper is done. An endpoint a driver was not told of
+  leaves the driver's wait set as it dies, but keeps its slot of the driver's
+  `MAX_SESSION_ENDPOINTS` until that driver dies.
 - **Teardown.** A driver's teardown (an unmount, a death, a restart) ends every session's endpoint
   to its instance after the driver's service endpoint: vfsd frees its record and ends both its
   halves (§ Revocation), telling no one. An endpoint being made for the instance meanwhile fails its
@@ -727,7 +731,10 @@ later.
   back from each answer and it moves by a few milliseconds.
 - A walk of a path ends with `IoError` both when its bound passes and when the driver answers that,
   so vfsd asks devmgr after either, and makes the walk again when a phase was open during it. A walk
-  that vfsd's own namespace answers `Held` is made again until the bound ends.
+  that vfsd's own namespace answers `Held` is made again until the bound ends, and then ends with
+  `IoError`. A `Held` of the driver's own is `IoError` to vfsd too. So `PATH_ROOT` and
+  `OWNER_ROOT`, which their minter sends again after a `BUSY`, are answered that only when vfsd
+  refused the request itself (**The threads**, below), and no driver can say that a sleep holds it.
 
 A driver that is stuck is therefore given up once its bound has passed since the last phase that
 overlapped the wait, and devmgr has answered. Neither a filesystem driver nor a disk can stretch
@@ -756,7 +763,7 @@ past the bound, is answered `IoError` or `IO_ERROR`, and whether it was carried 
 for any driver that does not answer in time.
 
 A `MOUNT` waits an open phase out before it starts, since the driver's binary is read from the root
-filesystem, and its probe follows the rule.
+filesystem, and its walks, its wait for the driver's process and its probe follow the rule.
 
 **The threads.** A phase may last longer than a client should wait for a request that needs no
 driver, so the requests that wait for one never hold all of an endpoint's threads
@@ -767,15 +774,18 @@ namespace endpoint into a wait for a phase is refused instead.
 |---|---|
 | `NS_LOOKUP`, `NS_FORWARD`, `NS_READDIR` on the namespace endpoint | `NsError::Held`; std sends a walk or a listing again |
 | `UNMOUNT` | `BUSY` with 0 open files, the mount kept, its driver not asked |
-| `MOUNT` | `BUSY`, nothing mounted |
+| `MOUNT` | `BUSY`, nothing mounted and nothing begun |
 | `PATH_ROOT`, `OWNER_ROOT` | `BUSY`; sessiond sends it again |
 | `END_SESSION`, `RESET_SESSIONS` | not refused; the driver is not told, as one that does not answer |
 
 An `UNMOUNT` whose driver was asked is not refused any more: a mount restored under a driver that
 then exits would be taken for one that died. It keeps its place until the driver answers, exits or
-is given up, and vfsd asks a driver only while at most two others of the service endpoint's four
-threads keep theirs (`Places::keep`), so with every thread taken there is always a request to give
-up. An `UNMOUNT` past that is answered as in the table, phase or not.
+is given up. Nor is a `MOUNT` that has begun: its caller could not tell what of it was done. It
+keeps one place from there to its end, for all its waits, those of the auto-mounts after a root
+mount included. vfsd asks a driver to unmount, and begins a `MOUNT`, only while at most two others
+of the service endpoint's four threads keep theirs (`Places::keep`), so with every thread taken
+there is always a request to give up. An `UNMOUNT` or a `MOUNT` past that is answered as in the
+table, phase or not.
 
 Requests that are still within their bound when a phase opens can hold every thread until the first
 bound passes, as behind any driver that does not answer. The receive thread of a session wait set

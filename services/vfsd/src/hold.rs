@@ -16,20 +16,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use held_disk::{Phase, Sleeps};
-use session::hold::Places;
-
-/// Which requests a thread serves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Server
-{
-    /// One of the service endpoint's.
-    Service,
-    /// One of the namespace endpoint's.
-    Namespace,
-    /// Those of neither: a session wait set's thread, a restart's, and the main
-    /// thread. No other thread waits behind it, so it may wait a phase out.
-    Own,
-}
+use session::hold::{Places, Server};
 
 std::thread_local! {
     static SERVER: Cell<Server> = const { Cell::new(Server::Own) };
@@ -39,6 +26,15 @@ std::thread_local! {
 pub fn serve_as(server: Server)
 {
     SERVER.set(server);
+}
+
+/// Carry out `rest`, the rest of a request whose place the caller's
+/// [`crate::deadline::Deadline::keep`] holds to its end: the calling thread's
+/// waits until it returns are counted for no endpoint, and none is refused
+/// (`session::hold::on_own`).
+pub fn on_own<T>(rest: impl FnOnce() -> T) -> T
+{
+    SERVER.with(|serving| session::hold::on_own(serving, rest))
 }
 
 /// What the calling thread serves.
@@ -78,13 +74,9 @@ impl Hold
     /// The places of `server`'s endpoint; `None` for a thread of none.
     fn places(&self, server: Server) -> Option<MutexGuard<'_, Places>>
     {
-        let places = match server
-        {
-            Server::Service => &self.service,
-            Server::Namespace => &self.namespace,
-            Server::Own => return None,
-        };
-        Some(places.lock().unwrap_or_else(PoisonError::into_inner))
+        server
+            .counted(&self.service, &self.namespace)
+            .map(|places| places.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// As `Places::enter`: a request on `server`'s thread waits for drivers from

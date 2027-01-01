@@ -241,6 +241,8 @@ pub mod badge;
 
 pub mod gate;
 
+pub mod wait_set;
+
 pub mod reply;
 
 pub mod swapd_labels;

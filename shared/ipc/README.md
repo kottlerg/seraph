@@ -21,9 +21,10 @@ replies, `fs_labels::read_reply` and `fs_labels::read_memory_reply`), the driver
 § Requests that wait on a sender's server, [sessiond IPC
 interface](../../services/sessiond/docs/ipc-interface.md) § Requests in flight) and of one devmgr
 refuses so (`devmgr_busy`; [devmgr responsibilities](../../services/devmgr/docs/responsibilities.md)
-§ Registry Workers), and the log record codec (`log_record`: the `STREAM_RECORD` payload's encoder
-`RecordWriter`, decoder `Record`, limits, and key alphabet; [logd IPC
-interface](../../services/logd/docs/ipc-interface.md) § `stream_labels::STREAM_RECORD`).
+§ Registry Workers), the wait set of endpoints that vfsd and a filesystem driver replace once a
+member's capability is revoked (`wait_set::WaitSet`), and the log record codec (`log_record`: the
+`STREAM_RECORD` payload's encoder `RecordWriter`, decoder `Record`, limits, and key alphabet; [logd
+IPC interface](../../services/logd/docs/ipc-interface.md) § `stream_labels::STREAM_RECORD`).
 
 `no_std`; builds inside std's dependency graph through the `rustc-dep-of-std` feature.
 
@@ -81,6 +82,7 @@ shared/ipc/
     ├── devmgr_busy.rs          # a request devmgr refuses BUSY, sent again after a pause
     ├── procmgr_busy.rs         # call: a request procmgr or sessiond refuses BUSY, sent again
     │                           #   with its caps
+    ├── wait_set.rs             # WaitSet: a wait set of endpoints, and when it must be replaced
     └── memmgr_grant.rs         # memmgr_grant_layout reply decoder
 ```
 

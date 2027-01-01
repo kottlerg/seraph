@@ -114,11 +114,14 @@ with the endpoint, which vfsd ends at the session's end.
 |---|---|---|
 | Per-session endpoints | 1024 (`MAX_SESSION_ENDPOINTS`, vfsd's session bound) | `TOO_MANY_OPEN` |
 | Endpoints per wait set and receive thread | 64 (`ENDPOINTS_PER_SET`) | — |
-| Receive threads for per-session endpoints | 16 (`MAX_ENDPOINT_SETS`), each made with its set at the set's first endpoint and kept | `OUT_OF_MEMORY` when one cannot be made |
+| Receive threads for per-session endpoints | 16 (`MAX_ENDPOINT_SETS`), each made with its set at the set's first endpoint and kept | `OUT_OF_MEMORY` when one cannot be made, or a stray set not replaced |
 
-The table is on fatfs's heap, made at start; a wait set's object and its thread's stack are
-fatfs's own memory. vfsd hands no charge handle with an endpoint: a session's records are charged
-to the node its `FS_SESSION` names.
+The table is on fatfs's heap, made at start; a wait set's object and its thread's stack are fatfs's
+own memory. A set is replaced when vfsd revoked the receive side of one of its endpoints before
+fatfs took it out ([fs-driver-protocol.md](../docs/fs-driver-protocol.md) § Label 26); when there is
+no memory to replace it, the set's thread pauses `RENEW_BACKOFF` (100 ms) before each request it
+serves, and tries again. vfsd hands no charge handle with an endpoint: a session's records are
+charged to the node its `FS_SESSION` names.
 
 ## Dispatch
 

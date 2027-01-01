@@ -5,7 +5,9 @@
 
 //! The signals of interrupts that a CPU has still to finish.
 //!
-//! An interrupt's signal runs with interrupts masked, inside the delivery's gate, so
+//! An interrupt's signal runs with interrupts masked, a line's inside the delivery's
+//! gate and the kernel log reader's ([`crate::klog::signal_pending`]) under the
+//! binding's lock, in the timer's interrupt or in the idle loop. So
 //! it goes past the waits that are over in one hold of the notification's lock and no
 //! further ([`crate::ipc::pass`]). What is left the CPU does later, where it can open
 //! an interrupt window: at the end of a long call's own window
@@ -122,17 +124,23 @@ impl SignalList
     /// Leave the rest of a signal of `sig` to a finish. Returns whether `sig` came on
     /// the list with it.
     ///
+    /// A notification whose last reference is gone is not listed: its teardown ends the
+    /// waits there and takes it off its wait set.
+    ///
     /// # Safety
-    /// This CPU's list, with interrupts masked. `sig` is the state of a live object,
-    /// its lock is held, and what keeps the object alive does so for the call.
+    /// This CPU's list, with interrupts masked. `sig` is the state of an object that
+    /// stays allocated for the call, and its lock is held.
     unsafe fn leave(&self, sig: &mut NotificationState) -> bool
     {
         match sig.unfinished.mark
         {
             Mark::Unlisted =>
             {
-                // SAFETY: the object is live (contract).
-                unsafe { object_of(sig).as_ref() }.inc_ref();
+                // SAFETY: the object is allocated (contract).
+                if !unsafe { object_of(sig).as_ref() }.inc_ref_if_live()
+                {
+                    return false;
+                }
                 sig.unfinished.mark = Mark::Listed;
                 // SAFETY: contract; the mark said that sig is on no list, and the
                 // reference keeps it live on this one.
@@ -254,9 +262,9 @@ fn this_cpu_list() -> &'static SignalList
 /// the thread whose wait this ended, which the caller wakes.
 ///
 /// # Safety
-/// Interrupt context, with interrupts masked and no lock held. `sig` is the state of a
-/// live notification object, which the binding that names it keeps alive until the
-/// delivery leaves its gate.
+/// Interrupts are masked, in an interrupt or in the idle loop, and no lock is held that
+/// comes at or after the notification's. `sig` is the state of a notification object,
+/// which the binding that names it keeps allocated for the call.
 #[cfg(not(test))]
 pub unsafe fn signal(sig: *mut NotificationState, bits: u64) -> Option<*mut ThreadControlBlock>
 {
@@ -344,6 +352,9 @@ mod tests
     use super::*;
     use crate::cap::object::ObjectType;
     use crate::host::arch::with_interrupts;
+    use crate::ipc::source::Source;
+    use crate::ipc::wait_set::{WaitSetState, waitset_add, waitset_try_wait};
+    use crate::klog::Binding;
     use crate::sched::thread::{TCB_MAGIC, begin_wait};
     use crate::sched::wait_word::{Ender, Named};
 
@@ -419,12 +430,22 @@ mod tests
         /// An interrupt's signal, on the list's CPU.
         fn signal(self, n: usize) -> Option<*mut ThreadControlBlock>
         {
+            self.signal_with(self.sigs[n], 1)
+        }
+
+        /// [`Self::signal`] of `bits` to `sig`, one of the test's.
+        fn signal_with(
+            self,
+            sig: *mut NotificationState,
+            bits: u64,
+        ) -> Option<*mut ThreadControlBlock>
+        {
             let left = |sig: &mut NotificationState| {
                 // SAFETY: one thread uses the list and the state, whose object lives.
                 unsafe { self.list.leave(sig) };
             };
             // SAFETY: the state lives for ever, and no lock is held.
-            unsafe { super::super::notification::notification_send_once(self.sigs[n], 1, left) }
+            unsafe { super::super::notification::notification_send_once(sig, bits, left) }
         }
 
         fn references(self, n: usize) -> u32
@@ -573,5 +594,60 @@ mod tests
         let first = with_interrupts(interrupt, || bench.finish());
         assert_eq!(first, (vec![], 1, true));
         assert_eq!(bench.finish(), (vec![waiter], 1, false));
+    }
+
+    // Defect guarded: a signal of the kernel log's reader that is left unfinished and
+    // lost when the log is bound to another notification, which leaves the first with
+    // bits that its wait set was never told of.
+    #[test]
+    fn a_signal_that_is_left_outlives_the_log_binding_it_came_through()
+    {
+        // One member, and the ring's two places.
+        let arrays: &'static mut [u64; 4] = Box::leak(Box::new([0; 4]));
+        // SAFETY: room for a member of 24 bytes and two u16s, aligned, used by the set
+        // alone and freed never.
+        let set = unsafe { WaitSetState::new(1, arrays.as_mut_ptr().cast()) };
+        let set: *mut WaitSetState = Box::leak(Box::new(set));
+        let bench = Bench::new();
+        for _ in 0..3
+        {
+            bench.joins_and_times_out(0);
+        }
+        // SAFETY: the set and the source live for ever, and no lock is held.
+        unsafe { waitset_add(set, Source::of(bench.sigs[0]), 7) }.expect("room");
+
+        let binding = Binding::new();
+        binding.bind(bench.sigs[0], 1);
+        assert_eq!(
+            binding.signal(|sig, bits| bench.signal_with(sig, bits)),
+            None
+        );
+        assert!(!bench.list.is_empty());
+        binding.bind(bench.sigs[1], 1);
+
+        assert_eq!(bench.finish(), (vec![], 1, false));
+        // SAFETY: the set lives for ever, and no lock is held.
+        assert_eq!(unsafe { waitset_try_wait(set) }, Some(7));
+        assert_eq!(bench.references(0), 1);
+    }
+
+    // Defect guarded: a list that takes a reference to a notification whose teardown has
+    // begun, which the finish gives up as the last one a second time.
+    #[test]
+    fn a_notification_without_a_reference_is_not_listed()
+    {
+        let bench = Bench::new();
+        for _ in 0..3
+        {
+            bench.joins_and_times_out(0);
+        }
+        // SAFETY: the object lives for ever.
+        assert_eq!(unsafe { object_of(bench.sigs[0]).as_ref() }.dec_ref(), 0);
+        assert_eq!(bench.signal(0), None);
+        assert!(bench.list.is_empty());
+        assert_eq!(bench.references(0), 0);
+        // SAFETY: the state lives for ever, and one thread uses it.
+        let mark = unsafe { &*bench.sigs[0] }.unfinished.mark;
+        assert_eq!(mark, Mark::Unlisted);
     }
 }

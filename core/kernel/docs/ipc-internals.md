@@ -1417,7 +1417,8 @@ at the head.
   its `capacity`, and a push always fits.
 - **I2, coverage:** a member whose source is ready is Queued, except between the level's
   rise and the `waitset_notify` of the same arrival. A member is queued by every arrival,
-  and it leaves the ring only when a wait finds it drained.
+  and it leaves the ring only when a wait finds it drained. The table below has every
+  arrival, and what its `waitset_notify` rests on when it comes in a later hold.
 - **I3, bounded turns:** a ready Queued member is returned by one of the next `L`
   successful waits, where `L` is the ring's length, at most `member_count`. Each
   successful wait returns the head entry and queues it behind the rest, or drops a
@@ -1429,6 +1430,24 @@ at the head.
   thread, so while threads are parked each arrival wakes exactly one of them, in arrival
   order. Arrivals beyond the number parked leave the member Queued for the next wait.
   With the whole pool parked, no work waits.
+
+**Every rise of a level, and its way to the set.** An arrival that goes past more waits that are
+over than one hold may ([wait-protocol.md](wait-protocol.md) § Waits That Are Over) tells the set in
+a later hold, and no wait looks for its member meanwhile. So each arrival MUST tell the set of a
+level that still stands when the arrival ends, and whatever carries the rest of one MUST keep the
+source itself, not a path to it that can change:
+
+| The level rises in | Reached by | What tells the set, at the latest |
+|---|---|---|
+| `notification_send` (`bits`) | `SYS_NOTIFICATION_SEND`; the reaper's bell, which is in no set | The same call, in a hold that finds the bits and no live direct waiter (`Delivery::hold`). It tells none when its `fetch_or` finds no observer, for the add then reads the bits; when a receive has taken the bits; or when a direct waiter takes them |
+| `notification_send_once` (`bits`), by `interrupt_signals::signal` | a device's interrupt; the kernel log's signal, in the tick or the idle loop | The one hold, or the CPU whose list has the notification (`interrupt_signals::finish`), which a reference keeps: the unbinding of the line or the log changes nothing. That CPU does not halt, stop, or return to user code before a finish. A signal that finds the notification listed has a pass made for it after the one under way. With the last reference gone there is no list, and the notification's end takes it out of the set |
+| `event_queue_post` (`count`) | `SYS_EVENT_POST`; a thread's death, and a bind to a dead thread | The same call, in a hold that finds entries and no live direct waiter (`Post::hold`), or the call whose entry is still in the ring, when this one's waiter took an older entry. A post that finds the ring full raises nothing |
+| `endpoint_call` (`send_nonempty`) | `SYS_IPC_CALL`; a fault's message | The same call, in the hold that queues the caller or in `QueuedCall::go_on`. It tells none when the caller is no longer queued, which takes it off the send queue, or when the endpoint has no receiver left, whose drain empties the queue |
+| `waitset_add`, of a source whose level stands | `SYS_WAIT_SET_ADD` | The add, which queues the member in the hold that installs it, and goes on past the threads at the set |
+
+Nothing else raises a level: a receive, a removal and a drain lower it, and the end of a source
+takes it out of its set. An arrival that goes on and finds the source in another set than the one it
+told ends there, since the add to that set read the level.
 
 **Properties of the contract** (`SYS_WAIT_SET_WAIT` states both):
 

@@ -686,7 +686,6 @@ pub unsafe fn waitset_wait(
 /// # Safety
 /// `ws` must be a valid pointer. Acquires the wait set's internal `Spinlock`;
 /// no caller-side locks are required.
-#[cfg(not(test))]
 pub unsafe fn waitset_try_wait(ws: *mut WaitSetState) -> Option<u64>
 {
     // SAFETY: caller guarantees ws is valid for &mut access for the

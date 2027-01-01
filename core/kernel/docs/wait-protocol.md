@@ -191,8 +191,10 @@ as full only once it has met every thread that was there when it came.
 
 ### An Event in an Interrupt
 
-The signal of an interrupt line cannot take interrupts between two holds. It makes one hold. When
-that leaves more to go past, it puts the notification on a list of its CPU, and the CPU finishes the
+The signal of an interrupt line cannot take interrupts between two holds, and neither can that of
+the kernel log's reader, which the timer's interrupt or the idle loop makes under the lock of the
+log's binding ([kernel-log.md](kernel-log.md) § Reader notification). Each makes one hold. When that
+leaves more to go past, it puts the notification on a list of its CPU, and the CPU finishes the
 event in the same bounded holds, with interrupts taken between them: at the end of an interrupt
 window of a long call, before it runs user code, or in the idle loop
 (`ipc/interrupt_signals.rs`).
@@ -215,9 +217,11 @@ window of a long call, before it runs user code, or in the idle loop
   finish is at the next of the points above, at the latest after its next timer tick, or at once
   when the CPU is idle. Nothing else bounds a finish: a message-signalled target is never masked,
   and a wired line opens again as soon as its driver acknowledges, which another CPU can do at once.
-- **The reference.** The list holds one, taken where the interrupt line still has its own. When it
-  is the last to go, the object goes to the reaper, so nothing is freed in the interrupt or by the
-  thread it came upon.
+- **The reference.** The list holds one, taken where the interrupt line still has its own, or under
+  the lock of the log's binding, which the notification's free takes before it frees the state. The
+  binding has no reference. When the last one is gone by then, the notification is not listed: its
+  end takes the threads off and leaves the set. When the list's is the last to go, the object goes
+  to the reaper, so nothing is freed in the interrupt or by the thread it came upon.
 - **A CPU that stops or sleeps.** A CPU does not stop with an object on its list. The boot CPU,
   which makes the entry to the system's sleep from its idle loop ([cpu-stop.md](cpu-stop.md) § The
   Boot CPU's Wake), does not begin one with an object on its list. It refuses the entry when an
@@ -234,11 +238,12 @@ window of a long call, before it runs user code, or in the idle loop
   between two of them, and a wait for another CPU ends at the next window or at the return to user
   code.
 
-The kernel log signals its reader in the timer's interrupt and in the idle loop, and needs no list.
-Its flag says that a signal is owed, or that one is not finished. It stays set while there is more
-to go past, and any CPU's next tick, or its idle loop before it halts, goes on. A CPU neither halts
-nor stops with the flag set, and the boot CPU begins no sleep with it set. A flag set while the
-other CPUs stop does not keep the system from its sleep, after which the CPU ticks again.
+So a signal that is left needs nothing of what it came through. The log can be bound to another
+notification before the signal is finished, and the one it was sent to still has every waiter met
+and its set told. That a signal of the log is owed, and not yet sent, is a flag that any CPU's next
+tick, or its idle loop before it halts, takes up. A CPU neither halts nor stops with the flag set,
+and the boot CPU begins no sleep with it set. A flag set while the other CPUs stop does not keep the
+system from its sleep, after which the CPU ticks again.
 
 ### The Pin
 
@@ -472,9 +477,11 @@ no run of the kernel took.
 - **An interrupt's list.** The model holds one notification, so a CPU's list has at most one object
   there, and it finishes the event at the latest of the points of § An Event in an Interrupt, before
   the CPU runs user code. That a finish ends while signals of several notifications come in its
-  windows, that a signal which comes during a pass gets a pass of its own, and the list's reference
-  are tested on the kernel's code (`ipc/interrupt_signals.rs`). That a finish starts no other, the
-  kernel log's flag, and the refusal of the system's sleep have no test.
+  windows, that a signal which comes during a pass gets a pass of its own, the list's reference, and
+  that a signal outlives the log's binding are tested on the kernel's code
+  (`ipc/interrupt_signals.rs`); ktest runs the last of these in the timer's interrupt
+  (`stress::log_signal_rebind`). That a finish starts no other, and the refusal of the system's
+  sleep, have no test.
 - **The count of the rounds.** Its wrap has tests of its own (`ipc/pass.rs`). The model takes the
   threads that an event has still to meet as a set, and one of them in each hold, as the kernel's
   host tests do (`PAST_PER_HOLD`). ktest runs the kernel's own bound with more such threads than

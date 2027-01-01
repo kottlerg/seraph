@@ -263,10 +263,12 @@ skipping levels, risks deadlock.
    reference or lock: a syscall waker's pin (rule 10), the notifying source's lock for
    `waitset_notify`, which the wait set's teardown must take, for device IRQ delivery to a
    notification the reference its binding holds, which a binding change gives up only after waiting
-   out the CPU's delivery gate (`irq::DeliveryGate`), for a signal left to the CPU's list the
-   reference the list holds (`ipc::interrupt_signals`), for fault delivery to an endpoint the
-   reference `fault_dispatch` pins on it until before its wait (rule 10), and for the death post to
-   an event queue the observer binding's own reference, which only the owner's teardown releases
+   out the CPU's delivery gate (`irq::DeliveryGate`), for the kernel log's signal the lock of the
+   log's binding, which the notification's free takes (`klog::forget_notification`), for a signal
+   left to the CPU's list the reference the list holds (`ipc::interrupt_signals`), for fault
+   delivery to an endpoint the reference `fault_dispatch` pins on it until before its wait (rule
+   10), and for the death post to an event queue the observer binding's own reference, which only
+   the owner's teardown releases
    ([capability-internals.md](capability-internals.md#kernel-object-reference-counting) § Kernel
    Object Reference Counting).
 
@@ -1345,7 +1347,7 @@ its own state as it did before the word existed. A bit says only that a check ma
 | `UPCALL_SYSCALL`, `UPCALL_ANY` | `ipc::upcall::post` for a `Running` target; `schedule()`'s dispatch of a thread with an upcall pending | the target's `resident_cpu`; the dispatching CPU |
 | `RUN_LIMIT` | the timer tick that brings its current thread's run-limit count to the limit (`sched::run_limit::tick`); `schedule()`'s switch to a thread with a run-limit fault pending, after its `context_saved` Acquire (`sched::run_limit::follow_to_cpu`; [scheduler.md](scheduler.md#run-limit) § Run Limit) | its own; the switching CPU |
 | `PMU_GRANT` | `SYS_PMU_BIND` of a `Running` thread, under its `sched_lock` (`perfmon::bind`; [perfmon.md](perfmon.md) § The grant) | the target's `resident_cpu`, its own included |
-| `SIGNAL` | an event in an interrupt whose bounded pass left the signal unfinished (`ipc::interrupt_signals::signal`), and a pass over the list that leaves one (`ipc::interrupt_signals::finish`) | its own |
+| `SIGNAL` | an event in an interrupt, or the kernel log's signal to its reader, whose bounded pass left the signal unfinished (`ipc::interrupt_signals::signal`), and a pass over the list that leaves one (`ipc::interrupt_signals::finish`) | its own |
 | `LEVEL` | `SYS_THREAD_SET_PRIORITY` of a thread `current` on its resident CPU or in that CPU's switch-out window, under its `sched_lock` and the CPU's lock (`sched::set_priority`) | the target's `resident_cpu`, its own included |
 | `PREEMPT` | a run-queue link, or a priority change's move (`relink`), that leaves a queued thread outranking the running one; a displacement request of a home pass, of a pull that keeps a pass, or of a tick that finds a tail thread due or a passed one waiting past the running thread's quantum (`request_displacement`); a tick that expires the running thread's slice in a preemption-disabled window with a thread queued in its run queue or a higher one, for a fair thread any fair thread (`owe_expired_slice`); a selection of the running thread again that leaves its request or owed slice standing (`fair::settle_reselected`); the wake IPI's handler; a preemption, displacement or owed slice the boot transient or a preemption-disabled window declined | the linked CPU; the CPU running the thread; the IPI's target; its own |
 
@@ -1451,11 +1453,11 @@ Rules:
    the CPU, so the bit does not follow a reschedule: the dispatch on the new CPU applies the flag. A
    bit left for a thread that has since left the CPU applies the next thread's own flag, which
    changes nothing.
-9. An interrupt's signal that its bounded pass does not finish lists its notification on its CPU's
-   list and posts `SIGNAL` there ([wait-protocol.md](wait-protocol.md) § An Event in an Interrupt).
-   The list belongs to the CPU, not to a thread, and that CPU alone takes from it: at the end of a
-   long call's interrupt window, at the next return to user mode, whichever thread makes it, or in
-   the idle loop, which tests the list before it halts.
+9. An interrupt's signal, or the kernel log's, that its bounded pass does not finish lists its
+   notification on its CPU's list and posts `SIGNAL` there ([wait-protocol.md](wait-protocol.md)
+   § An Event in an Interrupt). The list belongs to the CPU, not to a thread, and that CPU alone
+   takes from it: at the end of a long call's interrupt window, at the next return to user mode,
+   whichever thread makes it, or in the idle loop, which tests the list before it halts.
 
 ---
 

@@ -150,15 +150,17 @@ signal needs no other CPU's tick, and no tick at all of a CPU that idles.
 
 The signal is one hold of the notification's lock, which goes past a fixed number of threads whose
 waits are over ([wait-protocol.md](wait-protocol.md) § Waits That Are Over). When more stand before
-one that waits, the signal stays owed, the bits set, and the next tick or idle pass that asks goes
-on with it. A CPU neither halts nor stops while a signal is owed.
+one that waits, the CPU that signals has the notification on its list and finishes the signal from
+there (§ An Event in an Interrupt there), whatever the log is bound to by then. A CPU neither halts
+nor stops while a signal is owed or on its list.
 
 - One binding exists. A bind replaces it, whoever made it; a bind of no notification clears it.
 - The binding holds no reference on the notification. The notification's deallocation clears
-  the binding (`klog::forget_notification`) before it frees the state, under `BINDING_LOCK`, the
-  lock the signal holds, so it never signals freed memory. It reads the binding
-  first without the lock and takes the lock only when the binding names this notification, so
-  the deallocation of any other notification costs one load.
+  the binding (`klog::forget_notification`) before it frees the state, under the binding's lock
+  (`Binding::lock`), which the signal holds, so it never signals freed memory. It reads the
+  binding first without the lock and takes the lock only when the binding names this notification,
+  so the deallocation of any other notification costs one load. A signal left to a CPU's list
+  holds a reference of its own.
 
 ---
 
@@ -191,13 +193,13 @@ come out before its report.
   cursor. It is taken with interrupts disabled. The one lock taken under it is the console lock,
   by a line written directly while no reader is attached. No holder of the console lock takes
   `KLOG_LOCK`.
-- `BINDING_LOCK` serialises the binding's change, its clearing and the signal. The send takes, under
-  it, the notification's own lock and, when the notification is a member of a wait set, the wait
-  set's lock and then, waking the wait set's waiter, that thread's `sched_lock` and a CPU's
-  scheduler lock. The waiter whose wait the send ends itself is woken after `BINDING_LOCK` is
-  released, since that wake needs no notification. `BINDING_LOCK` is never taken while any of those
-  locks is held: the bind syscall and a notification's deallocation take it holding none of them,
-  and the tick or the idle loop holding no lock.
+- The binding's lock (`klog::Binding::lock`) serialises the binding's change, its clearing and the
+  signal. The send takes, under it, the notification's own lock and, when the notification is a
+  member of a wait set, the wait set's lock and then, waking the wait set's waiter, that thread's
+  `sched_lock` and a CPU's scheduler lock. The waiter whose wait the send ends itself is woken after
+  the binding's lock is released, since that wake needs no notification. The binding's lock is never
+  taken while any of those locks is held: the bind syscall and a notification's deallocation take it
+  holding none of them, and the tick or the idle loop holding no lock.
 - `SYS_KERNEL_LOG_READ` copies to the caller's buffer with neither lock held: it copies records
   into a kernel buffer under `KLOG_LOCK`, releases it, then copies to the user buffer.
 

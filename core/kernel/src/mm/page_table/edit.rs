@@ -20,7 +20,7 @@ use core::ops::Deref;
 
 use super::in_flight::Recorded;
 use super::{GROUP_BYTES, PAGE, Root, SpansInFlight, TableFrames, UserTables, WarmLargeLeaf};
-use crate::arch::current::paging::VA_INVAL_DROPS_TABLE_CACHES;
+use crate::arch::current::paging::{CACHES_NOT_PRESENT_ENTRIES, VA_INVAL_DROPS_TABLE_CACHES};
 use crate::mm::PAGE_SIZE;
 use crate::mm::paging::{
     EmptyTables, LARGE_PAGE_SIZE, LeafGrant, MapOutcome, PageFlags, PagingError,
@@ -49,9 +49,10 @@ pub const PROMOTE_BATCH: usize = 16;
 /// # Safety
 /// [`root`](Self::root) is the space's live root, and the lock excludes every
 /// other edit and every walk that relies on it. When
-/// [`invalidate`](Self::invalidate) returns, each CPU it covers has dropped
-/// what the [`Flush`] names. [`in_flight`](Self::in_flight) is the same
-/// record on each call, and no other space's.
+/// [`flush_here`](Self::flush_here) or [`invalidate`](Self::invalidate)
+/// returns, each CPU it covers has dropped what the [`Flush`] names.
+/// [`in_flight`](Self::in_flight) is the same record on each call, and no other
+/// space's.
 pub unsafe trait Edited
 {
     /// Disable preemption on this CPU, which each call of the others but
@@ -87,6 +88,10 @@ pub unsafe trait Edited
     /// space.
     fn flush_page(&self, va: u64);
 
+    /// Drop what `flush` names on this CPU, if it runs the space. Other CPUs
+    /// are told nothing.
+    fn flush_here(&self, flush: Flush);
+
     /// Drop what `flush` names on each CPU of `cpus` that runs the space, and
     /// make every other CPU drop it before it runs the space again.
     fn invalidate(&self, flush: Flush, cpus: Cpus);
@@ -96,7 +101,7 @@ pub unsafe trait Edited
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cpus
 {
-    /// Every CPU but this one, which the edit has flushed page by page.
+    /// Every CPU but this one, which a one-page edit has flushed itself.
     Others,
     /// Every CPU.
     All,
@@ -123,13 +128,17 @@ pub enum Flush
 }
 
 /// What an edit has changed that CPUs may still cache, each covering the ones
-/// before it.
+/// before it, except that no edit owes both [`LeavesHere`](Self::LeavesHere), a
+/// piece's, and [`LeavesElsewhere`](Self::LeavesElsewhere), a one-page edit's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Owed
 {
     /// Nothing.
     Nothing,
-    /// Leaves of the span, already flushed on this CPU.
+    /// Leaves of the span on this CPU. Another CPU that still caches one is
+    /// refused an access at worst, and its page fault handler retries it.
+    LeavesHere,
+    /// Leaves of the span on every other CPU, already flushed on this one.
     LeavesElsewhere,
     /// Leaves of the span.
     Leaves,
@@ -137,23 +146,6 @@ enum Owed
     Tables,
     /// A table outside the span's own leaves: a promotion's or a split's.
     Space,
-}
-
-impl Owed
-{
-    /// What the rewrite of one leaf, flushed on this CPU, owes.
-    #[inline]
-    fn by(outcome: MapOutcome) -> Self
-    {
-        if outcome.needs_remote_shootdown()
-        {
-            Self::LeavesElsewhere
-        }
-        else
-        {
-            Self::Nothing
-        }
-    }
 }
 
 /// What a per-VA invalidation drops.
@@ -192,7 +184,7 @@ fn flush_for(owed: Owed, base: u64, pages: usize, per_va: PerVa) -> Flush
     {
         Owed::Space => false,
         Owed::Tables => per_va == PerVa::LeafAndTables,
-        Owed::Nothing | Owed::LeavesElsewhere | Owed::Leaves => true,
+        Owed::Nothing | Owed::LeavesHere | Owed::LeavesElsewhere | Owed::Leaves => true,
     };
     if !ranged || pages > RANGE_FLUSH_CEILING_PAGES
     {
@@ -242,12 +234,19 @@ fn invalidate<S: Edited>(space: &S, owed: Owed, base: u64, pages: usize)
 }
 
 /// [`invalidate`] for an edit the space does not record: one that settles under
-/// the lock, or that owes for what it found alone. Out of line, since a one-page
-/// edit seldom gets here.
+/// the lock, that owes for what it found alone, or that owes this CPU alone. Out
+/// of line, since a one-page edit seldom gets here.
 #[inline(never)]
 fn invalidate_unrecorded<S: Edited>(space: &S, owed: Owed, base: u64, pages: usize)
 {
-    invalidate(space, owed, base, pages);
+    if owed == Owed::LeavesHere
+    {
+        space.flush_here(flush_for(owed, base, pages, PerVa::HERE));
+    }
+    else
+    {
+        invalidate(space, owed, base, pages);
+    }
 }
 
 /// [`invalidate`] for an edit that recorded its span as `recorded` while another
@@ -277,6 +276,14 @@ impl<S: Edited> Debt<'_, S>
     #[inline]
     fn owe(&mut self, what: Owed)
     {
+        debug_assert!(
+            !matches!(
+                (self.owed, what),
+                (Owed::LeavesHere, Owed::LeavesElsewhere)
+                    | (Owed::LeavesElsewhere, Owed::LeavesHere)
+            ),
+            "neither covers the other"
+        );
         self.owed = self.owed.max(what);
     }
 
@@ -335,6 +342,10 @@ impl<S: Edited> Debt<'_, S>
 /// (core/kernel/docs/memory-internals.md § Frame Map Table).
 pub trait Batch
 {
+    /// Whether it is the batch of a one-page edit, which drops this CPU's
+    /// translation of its page itself. A piece leaves that to its settling.
+    const ONE_PAGE: bool;
+
     /// An empty batch.
     fn new() -> Self;
 
@@ -350,6 +361,8 @@ pub struct OneFrame(Option<u64>);
 
 impl Batch for OneFrame
 {
+    const ONE_PAGE: bool = true;
+
     #[inline]
     fn new() -> Self
     {
@@ -391,6 +404,8 @@ pub struct ReleaseBatch<const RUNS: usize>
 
 impl<const RUNS: usize> Batch for ReleaseBatch<RUNS>
 {
+    const ONE_PAGE: bool = false;
+
     fn new() -> Self
     {
         Self {
@@ -484,7 +499,7 @@ impl<S: Edited, F> Drop for Locked<'_, S, F>
 /// so an edit opens no interrupt window.
 ///
 /// `B` is the release batch: one page replaces one frame at most, so its batch
-/// never fills.
+/// never fills. It also tells a one-page edit from a piece ([`Batch::ONE_PAGE`]).
 pub struct Edit<'a, S: Edited, F: TableFrames, B: Batch = ReleaseBatch<RELEASE_RUNS>>
 {
     debt: Debt<'a, S>,
@@ -628,7 +643,7 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
     /// invalidated. The space records the edit's span until the invalidation is
     /// made.
     ///
-    /// When it changed nothing another CPU can cache, it owes `found` while the
+    /// When it changed nothing another CPU has to drop, it owes `found` while the
     /// invalidation of an edit on another CPU whose span meets its own is still to
     /// come: the entries it found can be that edit's, and no CPU may use what they
     /// replaced once this one returns. It records nothing for that. The span of the
@@ -643,10 +658,14 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
     fn release(&mut self, locked: Locked<'a, S, F>, changed: Owed, found: Owed)
     {
         let space = self.debt.space;
+        // Tested before the rest, since most pages a piece maps were unmapped.
         if changed != Owed::Nothing
         {
-            debug_assert!(found <= changed, "its own debt covers what it found");
             self.debt.owe(changed);
+        }
+        if changed > Owed::LeavesHere
+        {
+            debug_assert!(found <= changed, "its own debt covers what it found");
             if self.debt.recorded.is_none()
             {
                 let (base, pages) = (self.debt.base, self.debt.pages);
@@ -661,6 +680,48 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
             self.debt.owe(found);
         }
         drop(locked);
+    }
+
+    /// What the rewrite of the leaf of `va` owes, and what the edit owes for the
+    /// change of another that it may have found there: `changed` and `found` of
+    /// [`release`](Self::release). Called under the lock, after the store.
+    ///
+    /// A piece flushes nothing here, so what it found is owed on every CPU. A
+    /// one-page edit drops this CPU's translation at once, for one instruction,
+    /// and owes the other CPUs alone; but where no CPU caches a not-present entry
+    /// a page not mapped before needs no flush, and what the edit found there is
+    /// owed on this CPU too.
+    #[expect(
+        clippy::inline_always,
+        reason = "a one-page edit is straight code only when its state never reaches memory, which one call out of line forces"
+    )]
+    #[inline(always)]
+    fn rewritten(&self, va: u64, outcome: MapOutcome) -> (Owed, Owed)
+    {
+        if !B::ONE_PAGE
+        {
+            let changed = match outcome
+            {
+                MapOutcome::Fresh => Owed::Nothing,
+                MapOutcome::Widen => Owed::LeavesHere,
+                MapOutcome::Replace => Owed::Leaves,
+            };
+            return (changed, Owed::Leaves);
+        }
+        if outcome == MapOutcome::Fresh && !CACHES_NOT_PRESENT_ENTRIES
+        {
+            return (Owed::Nothing, Owed::Leaves);
+        }
+        self.debt.space.flush_page(va);
+        let changed = if outcome.needs_remote_shootdown()
+        {
+            Owed::LeavesElsewhere
+        }
+        else
+        {
+            Owed::Nothing
+        };
+        (changed, Owed::LeavesElsewhere)
     }
 
     /// Whether the `bytes` bytes from `va` lie in the edit's span, which its
@@ -760,8 +821,8 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
             space.lower(phys);
             return Err(());
         };
-        space.flush_page(va);
-        self.release(tables, Owed::by(outcome), Owed::LeavesElsewhere);
+        let (changed, found) = self.rewritten(va, outcome);
+        self.release(tables, changed, found);
         if let Some(prior) = prior
         {
             self.release_later(prior);
@@ -779,7 +840,7 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
     /// then maps the pages one by one with [`map`](Self::map). `flags` holds for
     /// every frame, and each leaf records `grant`.
     ///
-    /// The pages were unmapped, so other CPUs are owed nothing but what
+    /// The pages were unmapped, so no CPU is owed anything but what
     /// [`release`](Self::release) says.
     ///
     /// # Safety
@@ -819,11 +880,7 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
             let tables = self.lock();
             if tables.map_group(va, phys, flags, grant)
             {
-                for offset in (0..GROUP_BYTES).step_by(PAGE_SIZE)
-                {
-                    space.flush_page(va.wrapping_add(offset));
-                }
-                self.release(tables, Owed::Nothing, Owed::LeavesElsewhere);
+                self.release(tables, Owed::Nothing, Owed::Leaves);
                 return true;
             }
         }
@@ -865,8 +922,8 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
         debug_assert!(self.covers(va, PAGE));
         let tables = self.lock();
         let (outcome, may_promote) = tables.protect(va, flags)?;
-        self.debt.space.flush_page(va);
-        self.release(tables, Owed::by(outcome), Owed::LeavesElsewhere);
+        let (changed, found) = self.rewritten(va, outcome);
+        self.release(tables, changed, found);
         Ok(may_promote)
     }
 
@@ -1116,6 +1173,10 @@ mod tests
         meanwhile: Cell<Option<(Moment, Range<u64>, PageEdit)>>,
         /// The invalidations made.
         rounds: RefCell<Vec<(Flush, Cpus)>>,
+        /// The pages flushed on this CPU as they were written.
+        flushed: RefCell<Vec<u64>>,
+        /// The flushes of this CPU alone at a settling.
+        here_alone: RefCell<Vec<Flush>>,
     }
 
     /// When a third CPU's edit comes in.
@@ -1149,6 +1210,8 @@ mod tests
                 most_in_flight: Cell::new(0),
                 meanwhile: Cell::new(None),
                 rounds: RefCell::default(),
+                flushed: RefCell::default(),
+                here_alone: RefCell::default(),
             }
         }
 
@@ -1384,6 +1447,15 @@ mod tests
         {
             assert!(self.entered.get());
             self.here.borrow_mut().leaves.remove(&va);
+            self.flushed.borrow_mut().push(va);
+        }
+
+        fn flush_here(&self, flush: Flush)
+        {
+            assert!(self.entered.get());
+            self.step();
+            self.here.borrow_mut().drop_named(flush);
+            self.here_alone.borrow_mut().push(flush);
         }
 
         fn invalidate(&self, flush: Flush, cpus: Cpus)
@@ -1509,12 +1581,118 @@ mod tests
         }
         drop(piece);
         space.at_rest();
-        assert_eq!(space.rounds(), [(Flush::Space, Cpus::Others); 3]);
+        assert_eq!(space.rounds(), [(Flush::Space, Cpus::All); 3]);
 
         space.piece(space.base, pages).unmap_span(EmptyTables::Keep);
         space.at_rest();
         assert_eq!(space.rounds(), [(Flush::Space, Cpus::All); 3]);
         assert!(space.counts.borrow().is_empty());
+    }
+
+    /// How an edit rewrites each page of a span that starts at the tree's base.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum By
+    {
+        Map,
+        Protect,
+    }
+
+    // Defects caught: a narrowed or replaced page that leaves a CPU its old
+    // translation when the call returns; a piece that flushes this CPU page by
+    // page, interrupts other CPUs for pages that were unmapped or only gain
+    // rights, or leaves this CPU the narrower rights of a widened page; and a
+    // one-page map that flushes a page no CPU can cache.
+    #[test]
+    fn a_rewrite_owes_each_cpu_what_it_can_still_cache()
+    {
+        const OTHER: u64 = FRAMES + 4096 * PAGE;
+        let rewrites = [
+            (None, RW, FRAMES, MapOutcome::Fresh, &[By::Map][..]),
+            (
+                Some(RO),
+                RW,
+                FRAMES,
+                MapOutcome::Widen,
+                &[By::Map, By::Protect],
+            ),
+            (
+                Some(RW),
+                RO,
+                FRAMES,
+                MapOutcome::Replace,
+                &[By::Map, By::Protect],
+            ),
+            (Some(RW), RW, OTHER, MapOutcome::Replace, &[By::Map]),
+            (Some(RW), RO, OTHER, MapOutcome::Replace, &[By::Map]),
+        ];
+        for (prior, flags, phys, outcome, ways) in rewrites
+        {
+            // None for the one-page edit, else a piece of that many pages.
+            for (&by, piece) in ways
+                .iter()
+                .flat_map(|by| [None, Some(1), Some(2), Some(33)].map(|piece| (by, piece)))
+            {
+                let space = Watched::new(LEVELS[0]);
+                let (base, arena) = (space.base, &space.tree.arena);
+                if let Some(prior) = prior
+                {
+                    space.map(base, piece.unwrap_or(1), FRAMES, prior);
+                }
+                let named = match piece
+                {
+                    None | Some(1) => Flush::Leaf(base),
+                    Some(33) => Flush::Space,
+                    Some(pages) => Flush::Pages { base, pages },
+                };
+                match (by, piece)
+                {
+                    (By::Map, None) =>
+                    {
+                        // SAFETY: the page is the edit's; no frame is real.
+                        unsafe { Edit::map_page(&space, arena, base, phys, flags, ALL) }
+                            .expect("a map");
+                    }
+                    (By::Protect, None) =>
+                    {
+                        // SAFETY: the page is the edit's.
+                        unsafe { Edit::protect_page(&space, arena, base, flags) }
+                            .expect("a protect");
+                    }
+                    (By::Map, Some(pages)) => space.map(base, pages, phys, flags),
+                    (By::Protect, Some(pages)) =>
+                    {
+                        let mut edit = space.piece(base, pages);
+                        for va in super::super::span_of(base, pages).step_by(PAGE_SIZE)
+                        {
+                            // SAFETY: the page lies in the piece.
+                            unsafe { edit.protect(va, flags) }.expect("a protect");
+                        }
+                    }
+                }
+                space.at_rest();
+
+                let case = format!("{by:?} {prior:?} to {flags:?}, piece {piece:?}");
+                let replaced = outcome == MapOutcome::Replace;
+                let (flushed, here_alone, cpus) = if piece.is_none()
+                {
+                    let flushes = outcome != MapOutcome::Fresh || CACHES_NOT_PRESENT_ENTRIES;
+                    (flushes.then_some(base), None, Cpus::Others)
+                }
+                else
+                {
+                    let widened = outcome == MapOutcome::Widen;
+                    (None, widened.then_some(named), Cpus::All)
+                };
+                assert_eq!(space.flushed.take(), Vec::from_iter(flushed), "{case}");
+                assert_eq!(
+                    space.here_alone.take(),
+                    Vec::from_iter(here_alone),
+                    "{case}"
+                );
+                let rounds = replaced.then_some((named, cpus));
+                assert_eq!(space.rounds(), Vec::from_iter(rounds), "{case}");
+            }
+        }
     }
 
     type PageEdit = fn(&Watched);
@@ -1544,6 +1722,25 @@ mod tests
         space.map(space.base, 1, FRAMES + PAGE, RO);
     }
 
+    fn map_first_page(space: &Watched)
+    {
+        let phys = FRAMES + PAGE;
+        // SAFETY: the page is the edit's; no frame is real.
+        let mapped = unsafe { Edit::map_page(space, &space.tree.arena, space.base, phys, RO, ALL) };
+        mapped.expect("a map");
+    }
+
+    /// The CPUs a one-page map owes for an unmap it found: this one too where it
+    /// flushes no page that was not mapped.
+    const FOUND_EMPTY: Cpus = if CACHES_NOT_PRESENT_ENTRIES
+    {
+        Cpus::Others
+    }
+    else
+    {
+        Cpus::All
+    };
+
     fn protect_first(space: &Watched)
     {
         // SAFETY: the page is the edit's; no frame is real.
@@ -1552,12 +1749,16 @@ mod tests
     }
 
     /// Edits that find the first page as one of `TAKING` left it, with that one's
-    /// name, and change nothing another CPU can cache; and the CPUs whose
+    /// name, and change nothing another CPU has to drop; and the CPUs whose
     /// invalidation each owes while that one's is still to come.
-    const FINDING: [(&str, &str, Cpus, PageEdit); 9] = [
-        ("map", "unmap_page", Cpus::Others, remap_first),
-        ("map", "unmap_span", Cpus::Others, remap_first),
-        ("map_group", "unmap_page", Cpus::Others, |space| {
+    const FINDING: [(&str, &str, Cpus, PageEdit); 15] = [
+        ("map", "unmap_page", Cpus::All, remap_first),
+        ("map", "unmap_span", Cpus::All, remap_first),
+        ("map", "map", Cpus::All, remap_first),
+        ("map_page", "unmap_page", FOUND_EMPTY, map_first_page),
+        ("map_page", "unmap_span", FOUND_EMPTY, map_first_page),
+        ("map_page", "map", Cpus::Others, map_first_page),
+        ("map_group", "unmap_page", Cpus::All, |space| {
             let mut piece = space.piece(space.base, 16);
             // SAFETY: the group lies in the piece; no frame is real.
             let group = unsafe { piece.map_group(space.base, FRAMES + 16 * PAGE, RW, ALL) };
@@ -1565,6 +1766,16 @@ mod tests
         }),
         ("protect", "protect", Cpus::Others, protect_first),
         ("protect", "map", Cpus::Others, protect_first),
+        ("protect in a piece", "protect", Cpus::All, |space| {
+            // SAFETY: the page is the edit's.
+            let protected = unsafe { space.piece(space.base, 1).protect(space.base, RO) };
+            protected.expect("a protect");
+        }),
+        ("protect in a piece", "map", Cpus::All, |space| {
+            // SAFETY: the page is the edit's.
+            let protected = unsafe { space.piece(space.base, 1).protect(space.base, RO) };
+            protected.expect("a protect");
+        }),
         ("unmap_page", "unmap_if_phys", Cpus::Others, unmap_first),
         ("unmap_span", "unmap_page", Cpus::All, |space| {
             space.piece(space.base, 1).unmap_span(EmptyTables::Keep);
@@ -1756,7 +1967,7 @@ mod tests
     {
         const AT: u64 = 0x4000_0000;
         let ranged = |pages| Flush::Pages { base: AT, pages };
-        for owed in [Owed::LeavesElsewhere, Owed::Leaves]
+        for owed in [Owed::LeavesHere, Owed::LeavesElsewhere, Owed::Leaves]
         {
             for per_va in [PerVa::Leaf, PerVa::LeafAndTables]
             {

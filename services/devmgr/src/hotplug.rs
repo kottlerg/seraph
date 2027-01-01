@@ -189,9 +189,8 @@ pub struct Hotplug
     /// The control thread's job notification, which the poller signals
     /// with each job it posts.
     job_note: u64,
-    /// The poller's channels, of slots to manage and of the slots whose
-    /// removal job completed; `None` until the first slot is managed and the
-    /// poller started.
+    /// What the control thread shares with the poller; `None` until the first
+    /// slot is managed and the poller started.
     poller: Option<Poller>,
     /// The jobs' channel, which the poller and [`Hotplug::post_acpi`] post
     /// on.

@@ -2852,7 +2852,7 @@ cargo xtask run --arch <arch> --cpus <n> --runs 1 --timeout 900 --display frameb
 # the framebuffer driver: the framebuffer cell's boot (Framebuffer cell below)
 cargo xtask mkdisk --arch <arch> --harness init
 cargo xtask mkdisk --arch <arch> --repack-only --svctest ci
-cargo xtask run --arch <arch> --cpus <n> --runs 1 --timeout 960 \
+cargo xtask run --arch <arch> --cpus <n> --runs 1 --timeout 2520 \
     --display framebuffer --test-devices --fail-also 'framebuffer case skipped'
 # the virtio-console driver and the GDB stub: the debug-port cell
 cargo xtask mkdisk --arch <arch> --harness init

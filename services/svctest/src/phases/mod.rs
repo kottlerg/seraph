@@ -84,6 +84,11 @@
 //!     of the instance that one started, and they stay ended.
 //! 22. [`logd_handover`] first after [`fixtures`]: it reads two lines of logd's
 //!     start from logd's history, which later phases' lines could evict.
+//! 23. [`timed::silent_start`] just before [`vfsd_held_disk`] and
+//!     [`timed::silent_answer`] just after it: the timed the first starts waits
+//!     60 s for its clock before it serves, which passes while that phase holds
+//!     the disks for 65 s. Both need the disks or the console, so neither runs
+//!     inside the hold.
 //!
 //! ### Concurrent group
 //!
@@ -326,7 +331,9 @@ fn fs_driver_phases(out: &mut Vec<Phase>)
 fn device_phases(out: &mut Vec<Phase>)
 {
     out.extend_from_slice(devmgr_sleep::phases());
+    out.extend_from_slice(timed::silent_start());
     out.extend_from_slice(vfsd_held_disk::phases());
+    out.extend_from_slice(timed::silent_answer());
     out.extend_from_slice(swap_sleep::phases());
     // After the device phase has been shown to work with no sleep in it, the
     // way back from an attempt before the sleep itself.

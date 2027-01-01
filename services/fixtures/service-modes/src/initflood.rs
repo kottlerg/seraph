@@ -14,7 +14,7 @@
 //! hint before it sends again, as the protocol has a sender do. An init-logd
 //! that kept no budget would refuse nothing and meet the whole flood; one that
 //! keeps it is sent a message whenever it has room for one, and the threads
-//! leave the CPU to the boot in between.
+//! leave the CPU to the boot while it has none.
 //!
 //! The fixture registers no display name and says in every message that it did
 //! (`ipc::stream_labels::SENDER_NAMED`): init-logd takes such a message, and

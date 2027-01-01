@@ -1560,6 +1560,7 @@ mod tests
             (NsError::InvalidOffset, NsError::IoError.as_label()),
             (NsError::IoError, NsError::IoError.as_label()),
             (NsError::Busy, NsError::Busy.as_label()),
+            (NsError::Held, NsError::Held.as_label()),
         ]
         {
             let mut dir = ListDir {

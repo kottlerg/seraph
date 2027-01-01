@@ -502,6 +502,9 @@ fn run_lane(
         cmd.env(crate::host_lock::LANE_LOCK_DIR_ENV, lock);
         let case_start = Instant::now();
         let echoed = run_echoed(cmd, &format!("[lane {n}]"), &log)?;
+        // As it ends, so that an interrupt of a later case takes nothing from
+        // it.
+        super::cases::record_case(name, &echoed.passed.then_some(()).ok_or(()));
         ran.push(Ran {
             name,
             passed: echoed.passed,
@@ -592,6 +595,8 @@ pub fn run(
         ));
         populate(&ctx.root, &dirs.root(n), &sources)?;
     }
+    // The lanes compile from their copies, and hold no record of their own.
+    crate::run_record::copied_tree();
     let results: Vec<Result<(Vec<Ran>, f64)>> = std::thread::scope(|scope| {
         let handles: Vec<_> = split
             .iter()

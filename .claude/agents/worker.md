@@ -279,9 +279,9 @@ The review is the `pr-reviewer` and `pr-auditor` run of § Review, never a deleg
   of its phases leaves the next phase's brief (the approved mechanism, the PR grouping, the call
   sites) as a comment on that Issue. No other PR leaves a handover plan.
 - Fill `.github/pull_request_template.md` completely. The Validation section names the validated
-  head, says when later commits are comment-only or Markdown-only, and lists each owed local
-  host run with its `--runs` count, outcome and head, or says that none is owed and why. Until
-  the host runs exist it says "pending".
+  head, says when later commits are comment-only or Markdown-only, and says which local host
+  runs are owed, or that none is and why, above the runs report the command writes. Until the owed
+  host runs exist it says "pending".
 - A finding off the review surface is recorded, never dropped, on the Issue
   docs/conventions.md § Recording findings names. When the scope has no rolling Issue, draft one
   and name its path; the orchestrator files it.
@@ -290,9 +290,11 @@ The review is the `pr-reviewer` and `pr-auditor` run of § Review, never a deleg
 
 Local validation uses one shared host. The commands that load it apply its launch rules
 themselves (`xtask/README.md` § Host launch rules): a build or a boot the rules refuse fails
-before it starts, naming the load read and its limit or what is in the way. State, for each run
-the PR body's `## Validation` section reports, that its command was admitted. Tell the command
-what the run is:
+before it starts, naming the load read and its limit or what is in the way. Each run is recorded by
+its command, and the PR body carries the report `cargo xtask runs-report` makes of the records: make
+it again after each run, and write no line of it yourself. A run counts at the commit its image was
+built from, so commit before the build whose boot is to count; a boot of an edited tree's image is
+for you alone. Tell the command what the run is:
 
 - A build (`cargo xtask build`, `cargo xtask clean`, `cargo xtask test`,
   `cargo xtask compare-images`), and a boot of 4 vCPUs or fewer, a run docs/testing.md
@@ -326,10 +328,9 @@ overwrites them. When the failure matches an open Issue, or a process was killed
 signature you cannot explain, record the copied log's path in your status (§ Reporting) before
 the re-run.
 
-Run every command through `cargo xtask`. Boot with
-`cargo xtask run --arch <a> --runs 1 --timeout <s>`, which boots the same sysroot as the
-`cargo xtask run` that `.claude/CLAUDE.md` § Validation names and judges the same pass marker, with
-a bound. Run `cargo xtask clean` between architectures.
+Run every command through `cargo xtask`. Boot with `cargo xtask run --arch <a> --runs 1 --timeout
+<s>`, which judges the boot's terminal pass marker under a bound; docs/testing.md § Coverage tiers
+gives each owed run's command. Run `cargo xtask clean` between architectures.
 
 Orchestrated:
 
@@ -340,15 +341,13 @@ Orchestrated:
   the grant: the host stays locked until it clears the grant, and it can do that in any turn.
 - Run every build and boot under `nice -n 10` where the platform has it.
 - Sync onto `master` only when the orchestrator says `master quiet`, right before the validation
-  runs. A sync is a merge of `master`, never a rebase; its subject is
-  `<scope>: merge master into the <kind> branch`, `<kind>` being the branch's prefix.
-  docs/conventions.md § Syncing with `master` says what a sync owes: green CI on the synced head
-  always, and the validation set and a run with the reviewer again only when the incoming diff
-  restricted to your PR's files is not comment-only (docs/testing.md § Coverage tiers), or the merge
-  has a conflict. Otherwise the sync owes an auditor-only run, the validated head stands, and the
-  body says that the incoming diff touches none of the PR's files, or that its change to them is
-  comment-only. A PR whose files `master` has not changed since its merge base, apart from Markdown
-  that may merge without a sync, merges without a sync when the other conditions of
+  runs. A sync is a merge of `master`, never a rebase; its subject is `<scope>: merge master into
+  the <kind> branch`, `<kind>` being the branch's prefix. docs/conventions.md § Syncing with
+  `master` says what a sync owes: green CI and a `delta` run with the reviewer at the synced head,
+  always, and the validation set and an audit again only when the merge resolved a conflict in code.
+  Otherwise the validated head and the audit stand, and the body needs no edit, unless the sync owes
+  a proof run (below). A PR whose files `master` has not changed since its merge base, apart from
+  Markdown that may merge without a sync, merges without a sync when the other conditions of
   docs/conventions.md § Syncing with `master` hold too: one merge base, GitHub's `MERGEABLE`, and a
   `master` tip that admits the merge (a green CI run, or a batch with room, docs/conventions.md § CI
   Gating). The gate names the condition that fails. A `gate-includes-master` refusal that asks for a
@@ -361,14 +360,15 @@ Orchestrated:
 Standalone, there is no grant: the commands' launch rules are the whole protocol, and you sync
 yourself before the validation runs.
 
-The validation set is `cargo xtask test`, `cargo xtask lint-docs`, then on both architectures
-`cargo xtask build` and the boots the change sits on: ktest for `core/` and `shared/`, svctest
-and usertest for services and runtimes (recipes: docs/testing.md § Gating, `xtask/README.md`).
-Run the three coverage screens of § Coverage tiers on your own diff and state which local host
-runs they owe, each at `--runs 1`. An owed run that fails or hangs blocks: report it with the
-log before any re-run, apart from the one re-run alone above. A PR that states a performance
-purpose (docs/testing.md § Benchmarks) owes that section's host-mode runs too, under a timing
-grant. A documentation-only or comment-only PR owes `cargo xtask lint-docs` only.
+The validation set is what docs/testing.md § Coverage tiers, What a PR runs locally, says: no build
+or boot that CI makes is in it. Run the three coverage screens of § Coverage tiers on your own diff
+and state which local host runs they owe, each at `--runs 1`. An owed run that fails or hangs
+blocks: report it with the log before any re-run, apart from the one re-run alone above. The runs a
+sync can owe are the validation set after a conflict in code, and, with no conflict, a proof run
+whose harness the sync changed: `cargo xtask pr-check <N>` names it (`pr-proof-runs`), the run owes
+the runs report made again, and no audit (docs/conventions.md § Syncing with `master`). A PR that
+states a performance purpose (docs/testing.md § Benchmarks) owes that section's host-mode runs too,
+under a timing grant.
 
 ## Review
 
@@ -385,8 +385,8 @@ skill describes at once, while CI runs (docs/conventions.md § Pre-merge review)
 without waiting for the CI of the head it replaces. A red CI is read and fixed as a defect, and
 its fix owes what the delta rules say. Before every run:
 
-- Refresh the PR body to the head the run reviews: the validated head, the Validation report,
-  the Acceptance ticks, every claim.
+- Refresh the PR body to the head the run reviews: the validated head, the runs report
+  (`cargo xtask runs-report`), the Acceptance ticks, every claim.
 - Run `cargo xtask pr-check <N>` and fix what it reports, so the audit spends its run on what
   needs a reader. While the body reports a run as pending, make the run with the reviewer alone
   (the `pr-review` skill § The run); the audit follows once the runs are reported.
@@ -396,12 +396,16 @@ After every run:
 - `git status -sb`: a reviewer can leave the worktree on a detached HEAD, and a push from there
   moves nothing.
 - `BLOCKING ISSUES`: fix every defect on the surface in one batch. A batch that changes
-  non-comment code re-owes the validation set, so batch before the host runs. The next run is
-  a `delta` run that judges only the fixes and the fix diff (docs/conventions.md § Rounds).
+  non-comment code re-owes the validation set, each local host run under its own rule
+  (docs/testing.md § Coverage tiers, When the runs are owed), so batch before the host runs. The
+  next run is a `delta` run that judges only the fixes and the fix diff (docs/conventions.md
+  § Rounds).
 - Record every out-of-bound defect the run lists (docs/conventions.md § Recording findings) in
   the same pass. A fix round ticks the recorded items it fixes.
 - `AUDIT FAIL`: fix each item (`gh pr edit`, `cargo xtask issue-edit`, or a commit) and re-run
   the audit.
+- A `Body wording` item of an audit that passed: correct the words it names and no fact the body
+  states, before the gate. It owes no new audit (docs/conventions.md § Pre-merge review).
 - A contested finding goes to the orchestrator, which decides it, a major change waiting for the
   maintainer's approval (docs/conventions.md § Contested findings). Do not waive or rule on a
   finding yourself.
@@ -425,23 +429,23 @@ use them.
 
 You are at the gate when `cargo xtask pr-check <N> --gate` passes: CI green, the head includes
 `master` at a tip that admits its merge (docs/conventions.md § CI Gating) or meets the conditions
-to merge without it (§ Syncing with `master`), and a run record for the head
-has `AUDIT PASS`, no failed agent, and a verdict of `READY TO MERGE` (docs/conventions.md §
-Pre-merge review). When the gate fails only because `master`'s batch is full (`gate-base-green`
-names the run to wait for), or the orchestrator sends `master pending <run id>`, await that run
-inside one script
-(`gh run watch <run id>`, which ends whatever the run concludes), run the gate again, and hand back
-the gate report with its result line, passing or failing: a red or cancelled run is the
-orchestrator's to act on. A passing gate report carries the merge command
-`gh pr merge <N> --merge --delete-branch`. The merge is the orchestrator's, on a gate it has
-verified; standalone, it is made on the maintainer's instruction.
+to merge without it (§ Syncing with `master`), and a run record for the head has no failed agent, a
+verdict of `READY TO MERGE`, and `AUDIT PASS`, its own or that of an earlier audit that stands over
+the syncs since (docs/conventions.md § Pre-merge review). When the gate fails only because
+`master`'s batch is full (`gate-base-green` names the run to wait for), or the orchestrator sends
+`master pending <run id>`, await that run inside one script (`gh run watch <run id>`, which ends
+whatever the run concludes), run the gate again, and hand back the gate report with its result
+line, passing or failing: a red or cancelled run is the orchestrator's to act on. A passing gate
+report carries the merge command `gh pr merge <N> --merge --delete-branch`. The merge is the
+orchestrator's, on a gate it has verified; standalone, it is made on the maintainer's instruction.
 
 ## Composition check
 
 After your PR merges, the orchestrator sends you `composition check <merge>` when the merge
-shares a file with another merge since the previous release tag: run one
+is not Markdown-only and shares a file with another merge since the previous release tag: run one
 `pr-reviewer` as docs/conventions.md § Composition check describes, giving it the merge, the
 previous release tag, and that it is a composition check, and save its prose as
 `target/xtask/review/pr<N>/composition-<merge>.md`. Hand back its verdict line. A
 defect it reports is fixed in a new PR on a new branch cut from `master`, which you drive as
-this file describes; a defect in work an open Issue names is recorded there.
+this file describes, or recorded for a collecting PR when docs/conventions.md § Recording findings
+says so of its Markdown-only correction; a defect in work an open Issue names is recorded there.

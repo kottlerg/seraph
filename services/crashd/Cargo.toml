@@ -19,6 +19,8 @@ byte-size = { path = "../../shared/byte-size" }
 core-file = { package = "crashd-core-file", path = "core-file" }
 # The report block's emitter and the stack walk, host-tested there.
 crash-report = { path = "../../shared/crash-report" }
+# How a core's writes tell a disk a sleep holds from a server that failed.
+held-disk = { path = "../../shared/held-disk" }
 ipc = { path = "../../shared/ipc" }
 # Which faults crashd holds for want of memory, and how each hold ends,
 # host-tested there.

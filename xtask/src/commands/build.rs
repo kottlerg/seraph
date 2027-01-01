@@ -12,6 +12,7 @@ use std::process::Command;
 use crate::error::{Context, Result, bail};
 
 use crate::arch::Arch;
+use crate::built_from::{self, Installs};
 use crate::cli::{BuildArgs, BuildComponent};
 use crate::context::{Context as BuildContext, Profile};
 use crate::layers::{self, Layer};
@@ -866,6 +867,16 @@ pub fn run(ctx: &BuildContext, args: &BuildArgs) -> Result<()>
 
     check_ktest_options(args)?;
 
+    // The sysroot says what it was built from only once the build succeeds.
+    let building = built_from::begin_build(
+        ctx,
+        match args.component
+        {
+            BuildComponent::All => Installs::Every,
+            BuildComponent::Boot | BuildComponent::Spec(_) => Installs::Component,
+        },
+        crate::run_record::command_line(&ctx.root),
+    )?;
     match args.component
     {
         BuildComponent::Boot => build_boot(ctx, args)?,
@@ -890,6 +901,7 @@ pub fn run(ctx: &BuildContext, args: &BuildArgs) -> Result<()>
     }
 
     sysroot::record_arch(ctx, args.arch)?;
+    built_from::end_build(ctx, building)?;
     let profile = args.profile().dir_name();
     step(&format!("Build complete ({}, {})", args.arch, profile));
     Ok(())

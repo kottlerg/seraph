@@ -310,9 +310,9 @@ before it launches the services that write the console through the serial driver
 | 7 | A signal-only Notification of svcmgr's, signalled with one bit per step of logd's start: its owner thread started, its console writers open, its owner's gate open (see [`docs/handover-protocol.md`](docs/handover-protocol.md) § Startup ordering). Absent when svcmgr has none |
 | 8 | A `Memory` cap carrying Map and Write over the persistent-store region, derived with `RIGHTS_MEM_MAP_RW` from the source init endows svcmgr (to keep the persistent-store ring; see [`docs/sinks.md`](docs/sinks.md) § Persistent store). Absent when the boot has no region |
 
-logd registers its death-EQ with procmgr before the handover pull, keeps the two class SENDs and its
-mapping of the persistent-store region for its lifetime, deletes the `timed` SEND once it has read
-the wall clock or stopped asking, and deletes the Notification once it has signalled it (see
+logd registers its death-EQ with procmgr before the handover pull, keeps the two class SENDs, the
+`timed` SEND and its mapping of the persistent-store region for its lifetime, and deletes the
+Notification once it has signalled it (see
 [`docs/handover-protocol.md`](docs/handover-protocol.md) § Startup ordering and
 [`docs/ipc-interface.md`](docs/ipc-interface.md) § Bootstrap caps).
 

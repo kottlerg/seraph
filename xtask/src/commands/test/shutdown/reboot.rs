@@ -79,23 +79,7 @@ const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// the boot.
 pub(super) fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
 {
-    let services = ctx.sysroot.join("system/config/svcmgr");
-    let staged = services.join("services").join(RECIPE);
-    let source = services.join("tests").join(RECIPE);
-    // Read before staging, so a failed staging repack cannot change the
-    // layout the restore writes.
-    let layout = crate::disk::current_layout(ctx)?;
-    std::fs::copy(&source, &staged)
-        .with_context(|| format!("staging {} as {}", source.display(), staged.display()))?;
-    let booted = crate::disk::create_disk_image(ctx, args.arch, layout)
-        .and_then(|()| boot(ctx, args, layout));
-    // Restore first, and surface its failure ahead of the boot's: a recipe
-    // left staged would reset every later boot.
-    std::fs::remove_file(&staged)
-        .with_context(|| format!("removing {}", staged.display()))
-        .and_then(|()| crate::disk::create_disk_image(ctx, args.arch, layout))
-        .context("restoring the disk images without the fixture")?;
-    booted?;
+    super::with_fixture(ctx, args, RECIPE, |layout| boot(ctx, args, layout))?;
     step("reboot test: PASS (the fixture's REBOOT reset the machine)");
     Ok(())
 }

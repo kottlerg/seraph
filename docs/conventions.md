@@ -270,13 +270,32 @@ result. A fix round is pushed, and its run started, without waiting for the CI o
 replaces. A red CI is read and fixed as before, and what its fix owes follows § Rounds and
 § Auditor-only run. The merge condition still needs green CI at the head.
 
-A run MAY be made with the reviewer alone while the PR body's `## Validation` section reports
-a build, a boot, or an owed local host run as pending, since an audit of that head would fail
-on that report alone. Its record is a `full` or `delta` record that states the audit as not
-run (`audit_verdict` `NOT RUN`, `audit` `null`). The audit that run leaves owed is made once
-the runs are reported: with the next run when a fix round has moved the head, and otherwise
-alone at the same head, as an `audit` record there that completes the run and carries its
-verdict and findings.
+A run MAY be made with the reviewer alone in two cases. Its record is a `full` or `delta` record
+that states the audit as not run (`audit_verdict` `NOT RUN`, `audit` `null`).
+
+- The PR body's `## Validation` section reports a local run as pending, since an audit of that
+  head would fail on that report alone. The audit that run leaves owed is made once the runs are
+  reported: with the next run when a fix round has moved the head, and otherwise alone at the same
+  head, as an `audit` record there that completes the run and carries its verdict and findings.
+- Only syncs moved the head since a run whose audit passed, and that audit stands
+  (§ Syncing with `master`).
+
+An audit finding is a wording finding when correcting it changes the words of the PR body and none
+of the facts the audit checks: a box, an Issue reference or closure, a commit, a head, a command, a
+count, an outcome, which runs are owed, and what the change does. The auditor decides which a
+finding is, never the PR's author, and lists the wording findings in a section of their own that
+does not fail the audit. Each MUST be corrected in the body before the merge, and the correction
+owes no new audit run. An edit of the body that changes one of those facts after the audit owes the
+audit again. What this gives up: nobody but the gate's reader reads the corrected words before the
+merge.
+
+The runs report (§ PR-body checklist discipline) is made from the run records by a command, so the
+audit reads it as fact and not as prose. What the audit judges is the host runs in it: whether they
+are the ones the PR owes, at heads that cover the merge head, and whether each outcome that is not a
+pass blocks. The report states the digest of those rows, the audit's record states the digest the
+audit read, and the merge gate refuses an audit whose digest is not the report's now. So a host run
+made, or a run that failed, after the audit owes the audit again, and a passing proof or fuzz run
+made after it owes only the report's refresh, since a script checks those two kinds.
 
 The reviewer verdict is:
 
@@ -285,10 +304,10 @@ The reviewer verdict is:
 
 A PR meets the merge condition when its CI is green, its head contains `master` at a tip that
 admits its merge (§ CI Gating) or meets the conditions to merge without it (§ Syncing with
-`master`), and the last
-run at its head is a completed run (one with the reviewer and the auditor, a run of the
-reviewer alone that its audit has completed, or the auditor-only run of § Auditor-only run)
-with no failed agent, `AUDIT PASS`, and the reviewer verdict `READY TO MERGE`.
+`master`), and the last run at its head is a completed run (one with the reviewer and the auditor, a
+run of the reviewer alone that its audit has completed or over which an earlier audit stands, or the
+auditor-only run of § Auditor-only run) with no failed agent, `AUDIT PASS`, and the reviewer verdict
+`READY TO MERGE`.
 
 A PR MUST NOT merge before it meets the merge condition. `cargo xtask pr-check <N> --gate`
 checks the part of the condition a script can decide and names the rest for its reader, the
@@ -333,9 +352,8 @@ A fix round MAY be followed by an auditor-only run, the closure audit alone, whe
 
 - the last run with the reviewer completed with no failed agent;
 - the round's delta (from the head that run reviewed to the new head) is documentation or
-  comments only, as [testing.md](testing.md#coverage-tiers) § Coverage tiers defines it, apart
-  from the incoming diff of a sync that owes no run with the reviewer (§ Syncing with
-  `master`).
+  comments only, as [testing.md](testing.md#coverage-tiers) § Coverage tiers defines it, and holds
+  no sync, which owes a run with the reviewer (§ Syncing with `master`).
 
 The audit checks the PR body's claims, the recording of findings, the validated head, and the
 closing conditions at the new head. Since no code read covers a changed comment or document in
@@ -349,8 +367,8 @@ The audit states the reviewer verdict: that of the last run with the reviewer, r
 delta's fixes. It is `READY TO MERGE` when the delta fixes every defect that run left on the
 surface, and `BLOCKING ISSUES` otherwise.
 
-Any later delta that changes anything but documentation or comments, or that holds a sync
-owing a run with the reviewer, takes a run with the reviewer.
+Any later delta that changes anything but documentation or comments, or that holds a sync, takes a
+run with the reviewer.
 
 The auditor applies the checks of this run, and those of the audit that completes a run of the
 reviewer alone (§ Pre-merge review), only when its invocation names that run kind in the fixed
@@ -379,37 +397,41 @@ previous release tag, the PR syncs before it merges, under the rules below; the 
 `gate-includes-master` refusal names which. A Markdown file that both changed and that merges clean
 owes no sync: the merge combines the two edits without anyone reading them together, so two edits
 that contradict each other in one document are caught by the composition check after the merge
-(§ Composition check), which reads the files two merges since the previous release tag share. A
-shared Markdown file that `master` changed before that tag is outside its reach, so it owes a sync.
+(§ Composition check), which reads the files two merges since the previous release tag share, or,
+for a Markdown-only merge, which owes no such check, by the release review, which reads the merges
+since that tag. A shared Markdown file that `master` changed before that tag is outside the reach of
+both, so it owes a sync.
 `master`'s change holds every merge of the batch that the PR's head does not contain, so a PR joins
 a batch only when no merge of it before the PR's own shares a file with it under these rules, apart
 from a merge the head contains, which a sync built the head with; two PRs that share only Markdown
 may both join a batch when the second still merges clean onto the tip that holds the first.
 `cargo xtask pr-check <N> --gate` checks these conditions and prints which case held.
 
-A sync is a merge of `master` into the PR's branch, and its incoming diff is what that merge
-brings in: the diff from the PR's merge base with `master` before the sync to its merge base
-after it.
+A sync is a merge of `master` into the PR's branch. Whatever it brings in, it owes two things at
+the synced head:
 
-- Every sync owes a passing CI run on the synced head, which boots the cells the PR's change
-  owes there (§ CI Gating).
-- What else a sync owes is judged on its incoming diff restricted to the files the PR's own
-  diff touches (`git diff <merge base before> <merge base after> -- <the PR's files>`); the rest
-  of the incoming diff, in files the PR does not touch, does not count. When that restricted
-  diff alters, Markdown aside, anything but comment lines, or a file a build embeds (it is not
-  comment-only as [testing.md](testing.md#coverage-tiers) § Coverage tiers defines a
-  comment-only change), or when the merge resolves a conflict, the sync owes the PR's own
-  validation again at the synced head (the builds and boots its `## Test plan` reports) and a
-  run with the reviewer over the sync.
-- Any other sync, whose restricted incoming diff is empty or changes only Markdown or comment
-  lines and no file a build embeds, owes an auditor-only run (§ Auditor-only run) beside its CI
-  run. The validated head before it stands, and the PR body's `## Validation` section states
-  that the incoming diff touches none of the PR's files, or that its change to them is
-  comment-only.
+- a passing CI run, which boots the cells the PR's change owes there (§ CI Gating);
+- a `delta` run with the reviewer, which judges the sync as § Rounds says.
 
-The local host runs of [testing.md](testing.md#coverage-tiers) § Coverage tiers keep their own
-rule (When the runs are owed): a sync that leaves the PR's own changes to a run's surface as
-they were owes no such run again.
+The validated head before the sync stands, and so does an audit that passed at an earlier head when
+only syncs lie between that head and the synced one, so the run MAY be of the reviewer alone
+(§ Pre-merge review). Neither stands over a sync whose merge resolved a conflict in code: that sync
+owes the PR's validation set ([testing.md](testing.md#coverage-tiers) § Coverage tiers, What a PR
+runs locally) again at the synced head, each local host run under its own rule (When the runs are
+owed), and an audit of the new report. A conflict is in code when git's merge of the sync's two
+parents (`git merge-tree --write-tree`) reports it in any file but Markdown that no build embeds.
+
+One run a sync can owe with no conflict at all is a proof. A harness the PR owes a local run of
+(§ PR-body checklist discipline) is proved as the head holds it, and a sync can bring in a change to
+what the harness is made of: a helper, a property function or a constant it reads. Its run is then
+owed again at the synced head, and the runs report is made again with it; the validated head and the
+audit stand, since that run passed and a script checks it. `cargo xtask pr-check` names each such
+harness (`pr-proof-runs`). A fuzz run is owed again only by the PR's own change, which a sync
+without a conflict in code leaves as it was.
+
+What this gives up: a failure that the PR's change and the incoming one cause together, and that no
+CI cell shows, is found at the release host runs and not at the PR; and a claim of the PR body that
+the incoming change makes stale is not audited again.
 
 ### Findings
 
@@ -461,7 +483,7 @@ A delta run raises no new finding on code an earlier round passed: a defect outs
 own change that an earlier run did not report does not affect the verdict, whatever its anchor.
 The reviewer reports it as out of bound, and it is recorded (§ Recording findings).
 
-A run with the reviewer that a sync owes (§ Syncing with `master`) also judges the sync: how
+The run with the reviewer that a sync owes (§ Syncing with `master`) also judges the sync: how
 the incoming change composes with the PR's own change in the files both touch, and any conflict
 the merge resolved.
 
@@ -517,6 +539,13 @@ records a finding is the first of these that applies:
 A defect the release review found and the release ships is recorded as step 3 of § Release
 Production says.
 
+A correction to a PR that has just merged, when it changes only Markdown that no build embeds, MUST
+NOT get a PR of its own: it is recorded as an unticked item on the rolling Issue of its scope, and
+one PR collects that scope's items and ticks them, as any drain does (§ Follow-up Issues). Two
+corrections do not wait for it: one that turns `master`'s CI green again (§ CI Gating), and one that
+§ Release Production step 3 owes a release fix PR. What this gives up: the wrong statement stands on
+`master` until the collecting PR merges.
+
 ### Ledger
 
 A later run of the same PR, delta or full, MUST NOT re-raise a finding an earlier run recorded
@@ -528,15 +557,20 @@ is listed, not counted.
 
 ### Composition check
 
-Each PR passed its own review just before it merged, so the merge is not reviewed again. After
-each merge, one `pr-reviewer` run checks its composition with the other merges since the
-previous release tag: the files the merge's own change (`git diff <merge>^1 <merge>`) shares
-with the change of another first-parent merge since that tag, and in them only whether one
-change breaks an assumption, an invariant, a lock or ordering rule, or a documented contract
-that another relies on. It reports no other defect, and none on code only one PR touched. A
-defect it finds goes to the worker of the merged PR while it still holds the context, and is
-fixed in a new PR; a defect in work an open Issue names is recorded there. The run's report
-is saved as `target/xtask/review/pr<N>/composition-<merge>.md`.
+Each PR passed its own review just before it merged, so the merge is not reviewed again. After each
+merge but a Markdown-only one, one `pr-reviewer` run checks its composition with the other merges
+since the previous release tag: the files the merge's own change (`git diff <merge>^1 <merge>`)
+shares with the change of another first-parent merge since that tag, and in them only whether one
+change breaks an assumption, an invariant, a lock or ordering rule, or a documented contract that
+another relies on. It reports no other defect, and none on code only one PR touched. A defect it
+finds goes to the worker of the merged PR while it still holds the context, and is fixed in a new
+PR, or collected when § Recording findings has its Markdown-only correction collected; a defect in
+work an open Issue names is recorded there. The run's report is saved as
+`target/xtask/review/pr<N>/composition-<merge>.md`.
+
+A Markdown-only merge, one whose own change names only Markdown files that no build embeds, owes no
+composition check. What this gives up: a contradiction it brings into a document another merge
+changed is found at the release review (§ Release Production, step 2), not after the merge.
 
 ### Threat audit
 
@@ -590,44 +624,52 @@ gives the PR-level linear view.
   acceptance rule under "Backlog Tracking" above.
 - Edit via `gh pr edit <N> --body-file <file>` or the web UI.
 - Every PR body MUST state the validated head in its `## Validation`
-  section; for a documentation-only or comment-only delta since that head,
-  it MUST say so (see [testing.md](testing.md#coverage-tiers)), and for a
-  sync since that head that leaves it standing, it MUST say that the
-  incoming diff touches none of the PR's files, or that its change to
-  them is comment-only
-  (§ Syncing with `master`).
-- Every PR body MUST report, in its `## Validation` section, each local host
-  run [testing.md](testing.md#coverage-tiers) § Coverage tiers owes (each
+  section: the head at which its validation set ([testing.md](testing.md#coverage-tiers)
+  § Coverage tiers, What a PR runs locally) last passed. For a documentation-only or comment-only
+  delta since that head, it MUST say so. A sync since that head needs no statement; § Syncing with
+  `master` says whether the head stands.
+- Every PR body MUST carry, in its `## Validation` section, the runs report: the block
+  `cargo xtask runs-report` makes of the records the local runs leave
+  ([xtask/README.md](../xtask/README.md#cargo-xtask-runs-report)), which gives each run's command,
+  the commit it counts at, its outcome and its measurements. No one writes or edits a line of it:
+  it is made again after each run, and `cargo xtask pr-check` fails when it is not what the records
+  give. A run counts at the commit that holds what it ran (the one its image was built from, for a
+  boot), when no tracked file differed from that commit but Markdown that no build embeds. One that
+  counts at no commit of the branch is not in the report and validates nothing of the PR. A run a
+  rule asks for at the merge base (a performance purpose's second set, a fuzz failure shown to
+  predate the change) is of another commit: the prose gives its command, its commit and its outcome.
+- The prose of that section MUST say which local host runs
+  [testing.md](testing.md#coverage-tiers) § Coverage tiers owes (each
   boundary run, the memory variation, and each device cell: the storage cells,
   the no-IOMMU variant, the framebuffer cell, the debug-port cell, and the hotplug cell, per
-  architecture, and the CET and TPM cells on x86_64), with its
-  `--runs` count, its
-  outcome, and the head it ran at (a run the PR does not owe that HANGs or
-  fails as that section allows, with the link to its record), or state that
+  architecture, and the CET and TPM cells on x86_64), or that
   none is owed and why (that the PR's changes outside Markdown are all inert,
   or that its non-inert lines change none of the CPU-count, memory, and device
   surfaces that section names and it states no concurrency-fix purpose as that
-  section defines it). A PR whose lines are inert because its images are
+  section defines it). Of a run the PR does not owe that HANGs or fails as that section allows, it
+  gives the link to its record. A PR whose lines are inert because its images are
   identical (that section's Identical images) quotes the verdict line of
   `cargo xtask compare-images` and gives the head it ran at and the path of
   the report the command wrote; the pre-merge audit reads that report and
   checks its base, its head, its four cells, and its verdict.
 - Every PR body whose PR states a performance purpose, as
   [testing.md](testing.md#benchmarks-bench-cell) § Benchmarks defines it, MUST carry in its
-  `## Validation` section the `cargo xtask bench-check --mode host` report of the host-mode
-  runs that section owes, with their `--runs` count and the head they ran at, and the account
-  that section requires of each measurement whose verdict is not `ok`.
-- Every PR body whose diff adds a proof harness or changes one's body, bounds or `kani::any`
+  `## Validation` section the account that section requires of each measurement whose verdict is not
+  `ok`. The runs report lists those measurements, from the `cargo xtask bench-check --mode host` of
+  the host-mode runs that section owes.
+- Every PR whose diff adds a proof harness or changes one's body, bounds or `kani::any`
   sizes, or its property, as `cargo xtask cells` lists them (`==> local proof runs owed`), MUST
-  report, in its `## Validation` section, the local sizing run of each such harness that
-  [testing.md](testing.md#bounded-verification) § Bounded verification owes: its verification
-  time, the peak resident memory of the run, its unwind bounds, and the head it ran at. That
+  have in its runs report a passing local sizing run of each such harness, as
+  [testing.md](testing.md#bounded-verification) § Bounded verification owes it, at a commit that
+  holds the harness as the head does. That
   run is the PR's proof of the harness: no CI run of a pull request proves one (§ CI Gating).
-  `cargo xtask pr-check` fails when the section does not name such a harness.
-- Every PR body whose change owes local fuzz runs, as `cargo xtask cells` lists them
-  (`==> local fuzz runs owed`, [testing.md](testing.md#fuzzing) § Fuzzing), MUST report in its
-  `## Validation` section each owed target's run at the default count (`cargo xtask fuzz <target>`),
-  its outcome and the head it ran at: no CI run of a pull request fuzzes (§ CI Gating).
+- Every PR whose change owes local fuzz runs, as `cargo xtask cells` lists them (`==> local fuzz
+  runs owed`, [testing.md](testing.md#fuzzing) § Fuzzing), MUST have in its runs report a passing
+  run of each owed target at the default count (`cargo xtask fuzz <target>`), at a commit since
+  which the PR's own change does not reach the target: no CI run of a pull request fuzzes (§ CI
+  Gating). A target whose run fails on a defect of `master` ([testing.md](testing.md#fuzzing) §
+  Fuzzing, Predating defects) is named in the prose with the Issue that records the defect. `cargo
+  xtask pr-check` checks both kinds of run.
 
 ## CI Gating
 
@@ -674,8 +716,8 @@ The batch rule compares files, not behaviour. Two PRs that change different file
 break each other, as a change to a contract in one file breaks its caller in another, and the run
 of neither sees the other's change. The batch's next run is the first to build them together: it
 finds such a defect as a red run of the batch, under the rule above. The composition check of
-§ Composition check still runs after each merge, but it reads only the files two merges share,
-so it does not cover two merges that share none.
+§ Composition check reads only the files two merges share, so it does not cover two merges that
+share none.
 
 A CI run boots the cells its change owes, not every cell. The `select` job of `build-test.yml`
 places each file the change touches by the layer record (`cargo xtask cells`,
@@ -685,14 +727,14 @@ demanding file:
 - A file of the kernel layer owes every cell: the kernel, the bootloader, ktest, the ABI crates,
   and every crate one of them links. So does an input of every build: the toolchain pin,
   `Cargo.lock`, the workflows, and the parts of xtask that build, stage or boot an image.
-- A file of the services layer owes the svctest and usertest cells and the `bench` cell's ubench
-  boots, and no ktest cell. This covers the runtime, the std port, and the crates std links that
-  no kernel-layer crate links.
-- A file of the programs layer owes the usertest cells alone: no ktest or svctest cell and no
-  `bench` cell, since no image but usertest's holds a file of the programs layer
-  ([testing.md § Harnesses](testing.md#harnesses)), and a programs-layer manifest reaches no
-  services binary, since `cargo xtask build` builds each layer in cargo invocations of its own. A
-  crate a service and a program both link is in the services layer.
+- A file of the services layer owes the svctest, one-CPU and usertest cells and the `bench` cell's
+  ubench boots, and no ktest cell. This covers the runtime, the std port, and the crates std links
+  that no kernel-layer crate links.
+- A file of the programs layer owes the usertest cells alone: no ktest, svctest or one-CPU cell and
+  no `bench` cell, since no image but usertest's holds a file of the programs layer ([testing.md §
+  Harnesses](testing.md#harnesses)), and a programs-layer manifest reaches no services binary, since
+  `cargo xtask build` builds each layer in cargo invocations of its own. A crate a service and a
+  program both link is in the services layer.
 - Markdown, the instruction files, and host tooling that no cell runs owe no boot. `host-tests`,
   which runs on every change, lints the host crates as a build job's build does.
 
@@ -734,8 +776,8 @@ A pull request proves its own harnesses and fuzz targets locally instead: a harn
 changes, or whose property its change changes, as `cargo xtask cells` lists them, by the local run
 § PR-body checklist discipline names, and a fuzz target its change reaches (the target, its seeds,
 or the code it fuzzes, as `cargo xtask cells` lists them) by a local run of that target at the
-default count (`cargo xtask fuzz <target>`), reported in the PR body's `## Validation` section with
-its outcome and head ([testing.md](testing.md#fuzzing) § Fuzzing). A proof or a parser defect a
+default count (`cargo xtask fuzz <target>`), in the runs report of the PR's body
+([testing.md](testing.md#fuzzing) § Fuzzing). A proof or a parser defect a
 change brings in elsewhere shows on `kani-fuzz.yml`'s run of the merge, or of a newer tip. A failure
 of that run is a defect of `master`: it is recorded on the rolling Issue of the scope of the failing
 crate or target, or on an Issue of its own, and fixed before the release (§ Release Production).

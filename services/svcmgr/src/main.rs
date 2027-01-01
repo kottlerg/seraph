@@ -174,6 +174,7 @@ fn main() -> !
     // in place before `HANDOVER_COMPLETE` drives reconciliation and any
     // launched consumer resolves them.
     publish_well_known(&mut state.registry, &caps);
+    bounded_file::learn_phases(caps.devmgr_registry);
     classes::configure(
         &mut state.registry,
         caps.devmgr_registry,

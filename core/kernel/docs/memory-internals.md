@@ -398,26 +398,40 @@ frames of the leaves it replaced or cleared. It settles both when it ends, on ev
 order:
 
 1. The invalidation: the `tlb_gen` bump, a local flush where this CPU's is still owed, and the
-   shootdown (§ SMP TLB Shootdown).
+   shootdown (§ SMP TLB Shootdown); or the local flush alone, where no other CPU is owed.
 2. Preemption is enabled again. It is disabled from the edit's start, since a shootdown needs it.
 3. The counts of the old frames fall (§ Frame Map Table).
 
 The order is a matter of types. A frame's release, and the reuse of a table a promotion replaced,
 take a `Flushed`, which only the settling of an edit's invalidation returns.
 
-What an edit owes, each covering the ones before it (`Owed`):
+What an edit owes (`Owed`), each covering the ones before it, but that leaves elsewhere, which only
+a one-page edit owes, do not cover leaves here, which only a piece owes:
 
-- **Nothing**, after a Fresh or a Widen rewrite (§ SMP TLB Shootdown), an unmap or a withdrawal that
-  cleared no leaf, a look for a mapping's pages, or a harvest that split no large leaf. All of these
-  but the harvest owe leaves while an edit whose span meets theirs has its invalidation still to
-  come (below).
-- **Leaves elsewhere**, after a Replace rewrite or a one-page unmap that cleared the page: the
-  span's leaves on every other CPU. The edit flushes the page on this CPU as it writes it.
-- **Leaves**, after a span unmap or a withdrawal that cleared one: the span's leaves on every CPU.
+- **Nothing**, after a Fresh rewrite or a one-page Widen rewrite (§ SMP TLB Shootdown), an unmap or
+  a withdrawal that cleared no leaf, a look for a mapping's pages, or a harvest that split no large
+  leaf. All of these but the harvest owe leaves while an edit whose span meets theirs has its
+  invalidation still to come (below).
+- **Leaves here**, after a Widen rewrite in a piece: the span's leaves on this CPU.
+- **Leaves elsewhere**, after a one-page Replace rewrite or a one-page unmap that cleared the page:
+  the page's leaf on every other CPU.
+- **Leaves**, after a Replace rewrite in a piece, or a span unmap or a withdrawal that cleared a
+  leaf: the span's leaves on every CPU.
 - **Tables**, after a span unmap that freed one: the span's leaves, and the cached entries that
   named the table, on every CPU.
 - **The space**, after a promotion, or a harvest that split a large leaf: every translation of the
   space on every CPU.
+
+A piece flushes no page as it writes it: what this CPU is owed waits for the settling with the rest,
+so a piece makes one invalidation, plus one each time its batch fills (below), and a piece of Fresh
+pages none. Where a CPU may cache a not-present entry (`CACHES_NOT_PRESENT_ENTRIES`: riscv64), its
+access to such a page can fault once, on this CPU as on every other, and the retry of § SMP TLB
+Shootdown answers it. A flush instead would be, above the ceiling below, one of every translation
+the hart holds, to spare a fault on the few pages it touched while they were unmapped.
+
+A one-page edit drops this CPU's translation of its page as it writes the leaf, for one instruction.
+A Fresh page is flushed so only where a CPU may cache its not-present entry: a one-page map often
+answers a fault on that page, which has just put the entry there.
 
 The invalidation of a span takes the narrowest form that covers it (`page_table::edit::flush_for`):
 one page's leaf, under the space's tag; the span page by page, up to `RANGE_FLUSH_CEILING_PAGES`
@@ -488,7 +502,7 @@ more than 32 CPUs edit the space at once.
 A syscall runs with interrupts masked, and the pages of `SYS_MEM_MAP`, `SYS_MEM_UNMAP`,
 `SYS_MEM_PROTECT` and `SYS_MMIO_MAP` are as many as the caller names: up to the Memory object's
 size, or the whole user range for an unmap or a protect, mapped or not. Each page costs a page-table
-walk, a leaf write and a local invalidation. So each call works in the 2 MiB-aligned pieces of
+walk and a leaf write. So each call works in the 2 MiB-aligned pieces of
 `mm::address_space::region_pieces` (`syscall::long_call::in_pieces`), each at most one leaf table,
 `MAPPING_BATCH_PAGES` (512) pages, and between two pieces takes this CPU's pending interrupts
 (`cap::object::interrupt_window`) and reads its return work (`long_call::stops_after_batch`). A call
@@ -499,10 +513,10 @@ switches, stops or delivers ([syscalls.md](syscalls.md) § Continued Syscalls). 
 held from one piece to the next.
 
 - **Leaf pieces.** `SYS_MEM_MAP`, `SYS_MMIO_MAP` and `SYS_MEM_PROTECT` write a piece's leaves page
-  by page in one `Edit` (§ Edits of an Address Space): each page's leaf is written, and invalidated
-  on this CPU, under its own `pt_lock` hold, and the remote invalidation that a replaced or narrowed
-  leaf owes is made once for the piece at its end. `SYS_MEM_MAP`'s mapping loop
-  (`syscall::mem::map_range`) maps a whole 16-page group in one step where it can (§ NAPOT
+  by page in one `Edit` (§ Edits of an Address Space): each page's leaf is written under its own
+  `pt_lock` hold, and the invalidation that replaced, narrowed and widened leaves owe is made for
+  the piece at its end, and once more each time its release batch fills. `SYS_MEM_MAP`'s mapping
+  loop (`syscall::mem::map_range`) maps a whole 16-page group in one step where it can (§ NAPOT
   Contiguity (RISC-V)). A call of one page is an edit of that page: `SYS_MEM_MAP` makes it with
   `Edit::map_page`, `SYS_MEM_PROTECT` with `Edit::protect_page`, and `SYS_MEM_UNMAP` without
   `MEM_UNMAP_RECLAIM_PTS` with `Edit::unmap_page`. A call whose span lies in one piece
@@ -954,11 +968,12 @@ initiator sees it online and waits for it, or its flush follows the entry's edit
 The shootdown is **not** issued unconditionally. Each rewrite is classified as it
 commits (`MapOutcome`):
 
-- **Fresh** (no prior mapping) and **Widen** (same frame, strictly broader rights) skip the remote
-  shootdown. No remote CPU can hold an entry granting more than the live PTE, so the worst case is a
-  spurious fault the page-fault handler resolves by re-walking the live PTE and retrying. Such a
-  rewrite of a page whose Replace on another CPU has its own shootdown still to come issues one too
-  (§ Edits of an Address Space): until then a remote CPU can hold what that one replaced.
+- **Fresh** (no prior mapping) and **Widen** (same frame, no right taken away) skip the remote
+  shootdown. No CPU can hold an entry granting more than the live PTE, so the worst case is a
+  spurious fault the page-fault handler resolves by re-walking the live PTE and retrying, for a user
+  access and for a kernel copy through a user address alike. Such a rewrite of a page whose Replace
+  on another CPU has its own shootdown still to come issues one too (§ Edits of an Address Space):
+  until then a CPU can hold what that one replaced.
 - **Replace** (different frame, or a permission narrowing) issues the synchronous
   shootdown above: a stale entry would alias a freed/reused frame or cache revoked
   rights, which no retry can recover. An `unmap` that clears a leaf is always synchronous.

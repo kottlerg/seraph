@@ -16,6 +16,7 @@ svcmgr-defs = { path = "svc-defs" }
 restart-budget = { path = "../../shared/restart-budget" }
 # The death-queue set and main wait set (`DeathSet`).
 death-set = { path = "../../shared/death-set" }
+held-disk = { path = "../../shared/held-disk" }
 # The init → svcmgr handover endowment wire contract (svcmgr decodes it).
 svcmgr-endowment = { path = "endowment" }
 syscall = { path = "../../shared/syscall" }

@@ -276,7 +276,8 @@ through `QUERY_ENDPOINT`, which refuses a seed-only name and never yields `GRANT
 | `pwrmgr.shutdown` | svcmgr (`pwrmgr.svc` provider) | client-kind SEND on pwrmgr's service endpoint carrying `SHUTDOWN_AUTHORITY` | no |
 | `pwrmgr.deny` | svcmgr (the test `pwrmgr.svc` provider, svctest images and test images only) | client-kind SEND carrying no right on pwrmgr's service endpoint (negative-test twin) | yes |
 | `pwrmgr.shutdown.test` | svcmgr (the test `pwrmgr.svc` provider, svctest images and test images only) | client-kind `SEND\|GRANT` on pwrmgr's service endpoint carrying `SHUTDOWN_AUTHORITY` (seeded by svctest only) | no |
-| `acpid.power` | svcmgr (`acpid.svc` provider) | client-kind SEND on acpid's service endpoint carrying `POWER_AUTHORITY`, gating `SLEEP`, `RESET` and `WAIT_EVENT` (seeded by pwrmgr only) | no |
+| `pwrmgr.suspend` | svcmgr (`pwrmgr.svc` provider) | client-kind SEND on pwrmgr's service endpoint carrying `SUSPEND_AUTHORITY`, gating `SUSPEND` ([power-management.md](../../../docs/power-management.md)) (seeded by svctest and the `shutdown` case's `suspend-press` and `suspend-alarm` fixtures only) | no |
+| `acpid.power` | svcmgr (`acpid.svc` provider) | client-kind SEND on acpid's service endpoint carrying `POWER_AUTHORITY`, gating `SLEEP`, `RESET`, `WAIT_EVENT` and acpid's part of a system sleep (seeded by pwrmgr only) | no |
 | `acpid.power.test` | svcmgr (the test `acpid.svc` provider, svctest images and test images only) | client-kind `SEND\|GRANT` on acpid's service endpoint carrying `POWER_AUTHORITY` (seeded by svctest only) | no |
 | `acpid.deny` | svcmgr (the test `acpid.svc` provider, svctest images and test images only) | client-kind SEND carrying no right on acpid's service endpoint (negative-test twin) | yes |
 | `sessiond.deny` | svcmgr (the test `sessiond.svc` provider, svctest and ubench images only) | client-kind SEND carrying no right on sessiond's service endpoint (negative-test twin; ubench waits on it for sessiond's start) | yes |
@@ -290,8 +291,8 @@ through `QUERY_ENDPOINT`, which refuses a seed-only name and never yields `GRANT
 | `devmgr.shutdown` | svcmgr (minted from the endowed devmgr-registry source) | client-kind SEND on devmgr's registry endpoint carrying `REGISTRY_QUERY_AUTHORITY` and `SHUTDOWN_DEVICE_AUTHORITY` (seeded by pwrmgr only) | no |
 | `devmgr.bind` | svcmgr (minted from the endowed devmgr-registry source) | client-kind `SEND\|GRANT` on devmgr's registry endpoint carrying `REGISTRY_QUERY_AUTHORITY` and `BIND_AUTHORITY`, gating `BIND_DRIVERS`, which moves a directory cap (seeded by svctest only) | no |
 | `devmgr.acpi` | svcmgr (minted from the endowed devmgr-registry source) | client-kind SEND on devmgr's registry endpoint carrying `REGISTRY_QUERY_AUTHORITY` and `ACPI_AUTHORITY`, gating the labels acpid calls (seeded by acpid only) | no |
-| `devmgr.sleep` | svcmgr (minted from the endowed devmgr-registry source) | client-kind SEND on devmgr's registry endpoint carrying `SLEEP_AUTHORITY` alone, gating the steps of a system sleep's device phase ([power-management.md](../../../docs/power-management.md) § Devices) (seeded by svctest's recipes only) | no |
-| `devmgr.phase` | svcmgr (minted from the endowed devmgr-registry source) | client-kind SEND on devmgr's registry endpoint carrying `PHASE_QUERY` alone, gating the question whether a system sleep's device phase is open ([power-management.md](../../../docs/power-management.md) § What a client sees) (seeded by svctest only) | no |
+| `devmgr.sleep` | svcmgr (minted from the endowed devmgr-registry source) | client-kind SEND on devmgr's registry endpoint carrying `SLEEP_AUTHORITY` alone, gating the steps of a system sleep's device phase ([power-management.md](../../../docs/power-management.md) § Devices) (seeded by pwrmgr's recipe and svctest's only) | no |
+| `devmgr.phase` | svcmgr (minted from the endowed devmgr-registry source) | client-kind SEND on devmgr's registry endpoint carrying `PHASE_QUERY` alone, gating the question whether a system sleep's device phase is open ([power-management.md](../../../docs/power-management.md) § What a client sees) (seeded by sessiond, crashd and svctest) | no |
 | `devmgr.class.<stem>` | svcmgr (from the endowed devmgr-registry source, with the badge of a `MINT_CLASS_SEND` reply, one per class file; `<stem>` is the class file's name without `.class`) | class SEND on devmgr's registry endpoint: a badge of its class kind carrying the class file's rights over the class's slot and a holder number of the seed's own ([Device class files](service-definitions.md#device-class-files)) | no |
 | `vfsd.mount` | svcmgr (endowed `MOUNT_AUTHORITY` SEND) | client-kind SEND on vfsd's service endpoint carrying the mount right (`vfsd_labels::authority_badge`) over identity 0 (seeded by svctest and the hotplug-check disk mode) | no |
 | `vfsd.deny` | svcmgr (endowed `DENY_BADGE` SEND) | no-rights (`DENY_BADGE`: client kind, identity 1) SEND on vfsd's service endpoint, the negative-test twin (seeded by svctest only) | no |
@@ -338,7 +339,7 @@ such a right publishes its SEND on that endpoint; the recipe needs no key for it
 the right on the service endpoint. svcmgr creates the shutdown endpoint and holds its original as it
 does the service endpoint's, and on every launch serves the instance a derivation of it carrying the
 receive right alone in the last bootstrap slot, after the [`stop_endpoint`](#stop_endpoint) slot
-(`cap[6]` for sessiond, after its three seeds, its session creator and its stop endpoint). The
+(`cap[7]` for sessiond, after its four seeds, its session creator and its stop endpoint). The
 parser refuses an entry whose rights are served on two endpoints, as
 `sessiond.shutdown:client+operator+shutdown`.
 
@@ -496,7 +497,7 @@ Pager](../../../docs/fault-handling.md#default-system-pager)); the role sets the
 recipe key does. On each launch it also serves the actuator a derivation carrying only the receive
 right of the core-death queue, which the death observers of svcmgr's, memmgr's and procmgr's main
 threads and address spaces post to, in the bootstrap slot after the `seed` caps and after any
-debug-, stop-, entropy- and PMU-authority slots (`cap[5]` for pwrmgr). A derive that
+debug-, stop-, entropy- and PMU-authority slots (`cap[6]` for pwrmgr). A derive that
 fails, or a queue svcmgr could not make, leaves the slot absent. A recipe that declares the key but
 is not recognised is created demand-paged and gets no such slot.
 
@@ -505,8 +506,8 @@ binary            = /system/services/pwrmgr
 restart           = on_failure
 critical          = no
 namespace         = none
-provides          = pwrmgr.shutdown:client+shutdown
-seed              = devmgr.shutdown acpid.power
+provides          = pwrmgr.shutdown:client+shutdown pwrmgr.suspend:client+suspend
+seed              = devmgr.shutdown acpid.power logd.flush sessiond.shutdown devmgr.sleep
 reserve           = yes
 shutdown_actuator = pwrmgr.shutdown
 ```
@@ -624,7 +625,7 @@ instance's own create, and one that starts an app's hidden entry is admitted wha
 instance's identity. svcmgr delivers it in the bootstrap slot after the `seed` caps, after any
 debug-, stop-, entropy- and PMU-authority slots and the shutdown actuator's core-death slot, and
 before the [`stop_endpoint`](#stop_endpoint) slot and the shutdown endpoint's
-([`provides`](#provides)) (`cap[4]` for sessiond, after its three seeds). A launch that fails after
+([`provides`](#provides)) (`cap[5]` for sessiond, after its four seeds). A launch that fails after
 the create deletes it with the rest of the round; svcmgr keeps no copy, so a restart's create mints
 the next instance its own, and the old one names a process that is gone.
 
@@ -688,7 +689,7 @@ the service's first launch and holds its original for the service's life, as it 
 endpoint, so a SEND on it that is still held reaches the next instance. On every launch it serves
 the instance a derivation of it carrying the receive right alone, in the bootstrap slot after the
 `seed` caps, any authority slots and the session creator, before the shutdown endpoint's when it has
-one (`cap[5]` for sessiond, after its three seeds and its session creator), and `LIST_STOP_SOURCES`
+one (`cap[6]` for sessiond, after its four seeds and its session creator), and `LIST_STOP_SOURCES`
 hands a stop-authority holder the stop-badged SEND on this endpoint in place of one on the service
 endpoint. svcmgr publishes no name on it, so the only SENDs on it are those the stop-source list
 hands out. A create or derive that fails fails the launch.
@@ -760,14 +761,13 @@ free pool is at the reserve is declined and kills it, and svcmgr's create of its
 refused while the pool stays there. svcmgr then holds the restart in a memory wait and retries it
 as memory comes free, the death charged to the restart budget once, until the wait's limit of timed
 retries leaves it down ([Restart Protocol § Decision tree](restart-protocol.md#decision-tree), the
-memory wait); a reserve
-service's create procmgr refuses for want of memory leaves it permanently down, and a
-`critical = yes` one shuts the system down, except the log sink's, whose restart waits on any
-failure of its create until `LOG_SINK_RETRY_LIMIT` timed retries leave it down (the same section,
-the log sink's wait). Six recipes of the default image set the key. oomd's lists and stops services
-([services/oomd/docs/operation.md](../../oomd/docs/operation.md)), sessiond's lists and stops
-sessions and jobs ([docs/session-supervision.md](../../../docs/session-supervision.md)), crashd's
-reports, holds and dumps a fault memmgr declined for want of memory
+memory wait); a reserve service's create procmgr refuses for want of memory leaves it permanently
+down, and a `critical = yes` one shuts the system down, except the log sink's, whose restart waits
+on any failure of its create until `LOG_SINK_RETRY_LIMIT` timed retries leave it down (the same
+section, the log sink's wait). Seven recipes of the default image set the key. oomd's lists and
+stops services ([services/oomd/docs/operation.md](../../oomd/docs/operation.md)), sessiond's lists
+and stops sessions and jobs ([docs/session-supervision.md](../../../docs/session-supervision.md)),
+crashd's reports, holds and dumps a fault memmgr declined for want of memory
 ([services/crashd/docs/operation.md](../../crashd/docs/operation.md) § Hold), and logd's receives
 the lines each of the three writes with a synchronous call
 ([services/logd/README.md](../../logd/README.md)), and swapd's writes chunks out at `CRITICAL` and
@@ -775,13 +775,15 @@ restores them ([services/swapd/README.md](../../swapd/README.md)).
 
 A service on the path of a wake from a system sleep is a reserve service too: from the `SUSPEND` of
 the swap disk's driver to its `RESUME`, no page can come back from disk or leave for it, so the
-machine must come back whatever its memory
-([memmgr Memory Pool § Disk tier](../../memmgr/docs/memory-pool.md#disk-tier), **A system sleep**).
-That is why the sixth recipe, pwrmgr's, sets the key and an actuator's must. pwrmgr's pages are
-never evicted without it, since svcmgr creates it pinned, but outside the reserve memmgr refuses its
-growth at the growth floor, which ends it, and its restart waits for memory as above. The cost is a
-reserve service's: with the whole reserve spent, the create of pwrmgr's next instance is refused and
-it stays down for good, where outside the reserve its restart would have waited.
+machine must come back whatever its memory ([memmgr Memory Pool § Disk
+tier](../../memmgr/docs/memory-pool.md#disk-tier), **A system sleep**). That is why pwrmgr's and
+acpid's recipes set the key, and why a shutdown actuator's must: pwrmgr takes the machine through
+the sleep, and acpid prepares the hardware for it and handles its events after the wake, all while
+the disks are held. pwrmgr's pages are never evicted without it, since svcmgr creates it pinned, but
+outside the reserve memmgr refuses its growth at the growth floor, which ends it, and its restart
+waits for memory as above. The cost is a reserve service's: with the whole reserve spent, the create
+of pwrmgr's next instance is refused and it stays down for good, where outside the reserve its
+restart would have waited.
 
 With logd in the reserve, every `critical = yes` service is a reserve node. The rule reaches past
 svcmgr's recipes: the servers a reserve service's restart reads its binary through are reserve nodes

@@ -3,34 +3,41 @@
 
 // services/pwrmgr/src/main.rs
 
-//! Seraph power manager — userspace authority for platform shutdown and
-//! reboot.
+//! Seraph power manager — userspace authority for platform shutdown, reboot
+//! and sleep.
 //!
 //! pwrmgr is a svcmgr-launched provider. It owns the shutdown policy: on
 //! x86-64 it reaches the ACPI sleep and reset registers through acpid, which
 //! runs the AML and holds the FADT's register blocks, and holds one register
-//! of its own, for the core-death power-off below: `PM1a_CNT`'s port block
-//! or, on a hardware-reduced platform, `SLEEP_CONTROL_REG`, either a port it
-//! binds or a page it maps into its address space for its whole life; on
-//! RISC-V it drives SBI SRST through a `SbiControl` derivation it acquires
-//! from devmgr at startup. svcmgr publishes a `SHUTDOWN_AUTHORITY`-badged SEND
+//! of its own, for the core-death power-off below and the kernel's sleep call:
+//! `PM1a_CNT`'s port block or, on a hardware-reduced platform,
+//! `SLEEP_CONTROL_REG`, either a port it binds or a page it maps into its
+//! address space for its whole life; on RISC-V it drives SBI SRST, and has the
+//! kernel make SBI SUSP, through a `SbiControl` derivation it acquires from
+//! devmgr at startup. svcmgr publishes a `SHUTDOWN_AUTHORITY`-badged SEND
 //! (`pwrmgr.shutdown`), and in a svctest or test image its test twins
 //! (`pwrmgr.deny`, no right, and `pwrmgr.shutdown.test`, with `GRANT`), on
 //! pwrmgr's service endpoint; the recipes that seed `pwrmgr.shutdown` hold the
-//! authority, and svcmgr calls it as the shutdown actuator. A second thread
-//! waits on acpid for the power button and powers the platform off when it is
-//! pressed ([`power_button`]).
+//! authority, and svcmgr calls it as the shutdown actuator. It publishes a
+//! `SUSPEND_AUTHORITY`-badged one too (`pwrmgr.suspend`), whose holder may have
+//! the machine sleep ([`system_sleep`]).
+//!
+//! Its threads: the main thread, which holds the core-death power-off and waits
+//! for what asks for it ([`stand_by`]); [`WORKERS`] receivers, which serve the
+//! requests ([`serve`]), more than one so that a `SHUTDOWN` is served while a
+//! sleep is under way; and one that waits on acpid for the power button and
+//! powers the platform off when it is pressed ([`power_button`]).
 //!
 //! As the shutdown actuator pwrmgr also owns the death of the core set
 //! (docs/supervision.md § Core Set and System Death): svcmgr serves it a
 //! receive-only derivation of the core-death queue, which the death observers
 //! of svcmgr's, memmgr's and procmgr's main threads and address spaces post
-//! to, and pwrmgr waits on that queue beside its service endpoint. An entry
-//! is a core death, and pwrmgr powers the platform off at once: svcmgr
-//! creates it pinned, so it takes no page fault, and the power-off allocates
-//! nothing ([`pwrmgr::guard`]) and logs nothing, and the one service it calls
-//! is logd's flush barrier, for at most logd's stall bound, whose failure or
-//! silence only ends that wait, so it holds no matter which member died.
+//! to, and pwrmgr's main thread waits on that queue. An entry is a core death,
+//! and pwrmgr powers the platform off at once: svcmgr creates it pinned, so it
+//! takes no page fault, and the power-off allocates nothing ([`pwrmgr::guard`])
+//! and logs nothing, and the one service it calls is logd's flush barrier, for
+//! at most logd's stall bound, whose failure or silence only ends that wait, so
+//! it holds no matter which member died.
 //!
 //! Before a requested power-off or reset (a `SHUTDOWN`, a `REBOOT` or the
 //! power button) pwrmgr ends every operator session, through its
@@ -57,18 +64,25 @@
 mod arch;
 mod caps;
 mod power_button;
+mod system_sleep;
 
+use arch::current::{Actuator, PowerOff};
 use core::sync::atomic::{AtomicU64, Ordering};
-use ipc::gate::gate;
+use ipc::gate::Admitted;
 use ipc::log_flush::Flush;
 use ipc::pwrmgr_labels::Op;
+use ipc::recv_guard::RecvGuard;
 use ipc::reply;
-use ipc::serve::{Reply, next_request};
+use ipc::serve::Reply;
 use ipc::{IpcMessage, pwrmgr_errors, pwrmgr_labels, sessiond_labels};
 use pwrmgr::guard::AllocGuard;
+use pwrmgr::suspend::Presses;
+use recv_pool::RecvPool;
 use std::alloc::System;
 use std::os::seraph::startup_info;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use system_sleep::Sleep;
 
 /// pwrmgr's allocator, guarded so the core-death power-off can check that it
 /// allocates nothing ([`core_died`]).
@@ -152,97 +166,140 @@ fn main() -> !
     // could not be resolved; pwrmgr still serves so callers get a clean
     // error rather than a hung ipc_call.
     let actuator = arch::current::resolve(&bootstrap, ipc_buf);
-    if let Some(act) = &actuator
+    let power_off = arch::current::resolve_power_off(actuator.as_ref(), ipc_buf);
+    let wait = arm_power_off(bootstrap.core_death, power_off.as_ref());
+    let sleep = power_off
+        .as_ref()
+        .filter(|_| bootstrap.devmgr_sleep != 0 && bootstrap.acpid_power != 0)
+        .map(|power_off| Sleep {
+            devmgr: bootstrap.devmgr_sleep,
+            acpid: bootstrap.acpid_power,
+            authority: power_off.sleep_authority(),
+        });
+    if sleep.is_none()
     {
-        power_button::watch(bootstrap.acpid_power, *act);
+        std::os::seraph::log!(warn: "no system sleep: a seed or its register is missing");
+    }
+    let power = Arc::new(Power {
+        actuator,
+        sleep,
+        presses: Mutex::new(Presses::new()),
+        ending: Mutex::new(()),
+        main_thread: wait.as_ref().map_or(0, |wait| wait.power_off),
+    });
+
+    let served = Arc::clone(&power);
+    let pool = RecvPool::new(
+        bootstrap.service_ep,
+        pwrmgr_labels::TABLE,
+        recv_pool::log_recv_failure,
+        move |request: &Admitted<'_, Op>, ipc_buf: recv_pool::IpcBuf, reply: &mut Reply| {
+            serve(request, &served, ipc_buf.as_ptr(), reply);
+        },
+    );
+    if let Err(e) = pool.spawn("pwrmgr", WORKERS)
+    {
+        std::os::seraph::log!(error: "{} of {WORKERS} receivers run: {}", e.running, e.error);
+        if e.running == 0 && wait.is_some()
+        {
+            // svcmgr starts pwrmgr again.
+            std::process::exit(1);
+        }
+    }
+    if actuator.is_some()
+    {
+        power_button::watch(bootstrap.acpid_power, &power);
         std::os::seraph::log!("ready");
     }
     else
     {
         std::os::seraph::log!(warn: "ready without a shutdown actuator");
     }
-
-    let (wait_set, power_off) = arm_core_death(
-        bootstrap.service_ep,
-        bootstrap.core_death,
-        actuator.as_ref(),
-        ipc_buf,
-    );
-
-    // With the wait set, the set's wait is pwrmgr's one blocking point, and
-    // each reply is sent alone before it (`Reply::in_wait_set`); without it,
-    // pwrmgr is its endpoint's one receiver, and a reply rides the receive.
-    let mut reply = if wait_set == 0
+    match wait
     {
-        Reply::new()
-    }
-    else
-    {
-        Reply::in_wait_set()
-    };
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
-    loop
-    {
-        if wait_set != 0
+        Some(wait) =>
         {
-            // SAFETY: ipc_buf is the registered IPC buffer.
-            unsafe { reply.flush(bootstrap.service_ep, ipc_buf) };
-            match syscall::wait_set_wait(wait_set)
-            {
-                Ok(WAKE_CORE_DEATH) =>
-                {
-                    core_died(
-                        bootstrap.core_death,
-                        power_off.as_ref(),
-                        actuator.as_ref(),
-                        ipc_buf,
-                    );
-                    continue;
-                }
-                Ok(_) =>
-                {}
-                Err(e) =>
-                {
-                    guard.on_failure(e);
-                    continue;
-                }
-            }
+            pool.open();
+            stand_by(
+                &wait,
+                bootstrap.core_death,
+                power_off.as_ref(),
+                &power,
+                ipc_buf,
+            )
         }
-        let msg = match receive(bootstrap.service_ep, wait_set, &mut reply, ipc_buf)
-        {
-            Ok(Some(msg)) => msg,
-            Ok(None) => continue,
-            Err(e) =>
-            {
-                guard.on_failure(e);
-                continue;
-            }
-        };
-        guard.on_success();
-        serve(&msg, actuator.as_ref(), ipc_buf, &mut reply);
+        // Nothing for this thread to wait for: it receives too.
+        None => pool.serve_on_current(),
     }
 }
 
-/// Serve one request, `msg`, that the request gate admits
-/// (`pwrmgr_labels::TABLE`): `SHUTDOWN` or `REBOOT` through `actuator`.
-/// Returns only when the request is refused or the platform keeps running,
-/// with its reply, the turn's last act, left in `reply`.
-fn serve(
-    msg: &IpcMessage,
-    actuator: Option<&arch::current::Actuator>,
-    ipc_buf: *mut u64,
-    reply: &mut Reply,
-)
+/// Receivers on pwrmgr's service endpoint: a request that ends the system is
+/// served beside a `SUSPEND`, which a receiver serves for as long as the sleep
+/// lasts. A further `SUSPEND` is answered at once.
+const WORKERS: usize = 2;
+
+/// What pwrmgr's threads share.
+struct Power
 {
-    let request = match gate(&pwrmgr_labels::TABLE, msg)
+    /// The authority a requested power-off or reset takes. `None` when it could
+    /// not be resolved.
+    actuator: Option<Actuator>,
+    /// The authority of a sleep. `None` without a seed or the kernel's
+    /// authority.
+    sleep: Option<Sleep>,
+    /// Whether a sleep and an end of the system are under way, by which a press
+    /// of the power button is read. Never held across a call.
+    presses: Mutex<Presses>,
+    /// Held through one end of the system ([`Self::end`]): two at once would
+    /// resume the sessions the other ends.
+    ending: Mutex<()>,
+    /// The notification that has the main thread power off at once
+    /// ([`stand_by`]), 0 without one.
+    main_thread: u64,
+}
+
+impl Power
+{
+    fn presses(&self) -> MutexGuard<'_, Presses>
     {
-        Ok(request) => request,
-        Err(refused) =>
+        self.presses.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Have the main thread power off at once; whether it was told to.
+    fn request_power_off(&self) -> bool
+    {
+        self.main_thread != 0 && syscall::notification_send(self.main_thread, 1).is_ok()
+    }
+
+    /// End the system: the sessions first, then the log flushed as `flush`, and
+    /// then `actuate`, which powers off or resets. Returns only when the
+    /// platform keeps running, the sessions and the log's store then as before.
+    /// The caller has counted the end in [`Self::presses`], which this ends.
+    fn end(&self, flush: Flush, actuate: impl FnOnce(&Actuator))
+    {
+        if let Some(act) = &self.actuator
         {
-            reply.set(refused.reply());
-            return;
+            let _one = self.ending.lock().unwrap_or_else(PoisonError::into_inner);
+            end_sessions();
+            drain_log(FLUSH_BOUND_MS, flush);
+            actuate(act);
+            resume_sessions();
+            // Only an orderly end's flush cleared the persistent store.
+            if flush == Flush::OrderlyEnd
+            {
+                orderly_end_failed();
+            }
         }
-    };
+        self.presses().end_failed();
+    }
+}
+
+/// Serve one request the request gate admits (`pwrmgr_labels::TABLE`).
+/// `SHUTDOWN` and `REBOOT` return only when they are refused or the platform
+/// keeps running, `SUSPEND` once the machine is awake, each with its reply, the
+/// turn's last act, left in `reply`.
+fn serve(request: &Admitted<'_, Op>, power: &Power, ipc_buf: *mut u64, reply: &mut Reply)
+{
     match request.op()
     {
         Op::Shutdown =>
@@ -255,6 +312,7 @@ fn serve(
                 reply.set_status(pwrmgr_errors::INVALID_REQUEST);
                 return;
             };
+            power.presses().end_began();
             if flush == Flush::OrderlyEnd
             {
                 std::os::seraph::log!("SHUTDOWN requested");
@@ -263,127 +321,145 @@ fn serve(
             {
                 std::os::seraph::log!("SHUTDOWN requested after a failure");
             }
-            if let Some(act) = actuator
-            {
-                end_sessions();
-                drain_log(FLUSH_BOUND_MS, flush);
+            power.end(flush, |act| {
                 arch::current::shutdown(act, flush, ipc_buf);
-                resume_sessions();
-                // Only an orderly end's flush cleared the persistent store.
-                if flush == Flush::OrderlyEnd
-                {
-                    orderly_end_failed();
-                }
-            }
+            });
             // Reached here → no actuator or shutdown failed. Reply so
             // the caller does not hang on its ipc_call.
             reply.set_status(pwrmgr_errors::INVALID_REQUEST);
         }
         Op::Reboot =>
         {
+            power.presses().end_began();
             std::os::seraph::log!("REBOOT requested");
-            if let Some(act) = actuator
-            {
-                end_sessions();
-                drain_log(FLUSH_BOUND_MS, Flush::OrderlyEnd);
+            power.end(Flush::OrderlyEnd, |act| {
                 arch::current::reboot(act, Flush::OrderlyEnd, ipc_buf);
-                resume_sessions();
-                orderly_end_failed();
-            }
+            });
             reply.set_status(pwrmgr_errors::INVALID_REQUEST);
+        }
+        Op::Suspend => reply.set_status(system_sleep::suspend(power, request.word(0), ipc_buf)),
+    }
+}
+
+/// Wait-set badge of the core-death queue.
+const WAKE_CORE_DEATH: u64 = 0;
+/// Wait-set badge of the notification [`Power::request_power_off`] signals.
+const WAKE_POWER_OFF: u64 = 1;
+/// Members of the wait set: the core-death queue and the notification.
+const WAIT_SET_MEMBERS: u32 = 2;
+
+/// What the main thread waits on.
+struct Wait
+{
+    set: u64,
+    /// The notification that asks for the power-off, 0 without one.
+    power_off: u64,
+}
+
+/// The main thread's part from here on: power off at once when a core member
+/// dies ([`core_died`]), or when the devices did not come back from a sleep
+/// ([`Power::request_power_off`]). It is this thread's to do since the x86-64
+/// port is bound to it. A power-off for the second reason that does not take
+/// effect is the asking thread's to follow up.
+fn stand_by(
+    wait: &Wait,
+    core_death: u64,
+    power_off: Option<&PowerOff>,
+    power: &Power,
+    ipc_buf: *mut u64,
+) -> !
+{
+    let mut guard = RecvGuard::new(recv_pool::log_recv_failure);
+    loop
+    {
+        match syscall::wait_set_wait(wait.set)
+        {
+            Ok(WAKE_CORE_DEATH) =>
+            {
+                guard.on_success();
+                core_died(core_death, power_off, power.actuator.as_ref(), ipc_buf);
+            }
+            Ok(_) =>
+            {
+                guard.on_success();
+                if syscall::notification_try_wait(wait.power_off).is_ok()
+                    && let Some(power_off) = power_off
+                {
+                    arch::current::power_off_now(power_off);
+                }
+            }
+            Err(e) => guard.on_failure(e),
         }
     }
 }
 
-/// Receive a request on `service_ep`, sending `reply`'s reply with the
-/// receive when it holds one. With a wait set pwrmgr has been woken for the
-/// endpoint, after its reply was sent, and a wake is readiness that can lapse
-/// before the receive (its caller stopped or destroyed in between): the
-/// receive does not block, and `Ok(None)` is nothing to take, so the wait,
-/// where a core death is seen, stays pwrmgr's one blocking point.
-fn receive(
-    service_ep: u64,
-    wait_set: u64,
-    reply: &mut Reply,
-    ipc_buf: *mut u64,
-) -> Result<Option<IpcMessage>, i64>
-{
-    if wait_set == 0
-    {
-        // SAFETY: ipc_buf is the registered IPC buffer.
-        return unsafe { next_request(service_ep, reply, ipc_buf) }.map(Some);
-    }
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    match unsafe { ipc::ipc_try_recv(service_ep, ipc_buf) }
-    {
-        Ok(msg) => Ok(Some(msg)),
-        Err(e) if e == syscall_abi::SyscallError::WouldBlock as i64 => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// Wait-set badge of pwrmgr's service endpoint.
-const WAKE_REQUEST: u64 = 0;
-/// Wait-set badge of the core-death queue.
-const WAKE_CORE_DEATH: u64 = 1;
-/// Members of the wait set: the service endpoint and the core-death queue.
-const WAIT_SET_MEMBERS: u32 = 2;
-
-/// Make the wait set over pwrmgr's service endpoint and `core_death`, the
-/// receive-only derivation of the core-death queue. `0`, logged, when the
-/// queue is absent or the set cannot be made: pwrmgr then receives on its
-/// endpoint alone, and a core death goes unobserved.
-fn observe_core(service_ep: u64, core_death: u64) -> u64
+/// Make the wait set over the notification that asks for `power_off`, when it
+/// is held, and `core_death`, the receive-only derivation of the core-death
+/// queue. `None`, logged, when there is neither or the set cannot be made: a
+/// core death then goes unobserved.
+fn observe(core_death: u64, power_off: Option<&PowerOff>) -> Option<Wait>
 {
     if core_death == 0
     {
         std::os::seraph::log!(error: "no core-death queue");
-        return 0;
     }
-    let wait_set = std::os::seraph::object_slab_retype(
+    let notification = power_off
+        .and_then(|_| {
+            std::os::seraph::object_slab_retype(
+                std::os::seraph::NOTIFICATION_RETYPE_BYTES,
+                |slab| syscall::cap_create_notification(slab).ok(),
+            )
+        })
+        .unwrap_or(0);
+    let members = [
+        (core_death, WAKE_CORE_DEATH),
+        (notification, WAKE_POWER_OFF),
+    ];
+    if members.iter().all(|&(cap, _)| cap == 0)
+    {
+        return None;
+    }
+    let set = std::os::seraph::object_slab_retype(
         std::os::seraph::wait_set_retype_bytes(u64::from(WAIT_SET_MEMBERS)),
         |slab| syscall::wait_set_create(slab, WAIT_SET_MEMBERS).ok(),
     )
     .unwrap_or(0);
-    let joined = wait_set != 0
-        && syscall::wait_set_add(wait_set, service_ep, WAKE_REQUEST).is_ok()
-        && syscall::wait_set_add(wait_set, core_death, WAKE_CORE_DEATH).is_ok();
+    let joined = set != 0
+        && members
+            .iter()
+            .filter(|&&(cap, _)| cap != 0)
+            .all(|&(cap, badge)| syscall::wait_set_add(set, cap, badge).is_ok());
     if !joined
     {
-        if wait_set != 0
+        // Deleting the set removes the members it took.
+        for cap in [set, notification].into_iter().filter(|&cap| cap != 0)
         {
-            // Deleting the set removes the members it took.
-            let _ = syscall::cap_delete(wait_set);
+            let _ = syscall::cap_delete(cap);
         }
         std::os::seraph::log!(error: "core-death wait set not made");
-        return 0;
+        return None;
     }
-    wait_set
+    Some(Wait {
+        set,
+        power_off: notification,
+    })
 }
 
-/// Arm the core-death power-off: observe the core-death queue
-/// ([`observe_core`]), resolve the architecture's immediate power-off
-/// through `actuator`, and log whether it is armed: the queue is observed,
+/// Arm the core-death power-off `power_off`: observe the core-death queue
+/// ([`observe`]), and log whether it is armed: the queue is observed,
 /// the power-off is held, and pwrmgr has no pager, so it takes no page fault
 /// on memmgr. The `shutdown` case's death boots wait for the armed line before
 /// it kills memmgr or procmgr. When the power-off is held but pwrmgr is
 /// demand-paged it still runs on a core death; when it is not held a core
-/// death takes the ordinary shutdown. Returns the wait set (`0` when the
-/// queue is not observed) and the power-off.
-fn arm_core_death(
-    service_ep: u64,
-    core_death: u64,
-    actuator: Option<&arch::current::Actuator>,
-    ipc_buf: *mut u64,
-) -> (u64, Option<arch::current::PowerOff>)
+/// death takes the ordinary shutdown. Returns what the main thread waits on.
+fn arm_power_off(core_death: u64, power_off: Option<&PowerOff>) -> Option<Wait>
 {
-    let wait_set = observe_core(service_ep, core_death);
-    if wait_set == 0
+    let wait = observe(core_death, power_off);
+    if core_death == 0 || wait.is_none()
     {
-        // `observe_core` logged it.
-        return (0, None);
+        // `observe` logged it.
+        return wait;
     }
-    let power_off = arch::current::resolve_power_off(actuator, ipc_buf);
     let pinned = startup_info().pager_endpoint_cap == 0;
     match (power_off.is_some(), pinned)
     {
@@ -397,7 +473,7 @@ fn arm_core_death(
             std::os::seraph::log!(error: "core-death power-off not armed: no immediate power-off");
         }
     }
-    (wait_set, power_off)
+    wait
 }
 
 /// A core member has died: drain the entries its observers posted to
@@ -417,8 +493,8 @@ fn arm_core_death(
 /// fails it logs it and serves on.
 fn core_died(
     core_death: u64,
-    power_off: Option<&arch::current::PowerOff>,
-    actuator: Option<&arch::current::Actuator>,
+    power_off: Option<&PowerOff>,
+    actuator: Option<&Actuator>,
     ipc_buf: *mut u64,
 )
 {
@@ -503,7 +579,7 @@ pub(crate) fn drain_log(bound_ms: u32, flush: Flush)
 /// whether or not sessiond has answered. Returns at once without the seed
 /// (an image without sessiond). The power-off of a core death does not call
 /// it: it calls no service but logd's flush barrier.
-pub(crate) fn end_sessions()
+fn end_sessions()
 {
     let cap = SESSIONS.load(Ordering::Relaxed);
     if cap == 0
@@ -530,7 +606,7 @@ pub(crate) fn end_sessions()
 /// `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS`, so sessiond admits opens
 /// again and the machine keeps its interfaces' logins. Returns at once
 /// without the seed.
-pub(crate) fn resume_sessions()
+fn resume_sessions()
 {
     let cap = SESSIONS.load(Ordering::Relaxed);
     if cap == 0
@@ -557,7 +633,7 @@ pub(crate) fn resume_sessions()
 /// reopen its persistent store, which the orderly end's flush cleared, so a
 /// failure that follows is kept for the next boot
 /// (`services/logd/docs/sinks.md` § Persistent store, The orderly end).
-pub(crate) fn orderly_end_failed()
+fn orderly_end_failed()
 {
     drain_log(FLUSH_BOUND_MS, Flush::Resume);
 }

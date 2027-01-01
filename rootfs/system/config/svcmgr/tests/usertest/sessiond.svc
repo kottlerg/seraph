@@ -3,21 +3,21 @@
 # `cargo xtask mkdisk --usertest` (docs/testing.md § Gating).
 #
 # The argument `test-seeds` (ipc::sessiond_labels::TEST_SEEDS_ARG) makes
-# sessiond take, after vfsd.sessions, logd.sessions and timed, the four
-# test seeds of ipc::sessiond_labels::TEST_SEEDS, in that order:
-# pwrmgr.shutdown, pwrmgr.deny, logd.query and logd.control. sessiond takes seeds by
-# position, so the seed line lists exactly these, which an xtask host test
-# checks against the table. The test profile
+# sessiond take, after vfsd.sessions, logd.sessions, timed and devmgr.phase,
+# the four test seeds of ipc::sessiond_labels::TEST_SEEDS, in that order:
+# pwrmgr.shutdown, pwrmgr.deny, logd.query and logd.control. sessiond takes
+# seeds by position, so the seed line lists exactly these, which an xtask host
+# test checks against the table. The test profile
 # (/system/config/sessiond/usertest/usertest.profile, staged into
-# /system/config/profiles/) names pwrmgr.deny and logd.control in its
-# `seeds` key, so its session's view service holds them by name and grants
-# each to a launch whose entry asks for it and whose image grants give it;
-# usertest, the session's leader, receives none, and no profile names
-# logd.query. The profile sets `on_exit = shutdown`, so sessiond powers the
-# system off with pwrmgr.shutdown when usertest exits
-# (services/sessiond/docs/configuration.md).
-# Seeding a negative-test twin (pwrmgr.deny) makes this recipe a test
-# feature, which the image check refuses in a default image.
+# /system/config/profiles/) names pwrmgr.deny and logd.control in its `seeds`
+# key, so its session's view service holds them by name and grants each to a
+# launch whose entry asks for it and whose image grants give it; usertest, the
+# session's leader, receives none, and no profile names logd.query. The
+# profile sets `on_exit = shutdown`, so sessiond powers the system off with
+# pwrmgr.shutdown when usertest exits
+# (services/sessiond/docs/configuration.md). Seeding a negative-test twin
+# (pwrmgr.deny) makes this recipe a test feature, which the image check
+# refuses in a default image.
 #
 # Everything else is the default recipe's; see its comments.
 binary      = /system/services/sessiond
@@ -27,7 +27,7 @@ argv        = sessiond test-seeds
 restart     = on_failure
 critical    = no
 namespace   = universal
-seed        = vfsd.sessions logd.sessions timed pwrmgr.shutdown pwrmgr.deny logd.query logd.control
+seed        = vfsd.sessions logd.sessions timed devmgr.phase pwrmgr.shutdown pwrmgr.deny logd.query logd.control
 provides    = sessiond.operator:client+operator+remote:grant sessiond.console:client+operator+console:grant sessiond.shutdown:client+shutdown
 stop_source = program
 stop_endpoint = yes

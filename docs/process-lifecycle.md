@@ -184,9 +184,9 @@ class names, `VFSD_MOUNT`, `VFSD_DENY`, `VFSD_SWAP`, `VFSD_SESSIONS`, `VFSD_SESS
 `MEMMGR_SWAP` and `MEMMGR_HOLD` (seed-only, their seeds keeping `GRANT`), `LOGD_QUERY`,
 `LOGD_FLUSH`, `LOGD_SESSIONS`, minted from the endowed sources) and installs devmgr's
 `/system/services/drivers/` cap via `devmgr_labels::SET_DRIVERS_DIR`. The provider names (`timed`,
-`pwrmgr.shutdown`, `acpid.power`, and, only in an image that stages pwrmgr's and acpid's test
-recipes, an svctest image or a test image, `pwrmgr.deny`, `acpid.deny` and the seed-only
-`pwrmgr.shutdown.test` and `acpid.power.test`, and only in an svctest or ubench image,
+`pwrmgr.shutdown`, `pwrmgr.suspend`, `acpid.power`, and, only in an image that stages pwrmgr's and
+acpid's test recipes, an svctest image or a test image, `pwrmgr.deny`, `acpid.deny` and the
+seed-only `pwrmgr.shutdown.test` and `acpid.power.test`, and only in an svctest or ubench image,
 `sessiond.deny`) are published by svcmgr's provider path on each provider's launch. Recipes for all
 svcmgr-supervised services live on disk at `/system/config/svcmgr/services/<name>.svc`, not on the
 wire — see

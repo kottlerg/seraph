@@ -85,6 +85,7 @@ version = "0.1.8"
 name = "cap-reaper"
 version = "0.1.8"
 dependencies = [
+ "ipc",
  "syscall",
  "syscall-abi",
 ]
@@ -159,6 +160,7 @@ dependencies = [
  "crash-report",
  "crashd-core-file",
  "crashd-oom-hold",
+ "held-disk",
  "ipc",
  "recv-pool",
  "syscall",
@@ -970,6 +972,7 @@ dependencies = [
  "byte-size",
  "death-set",
  "elf",
+ "held-disk",
  "ipc",
  "namespace-protocol",
  "objsig",
@@ -988,6 +991,7 @@ version = "0.1.8"
 dependencies = [
  "crypto",
  "death-set",
+ "held-disk",
  "ipc",
  "namespace-protocol",
  "objsig",
@@ -1184,6 +1188,7 @@ version = "0.1.8"
 dependencies = [
  "cap-reaper",
  "death-set",
+ "held-disk",
  "ipc",
  "namespace-protocol",
  "objsig",
@@ -1303,6 +1308,7 @@ name = "svcmgr"
 version = "0.1.8"
 dependencies = [
  "death-set",
+ "held-disk",
  "ipc",
  "namespace-protocol",
  "objsig",
@@ -1321,6 +1327,7 @@ name = "svcmgr-defs"
 version = "0.1.8"
 dependencies = [
  "death-set",
+ "held-disk",
  "hwrng-protocol",
  "ipc",
  "logd-codec",
@@ -1634,6 +1641,7 @@ dependencies = [
  "app-manifest",
  "crypto",
  "fs-session",
+ "held-disk",
  "ipc",
  "namespace-protocol",
  "objsig",

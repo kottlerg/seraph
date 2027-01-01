@@ -250,12 +250,13 @@ pub const QUERY_ACPI_TABLE: u64 = 7;
 /// Request: no data. The badge must carry [`SHUTDOWN_DEVICE_AUTHORITY`].
 ///
 /// Reply ([`super::devmgr_errors::SUCCESS`], RISC-V): `caps[0]` = a
-/// Reset-only derivation of devmgr's `SbiControl` cap (SBI SRST
-/// authority), derived on every call, so a pwrmgr restart re-acquires it.
+/// derivation of devmgr's `SbiControl` cap with the Reset right (SBI SRST)
+/// and the Suspend right (the kernel's sleep call), derived on every call, so a
+/// pwrmgr restart re-acquires it.
 ///
 /// Replies [`super::devmgr_errors::NO_DEVICE`] on x86-64 and when the
 /// `SbiControl` cap is absent, and [`super::devmgr_errors::INVALID_REQUEST`]
-/// when the Reset-only derivation fails.
+/// when the derivation fails.
 pub const QUERY_SHUTDOWN_DEVICE: u64 = 8;
 
 /// Serve acpid the capability over one fixed ACPI register block the FADT
@@ -771,7 +772,8 @@ pub const SLEEP_STEP: u64 = 34;
 /// Reply ([`super::devmgr_errors::SUCCESS`]): `data[0]` as
 /// [`SLEEP_STEP`]'s; devmgr starts the withdrawn drivers again after the last
 /// step's reply. [`super::devmgr_errors::NO_INTERRUPT_ROUTE`] when the IOMMU is
-/// lost on a machine whose interrupts need it, and
+/// lost on a machine whose interrupts need it, which every later step is
+/// answered too, and
 /// [`super::devmgr_errors::ROOT_DISK_LOST`] when the root disk's driver did not
 /// resume: no step follows either.
 pub const WAKE_STEP: u64 = 35;
@@ -780,8 +782,9 @@ pub const WAKE_STEP: u64 = 35;
 /// included, and no [`WAKE_STEP`].
 ///
 /// Served on a client badge holding [`SLEEP_AUTHORITY`]. Request: no data.
-/// Reply as [`WAKE_STEP`]'s, without
-/// [`super::devmgr_errors::NO_INTERRUPT_ROUTE`].
+/// Reply as [`WAKE_STEP`]'s:
+/// [`super::devmgr_errors::NO_INTERRUPT_ROUTE`] when devmgr, taking its owner
+/// for gone, has taken the steps after the wake itself and lost the IOMMU.
 pub const ABORT_STEP: u64 = 36;
 /// Query whether a system sleep holds the disks: whether a device phase
 /// ([`SLEEP_STEP`]) is open, or how long ago the last one ended. A `block`
@@ -915,7 +918,7 @@ pub const ACPI_AUTHORITY: Rights = Rights::bit::<5>();
 /// Right gating the device phase of a system sleep, [`SLEEP_STEP`],
 /// [`WAKE_STEP`] and [`ABORT_STEP`]. svcmgr mints it, alone, only onto the SEND
 /// it publishes seed-only as [`crate::published_names::DEVMGR_SLEEP`], which
-/// svctest alone seeds.
+/// pwrmgr alone seeds, and svctest in its images.
 pub const SLEEP_AUTHORITY: Rights = Rights::bit::<6>();
 /// Right gating [`QUERY_DEVICE_PHASE`], and nothing else. Every holder has it
 /// alone: vfsd, for which init mints it from the devmgr-registry source it

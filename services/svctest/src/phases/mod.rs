@@ -169,6 +169,7 @@ pub mod fs_opens;
 pub mod fs_sessions;
 pub mod fs_std;
 pub mod heap_commit;
+mod held_clients;
 pub mod image_sharing;
 pub mod interrupt;
 pub mod iommu_gate;
@@ -240,6 +241,8 @@ pub mod swap_commit;
 pub mod swap_raw;
 pub mod swap_sleep;
 pub mod swapd;
+pub mod system_sleep;
+pub mod system_sleep_abort;
 pub mod thread_bound;
 pub mod thread_exits;
 pub mod threadchurn;
@@ -253,6 +256,7 @@ pub mod vfsd_caps;
 pub mod vfsd_held_disk;
 pub mod vfsd_relay_caps;
 pub mod vfsd_sessions;
+pub mod wall_clock;
 
 /// Ordered phase list. Order encodes cross-module dependencies, and the
 /// recipe's selection, when it makes one, filters it (see the module-level
@@ -324,6 +328,10 @@ fn device_phases(out: &mut Vec<Phase>)
     out.extend_from_slice(devmgr_sleep::phases());
     out.extend_from_slice(vfsd_held_disk::phases());
     out.extend_from_slice(swap_sleep::phases());
+    // After the device phase has been shown to work with no sleep in it, the
+    // way back from an attempt before the sleep itself.
+    out.extend_from_slice(system_sleep_abort::phases());
+    out.extend_from_slice(system_sleep::phases());
 }
 
 /// The phases of a session's requests to vfsd: its own labels, and the caps its

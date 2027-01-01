@@ -42,14 +42,14 @@
 //!
 //! A read of the tables holds `pt_lock` for the walk.
 //!
-//! Fresh/Widen safety rests on the spurious-fault retry (Widen) and on x86-64 not
-//! caching not-present entries (Fresh) — not on the context-switch TLB flush — so
-//! it holds unchanged under PCID/ASID tagging.
+//! Fresh/Widen safety rests on the spurious-fault retry and, for Fresh on x86-64,
+//! on that CPU not caching not-present entries — not on a local flush or the
+//! context-switch TLB flush — so it holds unchanged under PCID/ASID tagging.
 //!
 //! `pt_lock` does NOT disable interrupts (shootdown needs them enabled).
 //! `preempt_disable()` is held across the whole edit-then-shootdown sequence:
-//! it satisfies the shootdown protocol's same-CPU invariant and ensures the
-//! mapping is fully TLB-coherent before the operation returns.
+//! it satisfies the shootdown protocol's same-CPU invariant and ensures that no
+//! CPU uses what the edit replaced once the operation returns.
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 
@@ -779,47 +779,6 @@ impl<'a> PageRuns<'a>
 
 impl AddressSpace
 {
-    /// Drop what `flush` names on this CPU, if it runs this address space.
-    ///
-    /// Must run with preemption disabled.
-    #[cfg(not(test))]
-    fn flush_if_active(&self, flush: Flush)
-    {
-        use crate::arch::current::paging::{
-            flush_tlb_all, inval_batch_begin, inval_batch_end, inval_page,
-        };
-
-        let current = crate::arch::current::cpu::current_cpu() as usize;
-        if !self.active_cpus.test_cpu(current, Ordering::Acquire)
-        {
-            return;
-        }
-        let ranged = match flush
-        {
-            Flush::Leaf(va) => span_pages(va, 1),
-            Flush::Pages { base, pages } => span_pages(base, pages),
-            Flush::Space => None,
-        };
-        let Some(pages) = ranged
-        else
-        {
-            // SAFETY: ring 0 / S-mode; a full flush drops every translation and
-            // the paging-structure caches.
-            unsafe { flush_tlb_all() };
-            return;
-        };
-        // SAFETY: ring 0 / S-mode; opens the batch window the per-VA
-        // invalidations below are bracketed by.
-        unsafe { inval_batch_begin() };
-        for virt in pages
-        {
-            // SAFETY: ring 0 / S-mode, inside the batch window.
-            unsafe { inval_page(virt) };
-        }
-        // SAFETY: ring 0 / S-mode; closes the batch window opened above.
-        unsafe { inval_batch_end() };
-    }
-
     /// This space's tables for a walk that changes none of them, with preemption
     /// disabled and `pt_lock` held until the result is dropped.
     #[cfg(not(test))]
@@ -2088,6 +2047,7 @@ impl Drop for LockedTables<'_>
 }
 
 // SAFETY: root_virt is the space's live root and pt_lock the lock of its tables.
+// `flush_here` returns once this CPU, if it runs the space, has flushed.
 // `invalidate` returns once this CPU has flushed and each other CPU that runs the
 // space has acknowledged its shootdown; one that does not run it finds the
 // bumped tlb_gen when it next loads the space's tag, or, with no tags, flushes
@@ -2194,6 +2154,45 @@ unsafe impl Edited for AddressSpace
         unsafe { crate::arch::current::paging::flush_page(va) };
     }
 
+    fn flush_here(&self, flush: Flush)
+    {
+        use crate::arch::current::paging::{
+            flush_tlb_all, inval_batch_begin, inval_batch_end, inval_page,
+        };
+
+        // Preemption is disabled (`Edited`'s contract), so this CPU stays the one
+        // tested.
+        let current = crate::arch::current::cpu::current_cpu() as usize;
+        if !self.active_cpus.test_cpu(current, Ordering::Acquire)
+        {
+            return;
+        }
+        let ranged = match flush
+        {
+            Flush::Leaf(va) => span_pages(va, 1),
+            Flush::Pages { base, pages } => span_pages(base, pages),
+            Flush::Space => None,
+        };
+        let Some(pages) = ranged
+        else
+        {
+            // SAFETY: ring 0 / S-mode; a full flush drops every translation and
+            // the paging-structure caches.
+            unsafe { flush_tlb_all() };
+            return;
+        };
+        // SAFETY: ring 0 / S-mode; opens the batch window the per-VA
+        // invalidations below are bracketed by.
+        unsafe { inval_batch_begin() };
+        for virt in pages
+        {
+            // SAFETY: ring 0 / S-mode, inside the batch window.
+            unsafe { inval_page(virt) };
+        }
+        // SAFETY: ring 0 / S-mode; closes the batch window opened above.
+        unsafe { inval_batch_end() };
+    }
+
     /// The initiator's half of the shootdown protocol
     /// (core/kernel/docs/memory-internals.md § SMP TLB Shootdown). The request
     /// reads only the immutable `root_phys`, the tag and the active-CPU set, so
@@ -2214,7 +2213,7 @@ unsafe impl Edited for AddressSpace
         core::sync::atomic::fence(Ordering::SeqCst);
         if cpus == Cpus::All
         {
-            self.flush_if_active(flush);
+            self.flush_here(flush);
         }
         let remote = MaskSource::Mask(&self.active_cpus, Ordering::Acquire);
         // The tag is read without the pool lock, after the fence, and this CPU

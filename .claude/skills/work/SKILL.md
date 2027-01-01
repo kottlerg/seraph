@@ -54,8 +54,9 @@ decision left; merge only on it. For the release PR, which the gate names with
 `gate-release-approval`, that instruction approves the release (docs/conventions.md § Release
 Production, step 6).
 
-After the merge, when it shares a file with another merge since the previous release tag, run
-the composition check of docs/conventions.md § Composition check as
+After the merge, when it is not Markdown-only and shares a file with another merge since the
+previous release tag, run the composition check of docs/conventions.md § Composition check as
 `.claude/agents/worker.md` § Composition check describes, and give its verdict line to the
-maintainer. A defect it finds is fixed in a new PR, or recorded on the Issue that names its work
-(docs/conventions.md § Recording findings).
+maintainer. A defect it finds is fixed in a new PR, or recorded, on the Issue that names its work
+or, when docs/conventions.md § Recording findings has its Markdown-only correction collected, on the
+scope's rolling Issue.

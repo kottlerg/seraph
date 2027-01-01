@@ -29,6 +29,7 @@ use std::path::Path;
 use crate::argparse::ValueEnum as _;
 use crate::error::{Context as _, Result, bail};
 
+use crate::built_from::{self, Rootfs};
 use crate::bundle::Harness;
 use crate::cli::MkdiskArgs;
 use crate::context::Context as BuildContext;
@@ -84,6 +85,11 @@ pub fn run(ctx: &BuildContext, args: &MkdiskArgs) -> Result<()>
     else
     {
         sysroot::install_rootfs(ctx, args.arch)?;
+        built_from::join_pack(
+            ctx,
+            Rootfs::Mirrored,
+            crate::run_record::command_line(&ctx.root),
+        )?;
     }
     if let Some(levels) = &levels
     {

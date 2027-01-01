@@ -524,15 +524,18 @@ which vfsd then deletes, so that neither is in the other's subtree:
 To end an endpoint, vfsd revokes the receive half itself, one call that reaches
 the driver's one cap: a receive the driver waits in ends, and it can start no
 other, so from then on it takes no request on the endpoint, whatever caps on it
-still stand. One it took before may still finish. It hands both halves to its reaper
-([`shared/cap-reaper`](../../../shared/cap-reaper/README.md)), one thread that
-carries the revoke of each on in turns and deletes it. A call that waits on the
-endpoint fails when the receive half is deleted, and a cap a client holds is
+still stand. One it took before may still finish. It hands both halves to its
+reaper ([`shared/cap-reaper`](../../../shared/cap-reaper/README.md)), one thread
+that carries the revoke of each on in turns and deletes it. A call that waits on
+the endpoint fails when the receive half is deleted, and a cap a client holds is
 gone when the revoke of the clients' half has reached it. A client that derived
 a large tree so delays the other ends by one turn each time, and no request. The
-room for the end of both halves is promised before the endpoint is made, so an
-endpoint that exists can always be ended; a mount or a session's reach for which
-the heap has no such room fails.
+reaper makes those revokes in the fair class, below vfsd's level, so a tree
+keeps no service from a CPU for longer than one call ([shared/cap-reaper § The
+level](../../../shared/cap-reaper/README.md#the-level)). The room for the end of
+both halves is promised before the endpoint is made, so an endpoint that exists
+can always be ended; a mount or a session's reach for which the heap has no such
+room fails.
 
 A filesystem driver also derives what it likes, from a cap that came with a request
 vfsd relayed to it (§ Session endpoints), and a client can be the driver's accomplice.
@@ -720,10 +723,11 @@ later.
   its own need of it. When the phase has ended, the request is sent again, with its whole bound.
 - With no phase in the wait, the driver is given up at its bound, as it is when devmgr does not
   answer a question within 5 s. A phase that ended no more than 100 ms after the wait began counts
-  as over before it, since vfsd counts the end back from each answer and it moves by a few
-  milliseconds.
+  as over before it, unless devmgr answered in the wait that it was open, since vfsd counts the end
+  back from each answer and it moves by a few milliseconds.
 - A walk of a path ends with `IoError` both when its bound passes and when the driver answers that,
-  so vfsd asks devmgr after either, and makes the walk again when a phase was open during it.
+  so vfsd asks devmgr after either, and makes the walk again when a phase was open during it. A walk
+  that vfsd's own namespace answers `Held` is made again until the bound ends.
 
 A driver that is stuck is therefore given up once its bound has passed since the last phase that
 overlapped the wait, and devmgr has answered. Neither a filesystem driver nor a disk can stretch
@@ -761,10 +765,10 @@ namespace endpoint into a wait for a phase is refused instead.
 
 | Request | Refused as |
 |---|---|
-| `NS_LOOKUP`, `NS_FORWARD`, `NS_READDIR` on the namespace endpoint | `NsError::Busy`; std sends a walk again |
+| `NS_LOOKUP`, `NS_FORWARD`, `NS_READDIR` on the namespace endpoint | `NsError::Held`; std sends a walk or a listing again |
 | `UNMOUNT` | `BUSY` with 0 open files, the mount kept, its driver not asked |
 | `MOUNT` | `BUSY`, nothing mounted |
-| `PATH_ROOT`; `OWNER_ROOT` | `NOT_FOUND`; `IO_ERROR` |
+| `PATH_ROOT`, `OWNER_ROOT` | `BUSY`; sessiond sends it again |
 | `END_SESSION`, `RESET_SESSIONS` | not refused; the driver is not told, as one that does not answer |
 
 An `UNMOUNT` whose driver was asked is not refused any more: a mount restored under a driver that
@@ -780,7 +784,8 @@ their files on the held disks do too. The watch thread's forced unmount of a mou
 lost never waits for a phase.
 
 svctest's `vfsd_held_disk` phase holds the disks past the bounds, with lookups, a session's walk and
-an `UNMOUNT` waiting.
+roots, an `UNMOUNT` and the other clients' requests waiting, one more on the service endpoint than
+its threads let into the phase.
 
 ---
 

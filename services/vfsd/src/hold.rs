@@ -6,17 +6,16 @@
 //! The device phases of system sleeps, as every wait on a filesystem driver
 //! shares them (`services/vfsd/docs/namespace-composition.md` § A held disk).
 //!
-//! [`Hold`] asks devmgr whether a phase is open, one thread for all that wait,
-//! and counts the threads of vfsd's two shared endpoints that wait for drivers.
-//! The rule it serves is the host-tested `held-disk` crate's, and each request's
-//! wait is a [`crate::deadline::Deadline`].
+//! [`Hold`] asks devmgr whether a phase is open, one thread for all that wait
+//! (`held_disk::Sleeps`), and counts the threads of vfsd's two shared endpoints
+//! that wait for drivers. The rule it serves is the host-tested `held-disk`
+//! crate's, and each request's wait is a [`crate::deadline::Deadline`].
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-use held_disk::{ANSWER_TIMEOUT_MS, Asking, POLL, Phase, Turn};
+use held_disk::{Phase, Sleeps};
 use session::hold::Places;
 
 /// Which requests a thread serves.
@@ -51,16 +50,8 @@ pub fn server() -> Server
 /// What the waits on filesystem drivers share.
 pub struct Hold
 {
-    /// The SEND on devmgr's registry that carries `PHASE_QUERY`.
-    phase_query: u64,
-    /// The start of the clock the rule counts on.
-    base: Instant,
-    asking: Mutex<Asking>,
-    /// Signalled at each answer.
-    answered: Condvar,
-    /// Whether devmgr's last question went unanswered, so a run of them is
-    /// logged once.
-    silent: AtomicBool,
+    /// The questions to devmgr, on the SEND that carries `PHASE_QUERY`.
+    sleeps: Sleeps,
     service: Mutex<Places>,
     namespace: Mutex<Places>,
 }
@@ -72,11 +63,7 @@ impl Hold
     pub fn new(phase_query: u64, service: usize, namespace: usize) -> Self
     {
         Self {
-            phase_query,
-            base: Instant::now(),
-            asking: Mutex::new(Asking::new()),
-            answered: Condvar::new(),
-            silent: AtomicBool::new(false),
+            sleeps: Sleeps::new(phase_query),
             service: Mutex::new(Places::new(service)),
             namespace: Mutex::new(Places::new(namespace)),
         }
@@ -85,7 +72,7 @@ impl Hold
     /// The time on the rule's clock.
     pub fn now(&self) -> Duration
     {
-        self.base.elapsed()
+        self.sleeps.now()
     }
 
     /// The places of `server`'s endpoint; `None` for a thread of none.
@@ -146,67 +133,9 @@ impl Hold
         }
     }
 
-    /// What devmgr answers to a question asked at `since` or later: another
-    /// thread's when there is one, else this one's. A devmgr that does not answer
-    /// within [`ANSWER_TIMEOUT_MS`] is one that knows of no phase, so a driver is
-    /// then given up at its bound.
+    /// As `Sleeps::phase`.
     pub fn phase(&self, since: Duration) -> Phase
     {
-        let mut asking = self.asking.lock().unwrap_or_else(PoisonError::into_inner);
-        loop
-        {
-            match asking.turn(since)
-            {
-                Turn::Known(phase) => return phase,
-                Turn::Wait =>
-                {
-                    asking = self
-                        .answered
-                        .wait(asking)
-                        .unwrap_or_else(PoisonError::into_inner);
-                }
-                Turn::Ask =>
-                {
-                    drop(asking);
-                    let asked = self.now();
-                    let phase = self.ask();
-                    self.asking
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .answered(asked, phase);
-                    self.answered.notify_all();
-                    return phase;
-                }
-            }
-        }
+        self.sleeps.phase(since)
     }
-
-    /// Ask devmgr.
-    fn ask(&self) -> Phase
-    {
-        // SAFETY: the calling thread's registered IPC buffer.
-        let answer = unsafe {
-            ipc::query_device_phase(
-                self.phase_query,
-                std::os::seraph::current_ipc_buf(),
-                ANSWER_TIMEOUT_MS,
-            )
-        };
-        let now = self.now();
-        let was_silent = self.silent.swap(answer.is_err(), Ordering::Relaxed);
-        if let Err(e) = &answer
-            && !was_silent
-        {
-            std::os::seraph::log!(
-                warn: "devmgr did not say whether a sleep holds the disks, {e}"
-            );
-        }
-        Phase::stated(answer.ok(), now)
-    }
-}
-
-/// Wait [`POLL`]; a sleep cut short only asks again sooner.
-pub fn pause()
-{
-    std::thread::sleep(POLL);
 }

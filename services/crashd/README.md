@@ -53,9 +53,9 @@ the core from the snapshot to `/data/machine/crash` as it writes a crash core. A
 declared itself on the core path gets none.
 
 svcmgr starts crashd from `rootfs/system/config/svcmgr/services/crashd.svc`, which sets
-`debug_authority = yes`, `provides = crashd.core:client+live-core:grant`, which no shipped
-recipe seeds (svctest's crashd recipe adds the no-right twin `crashd.deny:client`), `seed =
-logd.flush memmgr.hold`, and `reserve = yes`, which creates it inside memmgr's system reserve
+`debug_authority = yes`, `provides = crashd.core:client+live-core:grant`, which no shipped recipe
+seeds (svctest's crashd recipe adds the no-right twin `crashd.deny:client`), `seed = logd.flush
+memmgr.hold devmgr.phase`, and `reserve = yes`, which creates it inside memmgr's system reserve
 ([`.svc` Service Definitions](../svcmgr/docs/service-definitions.md)). Whether a system reports
 crashes is a staging decision: an image without the recipe has no crash service, and a faulting
 process dies as it does with no handler bound.
@@ -94,6 +94,7 @@ crashd/
     ├── dump.rs            # The core dump: hold, read, lay out, store
     ├── hold.rs            # The hold's loop: registration, wait set, redirects, how each hold ends
     ├── live.rs            # The live core: snapshot, check, lay out, store
+    ├── sleeps.rs          # The wait of a core for the end of a system sleep's device phase
     └── arch/
         ├── mod.rs         # Architecture-dispatch surface
         ├── x86_64/

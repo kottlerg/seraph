@@ -125,7 +125,7 @@ impl Alarm
         match self
         {
             Self::Passes => "wake alarm: passed, line signalled",
-            Self::Pends => "wake alarm: not passed",
+            Self::Pends => "wake alarm: no match held",
         }
     }
 }
@@ -178,7 +178,7 @@ pub(super) fn steps(send: u64, label: u64, delay_ms: u64) -> (usize, u64)
 }
 
 /// The first live driver of `class`, waited for: its ordinal and a SEND on it.
-fn live(class: u64, what: &str) -> (u64, u64)
+pub(super) fn live(class: u64, what: &str) -> (u64, u64)
 {
     let waited = await_class(class, what)
         .unwrap_or_else(|l| panic!("{PHASE}: no {what} driver served (status {l:#x})"));
@@ -304,7 +304,7 @@ fn assert_alarm(query: u64, since: u64, alarm: Alarm)
 
 /// Assert that the driver `cap` reaches, `what`, answers `label` with
 /// `success`.
-fn assert_serves(cap: u64, label: u64, success: u64, what: &str)
+pub(super) fn assert_serves(cap: u64, label: u64, success: u64, what: &str)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
@@ -326,7 +326,7 @@ fn load_byte(round: u64, at: usize) -> u8
 /// `/data`, syncs it, reads it back, and reads a part of a file of the root
 /// filesystem. Any error, and any byte that is not what it wrote or what the
 /// root's file held before, fails the run.
-struct FileLoad
+pub(super) struct FileLoad
 {
     rounds: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
@@ -335,7 +335,7 @@ struct FileLoad
 
 impl FileLoad
 {
-    fn start() -> Self
+    pub(super) fn start() -> Self
     {
         let rounds = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
@@ -399,7 +399,7 @@ impl FileLoad
 
     /// Wait until a whole round that began after this call is done, each round's
     /// end being a step of the wait.
-    fn await_round(&self)
+    pub(super) fn await_round(&self)
     {
         let mut ended = self.rounds.load(Ordering::Acquire);
         // The one under way, and the next.
@@ -419,7 +419,7 @@ impl FileLoad
     }
 
     /// End the thread, its last round done and its file removed.
-    fn stop(self) -> u64
+    pub(super) fn stop(self) -> u64
     {
         self.stop.store(true, Ordering::Release);
         // A failed round has ended the run from its own thread.
@@ -429,7 +429,7 @@ impl FileLoad
 }
 
 /// The badges of the drivers that run now.
-fn drivers_running(authority: u64) -> Vec<u64>
+pub(super) fn drivers_running(authority: u64) -> Vec<u64>
 {
     let badges = RefCell::new(Vec::new());
     let _ = find_listed(authority, |badge, name| {
@@ -481,7 +481,7 @@ fn reported_badge(line: &[u8]) -> Option<u64>
 
 /// Assert that logd holds, after the entry `since` of its history, no crash
 /// report of a driver of `before` that has ended since, which devmgr withdrew.
-fn assert_none_crashed(caps: &Caps, since: u64, before: &[u64])
+pub(super) fn assert_none_crashed(caps: &Caps, since: u64, before: &[u64])
 {
     let running = drivers_running(caps.debug_authority);
     let withdrawn: Vec<u64> = before

@@ -9,10 +9,13 @@
 //! register on x86-64, which it reaches through acpid
 //! ([`acpid_labels::SLEEP`](crate::acpid_labels::SLEEP), [`acpid_labels::RESET`](crate::acpid_labels::RESET)), and SBI SRST on
 //! RISC-V, through the `SbiControl` cap it acquires from devmgr at startup
-//! via [`devmgr_labels::QUERY_SHUTDOWN_DEVICE`](crate::devmgr_labels::QUERY_SHUTDOWN_DEVICE). Callers that may invoke
-//! shutdown receive a SEND on pwrmgr's service endpoint with a client badge
-//! carrying the right [`SHUTDOWN_AUTHORITY`]. pwrmgr's request gate admits a
-//! request by [`TABLE`] and refuses any other with
+//! via
+//! [`devmgr_labels::QUERY_SHUTDOWN_DEVICE`](crate::devmgr_labels::QUERY_SHUTDOWN_DEVICE).
+//! It takes the machine through a sleep too, by the kernel's sleep entry.
+//! Callers that may invoke shutdown receive a SEND on pwrmgr's service endpoint
+//! with a client badge carrying the right [`SHUTDOWN_AUTHORITY`], and those
+//! that may ask for a sleep one carrying [`SUSPEND_AUTHORITY`]. pwrmgr's
+//! request gate admits a request by [`TABLE`] and refuses any other with
 //! [`crate::gate::REQUEST_REFUSED`], deleting its capabilities.
 //!
 //! The module also names the correlators of the core-death queue's entries
@@ -79,6 +82,23 @@ pub const fn shutdown_flush(flags: u64) -> core::option::Option<crate::log_flush
 /// Wire format: no data word and no capability, on the badge [`SHUTDOWN`]
 /// takes. On the success path the machine cold-boots back through the bootloader.
 pub const REBOOT: u64 = 2;
+/// Put the machine to sleep, ACPI S3 on x86-64 and SBI System Suspend on
+/// riscv64, and answer once it is awake again with its devices back
+/// (docs/power-management.md § Overview).
+///
+/// Wire format: `data[0]` the time to a timed wake in milliseconds, 0 for
+/// none, and no capability, on a client badge carrying [`SUSPEND_AUTHORITY`].
+/// The machine may wake later than asked, by up to the two seconds a real-time
+/// clock's alarm takes to the next whole one, and earlier, by another source.
+/// Every status leaves the machine running:
+/// [`pwrmgr_errors::SUCCESS`](crate::pwrmgr_errors::SUCCESS) after a wake, and
+/// any other when it did not sleep or, for
+/// [`pwrmgr_errors::FAILED`](crate::pwrmgr_errors::FAILED), when it did not
+/// come back whole. A power button press while the request is served does not
+/// shut the machine down: before the sleep it ends the request with
+/// [`pwrmgr_errors::INTERRUPTED`](crate::pwrmgr_errors::INTERRUPTED). So does a
+/// [`SHUTDOWN`] or a [`REBOOT`], which goes on.
+pub const SUSPEND: u64 = 3;
 
 /// The correlator of the death observer on svcmgr's own main thread, and
 /// the base of the one on its address space, which has
@@ -113,9 +133,15 @@ const _: () = core::assert!(
 /// `pwrmgr.shutdown` entry; without it the gate refuses both.
 pub const SHUTDOWN_AUTHORITY: Rights = Rights::bit::<0>();
 
+/// Right of a client badge on pwrmgr's service endpoint, right 1 of kind 0:
+/// the authority to call [`SUSPEND`]. svcmgr mints it on the recipe's
+/// `pwrmgr.suspend` entry. It does not admit [`SHUTDOWN`] or [`REBOOT`], and
+/// [`SHUTDOWN_AUTHORITY`] does not admit [`SUSPEND`].
+pub const SUSPEND_AUTHORITY: Rights = Rights::bit::<1>();
+
 /// Every right a client badge on pwrmgr's service endpoint may carry:
-/// [`SHUTDOWN_AUTHORITY`].
-pub const CLIENT_RIGHTS: Rights = SHUTDOWN_AUTHORITY;
+/// [`SHUTDOWN_AUTHORITY`] and [`SUSPEND_AUTHORITY`].
+pub const CLIENT_RIGHTS: Rights = SHUTDOWN_AUTHORITY.union(SUSPEND_AUTHORITY);
 
 /// The operations of pwrmgr's service endpoint, one for each label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,31 +151,37 @@ pub enum Op
     Shutdown,
     /// [`REBOOT`].
     Reboot,
+    /// [`SUSPEND`].
+    Suspend,
 }
 
-/// The row of a label: a client badge carrying [`SHUTDOWN_AUTHORITY`], `words`
-/// data words and no capability.
-const fn row(op: Op, opcode: u64, words: u8) -> Row<Op>
+/// The row of a label: a client badge carrying `right`, `words` data words
+/// and no capability.
+const fn row(op: Op, opcode: u64, right: Rights, words: u8) -> Row<Op>
 {
     Row {
         op,
         opcode,
         mask: WHOLE_LABEL,
         kind: Kind::CLIENT,
-        rights: Need::Every(SHUTDOWN_AUTHORITY),
+        rights: Need::Every(right),
         words: Count::exactly(words),
         caps: Count::exactly(0),
     }
 }
 
 /// The service endpoint's gate rows.
-const ROWS: [Row<Op>; 2] = [row(Op::Shutdown, SHUTDOWN, 1), row(Op::Reboot, REBOOT, 0)];
+const ROWS: [Row<Op>; 3] = [
+    row(Op::Shutdown, SHUTDOWN, SHUTDOWN_AUTHORITY, 1),
+    row(Op::Reboot, REBOOT, SHUTDOWN_AUTHORITY, 0),
+    row(Op::Suspend, SUSPEND, SUSPEND_AUTHORITY, 1),
+];
 
 /// The table pwrmgr's service endpoint checks every request against.
 pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
 
 /// Every label pwrmgr's service endpoint serves.
-pub const LABELS: [u64; 2] = [SHUTDOWN, REBOOT];
+pub const LABELS: [u64; 3] = [SHUTDOWN, REBOOT, SUSPEND];
 
 const _: () = core::assert!(
     TABLE.serves_labels(&LABELS),
@@ -213,12 +245,16 @@ mod tests
     fn each_label_is_admitted_on_its_right_words_and_caps_alone()
     {
         let badge = |kind, rights| Badge::new(kind, rights, 1).unwrap().raw();
-        let holder = badge(Kind::CLIENT, SHUTDOWN_AUTHORITY);
-        let others = Rights::from_raw(Rights::first::<12>().raw() & !SHUTDOWN_AUTHORITY.raw());
-        let without = badge(Kind::CLIENT, others.unwrap());
         let other_kind = badge(Kind::new::<1>(), Rights::first::<12>());
-        for (label, words) in [(SHUTDOWN, 1), (REBOOT, 0)]
+        for (label, right, words) in [
+            (SHUTDOWN, SHUTDOWN_AUTHORITY, 1),
+            (REBOOT, SHUTDOWN_AUTHORITY, 0),
+            (SUSPEND, SUSPEND_AUTHORITY, 1),
+        ]
         {
+            let holder = badge(Kind::CLIENT, right);
+            let others = Rights::from_raw(Rights::first::<12>().raw() & !right.raw());
+            let without = badge(Kind::CLIENT, others.unwrap());
             let decide = |badge, words, caps| TABLE.admit(label, badge, words, caps).map(|_| ());
             assert_eq!(decide(holder, words, 0), Ok(()), "label {label}");
             assert_eq!(decide(without, words, 0), Err(Refusal::MissingRight));
@@ -229,7 +265,7 @@ mod tests
             assert_eq!(decide(holder, words, 1), Err(Refusal::CapCount));
         }
         assert_eq!(
-            TABLE.admit(REBOOT + 1, holder, 0, 0),
+            TABLE.admit(SUSPEND + 1, badge(Kind::CLIENT, CLIENT_RIGHTS), 0, 0),
             Err(Refusal::UnknownLabel)
         );
     }

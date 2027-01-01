@@ -7,8 +7,8 @@
 //! tiers). Each file the change touches is placed by the layer record
 //! (`crate::layers`), and the change owes the cells of its most demanding
 //! file: a kernel-layer file or an input of every cell owes every cell, a
-//! services-layer file the svctest and usertest cells and the bench cell's
-//! ubench boots, a programs-layer file the usertest cells alone, and
+//! services-layer file the svctest, one-CPU and usertest cells and the bench
+//! cell's ubench boots, a programs-layer file the usertest cells alone, and
 //! documentation or host tooling alone owes no boot.
 //! Without a base the command owes every cell.
 //!
@@ -21,7 +21,7 @@
 //! proving is left to that run, and one a red or cancelled run left
 //! unproven, or took in and failed on, stays owed). The diff is taken from the merge base of the base
 //! and `HEAD` (`affected::changed_files`). `build-test.yml` builds its
-//! validate, build and bench matrices from `--github-output`.
+//! validate, one-cpu, build and bench matrices from `--github-output`.
 //!
 //! The report also names the fuzz targets the change reaches by more than
 //! comments (docs/testing.md § Fuzzing) and the proof harnesses it adds or
@@ -41,7 +41,7 @@ use crate::fuzz_targets;
 use crate::layers::{self, Class, Layer, Placed, Presence};
 use crate::proof_runs::{self, Tree};
 
-/// The architectures every validate and bench cell runs on.
+/// The architectures every validate, one-CPU and bench cell runs on.
 const ARCHES: [&str; 2] = ["x86_64", "riscv64"];
 
 /// The profiles of the validate cells.
@@ -64,6 +64,17 @@ enum Proving
     /// A run that passed, or one that has not finished with no red or
     /// cancelled run on a newer commit (`--since-covered`).
     PassedOrRunning,
+}
+
+impl Owed
+{
+    /// Whether it owes the one-CPU cell, on every architecture. The cell boots
+    /// the svctest cells' image at one CPU, so a change owes it exactly when it
+    /// owes them.
+    fn one_cpu(self) -> bool
+    {
+        self.testers.contains(&Tester::Svctest)
+    }
 }
 
 impl Proving
@@ -240,6 +251,47 @@ fn fuzz_targets(root: &Path, workspace: &Workspace) -> Result<Vec<FuzzTarget>>
     Ok(targets)
 }
 
+/// The fuzz targets of a checkout, for asking what a change owes of them.
+#[derive(Debug)]
+pub struct FuzzSelector
+{
+    workspace: Workspace,
+    targets: Vec<FuzzTarget>,
+}
+
+impl FuzzSelector
+{
+    /// The targets of the checkout at `root`, as its working tree has them.
+    ///
+    /// # Errors
+    /// When the workspace or a target's source cannot be read.
+    pub fn load(root: &Path) -> Result<Self>
+    {
+        let workspace = Workspace::load(root)?;
+        let targets = fuzz_targets(root, &workspace)?;
+        Ok(Self { workspace, targets })
+    }
+
+    /// The targets the change of the files `changed` owes a local run of, each
+    /// with why ([`fuzz_owed`]).
+    ///
+    /// # Errors
+    /// As [`fuzz_owed`].
+    pub fn owed(&self, changed: &[String]) -> Result<Vec<(String, String)>>
+    {
+        let owed = fuzz_owed(&self.workspace, &self.targets, changed)?;
+        Ok(match owed.every
+        {
+            Some(why) => self
+                .targets
+                .iter()
+                .map(|target| (target.name.clone(), why.clone()))
+                .collect(),
+            None => owed.targets,
+        })
+    }
+}
+
 /// The path dependencies of the fuzz targets' manifest `manifest`, each as
 /// the name its sources call it by (the key, `-` read as `_`) and its
 /// directory relative to the root; the engine aside, which every target
@@ -354,7 +406,7 @@ fn fuzz_changed(root: &Path, base: &str, changed: &[String]) -> Result<Vec<Strin
             "--",
         ],
     )?;
-    let embedded = pr_check::embedded_at(root, "HEAD")?;
+    let embedded = affected::embedded_at(root, "HEAD")?;
     Ok(beyond_comments(changed, &diff, &embedded))
 }
 
@@ -705,6 +757,46 @@ fn tester_name(tester: Tester) -> &'static str
     }
 }
 
+/// The report's lines of the cells `owed` names.
+fn owed_cells(owed: Owed) -> String
+{
+    let mut out = String::new();
+    let validate: Vec<String> = validate_cells(owed)
+        .iter()
+        .map(|(arch, profile, tester)| format!("{arch} {profile} {tester}"))
+        .collect();
+    let _ = writeln!(
+        out,
+        "==> validate cells owed: {}",
+        if validate.is_empty()
+        {
+            "none".to_owned()
+        }
+        else
+        {
+            validate.join(", ")
+        }
+    );
+    let _ = writeln!(
+        out,
+        "==> one-CPU cell owed, on {}: {}",
+        ARCHES.join(" and "),
+        if owed.one_cpu() { "yes" } else { "no" }
+    );
+    let _ = writeln!(
+        out,
+        "==> bench cell owed, on {}: {}",
+        ARCHES.join(" and "),
+        match (owed.bench, owed.ktest_bench)
+        {
+            (false, _) => "no",
+            (true, false) => "the ubench boots",
+            (true, true) => "the ktest and ubench boots",
+        }
+    );
+    out
+}
+
 /// The log of a selection: the base, each changed file with its class and
 /// why, and the owed cells.
 fn report(selection: &Selection) -> String
@@ -734,34 +826,7 @@ fn report(selection: &Selection) -> String
             }
         }
     }
-    let owed = selection.owed;
-    let validate: Vec<String> = validate_cells(owed)
-        .iter()
-        .map(|(arch, profile, tester)| format!("{arch} {profile} {tester}"))
-        .collect();
-    let _ = writeln!(
-        out,
-        "==> validate cells owed: {}",
-        if validate.is_empty()
-        {
-            "none".to_owned()
-        }
-        else
-        {
-            validate.join(", ")
-        }
-    );
-    let _ = writeln!(
-        out,
-        "==> bench cell owed, on {}: {}",
-        ARCHES.join(" and "),
-        match (owed.bench, owed.ktest_bench)
-        {
-            (false, _) => "no",
-            (true, false) => "the ubench boots",
-            (true, true) => "the ktest and ubench boots",
-        }
-    );
+    out.push_str(&owed_cells(selection.owed));
     let fuzz = &selection.fuzz;
     match &fuzz.every
     {
@@ -852,8 +917,8 @@ pub fn build_trees(owed: Owed) -> Vec<(&'static str, &'static str, bool)>
 }
 
 /// The workflow's outputs (`key=value` lines for `$GITHUB_OUTPUT`): the
-/// validate matrix, the build matrix of the trees its cells and the bench
-/// cell boot, and the bench matrix, as `include` lists, whether each is owed,
+/// validate matrix, the one-CPU matrix, the build matrix of the trees their
+/// cells and the bench cell boot, and the bench matrix, as `include` lists, whether each is owed,
 /// whether the bench cell's ktest boots are, and the base commit the
 /// selection measured from, empty when there is none.
 fn github_output(selection: &Selection) -> String
@@ -871,25 +936,25 @@ fn github_output(selection: &Selection) -> String
             format!(r#"{{"arch":"{arch}","profile":"{profile}","bench":{bench}}}"#)
         })
         .collect();
-    let bench: Vec<String> = if owed.bench
-    {
-        ARCHES
+    let per_arch = |owed: bool| -> String {
+        let arches: &[&str] = if owed { &ARCHES } else { &[] };
+        let entries: Vec<String> = arches
             .iter()
             .map(|arch| format!(r#"{{"arch":"{arch}"}}"#))
-            .collect()
-    }
-    else
-    {
-        Vec::new()
+            .collect();
+        entries.join(",")
     };
     format!(
-        "validate={{\"include\":[{}]}}\nvalidate-owed={}\nbuild={{\"include\":[{}]}}\n\
+        "validate={{\"include\":[{}]}}\nvalidate-owed={}\none-cpu={{\"include\":[{}]}}\n\
+         one-cpu-owed={}\nbuild={{\"include\":[{}]}}\n\
          build-owed={}\nbench={{\"include\":[{}]}}\nbench-owed={}\nktest-bench={}\nbase={}\n",
         validate.join(","),
         !validate.is_empty(),
+        per_arch(owed.one_cpu()),
+        owed.one_cpu(),
         build.join(","),
         !build.is_empty(),
-        bench.join(","),
+        per_arch(owed.bench),
         owed.bench,
         owed.ktest_bench,
         selection
@@ -1013,6 +1078,12 @@ mod tests
                     "{layer:?} {tester:?}"
                 );
             }
+            // The one-CPU cell boots svctest's image.
+            assert_eq!(
+                owed.one_cpu(),
+                image_holds(image_of(Tester::Svctest), layer),
+                "{layer:?}"
+            );
             // The bench cell boots the ubench suite on a services-layer
             // image and its ktest boots on the kernel layer's.
             assert_eq!(owed.bench, image_holds(Image::Services, layer), "{layer:?}");
@@ -1129,7 +1200,20 @@ mod tests
             none.contains("bench={\"include\":[]}\nbench-owed=false\n"),
             "{none}"
         );
+        assert!(
+            none.contains("one-cpu={\"include\":[]}\none-cpu-owed=false\n"),
+            "{none}"
+        );
+        let programs = output(owed_by(Class::Layer(Layer::Programs)), None);
+        assert!(programs.contains("one-cpu-owed=false\n"), "{programs}");
         let upper = output(owed_by(Class::Layer(Layer::Services)), Some("f"));
+        assert!(
+            upper.contains(concat!(
+                r#"one-cpu={"include":[{"arch":"x86_64"},{"arch":"riscv64"}]}"#,
+                "\none-cpu-owed=true\n"
+            )),
+            "{upper}"
+        );
         assert!(upper.contains(r#"{"arch":"riscv64","profile":"release","tester":"usertest"}"#));
         assert!(!upper.contains("ktest\"}"), "{upper}");
         assert!(
@@ -1353,7 +1437,9 @@ mod tests
         }
         let summary = gating.split("\n  summary:\n").nth(1).unwrap();
         assert!(
-            summary.contains("needs: [select, host-tests, qemu-debs, build, validate, bench]\n"),
+            summary.contains(
+                "needs: [select, host-tests, qemu-debs, build, validate, one-cpu, bench]\n"
+            ),
             "{summary}"
         );
         let deep = read("kani-fuzz.yml");
@@ -1428,13 +1514,19 @@ mod tests
                 .to_owned()
         };
         let build = job("build", "validate");
-        let validate = job("validate", "bench");
+        let validate = job("validate", "one-cpu");
+        let one_cpu = job("one-cpu", "bench");
         let bench = job("bench", "summary");
         assert!(build.contains("${{ fromJSON(needs.select.outputs.build) }}"));
         assert!(build.contains("if: needs.select.outputs.build-owed == 'true'"));
         let tree = "name: tree-${{ matrix.arch }}-${{ matrix.profile }}\n";
+        let debug = "name: tree-${{ matrix.arch }}-debug\n";
         let image = "name: tree-${{ matrix.arch }}-bench\n";
-        for (cell, name) in [(&validate, tree), (&bench, image)]
+        for (cell, name, shipped) in [
+            (&validate, tree, tree),
+            (&one_cpu, debug, tree),
+            (&bench, image, image),
+        ]
         {
             assert!(cell.contains("\n    needs: [select, build]\n"), "{cell}");
             assert!(
@@ -1443,7 +1535,7 @@ mod tests
             );
             assert!(cell.contains("mode: fetch\n"), "{cell}");
             assert!(cell.contains(name), "{cell}");
-            assert!(build.contains(name), "{name}");
+            assert!(build.contains(shipped), "{shipped}");
             assert!(!cell.contains("actions/carry"), "{cell}");
             for line in cell.lines().map(str::trim_start)
             {
@@ -1453,6 +1545,41 @@ mod tests
         assert!(build.contains("mode: ship\n"));
         assert!(build.contains("uses: ./.github/actions/carry\n"));
         assert!(validate.contains("boot: ${{ matrix.tester == 'usertest' }}"));
+    }
+
+    // Defect caught: the one-CPU cell booting at another CPU count or another
+    // image than the svctest cells', on a matrix the selection does not give,
+    // or a skipped or failed cell the change owes that the summary passes.
+    #[test]
+    fn the_one_cpu_cell_boots_svctest_at_one_cpu_when_owed()
+    {
+        let workflow = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/build-test.yml"),
+        )
+        .unwrap();
+        let after = |name: &str| workflow.split(&format!("\n  {name}:\n")).nth(1).unwrap();
+        let cell = after("one-cpu").split("\n  bench:\n").next().unwrap();
+        for held in [
+            "needs.select.outputs.one-cpu-owed == 'true'",
+            "${{ fromJSON(needs.select.outputs.one-cpu) }}",
+            "--svctest ci\n",
+            "--cpus 1 ",
+            "--test-devices",
+            "--crash-reports reports",
+        ]
+        {
+            assert!(cell.contains(held), "{held:?}: {cell}");
+        }
+        assert_eq!(cell.matches("--cpus").count(), 1, "{cell}");
+        let select = after("select").split("\n  host-tests:\n").next().unwrap();
+        for key in ["one-cpu", "one-cpu-owed"]
+        {
+            let line = format!("      {key}: ${{{{ steps.cells.outputs.{key} }}}}\n");
+            assert!(select.contains(&line), "{line}");
+        }
+        let summary = after("summary");
+        assert!(summary.contains("ONE_CPU_OWED: ${{ needs.select.outputs.one-cpu-owed }}\n"));
+        assert!(summary.contains("one-cpu) owed=$ONE_CPU_OWED ;;\n"));
     }
 
     /// A workspace of two fuzz targets, `gpt` over `services/vfsd/gpt`, which
@@ -1747,6 +1874,7 @@ mod tests
             path: "reply::proofs::every_reply".to_owned(),
             name: "every_reply".to_owned(),
             why: "changed in shared/ipc/src/reply.rs".to_owned(),
+            sharing: 1,
         };
         assert!(owing(Some("abc"), vec![proof]).contains(
             "==> local proof runs owed: 1\n  ipc reply::proofs::every_reply: changed in \
@@ -1764,6 +1892,8 @@ mod tests
         let selection = select(Path::new("/nonexistent"), None).unwrap();
         assert_eq!(selection.owed, EVERY_CELL);
         assert_eq!(selection.fuzz.args(), "--all");
-        assert!(report(&selection).contains("no base, so every cell is owed"));
+        let report = report(&selection);
+        assert!(report.contains("no base, so every cell is owed"));
+        assert!(report.contains("==> one-CPU cell owed, on x86_64 and riscv64: yes\n"));
     }
 }

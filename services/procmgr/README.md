@@ -81,6 +81,7 @@ procmgr/
 │   │                           #   threads, the retire thread for exited threads' caps
 │   ├── request.rs              # A request the gate admitted, as its handlers read it
 │   ├── client_wait.rs          # The bound on requests that wait on their senders' servers
+│   ├── sleeps.rs               # What the threads know of system sleeps' device phases
 │   ├── restore.rs              # CREATE_RESTORE: the reads of a checkpoint's object, the
 │   │                           #   new process's bootstrap surfaces and regions
 │   ├── job_control.rs          # STOP, CONTINUE, STOP_SELF, OBSERVE, INTERRUPT,
@@ -235,8 +236,8 @@ procmgr/
   `CONFIGURE_TREE`'s `TREE_LOG_SOURCE` round, which every child of
   theirs inherits; install the slot at `ProcessInfo.log_send_cap`, at
   `START` for a process created on a session creator or a tree creator. The
-  un-badged source cap arrives in procmgr's bootstrap round from
-  init. Children call `seraph::log!` directly through the seeded
+  un-badged source cap arrives in the first of procmgr's two bootstrap
+  rounds from init. Children call `seraph::log!` directly through the seeded
   cap; no `GET_LOG_CAP` discovery roundtrip. See
   [docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Runtime
   fields (parent-chosen, per-process).
@@ -590,36 +591,58 @@ A process's end has three parts, each on the threads that can afford it (`src/en
    process leaves its job once all of it is done, so the job's end is posted after the end of each
    of its processes, and with the memory of each back.
 
-**At what level.** The release of the kernel objects runs at `PROCMGR_RELEASE_PRIORITY` (20), the
-top of the fair class, and the thread is back at `PROCMGR_PRIORITY` before it calls memmgr, posts an
-end, or takes a lock (`process::at_release_priority`). At procmgr's own level a client's million
-capabilities would keep every thread below it off a CPU, the only one of a one-CPU machine, for as
-long as their release takes, one release after another. In the fair class the release gives way to
-every service of the levels above, and shares the CPU with the rest, between its syscalls and
-within the longest of them: the delete of the `CSpace`, whose length the client chose, and that of
-the address space give up the CPU between two steps
-([core/kernel/docs/scheduler.md](../../core/kernel/docs/scheduler.md) § Kernel-Mode Preemption
-Points), so a service woken on that CPU waits for one step. So under load an ended process's
-memory comes back, and its end is posted, later: the release waits while threads of the
-strict-priority class keep every CPU, as memmgr's compression worker at the same level does
+**At what level.** The release of the kernel objects runs at `RELEASE_PRIORITY` (20), the top of the
+fair class, by the rule every service above that class keeps for what a client's capabilities make
+long ([`shared/cap-reaper`](../../shared/cap-reaper/README.md#the-level) § The level), and the
+thread is back at `PROCMGR_PRIORITY` before it calls memmgr, posts an end, or takes a lock
+(`process::at_release_priority`). In the fair class the release gives way to every service of the
+levels above, and shares the CPU with the rest, between its syscalls and within the longest of them:
+the delete of the `CSpace`, whose length the client chose, and that of the address space give up the
+CPU between two steps ([core/kernel/docs/scheduler.md](../../core/kernel/docs/scheduler.md) §
+Kernel-Mode Preemption Points), so a service woken on that CPU waits for one step. So under load an
+ended process's memory comes back, and its end is posted, later: the release waits while threads of
+the strict-priority class keep every CPU, as memmgr's compression worker at the same level does
 ([core/kernel/docs/scheduler.md](../../core/kernel/docs/scheduler.md) § Priority Authority). Only a
 service the image trusts gets a band that reaches that class. The caps of a crash service that is
 gone are released the same way, on the crash decliner's thread (§ Concurrency), and so are the
 copies of an exited thread's cap, on the retire thread.
+
+**memmgr's part.** memmgr gives a process's memory back one bounded batch a call, at its own level
+([ipc-interface.md](../memmgr/docs/ipc-interface.md) § Label 4: `PROCESS_DIED`). How many calls that
+takes is a client's choice too: it grows with the memory the process held, and with what others
+derived from the grants it took through a charge-only node handle. So while memmgr answers
+`TEARDOWN_MORE`, the teardown thread gives way before each next call (`process::give_way`), and the
+threads below procmgr wait as they do for the release of the kernel objects:
+
+- It goes down to `RELEASE_PRIORITY` before every one of these calls, so every ready service runs
+  first. A call is never split, so a service waits for one call at most of each teardown thread at
+  such calls on its CPU.
+- It yields there once its turn is over, 20 ms after it last yielded
+  (`process_table::teardowns::TEARDOWN_TURN_NS`): the slice of a fair thread of that level
+  ([scheduler.md](../../core/kernel/docs/scheduler.md) § Time Slice Policy). All the time since then
+  counts, whatever the thread did in it: the turn goes on over a wait for the next teardown, since a
+  client that ends one process after another would else begin it again each time. Every ready fair
+  thread then goes first, so one waits for a turn and the call that ends it, as for a fair thread of
+  level 20, of each such thread.
+
+With no thread ready the next call follows at once. The call itself is made at `PROCMGR_PRIORITY`,
+so that its reply waits for no fair thread. A child whose create is refused never ran, so its record
+holds only what its create charged to it: its calls follow each other at once, on the create's
+worker.
 
 **A thread that exits in a process that runs on.** A sweep of the process's registry finds it, and
 deletes procmgr's cap. When an attach had handed copies of that cap out, a debugger chose how many
 capabilities lie below it, so the sweep only takes the thread off the list, and the **retire
 thread** (`procmgr-retire`) ends them (`process_table::retire`, host-tested): it takes the processes
 with such threads in turn, one `SYS_CAP_REVOKE` each, at most 256 capabilities, at
-`PROCMGR_RELEASE_PRIORITY` with no lock held, and finds the thread again by its process's badge and
+`RELEASE_PRIORITY` with no lock held, and finds the thread again by its process's badge and
 its cap's handle before it deletes the cap. The registry is the queue: the thread stays in it,
 counted against its process's own bound, so nothing is allocated for it, and a teardown that comes
 first ends it with the rest. While services keep every CPU from the retire thread the copies stay,
 and only the process whose threads they name can reach its bound for it
 ([docs/ipc-interface.md](docs/ipc-interface.md) § Label 22: `REGISTER_THREAD`). It is no
-`shared/cap-reaper`, whose thread takes a lock that procmgr's workers would wait for under the table
-lock, and which this one, at its level, could be kept from giving back.
+`shared/cap-reaper`: that keeps what is owed in a queue of its own, with room promised for each end,
+where the registry already holds what procmgr owes.
 
 A declaration ends the same copies for a process that runs on, on the worker that serves it, since
 the declarer waits for that end: at most 16 calls a request at procmgr's own level, about a quarter
@@ -731,7 +754,7 @@ The shared state is behind these locks:
   that takes the crash endpoint back from a crash service that is gone, which every worker makes
   before it serves a request. No holder does work whose length a client chose: a take-back leaves
   the caps in the record and wakes the crash decliner, which revokes and deletes them with no lock
-  held, at `PROCMGR_RELEASE_PRIORITY` (§ Process Ends), before it receives again. A registration
+  held, at `RELEASE_PRIORITY` (§ Process Ends), before it receives again. A registration
   waits for that release on the lock's condition variable, `RELEASE_WAIT` (1 s) at most, then claims
   the record under the lock, waits for the decliner to park, at most about `PARK_CHECK_MS`, with no
   lock held, and takes the lock again to record its service; a second registration is refused

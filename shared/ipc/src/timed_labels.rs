@@ -5,9 +5,9 @@
 
 //! IPC labels for the wall-clock service (`services/timed`).
 //!
-//! `timed` is RTC-source-agnostic: it resolves the RTC SEND once at
-//! startup via [`devmgr_labels::QUERY_DEVICE`](crate::devmgr_labels::QUERY_DEVICE) on the `rtc` class, queries the driver
-//! via [`rtc_labels::RTC_GET_EPOCH_TIME`](crate::rtc_labels::RTC_GET_EPOCH_TIME), computes a stable offset
+//! `timed` is RTC-source-agnostic: at startup and after each system sleep it
+//! resolves the RTC SEND via [`devmgr_labels::QUERY_DEVICE`](crate::devmgr_labels::QUERY_DEVICE) on the `rtc` class, queries the driver
+//! via [`rtc_labels::RTC_GET_EPOCH_TIME`](crate::rtc_labels::RTC_GET_EPOCH_TIME), computes its offset
 //! against the kernel's monotonic clock, and serves wall-clock queries
 //! from `offset + system_info(ElapsedUs)`. New RTC chip support never
 //! changes timed; only the chip driver behind devmgr's lookup changes

@@ -11,7 +11,6 @@ use ipc::procmgr_labels::{InterruptDefault, LogSource, TreeRound};
 use ipc::viewd_labels::ResolveAnswer;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 use sessiond_config::launch::{LeaderCreate, NO_MAX};
-use std::time::{Duration, Instant};
 use syscall_abi::SyscallError;
 
 /// Priority level, and the band ceiling, of every leader: the least-trusted
@@ -491,15 +490,15 @@ fn call_moving(ep: u64, msg: &IpcMessage) -> Result<IpcMessage, u64>
 
 /// Call procmgr's `ep` with `msg`, a request its bound on requests that wait
 /// on a server can refuse `BUSY` (`ipc::procmgr_busy`), sent again after a
-/// pause for up to [`PROCMGR_BUSY_WAIT_MS`]: the reply, `BUSY` when procmgr
+/// pause for up to [`PROCMGR_BUSY_WAIT_MS`], a device phase of a system sleep not
+/// counted (`crate::sleeps`): the reply, `BUSY` when procmgr
 /// admitted it in none of that time, or 0 when the call failed. Only the
 /// resends are bounded, never an attempt, which procmgr may have admitted: a
 /// create cut short would leave a process that no one holds a handle on.
 /// Every cap `msg` carries is moved to procmgr or deleted.
 pub fn admitted_call(ep: u64, mut msg: IpcMessage) -> Result<IpcMessage, u64>
 {
-    let start = Instant::now();
-    let wait = Duration::from_millis(PROCMGR_BUSY_WAIT_MS);
+    let wait = crate::sleeps::wait(PROCMGR_BUSY_WAIT_MS);
     let reply = ipc::procmgr_busy::retry(
         &mut msg,
         |msg, _| call(ep, msg),
@@ -507,7 +506,13 @@ pub fn admitted_call(ep: u64, mut msg: IpcMessage) -> Result<IpcMessage, u64>
             let _ = syscall::thread_sleep(ms);
         },
         delete_all,
-        || Some(wait.saturating_sub(start.elapsed())),
+        // The requests that procmgr admitted wait a sleep's device phase out, so
+        // the refusals of one that fills it are waited out too.
+        || {
+            let left = wait.left();
+            let again = left.is_zero() && wait.goes_on();
+            Some(if again { wait.left() } else { left })
+        },
     );
     // The caps of the last attempt, or those the last refusal carried back:
     // the ones procmgr received have stale handles, whose delete the kernel

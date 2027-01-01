@@ -2348,10 +2348,11 @@ enumerate or stop the other threads of the space: procmgr's cap-revoke teardown 
 
 ### `SYS_THREAD_SET_PRIORITY` (37)
 
-Change a thread's scheduling priority after creation. In the tree only ktest calls it. It stays
-because no other call changes the level of a thread that exists: `SYS_CAP_CREATE_THREAD` sets one
-at creation alone, and a thread made again at another level loses its state and every capability
-held to it.
+Change a thread's scheduling priority after creation. Services call it to make what a client's
+capabilities make long in the fair class ([shared/cap-reaper § The
+level](../../../shared/cap-reaper/README.md#the-level)). It is a call of its own because no other
+call changes the level of a thread that exists: `SYS_CAP_CREATE_THREAD` sets one at creation alone,
+and a thread made again at another level loses its state and every capability held to it.
 
 **Arguments:**
 
@@ -3865,6 +3866,17 @@ pub enum SystemInfoType
     /// § The test entry): only a kernel built with debug assertions answers it,
     /// and every other one answers InvalidArgument.
     CpuStop             = 23,
+
+    /// The ElapsedUs value at which the monotonic clock went on after the last
+    /// system sleep (SYS_SYSTEM_SLEEP), 0 when the machine has not slept since
+    /// boot. The clock stands while the machine sleeps
+    /// (docs/power-management.md § The Monotonic Clock), so what a holder worked
+    /// out at an earlier uptime from that clock and one that runs on, as a
+    /// wall-time offset, no longer holds when this is at or past that uptime. A
+    /// sleep that is refused or that the firmware ignored leaves it. Written
+    /// before any thread runs after the wake. Takes no argument; the same for
+    /// every caller, readable by any process with no capability.
+    WokeAtUs            = 24,
 }
 ```
 
@@ -4279,9 +4291,9 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   permission narrowing, frame replacement) complete a synchronous cross-CPU TLB
   shootdown before returning; fresh maps and permission widenings instead rely on the
   page-fault handler's spurious-fault retry, which re-walks the live page table on
-  first remote access (see [memory-internals.md](memory-internals.md) § SMP TLB Shootdown). A call
-  that changes nothing another CPU can cache, because another call has just made the change and has
-  not returned, completes a shootdown of its own before it returns.
+  the first access that faults (see [memory-internals.md](memory-internals.md) § SMP TLB
+  Shootdown). A call that changes nothing another CPU can cache, because another call has just made
+  the change and has not returned, completes a shootdown of its own before it returns.
   Either way the end state is coherent before the access completes. A call continued between its
   2 MiB pieces (§ Continued Syscalls) is not atomic for its whole span: until it returns, another
   thread can observe the pieces done changed and the rest not, and each piece completes its

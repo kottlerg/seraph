@@ -13,8 +13,8 @@
 //! rule of § Style stays with the reader: it needs no precise definition to
 //! be followed, and a script would need one.
 //! `pr-check` adds the pull request: § PR-body checklist discipline (unticked
-//! boxes, the validated head and its delta, the local proof runs the change
-//! owes), § Milestones, tool output in the
+//! boxes, the validated head and its delta, the report of the recorded local
+//! runs, and the local proof and fuzz runs the change owes), § Milestones, tool output in the
 //! body (§ Style), the Issues the body closes or references, and, with
 //! `--gate`, the merge gate (check rollup, merge state, `master` included or
 //! its change disjoint from the PR's files, a tip whose batch admits the
@@ -25,20 +25,25 @@
 //! claims match the diff, whether an acceptance item is delivered, and which
 //! local host runs a change owes.
 
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::{Context, Result, bail};
 use json::Value;
 
+use crate::affected::embedded_at;
 use crate::cli::{CommitCheckArgs, PrCheckArgs};
-use crate::commands::review;
+use crate::commands::cells::FuzzSelector;
+use crate::commands::runs_report::{self, Report};
+use crate::commands::{fuzz, review};
 use crate::context::Context as BuildContext;
 use crate::diag::{Diag, Strictness, report};
 use crate::gh;
 use crate::markdown::marked_lines;
 use crate::proof_runs::{self, Tree};
 use crate::regex::Regex;
+use crate::run_record::{Kind, PASS, Record};
 use crate::tasklist::{TaskItem, task_item};
 use crate::util::{run_cmd_capture, step};
 
@@ -651,10 +656,12 @@ pub fn section<'a>(body: &'a str, heading: &str) -> Option<Vec<&'a str>>
 /// a count can be one too, so the caller takes the first that names a commit.
 /// The words of a quoted `compare-images` verdict line or report path are
 /// not offered: they name the base commit before the head the command ran
-/// at, and the body states the validated head on its own.
+/// at, and the body states the validated head on its own. Nor are those of the
+/// runs report (`runs_report`), which names the commit of each run.
 pub fn validated_head_candidates(pat: &Patterns, body: &str) -> Vec<String>
 {
-    let text = section(body, "## Validation")
+    let body = runs_report::without_block(body);
+    let text = section(&body, "## Validation")
         .unwrap_or_default()
         .join("\n");
     let text = pat.compare_images.replace_all(&text, " ");
@@ -863,8 +870,7 @@ fn read_header<'a>(line: &'a str, path: &mut &'a str, out: &mut Vec<String>)
 /// The header lines that state the mode of an added or a deleted file. They
 /// are not code of their own: adding or deleting a file is judged by its
 /// lines (docs/testing.md § Coverage tiers), so a file of comments alone
-/// stays comment-only. The synced comparison counts one as a change when the
-/// PR adds or deletes the file at both heads with different modes.
+/// stays comment-only.
 const FILE_MODE: &[&str] = &["new file mode ", "deleted file mode "];
 
 /// One change of a unified diff: its file, and either the changed line with
@@ -982,96 +988,6 @@ pub fn non_comment_changes(diff: &str) -> Vec<String>
         .collect()
 }
 
-/// Which of the two own diffs a change of `own_change_difference` stands in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Side
-{
-    /// The PR's change at the validated head, and not at the PR head.
-    Validated,
-    /// The PR's change at the PR head, and not at the validated head.
-    Head,
-}
-
-impl Side
-{
-    fn label(self) -> &'static str
-    {
-        match self
-        {
-            Side::Validated => "at the validated head only",
-            Side::Head => "at the PR head only",
-        }
-    }
-}
-
-/// The changes that stand in one of the PR's own diffs and not in the other,
-/// counted as multisets per file, each with the side it stands on, sorted by
-/// file: `own_validated` is the PR's change at the validated head (`git diff
-/// <merge base> <validated>`), `own_head` the same at the PR head. Two diffs
-/// made against different merge bases agree when the PR adds and removes the
-/// same lines in each, wherever the lines stand.
-pub fn own_change_difference(own_validated: &str, own_head: &str) -> Vec<(Side, Change)>
-{
-    let mut left = diff_changes(own_validated);
-    let mut right = diff_changes(own_head);
-    left.sort();
-    right.sort();
-    let (mut i, mut j) = (0, 0);
-    let mut out = Vec::new();
-    while i < left.len() || j < right.len()
-    {
-        match (left.get(i), right.get(j))
-        {
-            (Some(a), Some(b)) if a == b =>
-            {
-                i = i.saturating_add(1);
-                j = j.saturating_add(1);
-            }
-            (Some(a), Some(b)) if a < b =>
-            {
-                out.push((Side::Validated, a.clone()));
-                i = i.saturating_add(1);
-            }
-            (Some(a), None) =>
-            {
-                out.push((Side::Validated, a.clone()));
-                i = i.saturating_add(1);
-            }
-            (_, Some(b)) =>
-            {
-                out.push((Side::Head, b.clone()));
-                j = j.saturating_add(1);
-            }
-            (None, None) => break,
-        }
-    }
-    out
-}
-
-/// The changes of `delta`, the diff from the validated head to the PR head
-/// over the PR's own files, that `incoming`, the sync's incoming diff over
-/// the same files, does not hold, counted as multisets: what the PR itself
-/// changed since the validated head, in place as well as in content. A line
-/// the PR reordered or moved shows here as a removal and an addition, which
-/// `own_change_difference` cannot see, since it counts lines wherever they
-/// stand.
-pub fn own_delta_changes(delta: &str, incoming: &str) -> Vec<Change>
-{
-    let mut brought = diff_changes(incoming);
-    diff_changes(delta)
-        .into_iter()
-        .filter(|change| match brought.iter().position(|c| c == change)
-        {
-            Some(index) =>
-            {
-                brought.swap_remove(index);
-                false
-            }
-            None => true,
-        })
-        .collect()
-}
-
 /// The changed paths (`names`, one per line) that a tracked source embeds
 /// with `include_str!` or `include_bytes!` (`embedded`, the files the
 /// tracked sources embed, `crate::embeds`): build input, not comment or
@@ -1083,47 +999,6 @@ pub fn embedded_paths(names: &str, embedded: &[String]) -> Vec<String>
         .filter(|name| !name.is_empty() && embedded.iter().any(|e| e == name))
         .map(str::to_owned)
         .collect()
-}
-
-/// The files the tracked Rust sources at `head` embed, each a repository
-/// path, read from each source that names an embedding macro. `git grep`
-/// exits 1 when nothing matches, which is an empty result, not a failure.
-pub fn embedded_at(root: &Path, head: &str) -> Result<Vec<String>>
-{
-    let output = Command::new("git")
-        .args([
-            "grep",
-            "-l",
-            "-E",
-            "include_(str|bytes)",
-            head,
-            "--",
-            "*.rs",
-        ])
-        .current_dir(root)
-        .output()
-        .context("failed to launch git grep")?;
-    let sources = match output.status.code()
-    {
-        Some(0) => String::from_utf8_lossy(&output.stdout).into_owned(),
-        Some(1) => String::new(),
-        _ => bail!(
-            "git grep failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ),
-    };
-    let mut embedded = Vec::new();
-    for line in sources.lines()
-    {
-        // `git grep` over a tree names each file `<tree>:<path>`.
-        let path = line
-            .strip_prefix(head)
-            .and_then(|l| l.strip_prefix(':'))
-            .unwrap_or(line);
-        let text = git(root, &["show", &format!("{head}:{path}")])?;
-        embedded.extend(crate::embeds::embedded_by(path, &text));
-    }
-    Ok(embedded)
 }
 
 /// Where the validated head a body states stands relative to the PR head.
@@ -1177,7 +1052,8 @@ pub fn classify_validated_head(
     }
 }
 
-/// What changed between an earlier validated head and the PR head.
+/// What the PR's branch changed between an earlier head and the PR head, what
+/// its syncs brought in aside.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Delta
 {
@@ -1185,13 +1061,29 @@ pub struct Delta
     pub changes: Vec<String>,
     /// The changed files a build embeds.
     pub embedded: Vec<String>,
-    /// The PR's change moved at all, comments and Markdown included, so the
-    /// body must say the delta is documentation or comments only.
+    /// The files of `changes`, `embedded` and `conflicts`.
+    pub files: BTreeSet<String>,
+    /// The PR's own commits lie between the two heads, comments and Markdown
+    /// included, so the body must say the delta is documentation or comments
+    /// only.
     pub moved: bool,
-    /// A merge of the base branch lies between the two heads, so `changes`
-    /// and `embedded` compare the PR's own change at each head, not the
-    /// delta.
+    /// A sync, a merge of the base branch, lies between the two heads.
     pub synced: bool,
+    /// The syncs that resolved a conflict in code, each with its files.
+    pub conflicts: Vec<String>,
+}
+
+impl Delta
+{
+    /// Whether nothing but syncs without a conflict in code lies between the
+    /// two heads.
+    fn syncs_only(&self) -> bool
+    {
+        !self.moved
+            && self.changes.is_empty()
+            && self.embedded.is_empty()
+            && self.conflicts.is_empty()
+    }
 }
 
 /// Whether the `## Validation` section says that something is documentation
@@ -1200,10 +1092,12 @@ pub struct Delta
 /// after a `not` within three words, and outside a template placeholder
 /// (`<…>`). A sentence that names those words without `only`, such as the
 /// statement that the PR's changes outside Markdown are inert, is not one.
-/// Whether the statement is about the delta stays with the auditor.
+/// Whether the statement is about the delta stays with the auditor. The runs
+/// report's text is none of the body's statements.
 pub fn states_documentation_only(pat: &Patterns, body: &str) -> bool
 {
-    let Some(lines) = section(body, "## Validation")
+    let body = runs_report::without_block(body);
+    let Some(lines) = section(&body, "## Validation")
     else
     {
         return false;
@@ -1219,17 +1113,15 @@ pub fn states_documentation_only(pat: &Patterns, body: &str) -> bool
 }
 
 /// The findings about the delta from an earlier validated head to the PR
-/// head: when the PR's change moved, the body must say the delta is
+/// head: when the PR's own commits moved it, the body must say the delta is
 /// documentation or comments only; `changes` and `embedded` must both be
-/// empty; and a merge of the base branch between the two heads asks the body
-/// to state that the incoming diff touches none of the PR's files, or that its
-/// change to them is comment-only.
+/// empty; and no sync between the two heads may have resolved a conflict in
+/// code, which owes the validation set again.
 pub fn delta_diags(pat: &Patterns, body: &str, validated: &str, delta: &Delta) -> Vec<Diag>
 {
     let at = format!("validated head {validated}");
     let mut out = Vec::new();
-    let stated = states_documentation_only(pat, body);
-    if delta.moved && !stated
+    if delta.moved && !states_documentation_only(pat, body)
     {
         out.push(Diag::error(
             "pr-validated-head",
@@ -1238,46 +1130,31 @@ pub fn delta_diags(pat: &Patterns, body: &str, validated: &str, delta: &Delta) -
              documentation or comments only",
         ));
     }
-    let what = if delta.synced
-    {
-        "the PR's own change differs from the validated one outside comments and Markdown"
-    }
-    else
-    {
-        "the delta to the PR head is not comment-only"
-    };
     for change in &delta.changes
     {
         out.push(Diag::error(
             "pr-validated-head",
             &at,
-            format!("{what}: {change}"),
+            format!("the PR's own delta to its head is not comment-only: {change}"),
         ));
     }
-    let changed = if delta.synced
-    {
-        "the PR's own change differs from the validated one in"
-    }
-    else
-    {
-        "the delta to the PR head changes"
-    };
     for path in &delta.embedded
     {
         out.push(Diag::error(
             "pr-validated-head",
             &at,
-            format!("{changed} {path}, which a build embeds"),
+            format!("the PR's own delta to its head changes {path}, which a build embeds"),
         ));
     }
-    if delta.synced && out.is_empty()
+    for sync in &delta.conflicts
     {
-        out.push(Diag::warning(
+        out.push(Diag::error(
             "pr-validated-sync",
             &at,
-            "validated before a merge of the base branch; the body must state that the \
-             incoming diff touches none of this PR's files, or that its change to them is \
-             comment-only",
+            format!(
+                "a later sync resolved a conflict in code, {sync}; run the validation set again \
+                 at the synced head"
+            ),
         ));
     }
     out
@@ -1318,121 +1195,136 @@ fn diff_u0(root: &Path, from: &str, to: &str, paths: &[&str]) -> Result<String>
     git(root, &args)
 }
 
-/// The delta from `validated` to `head` when no merge of the base branch lies
-/// between them: its non-comment changes and its build-embedded files,
-/// Markdown aside.
-fn read_delta(root: &Path, validated: &str, head: &str) -> Result<Delta>
+/// Add to `delta` what changed between the trees `from` and `to`: the
+/// non-comment changes, Markdown aside, and the files a build embeds.
+fn add_changes(
+    root: &Path,
+    (from, to): (&str, &str),
+    embedded: &[String],
+    delta: &mut Delta,
+) -> Result<()>
 {
-    let diff = diff_u0(root, validated, head, &[".", NOT_MARKDOWN])?;
-    let names = git(
-        root,
-        &["diff", "--name-only", "--no-renames", validated, head],
-    )?;
-    Ok(Delta {
-        changes: non_comment_changes(&diff),
-        embedded: embedded_paths(&names, &embedded_at(root, head)?),
-        moved: true,
-        synced: false,
-    })
+    let diff = diff_u0(root, from, to, &[".", NOT_MARKDOWN])?;
+    let names = git(root, &["diff", "--name-only", "--no-renames", from, to])?;
+    delta.changes.extend(non_comment_changes(&diff));
+    let code = diff_changes(&diff).into_iter().filter(|c| c.code);
+    delta.files.extend(code.map(|change| change.path));
+    let embedded = embedded_paths(&names, embedded);
+    delta.files.extend(embedded.iter().cloned());
+    delta.embedded.extend(embedded);
+    Ok(())
 }
 
-/// The delta when a merge of the base branch lies between `validated` and
-/// `head`: the PR's own change at each head, `git diff <merge base> <head>`,
-/// compared by `own_change_difference`, so that what the merge brings from
-/// the base branch is not counted as the PR's.
-fn read_synced_delta(
+/// Add to `delta` what the sync `merge`, of `theirs` into `ours`, did beyond
+/// git's own merge of the two: the conflicts it resolved in code, or else the
+/// changes made in the merge commit itself, which are the PR's own. A conflict
+/// is in code when it is in any file but Markdown that no build embeds; the
+/// resolution of one in such Markdown is the sync's.
+fn add_sync(
     root: &Path,
-    (validated, validated_base): (&str, &str),
-    (head, head_base): (&str, &str),
-) -> Result<Delta>
+    (ours, theirs, merge): (&str, &str, &str),
+    embedded: &[String],
+    delta: &mut Delta,
+) -> Result<()>
 {
-    let own_validated = diff_u0(root, validated_base, validated, &["."])?;
-    let own_head = diff_u0(root, head_base, head, &["."])?;
-    let difference = own_change_difference(&own_validated, &own_head);
-    // The PR's own change since the validated head over its own files, the
-    // merge's lines aside, which shows a line the PR reordered or moved.
-    let mut own_files: Vec<String> = diff_changes(&own_validated)
+    delta.synced = true;
+    let trial = trial_merge(root, ours, theirs)?;
+    let names = git(
+        root,
+        &["diff", "--name-only", "--no-renames", &trial.tree, merge],
+    )?;
+    delta.moved |= names
+        .lines()
+        .any(|path| !path.is_empty() && !trial.conflicts.iter().any(|c| c == path));
+    let in_code: Vec<String> = trial
+        .conflicts
         .into_iter()
-        .chain(diff_changes(&own_head))
-        .map(|c| format!(":(literal){}", c.path))
+        .filter(|path| !is_markdown(path) || embedded.contains(path))
         .collect();
-    own_files.sort();
-    own_files.dedup();
-    let placed = if own_files.is_empty()
+    if in_code.is_empty()
     {
-        Vec::new()
+        return add_changes(root, (&trial.tree, merge), embedded, delta);
     }
-    else
+    delta
+        .conflicts
+        .push(format!("{} ({})", short(merge), named_files(&in_code)));
+    delta.files.extend(in_code);
+    Ok(())
+}
+
+/// What the PR's branch did from `from` to `head`, read along the branch's own
+/// line (first parents): each run of its own commits by its net diff, and each
+/// sync, a merge of a commit `base` holds, by `add_sync`, so that what a sync
+/// brings in is not counted as the PR's. `None` when `from` is not on that
+/// line.
+fn read_own_line(root: &Path, base: &str, from: &str, head: &str) -> Result<Option<Delta>>
+{
+    let commit_of = |rev: &str| {
+        git(root, &["rev-parse", &format!("{rev}^{{commit}}")]).map(|c| c.trim().to_owned())
+    };
+    let (from, head) = (commit_of(from)?, commit_of(head)?);
+    let mut delta = Delta::default();
+    if from == head
     {
-        let files: Vec<&str> = own_files.iter().map(String::as_str).collect();
-        own_delta_changes(
-            &diff_u0(root, validated, head, &files)?,
-            &diff_u0(root, validated_base, head_base, &files)?,
-        )
-    };
-    let mut names: Vec<&str> = difference
-        .iter()
-        .map(|(_, c)| c.path.as_str())
-        .chain(placed.iter().map(|c| c.path.as_str()))
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    let embedded = embedded_paths(&names.join("\n"), &embedded_at(root, head)?);
-    // The mode header of an added or a deleted file, by kind.
-    let file_mode = |c: &Change| {
-        FILE_MODE
-            .iter()
-            .copied()
-            .find(|header| c.line.starts_with(header))
-    };
-    // The same kind of mode header for the file on both sides: the PR adds
-    // (or deletes) the file at both heads, with different modes.
-    let remoded = |path: &str, kind: &str| {
-        [Side::Validated, Side::Head].iter().all(|side| {
-            difference
-                .iter()
-                .any(|(s, c)| s == side && c.path == path && file_mode(c) == Some(kind))
-        })
-    };
-    let mut changes: Vec<String> = difference
-        .iter()
-        .filter(|(_, c)| {
-            let remode = file_mode(c).is_some_and(|kind| remoded(&c.path, kind));
-            (c.code || remode) && !is_markdown(&c.path)
-        })
-        // The line is stated raw, sign and whitespace included, unlike the
-        // trimmed form of `non_comment_changes`: two own diffs can differ
-        // in indentation alone, which a trimmed line would not show.
-        .map(|(side, c)| format!("{} ({}): {}", c.path, side.label(), c.line))
-        .collect();
-    // A code line of the PR's delta in a file whose own change compares
-    // equal: the PR moved or reordered its own lines there.
-    let compared = |path: &str| {
-        difference
-            .iter()
-            .any(|(_, c)| c.path == path && c.code && !is_markdown(&c.path))
-    };
-    changes.extend(
-        placed
-            .iter()
-            .filter(|c| c.code && !is_markdown(&c.path) && !compared(&c.path))
-            .map(|c| format!("{} (moved or reordered): {}", c.path, c.line)),
-    );
-    changes.dedup();
-    Ok(Delta {
-        changes,
-        embedded,
-        moved: !difference.is_empty() || !placed.is_empty(),
-        synced: true,
-    })
+        return Ok(Some(delta));
+    }
+    let line = git(
+        root,
+        &[
+            "rev-list",
+            "--first-parent",
+            "--reverse",
+            "--parents",
+            &format!("{from}..{head}"),
+        ],
+    )?;
+    let embedded = embedded_at(root, &head)?;
+    // The end of the last sync, or `from`: where the run of own commits starts.
+    let mut start = from.clone();
+    let mut last = from;
+    for entry in line.lines()
+    {
+        let mut words = entry.split_whitespace();
+        let (Some(commit), Some(first)) = (words.next(), words.next())
+        else
+        {
+            return Ok(None);
+        };
+        if first != last
+        {
+            return Ok(None);
+        }
+        let merged: Vec<&str> = words.collect();
+        if let [theirs] = merged[..]
+            && git_ok(root, &["merge-base", "--is-ancestor", theirs, base])
+        {
+            if start != first
+            {
+                delta.moved = true;
+                add_changes(root, (&start, first), &embedded, &mut delta)?;
+            }
+            add_sync(root, (first, theirs, commit), &embedded, &mut delta)?;
+            commit.clone_into(&mut start);
+        }
+        commit.clone_into(&mut last);
+    }
+    if last != head
+    {
+        return Ok(None);
+    }
+    if start != last
+    {
+        delta.moved = true;
+        add_changes(root, (&start, &last), &embedded, &mut delta)?;
+    }
+    Ok(Some(delta))
 }
 
 /// Check that the validated head covers the PR head: it is the head, or it is
 /// on the branch and the PR's change since it is documentation or comments
-/// only, which the body must say (§ PR-body checklist discipline). When a
-/// merge of the base branch lies between the two, the PR's own change at
-/// each head is compared instead of the delta, and a warning asks the body to
-/// state the merge's overlap with the PR's files.
+/// only, which the body must say (§ PR-body checklist discipline). A merge of
+/// the base branch between the two leaves it standing unless the merge
+/// resolved a conflict in code (§ Syncing with `master`).
 fn check_validated_head(
     pat: &Patterns,
     root: &Path,
@@ -1471,48 +1363,285 @@ fn check_validated_head(
             )],
             ValidatedHead::Earlier(validated) =>
             {
-                let validated_base = git(root, &["merge-base", base, &validated])?;
-                let head_base = git(root, &["merge-base", base, head])?;
-                let (validated_base, head_base) = (validated_base.trim(), head_base.trim());
-                let delta = if validated_base == head_base
+                match read_own_line(root, base, &validated, head)?
                 {
-                    read_delta(root, &validated, head)?
+                    Some(delta) => delta_diags(pat, body, &validated, &delta),
+                    None => vec![Diag::error(
+                        "pr-validated-head",
+                        format!("validated head {validated}"),
+                        "it is not on the branch's own line, the first parents of the PR head",
+                    )],
                 }
-                else
-                {
-                    read_synced_delta(root, (&validated, validated_base), (head, head_base))?
-                };
-                delta_diags(pat, body, &validated, &delta)
             }
         },
     )
 }
 
-// ── Local proof runs ──────────────────────────────────────────────────────────
+// ── Local runs ────────────────────────────────────────────────────────────────
 
-/// Each harness of `owed`, the local proof runs the change owes, that the body's
-/// `## Validation` section does not name (docs/conventions.md § PR-body
-/// checklist discipline). Whether the report of one it names is complete
-/// stays with the audit.
-fn check_proof_runs(owed: &[proof_runs::Owed], body: &str) -> Vec<Diag>
+/// Check that the body carries the runs report as the records give it now
+/// (docs/conventions.md § PR-body checklist discipline), and name each listed
+/// run that did not pass.
+fn check_runs_report(report: &Report, body: &str) -> Vec<Diag>
 {
-    let section = section(body, "## Validation").unwrap_or_default();
-    proof_runs::unreported(owed, &section)
+    let refresh = "fetch the body into a file, run `cargo xtask runs-report --head <PR head> \
+                   --body-file <file>`, and write it back with `gh pr edit`";
+    let mut out = Vec::new();
+    match runs_report::block_of(body)
+    {
+        None => out.push(Diag::error(
+            "pr-runs-report",
+            "body",
+            format!("the body holds no one block of the recorded local runs; {refresh}"),
+        )),
+        Some(block) if block != report.block() => out.push(Diag::error(
+            "pr-runs-report",
+            "body",
+            format!(
+                "the runs report is not what the records give now: it was edited, or a run was \
+                 recorded since; {refresh}"
+            ),
+        )),
+        Some(_) =>
+        {}
+    }
+    out.extend(report.standing_failures().into_iter().map(|record| {
+        Diag::warning(
+            "pr-runs-failed",
+            record.command.as_str(),
+            format!(
+                "its run at {} ended {}, and no other run's outcome stands for it; confirm it \
+                 blocks nothing the change owes",
+                short(record.at.commit().unwrap_or_default()),
+                record.outcome
+            ),
+        )
+    }));
+    out
+}
+
+/// The commits `runs` of `kind` count at, each once, the newest first.
+fn commits_of(runs: &[Record], kind: Kind) -> Vec<&str>
+{
+    let mut commits: Vec<&str> = runs
+        .iter()
+        .filter(|record| record.kind == kind)
+        .filter_map(|record| record.at.commit())
+        .collect();
+    commits.dedup();
+    commits
+}
+
+/// Each harness of `owed`, the local proof runs the change owes, with no
+/// passing run of `runs` that proved the harness as the head has it
+/// (docs/conventions.md § PR-body checklist discipline). `changed_since`
+/// gives the harnesses that differ between a commit and the head.
+///
+/// # Errors
+/// As `changed_since`.
+fn check_proof_runs(
+    owed: &[proof_runs::Owed],
+    runs: &[Record],
+    changed_since: impl Fn(&str) -> Result<Vec<proof_runs::Owed>>,
+) -> Result<Vec<Diag>>
+{
+    let same =
+        |a: &proof_runs::Owed, b: &proof_runs::Owed| (&a.package, &a.path) == (&b.package, &b.path);
+    let mut left: Vec<&proof_runs::Owed> = owed.iter().collect();
+    for commit in commits_of(runs, Kind::Proof)
+    {
+        if left.is_empty()
+        {
+            break;
+        }
+        let changed = changed_since(commit)?;
+        left.retain(|proof| {
+            // Kani names a harness by its path in the crate; the selection
+            // knows it from its source's module on. Harnesses that share the
+            // selection's path are told apart by how many were proved.
+            let proved: BTreeSet<&str> = runs
+                .iter()
+                .filter(|record| record.kind == Kind::Proof && record.at.commit() == Some(commit))
+                .flat_map(|record| &record.parts)
+                .filter(|part| part.outcome == PASS)
+                .filter_map(|part| part.name.split_once(' '))
+                .filter(|(package, _)| *package == proof.package)
+                .map(|(_, path)| path)
+                .filter(|path| {
+                    path.strip_suffix(proof.path.as_str())
+                        .is_some_and(|before| before.is_empty() || before.ends_with("::"))
+                })
+                .collect();
+            proved.len() < proof.sharing || changed.iter().any(|other| same(other, proof))
+        });
+    }
+    Ok(left
         .into_iter()
         .map(|proof| {
             Diag::error(
                 "pr-proof-runs",
                 format!("{} {}", proof.package, proof.path),
                 format!(
-                    "the change owes a local run of this harness ({}), and the `## Validation` \
-                     section names none; run `{}` and report its verification time, the \
-                     run's peak resident memory, its unwind bounds and the head it ran at",
+                    "the change owes a local run of this harness ({}), and no recorded run at a \
+                     commit of the branch that holds it as the head does passed it; run `{}` and \
+                     refresh the runs report",
                     proof.why,
                     proof.command()
                 ),
             )
         })
-        .collect()
+        .collect())
+}
+
+/// Each target of `owed`, the fuzz targets the change owes a local run of with
+/// why, that no run of `runs` at the default count passed at a commit after
+/// which the branch's own change reaches it no more (docs/testing.md
+/// § Coverage tiers). `reached_since` gives the targets that change from a
+/// commit to the head reaches. A target whose run failed is a warning once the
+/// body's prose names an Issue beside it: the failure can be one the change
+/// did not make, which the audit confirms.
+///
+/// # Errors
+/// As `reached_since`.
+fn check_fuzz_runs(
+    pat: &Patterns,
+    owed: &[(String, String)],
+    runs: &[Record],
+    body: &str,
+    reached_since: impl Fn(&str) -> Result<Vec<String>>,
+) -> Result<Vec<Diag>>
+{
+    let commits = commits_of(runs, Kind::Fuzz);
+    let mut reached: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    if !owed.is_empty()
+    {
+        for commit in commits
+        {
+            reached.insert(commit, reached_since(commit)?);
+        }
+    }
+    let prose = runs_report::without_block(body);
+    let prose = section(&prose, "## Validation").unwrap_or_default();
+    let mut out = Vec::new();
+    for (target, why) in owed
+    {
+        // The target's runs at a count the rule accepts, where it is as the
+        // head has it.
+        let outcomes: Vec<&str> = runs
+            .iter()
+            .filter(|record| record.kind == Kind::Fuzz)
+            .filter(|record| {
+                record
+                    .at
+                    .commit()
+                    .and_then(|commit| reached.get(commit))
+                    .is_some_and(|reached| !reached.contains(target))
+            })
+            .flat_map(|record| &record.parts)
+            .filter(|part| part.name == *target)
+            .filter(|part| part.count.is_some_and(|count| count >= fuzz::DEFAULT_RUNS))
+            .map(|part| part.outcome.as_str())
+            .collect();
+        if outcomes.contains(&PASS)
+        {
+            continue;
+        }
+        let excused = !outcomes.is_empty()
+            && prose
+                .iter()
+                .any(|line| proof_runs::names(line, target) && pat.issue_ref.is_match(line));
+        out.push(if excused
+        {
+            Diag::warning(
+                "pr-fuzz-runs",
+                target.as_str(),
+                "its run failed, and the body names an Issue for it; confirm the failure is that \
+                 Issue's and not the change's",
+            )
+        }
+        else
+        {
+            Diag::error(
+                "pr-fuzz-runs",
+                target.as_str(),
+                format!(
+                    "the change owes a local run of this fuzz target ({why}), and no recorded run \
+                     of {} executions at a commit that covers the head passed it; run `cargo \
+                     xtask fuzz {target}` and refresh the runs report",
+                    fuzz::DEFAULT_RUNS
+                ),
+            )
+        });
+    }
+    Ok(out)
+}
+
+/// The checkout of `root`'s repository whose `HEAD` is `head`, `root` itself
+/// first: the fuzz selection reads the workspace of a working tree.
+fn checkout_at(root: &Path, head: &str) -> Option<PathBuf>
+{
+    if git(root, &["rev-parse", "HEAD"]).is_ok_and(|at| at.trim() == head)
+    {
+        return Some(root.to_path_buf());
+    }
+    let listed = git(root, &["worktree", "list", "--porcelain"]).ok()?;
+    let mut path = None;
+    for line in listed.lines()
+    {
+        if let Some(tree) = line.strip_prefix("worktree ")
+        {
+            path = Some(PathBuf::from(tree));
+        }
+        else if line.strip_prefix("HEAD ") == Some(head)
+        {
+            return path.filter(|path| path.is_dir());
+        }
+    }
+    None
+}
+
+/// The fuzz runs the change from `merge_base` to `head` owes that `runs` does
+/// not hold ([`check_fuzz_runs`]).
+///
+/// # Errors
+/// When git or the workspace cannot be read.
+fn fuzz_diags(
+    pat: &Patterns,
+    root: &Path,
+    (base, merge_base, head): (&str, &str, &str),
+    runs: &[Record],
+    body: &str,
+) -> Result<Vec<Diag>>
+{
+    let mut change = Delta::default();
+    let embedded = embedded_at(root, head)?;
+    add_changes(root, (merge_base, head), &embedded, &mut change)?;
+    if change.files.is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    let Some(checkout) = checkout_at(root, head)
+    else
+    {
+        return Ok(vec![Diag::error(
+            "pr-fuzz-runs",
+            short(head),
+            "no worktree has the PR's head checked out, which the fuzz selection reads, so the \
+             fuzz runs the change owes cannot be checked; check it out in one",
+        )]);
+    };
+    let selector = FuzzSelector::load(&checkout)?;
+    let owed = selector.owed(&Vec::from_iter(change.files))?;
+    check_fuzz_runs(pat, &owed, runs, body, |commit| {
+        // A commit off the branch's own line covers nothing.
+        let files = match read_own_line(root, base, commit, head)?
+        {
+            Some(delta) => Vec::from_iter(delta.files),
+            None => return Ok(owed.iter().map(|(target, _)| target.clone()).collect()),
+        };
+        let reached = selector.owed(&files)?;
+        Ok(reached.into_iter().map(|(target, _)| target).collect())
+    })
 }
 
 // ── Issues and milestones ─────────────────────────────────────────────────────
@@ -2064,25 +2193,49 @@ fn named_files(shared: &[String]) -> String
     named
 }
 
-/// Whether a merge of `head` into `base` is free of conflict, from `git
-/// merge-tree --write-tree`, which merges without touching the work tree or
-/// the index: it exits 0 for a clean merge and 1 for a conflict.
-fn trial_merge_clean(root: &Path, base: &str, head: &str) -> Result<bool>
+/// A merge of two commits as `git merge-tree --write-tree` makes it, which
+/// touches neither the work tree nor the index.
+struct TrialMerge
+{
+    /// The merged tree; a conflicted file holds its conflict markers.
+    tree: String,
+    /// The files git could not merge.
+    conflicts: Vec<String>,
+    clean: bool,
+}
+
+/// Merge `theirs` into `ours`: `git merge-tree` exits 0 for a clean merge and
+/// 1 for a conflict, and prints the tree, then each conflicted file.
+fn trial_merge(root: &Path, ours: &str, theirs: &str) -> Result<TrialMerge>
 {
     let output = Command::new("git")
-        .args(["merge-tree", "--write-tree", "--no-messages", base, head])
+        .args([
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            ours,
+            theirs,
+        ])
         .current_dir(root)
         .output()
         .context("failed to launch git merge-tree")?;
-    match output.status.code()
+    let clean = match output.status.code()
     {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
+        Some(0) => true,
+        Some(1) => false,
         _ => bail!(
             "git merge-tree failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ),
-    }
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut lines = text.lines().filter(|l| !l.is_empty()).map(str::to_owned);
+    Ok(TrialMerge {
+        tree: lines.next().context("git merge-tree printed no tree")?,
+        conflicts: lines.collect(),
+        clean,
+    })
 }
 
 /// The base branch's previous release tag (the newest `v<version>` tag
@@ -2182,7 +2335,7 @@ fn master_case(root: &Path, base: &str, head: &str) -> Result<MasterCase>
         {
             return Ok(MasterCase::MarkdownBeforeRelease { tag, shared });
         }
-        if !trial_merge_clean(root, base, head)?
+        if !trial_merge(root, base, head)?.clean
         {
             return Ok(MasterCase::MarkdownConflict(shared));
         }
@@ -3100,8 +3253,8 @@ fn gate(
     pat: &Patterns,
     pr: &Value,
     number: u64,
-    base: &str,
-    head: &str,
+    (base, head): (&str, &str),
+    host_runs: &str,
 ) -> Vec<Diag>
 {
     let mut out = check_merge_state(pr);
@@ -3182,10 +3335,43 @@ fn gate(
     {
         out.extend(read_proof_runs(&ctx.root, branch, base, tip));
     }
+    out.extend(read_review(ctx, number, (base, head), host_runs));
+    out
+}
+
+/// The conditions on the review records of pull request `number`:
+/// [`review::gate_diags`], and [`review::host_runs_diag`] for the audit they
+/// find to stand.
+fn read_review(
+    ctx: &BuildContext,
+    number: u64,
+    (base, head): (&str, &str),
+    host_runs: &str,
+) -> Vec<Diag>
+{
+    let mut out = Vec::new();
     let dir = review::record_dir(ctx, number);
     match review::read_records(&dir)
     {
-        Ok(records) => out.extend(review::gate_diags(&records, head)),
+        Ok(records) =>
+        {
+            let since = |from: &str| {
+                let line = read_own_line(&ctx.root, base, from, head).ok().flatten()?;
+                Some(review::Since {
+                    synced: line.synced,
+                    syncs_only: line.syncs_only(),
+                })
+            };
+            let reviewed = review::gate_diags(&records, head, &since);
+            // Which audit the gate relies on is known only when it has one.
+            if !reviewed
+                .iter()
+                .any(|diag| diag.level == crate::diag::Level::Error)
+            {
+                out.extend(review::host_runs_diag(&records, head, &since, host_runs));
+            }
+            out.extend(reviewed);
+        }
         Err(err) => out.push(Diag::error(
             "gate-review-record",
             dir.display().to_string(),
@@ -3235,7 +3421,13 @@ pub fn run_pr_check(ctx: &BuildContext, args: &PrCheckArgs) -> Result<()>
     diags.extend(check_validated_head(&pat, &ctx.root, body, &base, head)?);
     let merge_base = git(&ctx.root, &["merge-base", &base, head])?;
     let proofs = proof_runs::owed(&ctx.root, merge_base.trim(), Tree::Commit(head))?;
-    diags.extend(check_proof_runs(&proofs, body));
+    let report_now = Report::read(&ctx.root, &base, head)?;
+    diags.extend(check_runs_report(&report_now, body));
+    diags.extend(check_proof_runs(&proofs, &report_now.runs, |commit| {
+        proof_runs::owed(&ctx.root, commit, Tree::Commit(head))
+    })?);
+    let range = (base.as_str(), merge_base.trim(), head);
+    diags.extend(fuzz_diags(&pat, &ctx.root, range, &report_now.runs, body)?);
     if !pr.get("milestone").is_none_or(Value::is_null)
     {
         diags.push(Diag::error(
@@ -3247,7 +3439,8 @@ pub fn run_pr_check(ctx: &BuildContext, args: &PrCheckArgs) -> Result<()>
     diags.extend(check_issues(&pat, &ctx.root, args.pr, body, &commits)?);
     if args.gate
     {
-        diags.extend(gate(ctx, &pat, &pr, args.pr, &base, head));
+        let digest = report_now.digest();
+        diags.extend(gate(ctx, &pat, &pr, args.pr, (&base, head), &digest));
     }
     report("pr-check", &diags, Strictness::from_flag(args.strict))
 }
@@ -3679,6 +3872,12 @@ mod tests
             validated_head_candidates(&p, "## Summary\nabcdef12\n"),
             [] as [String; 0]
         );
+        // The runs report names a commit for each run, none the head.
+        let run = local_run(1, Kind::Boot, "abcdef1234567890", "a.rs comments only");
+        let report = Report::of(&["abcdef1234567890"], vec![run]);
+        let body = format!("## Validation\n{}\nHead 0a82b0aa.\n", report.block());
+        assert_eq!(validated_head_candidates(&p, &body), ["0a82b0aa"]);
+        assert!(!states_documentation_only(&p, &body));
     }
 
     /// A verdict line of `cargo xtask compare-images`, with full hashes.
@@ -4012,84 +4211,6 @@ mod tests
         );
     }
 
-    #[test]
-    fn a_sync_that_leaves_the_prs_own_change_alone_is_a_warning_only()
-    {
-        let p = pat();
-        let synced = Delta {
-            synced: true,
-            ..Delta::default()
-        };
-        // The PR's own change is the same at both heads: no statement owed.
-        let silent = "## Validation\nValidated at deadbeef.\n";
-        assert_eq!(
-            rules(&delta_diags(&p, silent, "deadbeef", &synced)),
-            ["pr-validated-sync"]
-        );
-        let code = Delta {
-            changes: words(&["k/a.rs: +let x = 2;"]),
-            moved: true,
-            ..synced
-        };
-        let found = delta_diags(&p, BODY, "deadbeef", &code);
-        assert_eq!(rules(&found), ["pr-validated-head"]);
-        assert!(found[0].message.contains("PR's own change"));
-    }
-
-    #[test]
-    fn own_changes_compare_as_multisets_per_file()
-    {
-        let at = |lines: &str| format!("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n{lines}");
-        // The same lines at other places in the file agree.
-        let before = at("@@ -1 +1 @@\n-let x = 1;\n+let x = 2;\n");
-        let after = at("@@ -9 +9 @@\n-let x = 1;\n+let x = 2;\n");
-        assert_eq!(
-            own_change_difference(&before, &after),
-            [] as [(Side, Change); 0]
-        );
-        // A changed comment differs, but not in code.
-        let commented = at("@@ -1 +1,2 @@\n-let x = 1;\n+let x = 2;\n+// why\n");
-        let found = own_change_difference(&before, &commented);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].0, Side::Head);
-        assert!(!found[0].1.code);
-        // A changed code line differs in code on both sides.
-        let other = at("@@ -1 +1 @@\n-let x = 1;\n+let x = 3;\n");
-        let found = own_change_difference(&before, &other);
-        let lines: Vec<(Side, &str)> = found.iter().map(|(s, c)| (*s, c.line.as_str())).collect();
-        assert_eq!(
-            lines,
-            [
-                (Side::Validated, "+let x = 2;"),
-                (Side::Head, "+let x = 3;")
-            ]
-        );
-        assert!(found.iter().all(|(_, c)| c.code));
-        // Indentation is part of the line.
-        let indented = at("@@ -1 +1 @@\n-let x = 1;\n+    let x = 2;\n");
-        assert_eq!(own_change_difference(&before, &indented).len(), 2);
-    }
-
-    #[test]
-    fn two_binary_changes_to_different_contents_differ()
-    {
-        let binary = |index: &str| {
-            format!(
-                "diff --git a/logo.png b/logo.png\nindex {index} 100644\n\
-                 Binary files a/logo.png and b/logo.png differ\n"
-            )
-        };
-        let first = binary("1111..2222");
-        assert_eq!(
-            own_change_difference(&first, &first),
-            [] as [(Side, Change); 0]
-        );
-        assert_eq!(
-            own_change_difference(&first, &binary("1111..3333")).len(),
-            2
-        );
-    }
-
     /// A scratch repository for the checks that read history: `master` and
     /// a branch `pr` cut from it, built commit by commit.
     struct Repo
@@ -4197,17 +4318,18 @@ mod tests
     }
 
     #[test]
-    fn a_master_merge_touching_other_files_is_a_warning_only()
+    fn a_master_merge_without_a_conflict_leaves_the_validated_head_standing()
     {
         let repo = Repo::new("sync");
         let validated = repo.commit("a.rs", "fn a() {}\nlet x = 2;\n");
         repo.on_master("b.rs", "fn b() {}\nfn c() {}\n");
         repo.merge_master(&[]);
-        let found = repo.check(&validated, ".");
-        assert_eq!(rules(&found), ["pr-validated-sync"]);
-        // Both statements docs/conventions.md § Syncing with `master` allows.
-        assert!(found[0].message.contains("touches none of"), "{found:?}");
-        assert!(found[0].message.contains("comment-only"), "{found:?}");
+        assert_eq!(repo.check(&validated, "."), [] as [Diag; 0]);
+        // master makes the PR's own change too: its diff shrinks, and no
+        // conflict was resolved.
+        repo.on_master("a.rs", "fn a() {}\nlet x = 2;\n");
+        repo.merge_master(&[]);
+        assert_eq!(repo.check(&validated, "."), [] as [Diag; 0]);
     }
 
     #[test]
@@ -4225,15 +4347,17 @@ mod tests
     }
 
     #[test]
-    fn a_conflict_resolution_that_changes_an_own_code_line_is_an_error()
+    fn a_sync_that_resolved_a_conflict_in_code_owes_the_validation_again()
     {
         let repo = Repo::new("sync-conflict");
         let validated = repo.commit("a.rs", "fn a() {}\nlet x = 2;\n");
         repo.on_master("a.rs", "fn a() {}\nlet x = 3;\n");
-        repo.merge_master(&[("a.rs", "fn a() {}\nlet x = 4;\n")]);
+        // The PR's own line stands, and the conflict was in code all the same.
+        let synced = repo.merge_master(&[("a.rs", "fn a() {}\nlet x = 2;\n")]);
         let found = repo.check(&validated, ".");
-        assert!(found.iter().any(|d| d.rule == "pr-validated-head"));
-        assert!(found.iter().any(|d| d.message.contains("let x = 4;")));
+        assert_eq!(rules(&found), ["pr-validated-sync"]);
+        assert!(found[0].message.contains("a.rs"), "{found:?}");
+        assert_eq!(repo.check(&synced, "."), [] as [Diag; 0]);
     }
 
     #[test]
@@ -4251,11 +4375,6 @@ mod tests
         assert!(
             found.iter().all(|d| d.rule == "pr-validated-head"),
             "{found:?}"
-        );
-        assert!(
-            found
-                .iter()
-                .any(|d| d.message.contains("moved or reordered"))
         );
     }
 
@@ -4283,12 +4402,12 @@ mod tests
     fn a_master_change_to_a_prs_file_is_not_the_prs_delta()
     {
         // master changes the PR's file away from the PR's lines; the PR's
-        // own change is untouched, so only the sync warning stands.
+        // own change is untouched, so the validated head stands.
         let repo = Repo::new("sync-same-file");
         let validated = repo.commit("a.rs", "fn a() {}\nlet x = 2;\n");
         repo.on_master("a.rs", "fn z() {}\nfn a() {}\nlet x = 1;\n");
         repo.merge_master(&[]);
-        assert_eq!(rules(&repo.check(&validated, ".")), ["pr-validated-sync"]);
+        assert_eq!(repo.check(&validated, "."), [] as [Diag; 0]);
     }
 
     /// A branch validated after its own change to `file`, then synced with
@@ -4322,7 +4441,7 @@ mod tests
         let found = repo.check(&validated, "; later commits are comment-only.");
         assert_ne!(found, [] as [Diag; 0]);
         assert!(found.iter().all(|d| d.rule == "pr-validated-head"));
-        assert!(found.iter().any(|d| d.message.contains("    b: 1")));
+        assert!(found.iter().any(|d| d.message.contains("b: 1")));
     }
 
     #[test]
@@ -4352,11 +4471,7 @@ mod tests
         let found = repo.check(&validated, "; later commits are comment-only.");
         assert_ne!(found, [] as [Diag; 0]);
         assert!(found.iter().all(|d| d.rule == "pr-validated-head"));
-        assert!(
-            found
-                .iter()
-                .any(|d| d.message.contains("new file mode 100755"))
-        );
+        assert!(found.iter().any(|d| d.message.contains("mode")));
     }
 
     #[test]
@@ -4368,25 +4483,19 @@ mod tests
         repo.merge_master(&[]);
         repo.commit("d.rs", "// notes\n");
         assert_eq!(
-            rules(&repo.check(&validated, "; later commits are comment-only.")),
-            ["pr-validated-sync"]
+            repo.check(&validated, "; later commits are comment-only."),
+            [] as [Diag; 0]
         );
     }
 
     #[test]
-    fn a_comment_file_added_then_deleted_across_a_sync_is_comment_only()
+    fn a_conflict_in_markdown_leaves_the_validated_head_standing()
     {
-        // The PR adds a file of comments, is validated, master adds the same
-        // file, and the PR then deletes it: one side holds `new file mode`,
-        // the other `deleted file mode`, which is no change of mode.
-        let repo = Repo::new("sync-add-delete");
-        let validated = repo.commit("e.rs", "// notes\n");
-        repo.on_master("e.rs", "// base\n");
-        repo.merge_master(&[("e.rs", "// notes\n")]);
-        repo.git(&["rm", "-q", "e.rs"]);
-        repo.git(&["commit", "-q", "-m", "test: drop e.rs"]);
-        let found = repo.check(&validated, "; later commits are comment-only.");
-        assert_eq!(rules(&found), ["pr-validated-sync"], "{found:?}");
+        let repo = Repo::new("sync-markdown-conflict");
+        let validated = repo.commit("e.md", "notes\n");
+        repo.on_master("e.md", "base\n");
+        repo.merge_master(&[("e.md", "notes and base\n")]);
+        assert_eq!(repo.check(&validated, "."), [] as [Diag; 0]);
     }
 
     #[test]
@@ -4408,8 +4517,77 @@ mod tests
         let validated = synced_then_changed(&repo, "notes.md", b"# A\n", b"# A\n\nMore.\n");
         assert_eq!(rules(&repo.check(&validated, ".")), ["pr-validated-head"]);
         assert_eq!(
-            rules(&repo.check(&validated, "; later commits are Markdown-only.")),
-            ["pr-validated-sync"]
+            repo.check(&validated, "; later commits are Markdown-only."),
+            [] as [Diag; 0]
+        );
+    }
+
+    // Defect caught: an audit that stands over syncs alone kept over a change
+    // of the PR's own, or over a sync whose conflict was in code.
+    #[test]
+    fn a_line_of_syncs_alone_is_told_from_the_prs_own_change()
+    {
+        let repo = Repo::new("own-line");
+        let from = repo.commit("a.rs", "fn a() {}\nlet x = 2;\n");
+        let line = |from: &str| {
+            read_own_line(&repo.root, "master", from, &repo.head())
+                .unwrap()
+                .expect("on the line")
+        };
+        assert!(!line(&from).synced);
+        assert!(line(&from).files.is_empty());
+        repo.on_master("b.rs", "fn b() {}\nfn c() {}\n");
+        repo.merge_master(&[]);
+        assert!(line(&from).synced && line(&from).syncs_only());
+        // What a fuzz run must still cover: the PR's own code, no sync's.
+        assert!(line(&from).files.is_empty());
+        let synced = repo.commit("a.rs", "// why\nfn a() {}\nlet x = 2;\n");
+        assert!(!line(&from).syncs_only());
+        assert!(line(&synced).syncs_only());
+        repo.on_master("a.rs", "fn a() {}\nlet x = 3;\n");
+        repo.merge_master(&[("a.rs", "// why\nfn a() {}\nlet x = 2;\n")]);
+        assert!(line(&synced).synced && !line(&synced).syncs_only());
+        assert_eq!(Vec::from_iter(line(&synced).files), ["a.rs"]);
+        // A commit the head holds past a merge's second parent is not on the line.
+        let master = repo.git(&["rev-parse", "master"]);
+        assert_eq!(
+            read_own_line(&repo.root, "master", master.trim(), &repo.head()).unwrap(),
+            None
+        );
+    }
+
+    // Defect caught: a Markdown or comment edit made in a sync's merge commit
+    // taken for the base branch's change, so that an audit that never saw it
+    // stands.
+    #[test]
+    fn a_document_changed_inside_a_clean_merge_is_the_prs_own_change()
+    {
+        let repo = Repo::new("sync-evil-markdown");
+        let validated = repo.commit("notes.md", "# A\n");
+        repo.on_master("b.rs", "fn b() {}\nfn c() {}\n");
+        repo.git(&["merge", "-q", "--no-commit", "master"]);
+        repo.commit("notes.md", "# A\n\nMore.\n");
+        let line = read_own_line(&repo.root, "master", &validated, &repo.head())
+            .unwrap()
+            .expect("on the line");
+        assert!(line.synced && !line.syncs_only());
+        assert_eq!(rules(&repo.check(&validated, ".")), ["pr-validated-head"]);
+    }
+
+    // Defect caught: a code line edited in a sync's merge commit, where no
+    // conflict stood, passed as the base branch's change.
+    #[test]
+    fn a_code_line_changed_inside_a_clean_merge_is_an_error()
+    {
+        let repo = Repo::new("sync-evil");
+        let validated = repo.commit("a.rs", "fn a() {}\nlet x = 2;\n");
+        repo.on_master("b.rs", "fn b() {}\nfn c() {}\n");
+        repo.git(&["merge", "-q", "--no-commit", "master"]);
+        repo.commit("a.rs", "fn a() {}\nlet x = 9;\n");
+        let found = repo.check(&validated, ".");
+        assert!(
+            found.iter().any(|d| d.message.contains("let x = 9;")),
+            "{found:?}"
         );
     }
 
@@ -5265,30 +5443,170 @@ mod tests
         assert_eq!(failed_jobs(&pages), ["prove (elf 1/3)", "fuzz"]);
     }
 
-    // Defect caught: a body that names an owed proof run nowhere, or outside
-    // its Validation section, passed.
-    #[test]
-    fn an_owed_proof_run_is_named_in_the_validation_section()
+    /// A passing run at `commit` of the harness or fuzz target `name`.
+    fn local_run(nanos: u64, kind: Kind, commit: &str, name: &str) -> Record
     {
-        let owed = [proof_runs::Owed {
-            package: "driver-binding".to_owned(),
-            path: "decl::proofs::every_builder_finishes".to_owned(),
-            name: "every_builder_finishes".to_owned(),
-            why: "changed in shared/driver-binding/src/decl.rs".to_owned(),
-        }];
-        let named = "## Validation\n\n- `every_builder_finishes`: 41 s\n";
-        assert_eq!(check_proof_runs(&owed, named), Vec::new());
-        for body in [
-            "",
-            "## Validation\n\nNone owed.\n",
-            "## Summary\n\nevery_builder_finishes\n\n## Validation\n\nNone.\n",
-        ]
-        {
-            let diags = check_proof_runs(&owed, body);
-            assert_eq!(rules(&diags), ["pr-proof-runs"], "{body}");
-            assert_eq!(diags[0].level, Level::Error);
+        let mut record = crate::run_record::tests::boot(nanos, commit);
+        record.kind = kind;
+        record.parts[0].name = name.to_owned();
+        record.parts[0].count = (kind == Kind::Fuzz).then_some(fuzz::DEFAULT_RUNS);
+        record
+    }
+
+    fn owed_proof(package: &str, path: &str) -> proof_runs::Owed
+    {
+        proof_runs::Owed {
+            package: package.to_owned(),
+            path: path.to_owned(),
+            name: path.rsplit("::").next().unwrap().to_owned(),
+            why: "changed".to_owned(),
+            sharing: 1,
         }
-        assert_eq!(check_proof_runs(&[], ""), Vec::new());
+    }
+
+    // Defect caught: an owed proof run taken as made from a harness that only
+    // shares its name's end, from another crate, from a run that failed, or
+    // from a commit whose harness is not the head's.
+    #[test]
+    fn an_owed_proof_run_is_a_recorded_pass_of_the_harness_as_the_head_has_it()
+    {
+        let path = "decl::proofs::every_builder";
+        let owed = [owed_proof("binding", path)];
+        let check = |runs: &[Record], changed: &[proof_runs::Owed]| {
+            let changed = |commit: &str| {
+                Ok(
+                    if commit == "new"
+                    {
+                        Vec::new()
+                    }
+                    else
+                    {
+                        changed.to_vec()
+                    },
+                )
+            };
+            rules(&check_proof_runs(&owed, runs, changed).unwrap())
+                .iter()
+                .map(|rule| (*rule).to_owned())
+                .collect::<Vec<String>>()
+        };
+        let run = |commit: &str, name: &str| local_run(1, Kind::Proof, commit, name);
+        let missing = ["pr-proof-runs"];
+        assert_eq!(check(&[], &[]), missing);
+        assert_eq!(
+            check(&[run("new", &format!("binding {path}"))], &[]),
+            [""; 0]
+        );
+        assert_eq!(
+            check(&[run("new", &format!("binding a::{path}"))], &[]),
+            [""; 0]
+        );
+        assert_eq!(
+            check(&[run("new", &format!("binding a{path}"))], &[]),
+            missing
+        );
+        assert_eq!(check(&[run("new", &format!("other {path}"))], &[]), missing);
+        let old = run("old", &format!("binding {path}"));
+        assert_eq!(check(std::slice::from_ref(&old), &[]), [""; 0]);
+        assert_eq!(check(std::slice::from_ref(&old), &owed), missing);
+        let mut failed = run("new", &format!("binding {path}"));
+        failed.parts[0].outcome = "FAILED".to_owned();
+        assert_eq!(check(std::slice::from_ref(&failed), &[]), missing);
+        assert_eq!(check(&[failed, old], &[]), [""; 0]);
+    }
+
+    // Defect caught: one run taken for two harnesses the selection cannot tell
+    // apart.
+    #[test]
+    fn harnesses_that_share_a_path_owe_as_many_proofs()
+    {
+        // The change need not owe both: a proof of the other is none of it.
+        let owed = [proof_runs::Owed {
+            sharing: 2,
+            ..owed_proof("ipc", "proofs::trips")
+        }];
+        let none = |_: &str| Ok(Vec::new());
+        let one = local_run(1, Kind::Proof, "new", "ipc log::proofs::trips");
+        let two = local_run(2, Kind::Proof, "new", "ipc reply::proofs::trips");
+        let left = check_proof_runs(&owed, std::slice::from_ref(&one), none).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            check_proof_runs(&owed, &[one, two], none).unwrap(),
+            Vec::new()
+        );
+    }
+
+    // Defect caught: a fuzz run the change owes left out of the gate, made for
+    // fewer executions, or made before a change that reaches the target; and a
+    // failure excused by an Issue the body names elsewhere.
+    #[test]
+    fn an_owed_fuzz_run_is_a_recorded_pass_that_covers_the_head()
+    {
+        let pat = pat();
+        let owed = [("gpt".to_owned(), "changed".to_owned())];
+        let check = |runs: &[Record], body: &str| -> Vec<Level> {
+            let since = |commit: &str| {
+                Ok(
+                    if commit == "new"
+                    {
+                        Vec::new()
+                    }
+                    else
+                    {
+                        vec!["gpt".to_owned()]
+                    },
+                )
+            };
+            let diags = check_fuzz_runs(&pat, &owed, runs, body, since).unwrap();
+            diags.iter().map(|diag| diag.level).collect()
+        };
+        let run = |commit: &str, name: &str| local_run(1, Kind::Fuzz, commit, name);
+        let excuse = "## Validation\n\n`gpt` fails on #12, as on master.\n";
+        assert_eq!(check(&[], ""), [Level::Error]);
+        assert_eq!(check(&[], excuse), [Level::Error]);
+        assert_eq!(check(&[run("new", "gpt")], ""), []);
+        assert_eq!(check(&[run("new", "fat")], ""), [Level::Error]);
+        assert_eq!(check(&[run("old", "gpt")], ""), [Level::Error]);
+        let mut short = run("new", "gpt");
+        short.parts[0].count = Some(fuzz::DEFAULT_RUNS - 1);
+        assert_eq!(check(&[short], ""), [Level::Error]);
+        let mut failed = run("new", "gpt");
+        failed.parts[0].outcome = "FAIL".to_owned();
+        let failed = [failed];
+        assert_eq!(check(&failed, ""), [Level::Error]);
+        assert_eq!(check(&failed, excuse), [Level::Warning]);
+        let elsewhere = "## Summary\n\n`gpt` #12\n\n## Validation\n\nx\n";
+        assert_eq!(check(&failed, elsewhere), [Level::Error]);
+    }
+
+    // Defect caught: a report edited by hand, or not refreshed after a run,
+    // passed; and a failed run that no one is told of.
+    #[test]
+    fn the_body_holds_the_runs_report_as_the_records_give_it()
+    {
+        let report = Report::default();
+        let body = format!("## Validation\n\n{}", report.block());
+        assert_eq!(check_runs_report(&report, &body), Vec::new());
+        assert_eq!(
+            check_runs_report(&report, &body.replace('\n', "\r\n")),
+            Vec::new()
+        );
+        assert_eq!(
+            rules(&check_runs_report(&report, "## Validation\n")),
+            ["pr-runs-report"]
+        );
+        let mut failed = local_run(1, Kind::Boot, "new", "run 1");
+        failed.outcome = "FAIL".to_owned();
+        failed.parts[0].outcome = "FAIL".to_owned();
+        let later = Report::of(&["new"], vec![failed]);
+        let diags = check_runs_report(&later, &body);
+        assert_eq!(rules(&diags), ["pr-runs-report", "pr-runs-failed"]);
+        assert_eq!(
+            [diags[0].level, diags[1].level],
+            [Level::Error, Level::Warning]
+        );
+        let body = format!("## Validation\n\n{}", later.block());
+        assert_eq!(rules(&check_runs_report(&later, &body)), ["pr-runs-failed"]);
     }
 
     #[test]

@@ -49,7 +49,7 @@ A write that fails is logged at warning once, where a run of failures starts, si
 itself a line logdisk is woken to write; the lines of the page that failed are counted as dropped,
 though a write that failed partway may have put some of them in the file, and the next page goes to
 a new file, numbered one more, so the line the failure may have cut stays the last of its file.
-Beyond the warnings of its start (a setting refused, the wall clock unread) and its own failures,
+Beyond the warnings of its start (a setting refused), a wall clock unread and its own failures,
 logdisk logs nothing.
 
 svcmgr starts logdisk from `rootfs/system/config/svcmgr/services/logdisk.svc`, which seeds
@@ -117,14 +117,16 @@ An entry that does not parse, or is out of its bounds, is logged at warning and 
 The bounds are in [docs/limits.md](../../docs/limits.md) § Other services. A recipe that asks for
 more than its partition holds has its writes fail, which logdisk counts as dropped lines.
 
-The wall time a line shows is the uptime of its entry plus the boot wall offset, which logdisk reads
-once at start through its `timed` seed, as logd does ([sinks.md](../logd/docs/sinks.md) § Wall
-time). It waits at most 30 s for the answer, since it writes no line before. Without the seed, while
-timed knows no wall time, or when the answer does not come in that time (logged at warning), a
-console line shows its uptime and an rfc5424 line `-`. logd's notice of the wall clock, once timed
-answers logd, is itself a line of the file, and the wall time and uptime it names convert every
-other uptime of that boot to the second. A `previous` entry takes no wall time, whatever `time`
-is: a console line shows the previous boot's uptime and an rfc5424 line `-`.
+The wall time a line shows is the uptime of its entry plus the wall offset of its time, which
+logdisk reads at start through its `timed` seed, as logd does, and again after each system sleep,
+before it reads the next entries ([sinks.md](../logd/docs/sinks.md) § Wall time). It waits at most
+30 s for an answer, since it writes no line meanwhile; an entry from before a sleep keeps its own
+time. Without the seed, while timed knows no wall time, or when the answer does not come in that
+time (logged at warning), a console line shows its uptime and an rfc5424 line `-`. logd's notice of
+the wall clock, once timed answers logd, is itself a line of the file, and the wall time and uptime
+it names convert every other uptime between the same two sleeps to the second. A `previous` entry
+takes no wall time, whatever `time` is: a console line shows the previous boot's uptime and an
+rfc5424 line `-`.
 
 ---
 

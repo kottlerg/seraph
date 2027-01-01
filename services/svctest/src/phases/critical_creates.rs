@@ -223,7 +223,7 @@ fn create_spawn_target(file: u64, size: u64, flags: u64, busy: OnBusy) -> Option
 
 /// Destroy the unstarted child a `SUCCESS` create `reply` carries, through
 /// its process handle, and delete the reply's caps. Allocates nothing.
-fn discard_child(reply: &IpcMessage)
+pub(super) fn discard_child(reply: &IpcMessage)
 {
     if let Some(&process) = reply.caps().first()
     {

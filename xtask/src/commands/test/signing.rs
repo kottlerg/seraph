@@ -1066,6 +1066,7 @@ pub(super) fn bootloader_under(
     // The case boots, so `main` admitted no build: the compile is admitted
     // here, as a build.
     let compile = crate::host_lock::admit_build(ctx, &args.host.common)?;
+    crate::run_record::compiled_from_tree();
     crate::commands::build::compile_boot(ctx, &build, store, boot)?;
     drop(compile);
     let mut substitutes = Vec::new();

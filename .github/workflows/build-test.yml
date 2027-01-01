@@ -4,8 +4,8 @@
 # .github/workflows/build-test.yml
 
 # The canonical CI tier: host tests on every push and pull request, and the
-# architecture x profile x harness boots and the benchmark cell the change
-# owes, which the select job computes (docs/build-system.md § Continuous
+# architecture x profile x harness boots, the one-CPU svctest boots and the
+# benchmark cell the change owes, which the select job computes (docs/build-system.md § Continuous
 # Integration; docs/testing.md § Coverage tiers). The summary job is the one
 # check branch protection requires. It holds no Kani and no fuzz job:
 # kani-fuzz.yml runs them on master and gates nothing (docs/conventions.md
@@ -54,6 +54,8 @@ jobs:
     outputs:
       validate: ${{ steps.cells.outputs.validate }}
       validate-owed: ${{ steps.cells.outputs.validate-owed }}
+      one-cpu: ${{ steps.cells.outputs.one-cpu }}
+      one-cpu-owed: ${{ steps.cells.outputs.one-cpu-owed }}
       build: ${{ steps.cells.outputs.build }}
       build-owed: ${{ steps.cells.outputs.build-owed }}
       bench: ${{ steps.cells.outputs.bench }}
@@ -430,7 +432,10 @@ jobs:
         # `mkdisk --svctest` also stages the test-only device class files of
         # `sysroot/system/config/devmgr/tests/` (svcmgr does not scan that directory)
         # into `classes/`, and the svctest cell's boot attaches the test devices
-        # (`--test-devices`, below) the test-only drivers bind.
+        # (`--test-devices`, below) the test-only drivers bind. It also offers a
+        # sleep (`--suspend`): svctest's system_sleep phase sleeps the machine and
+        # wakes it by the clock's alarm, and its system_sleep_abort phase asks for
+        # a sleep that the kernel refuses.
         run: |
           case "${{ matrix.tester }}" in
             svctest)
@@ -462,31 +467,37 @@ jobs:
         # its boot carries); the worst passes are beside the values. The
         # worsts are of the 16 passing master runs from 2026-12-20 09:30 to
         # 2026-12-22 00:27 UTC, heads d03217b4d to 9d3370ef4 (11 of them
-        # booted the ktest cells), but for the x86_64 release ktest cell's:
-        # its worst there was 141.0 s, and it keeps the higher worst of the
-        # 174 build-test runs from 2026-11-17 22:44 to 2026-11-18 15:28 UTC.
-        # The ktest cells' worsts leave out the 10 s that two sleeps add
-        # (integration::system_sleep_wakes), which their budgets hold.
+        # booted the ktest cells), with two exceptions. The x86_64 release
+        # ktest cell's worst there was 141.0 s, and it keeps the higher worst
+        # of the 174 build-test runs from 2026-11-17 22:44 to 2026-11-18 15:28
+        # UTC. The svctest cells' worsts are of the passing runs of 2027-01-01
+        # from 06:42 to 08:13 UTC, which hold svctest's sleep of the machine
+        # and the 60 s wait of its timed_rtc_answer phase; 14 s are added to the passes of every head but 795248584, for the
+        # refused sleep (system_sleep_abort) and the pages on the swap disk in
+        # the sleep, which only that head had. The ktest cells' worsts leave
+        # out the 10 s of their two sleeps (integration::system_sleep_wakes),
+        # which their budgets hold.
         run: |
           case "${{ matrix.arch }}-${{ matrix.profile }}-${{ matrix.tester }}" in
-            riscv64-debug-svctest)    budget=1980 ;;  # worst pass 646.0 s
+            riscv64-debug-svctest)    budget=3060 ;;  # worst pass 1008.0 s
             riscv64-debug-usertest)   budget=360 ;;   # worst pass 104.7 s
             riscv64-debug-ktest)      budget=420 ;;   # worst pass 121.1 s
-            riscv64-release-svctest)  budget=1200 ;;  # worst pass 395.4 s
+            riscv64-release-svctest)  budget=2220 ;;  # worst pass 738.7 s
             riscv64-release-usertest) budget=180 ;;   # worst pass 59.6 s
             riscv64-release-ktest)    budget=300 ;;   # worst pass 82.6 s
-            x86_64-debug-svctest)     budget=1260 ;;  # worst pass 403.1 s
+            x86_64-debug-svctest)     budget=2280 ;;  # worst pass 753.9 s
             x86_64-debug-usertest)    budget=240 ;;   # worst pass 69.4 s
             x86_64-debug-ktest)       budget=540 ;;   # worst pass 167.0 s
-            x86_64-release-svctest)   budget=1020 ;;  # worst pass 326.1 s
+            x86_64-release-svctest)   budget=1920 ;;  # worst pass 638.1 s
             x86_64-release-usertest)  budget=180 ;;   # worst pass 43.3 s
             x86_64-release-ktest)     budget=600 ;;   # worst pass 175.8 s
             *) echo "no budget for this cell" >&2; exit 1 ;;
           esac
-          # The svctest boot attaches the test devices its devmgr phases drive.
+          # The svctest boot attaches the test devices its devmgr phases drive, and
+          # offers the sleep its system_sleep and system_sleep_abort phases ask for.
           test_devices=
           if [ "${{ matrix.tester }}" = "svctest" ]; then
-            test_devices=--test-devices
+            test_devices="--test-devices --suspend"
           fi
           # Runs one boot the budget bounds. A pass over half its budget has
           # outgrown the worst pass the budget was derived from, a third of
@@ -579,8 +590,9 @@ jobs:
         # which takes procmgr's crash endpoint (docs/testing.md § Gating). Its
         # log must hold no crash report. Its budget follows the cell's rule
         # (docs/build-system.md § Continuous Integration) from its worst pass
-        # in the runs the cell's own budget is derived from; its logs go to their own directory, since a saved log is
-        # named by its architecture, CPU count and run alone.
+        # in the 16 master runs of 2026-12-20 to 2026-12-22 that the cells'
+        # budgets above name; its logs go to their own directory, since a saved
+        # log is named by its architecture, CPU count and run alone.
         run: |
           xtask mkdisk --arch ${{ matrix.arch }} --repack-only \
             --svctest crash-endpoint
@@ -594,7 +606,7 @@ jobs:
           xtask run \
             --arch ${{ matrix.arch }} \
             --runs 1 --timeout "$budget" \
-            --save-logs target/xtask/run-saved/crash-endpoint --test-devices \
+            --save-logs target/xtask/run-saved/crash-endpoint --test-devices --suspend \
             --crash-reports none
 
       - name: Run ktest under KVM
@@ -712,6 +724,91 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  one-cpu:
+    # The one-CPU cell's svctest boot (docs/testing.md § Coverage tiers,
+    # One-CPU cell): the debug svctest image of each architecture at one CPU,
+    # where a thread at an RT level that waits by yielding keeps the CPU from
+    # the thread it waits for, which a 4-CPU boot runs on another CPU. A job
+    # of its own, beside the validate cells, so that it adds nothing to the
+    # svctest cells' length and fails under its own name. After the build
+    # job, and run whatever the other entries' outcomes, as validate is. The
+    # select job owes it when it owes the svctest cells, whose image it boots.
+    needs: [select, build]
+    if: >-
+      ${{ !cancelled() && needs.build.result != 'skipped'
+      && needs.select.outputs.one-cpu-owed == 'true' }}
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select.outputs.one-cpu) }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install QEMU and firmware
+        uses: ./.github/actions/qemu-packages
+        with:
+          mode: install
+
+      - name: Fetch the tree (${{ matrix.arch }}, debug)
+        uses: ./.github/actions/tree
+        with:
+          mode: fetch
+          name: tree-${{ matrix.arch }}-debug
+          arch: ${{ matrix.arch }}
+
+      - name: Stage svctest and repack disk
+        # As the validate job's svctest cells stage it.
+        run: xtask mkdisk --arch ${{ matrix.arch }} --repack-only --svctest ci
+
+      - name: Run svctest at one CPU
+        # The launch of the One-CPU cell's commands (docs/testing.md
+        # § Coverage tiers). The budget is derived from the worst pass beside
+        # it, as the validate job's are; the passes are of the runs of
+        # 2027-01-01 from 03:30 to 08:13 UTC. riscv64's, of head cd34ebbe8,
+        # counts 96 s more: 41 s for svctest's system_sleep_abort and
+        # system_sleep, which that head did not run, and 55 s for the 60 s its
+        # timed_rtc_answer waits. x86_64's, of head 4fbdd60ce, which slept once
+        # and made that wait, counts 14 s more. A pass over half of it is
+        # flagged as the validate job flags one.
+        run: |
+          case "${{ matrix.arch }}" in
+            riscv64) budget=3120 ;;  # worst pass 1024.0 s
+            x86_64)  budget=2340 ;;  # worst pass 761.7 s
+            *) echo "no budget for this cell" >&2; exit 1 ;;
+          esac
+          started=$SECONDS
+          xtask run --arch ${{ matrix.arch }} --cpus 1 \
+            --runs 1 --timeout "$budget" \
+            --save-logs target/xtask/run-saved --test-devices --suspend \
+            --crash-reports reports
+          took=$((SECONDS - started))
+          if [ "$took" -gt $((budget / 2)) ]; then
+            echo "::warning title=boot budget::the one-CPU svctest boot took ${took} s, over half of its ${budget} s budget; re-derive the budget (docs/build-system.md § Continuous Integration)."
+          fi
+
+      - name: Upload run logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: run-${{ matrix.arch }}-debug-one-cpu
+          path: |
+            target/xtask/run/**/*.log
+            target/xtask/run/**/*.crash.txt
+            target/xtask/run/**/*.stall.txt
+          if-no-files-found: ignore
+
+      - name: Upload saved run logs
+        # Kept as the validate cells' saved logs are.
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: run-saved-${{ matrix.arch }}-debug-one-cpu
+          path: |
+            target/xtask/run-saved/*.log
+            target/xtask/run-saved/*.crash.txt
+            target/xtask/run-saved/*.stall.txt
+          if-no-files-found: ignore
+          retention-days: 14
 
   bench:
     # The benchmark cell: the bench-only ktest image and the userspace ubench
@@ -831,7 +928,7 @@ jobs:
     # change owes it nothing passes. A check that never reports blocks a
     # merge, so the cells, which run only when owed, are not required
     # checks themselves.
-    needs: [select, host-tests, qemu-debs, build, validate, bench]
+    needs: [select, host-tests, qemu-debs, build, validate, one-cpu, bench]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -840,6 +937,7 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           VALIDATE_OWED: ${{ needs.select.outputs.validate-owed }}
+          ONE_CPU_OWED: ${{ needs.select.outputs.one-cpu-owed }}
           BUILD_OWED: ${{ needs.select.outputs.build-owed }}
           BENCH_OWED: ${{ needs.select.outputs.bench-owed }}
         run: |
@@ -848,6 +946,7 @@ jobs:
             result=$(jq -r --arg job "$job" '.[$job].result' <<<"$NEEDS")
             case "$job" in
               validate) owed=$VALIDATE_OWED ;;
+              one-cpu) owed=$ONE_CPU_OWED ;;
               build) owed=$BUILD_OWED ;;
               bench) owed=$BENCH_OWED ;;
               *) owed=true ;;

@@ -105,6 +105,46 @@ pub const WAIT_EVENT: u64 = 3;
 /// derivation fails.
 pub const QUERY_SLEEP: u64 = 4;
 
+/// Prepare the platform for the kernel's sleep call (`SYS_SYSTEM_SLEEP`), once
+/// the devices are asleep: run `\_PTS` of S3, arm the wake events, and take
+/// what the event interrupts still had. From the `SUCCESS` on acpid neither
+/// clears an event's status nor acknowledges an event interrupt until
+/// [`SLEEP_DONE`] (docs/power-management.md § An event that arrives before the
+/// sleep).
+///
+/// Request: `data[0]` = the wake sources the drivers set, as
+/// [`devmgr_labels::SLEEP_STEP`](crate::devmgr_labels::SLEEP_STEP) states them.
+/// Reply ([`super::acpid_errors::SUCCESS`]): `data[0]` = the wake sources
+/// armed, a mask of [`ARMED_POWER_BUTTON`] and [`ARMED_DEVICE_EVENT`];
+/// `data[1]` = the call's operand, 0 on RISC-V. Replies
+/// [`super::acpid_errors::EVENT_PENDING`] when an event has arrived that was
+/// not delivered, or not finished with, and
+/// [`super::acpid_errors::NO_DEVICE`] when the tables describe no S3 (never
+/// on RISC-V, where the firmware's SBI decides); nothing is then armed or held.
+pub const SLEEP_PREPARE: u64 = 5;
+/// The kernel's sleep call has returned, after a wake or without a sleep:
+/// return the hardware to ACPI mode, clear the wake status and the button's,
+/// and run `\_WAK`. The event interrupts stay unacknowledged. Does nothing
+/// without a [`SLEEP_PREPARE`] before it.
+///
+/// Request: `data[0]` = 1 after a wake, 0 when the machine did not sleep, which
+/// clears no status, since an event that ended the attempt is still to be
+/// handled. Replies [`super::acpid_errors::SUCCESS`].
+pub const SLEEP_LEFT: u64 = 6;
+/// The devices are back: handle and acknowledge the event interrupts again,
+/// those that came since [`SLEEP_PREPARE`] first. Replied to once they are
+/// acknowledged. Does nothing without a [`SLEEP_PREPARE`] before it, so a
+/// restarted pwrmgr sends it at its start.
+///
+/// Request: no words. Replies [`super::acpid_errors::SUCCESS`].
+pub const SLEEP_DONE: u64 = 7;
+
+/// [`SLEEP_PREPARE`]'s armed source: a power button, fixed or control-method.
+pub const ARMED_POWER_BUTTON: u64 = 1;
+/// [`SLEEP_PREPARE`]'s armed source: an event a device's `_PRW` names, or a
+/// wake-capable interrupt of a Generic Event Device.
+pub const ARMED_DEVICE_EVENT: u64 = 2;
+
 /// [`QUERY_SLEEP`]'s register: `PM1a_CNT`, a 16-bit I/O-port register.
 pub const SLEEP_REGISTER_PM1A_CNT: u64 = 0;
 /// [`QUERY_SLEEP`]'s register: `SLEEP_CONTROL_REG`, an 8-bit register in
@@ -206,6 +246,12 @@ pub enum Op
     WaitEvent,
     /// [`QUERY_SLEEP`].
     QuerySleep,
+    /// [`SLEEP_PREPARE`].
+    SleepPrepare,
+    /// [`SLEEP_LEFT`].
+    SleepLeft,
+    /// [`SLEEP_DONE`].
+    SleepDone,
 }
 
 /// The row of a label: a client badge carrying [`POWER_AUTHORITY`], and no
@@ -224,18 +270,29 @@ const fn row(op: Op, opcode: u64, words: u8) -> Row<Op>
 }
 
 /// The endpoint's gate rows.
-const ROWS: [Row<Op>; 4] = [
+const ROWS: [Row<Op>; 7] = [
     row(Op::Sleep, SLEEP, 2),
     row(Op::Reset, RESET, 1),
     row(Op::WaitEvent, WAIT_EVENT, 0),
     row(Op::QuerySleep, QUERY_SLEEP, 1),
+    row(Op::SleepPrepare, SLEEP_PREPARE, 1),
+    row(Op::SleepLeft, SLEEP_LEFT, 1),
+    row(Op::SleepDone, SLEEP_DONE, 0),
 ];
 
 /// The table acpid checks every request against.
 pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
 
 /// Every label acpid serves.
-pub const LABELS: [u64; 4] = [SLEEP, RESET, WAIT_EVENT, QUERY_SLEEP];
+pub const LABELS: [u64; 7] = [
+    SLEEP,
+    RESET,
+    WAIT_EVENT,
+    QUERY_SLEEP,
+    SLEEP_PREPARE,
+    SLEEP_LEFT,
+    SLEEP_DONE,
+];
 
 const _: () = core::assert!(
     TABLE.serves_labels(&LABELS),
@@ -292,7 +349,15 @@ mod tests
         )
         .unwrap()
         .raw();
-        for (label, words) in [(SLEEP, 2), (RESET, 1), (WAIT_EVENT, 0), (QUERY_SLEEP, 1)]
+        for (label, words) in [
+            (SLEEP, 2),
+            (RESET, 1),
+            (WAIT_EVENT, 0),
+            (QUERY_SLEEP, 1),
+            (SLEEP_PREPARE, 1),
+            (SLEEP_LEFT, 1),
+            (SLEEP_DONE, 0),
+        ]
         {
             for sent in 0..=3
             {

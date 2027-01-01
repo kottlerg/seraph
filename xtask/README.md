@@ -35,6 +35,8 @@ xtask/
 │   │                           #   agreement with the seal (manifest.rs)
 │   ├── benchmark.rs            # Benchmark runs, baselines, bands and their comparison
 │   │                           #   (bench-check, bench-baseline)
+│   ├── built_from.rs           # The commit an image was built from (sysroot/.built-from), and
+│   │                           #   whether a tree's run counts at its commit
 │   ├── bundle.rs               # Bootloader bundle composition from the installed bundle lists
 │   ├── disk.rs                 # GPT disk-image construction from the sysroot
 │   ├── error.rs                # Error type with its context chain; Context, err!, bail!, ensure!
@@ -59,11 +61,12 @@ xtask/
 │   │                           #   attribution, the result file, the documents' blocks
 │   ├── path_record.rs          # The path-account plugin's record: reads, windows, rows
 │   ├── proof_runs.rs           # The proof harnesses a change adds or changes: what `cells` lists
-│   │                           #   as owed a local run, and `pr-check` looks for in the PR body
+│   │                           #   as owed a local run, and `pr-check` looks for in the records
 │   ├── qemu.rs                 # Shared QEMU argv construction
 │   ├── qmp.rs                  # Minimal QMP client for the QMP-driven tests, capture-acpi and wake
 │   ├── qemu_gdb.rs             # GDB remote client: QEMU's gdbstub and the GDB stub service
 │   ├── regex/                  # Pattern matching: Pike VM over the syntax of § Pattern syntax
+│   ├── run_record.rs           # The records the local runs leave (§ `cargo xtask runs-report`)
 │   ├── rust_src.rs             # In-project toolchain sysroot with the ruststd overlay
 │   ├── signing/                # Signing of packed images, the signing identity, the trust
 │   │                           #   store (§ Signing); trust requests (request.rs)
@@ -87,7 +90,7 @@ xtask/
 │   │   │                       #   ktest_timing, bench_check, bench_baseline, path_account,
 │   │   │                       #   symbolize, hash_tree,
 │   │   │                       #   mkdisk, clean, crypto_vectors, fuzz, kani, cells,
-│   │   │                       #   compare_images, lint_docs, pr_check, review,
+│   │   │                       #   compare_images, lint_docs, runs_report, pr_check, review,
 │   │   │                       #   release_scope, threat_scope, issue, orch, hook, host,
 │   │   │                       #   trust_request, wake)
 │   │   └── test/               # `test`: the unit tests, the cases, the cells
@@ -100,7 +103,7 @@ xtask/
 │   │       ├── debug_port/     # The debug-port case: mod.rs; echo.rs (the transport boot),
 │   │       │                   #   gdb.rs (the GDB stub boot)
 │   │       └── shutdown/       # The shutdown case: mod.rs; reboot.rs, power_button.rs,
-│   │                           #   core_death.rs
+│   │                           #   core_death.rs, wake_devmgr.rs; sleeper.rs
 │   └── term/                   # Host-terminal adapters for the QEMU launch pipeline
 ├── targets/                    # Custom target JSON specs (see targets/README.md)
 └── wrapper-shim/               # rustc / clippy-driver dispatch shim (see Sub-crates)
@@ -463,7 +466,7 @@ The launch options, the same in both modes:
 | `--arch` | Target architecture (default: `x86_64`) |
 | `--cpus` | Number of vCPUs to expose to the guest (default: `4`; bounded by `1..=8192`, `boot_protocol::MAX_CPUS`, the boot protocol's CPU ceiling) |
 | `--threads-per-core` | Logical CPUs per core in the guest's topology (default: `1`; must divide `--cpus`). Above 1 the launch passes `-smp <cpus>,threads=<n>`, and QEMU derives the cores from it. On x86_64 the guest's `CPUID` leaf 0BH reports the SMT level under TCG and KVM alike, so `2` boots SMT sibling pairs, which the kernel's placement spreads threads across ([core/kernel/docs/scheduler.md](../core/kernel/docs/scheduler.md) § SMT Awareness); ktest's `integration::smt_siblings` logs the cores it finds. On riscv64 the kernel takes each hart as a core of its own whatever the topology says |
-| `--numa-nodes` | NUMA nodes in the guest's machine (default: `1`, which passes no `-numa`; bounded by `1..=256`, `boot_protocol::MAX_NUMA_NODES`). Must divide `--cpus` into whole cores of `--threads-per-core` and `--mem` into whole MiB. Above 1 each node is a socket (`-smp` `sockets=<n>`) with an equal, contiguous share of the vCPUs and the memory, and every pair of nodes is 21 apart, not 20, the distance the kernel takes when the firmware gives none, so a boot's reported distances show that the firmware's were read. The firmware's tables (the ACPI SRAT and SLIT, and the device tree's `numa-node-id` and `distance-map`) name the nodes, which the kernel reports. A multi-node ktest boot runs at `--mem 1024`: ktest's retype cases need about 280 MiB in the largest RAM cap, and at the default 512 MiB split over two nodes the cut at the node boundary leaves each RAM cap under 256 MiB. After `cargo xtask mkdisk --harness ktest`, `cargo xtask run --arch <a> --runs 1 --timeout <s> --cpus 4 --numa-nodes 2 --mem 1024 --require '\[ktest\] numa nodes=2 cpu_nodes=2 ram_nodes=2 remote=21'` boots it and checks ktest's `integration::numa_topology` line. A multi-node svctest boot runs svctest's `memmgr_numa_refill` phase, which skips on one node: after `cargo xtask mkdisk --svctest ci`, `cargo xtask run --arch <a> --runs 1 --timeout 900 --cpus 4 --numa-nodes 2 --mem 1024 --test-devices --require '\[svctest\] numa refill nodes=2 local'` boots it and checks the phase's line |
+| `--numa-nodes` | NUMA nodes in the guest's machine (default: `1`, which passes no `-numa`; bounded by `1..=256`, `boot_protocol::MAX_NUMA_NODES`). Must divide `--cpus` into whole cores of `--threads-per-core` and `--mem` into whole MiB. Above 1 each node is a socket (`-smp` `sockets=<n>`) with an equal, contiguous share of the vCPUs and the memory, and every pair of nodes is 21 apart, not 20, the distance the kernel takes when the firmware gives none, so a boot's reported distances show that the firmware's were read. The firmware's tables (the ACPI SRAT and SLIT, and the device tree's `numa-node-id` and `distance-map`) name the nodes, which the kernel reports. A multi-node ktest boot runs at `--mem 1024`: ktest's retype cases need about 280 MiB in the largest RAM cap, and at the default 512 MiB split over two nodes the cut at the node boundary leaves each RAM cap under 256 MiB. After `cargo xtask mkdisk --harness ktest`, `cargo xtask run --arch <a> --runs 1 --timeout <s> --cpus 4 --numa-nodes 2 --mem 1024 --require '\[ktest\] numa nodes=2 cpu_nodes=2 ram_nodes=2 remote=21'` boots it and checks ktest's `integration::numa_topology` line. A multi-node svctest boot runs svctest's `memmgr_numa_refill` phase, which skips on one node: after `cargo xtask mkdisk --svctest ci`, `cargo xtask run --arch <a> --runs 1 --timeout 3360 --cpus 4 --numa-nodes 2 --mem 1024 --test-devices --suspend --require '\[svctest\] numa refill nodes=2 local'` boots it and checks the phase's line |
 | `--mem` | Guest memory size in MiB (default: `512`) |
 | `--riscv-mmu` | Guest RISC-V paging-mode ceiling (default: `sv48`; riscv64 only, ignored on x86_64). Sets the QEMU `svNN` CPU properties, which cap the `satp` modes the CPU implements (and the DTB `mmu-type` QEMU authors); the bootloader takes the DTB `mmu-type` as the candidate (Sv57 when the firmware publishes no DTB, as under EDK2) and confirms it with a `satp` write-probe that falls back to the next-narrower mode ([core/boot/docs/page-tables.md](../core/boot/docs/page-tables.md) § Mode negotiation), and the kernel recovers the active mode from `satp`, per [docs/memory-model.md](../docs/memory-model.md) § RISC-V (Sv39 / Sv48 / Sv57). The default sets `sv48` because QEMU's `rva23s64` CPU otherwise offers `sv39` alone |
 | `--riscv-zkr` | Whether the guest RISC-V CPU implements the Zkr entropy source (default: `on`; riscv64 only, ignored on x86_64). Appends `zkr=on` or `zkr=off` to the QEMU `-cpu` model. With it, OpenSBI grants S-mode the `seed` CSR and the kernel's pool seeds from it beside the firmware boot seed (`entropy: seeded from hardware RNG`); `off` boots the path without the source, where the kernel's probe of the CSR traps and the pool seeds from the boot seed and jitter ([core/kernel/docs/entropy.md](../core/kernel/docs/entropy.md) § Sources and graceful degradation). Runs with `off` are manual ([docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage tiers) |
@@ -478,7 +481,7 @@ The launch options, the same in both modes:
 | `--debug-port` | Attach the debug port (see Attached devices): a `virtio-serial-pci` device with one `virtconsole` port, which devmgr binds as the debug port ([services/drivers/virtio/console/README.md](../services/drivers/virtio/console/README.md)), its host end a TCP server on `127.0.0.1:PORT` that does not wait for a client. A host debugger connects with `target remote localhost:PORT`. The console keeps the UART on `-serial stdio` |
 | `--debug-target` | Stage the GDB stub ([system/services/gdbstub/README.md](../services/gdbstub/README.md)) for this boot, attached to the process whose `argv[0]` is `NAME` (for a service, the first word of its recipe's `argv`): write the stub's template from `system/config/svcmgr/debug/` into `system/config/svcmgr/services/` with `NAME` appended to its `argv`, repack the disk images in the layout they have (`disk.img`'s block size, and `disk-data.img` when it is there), and print the host GDB command line, with the store file of the process binary's build id (`symbols/<build-id>.elf`) for symbols when a staged recipe names it or it is installed in `programs/`, `system/services/`, `system/tests/fixtures/programs/` or `system/tests/fixtures/`, searched in that order; the stub reports the load bias, so GDB relocates the symbols itself. `NAME` is one word of at most 64 bytes, procmgr's name length. The stub is removed and the images repacked in that layout when QEMU exits; a `run` interrupted before that leaves it staged until a `build` or a full `mkdisk` reinstalls the sysroot's recipes, or the next `run --debug-target`; `mkdisk --repack-only` keeps it. Requires `--debug-port` |
 | `--test-devices` | Attach the test devices (see Attached devices): `edu` and five `pci-testdev` functions, which svctest's devmgr phases drive and which no other launch attaches. svctest fails, naming this flag, when they are missing. The svctest boot also needs the test class files staged ([docs/testing.md](../docs/testing.md#gating) § Gating) |
-| `--suspend` | Launch a machine whose guest can sleep ([docs/power-management.md](../docs/power-management.md)). On x86_64 it passes `-global ICH9-LPC.disable_s3=0`, after the `ICH9-LPC.disable_s3=1` of every x86_64 launch, and the interactive boot also serves a QMP socket and prints the [`cargo xtask wake`](#cargo-xtask-wake) command that names it. On riscv64 it starts QEMU once more, before the boot, to write the machine's device tree, adds the node that has OpenSBI offer System Suspend, and passes the result with `-dtb` (`src/sleep_launch.rs`; [docs/build-system.md](../docs/build-system.md#qemu-and-firmware) § QEMU and Firmware); an interrupt the guest armed wakes it. With `--runs` no wake socket is served, so on both architectures the guest arms its own wake |
+| `--suspend` | Launch a machine whose guest can sleep ([docs/power-management.md](../docs/power-management.md)). On x86_64 it passes `-global ICH9-LPC.disable_s3=0`, after the `ICH9-LPC.disable_s3=1` of every x86_64 launch, and the interactive boot also serves a QMP socket and prints the [`cargo xtask wake`](#cargo-xtask-wake) command that names it. On riscv64 it starts QEMU once more, before the boot, to write the machine's device tree, adds the node that has OpenSBI offer System Suspend, and passes the result with `-dtb` (`src/sleep_launch.rs`; [docs/build-system.md](../docs/build-system.md#qemu-and-firmware) § QEMU and Firmware); an interrupt the guest armed wakes it. With `--runs` no wake socket is served, so on both architectures the guest arms its own wake. A svctest boot needs this flag: its `system_sleep` phase sleeps the machine and wakes it by the clock's alarm, and fails, naming the flag, without it |
 | `--icount` | Count instructions: QEMU runs the machine on single-threaded TCG (`-accel tcg,thread=single`) with `-icount shift=0,sleep=on,align=off`, so while a vCPU runs, the guest's clock, and the cycle counters the benchmarks read, advance one tick per retired instruction, and at one CPU a window that does not idle, and that no interrupt or other thread enters, counts the same from run to run unless its path's cost depends on the order of earlier host-timed events; at more than one CPU the vCPUs share the clock, so a window also counts the other vCPUs' instructions ([docs/testing.md § Benchmarks](../docs/testing.md#benchmarks-bench-cell)). While every vCPU idles, the clock follows the host's time up to the next timer deadline (`sleep=on`), so a device completion, which lands on the host's clock, ends the idle as it would on hardware; under `sleep=off` the clock would jump to that deadline ahead of the host's I/O, and a guest's I/O timeout would expire before the device answered. A window that idles therefore counts host time: a gated benchmark's window must not idle, and a benchmark that waits on a device is reported, not gated ([§ `cargo xtask bench-check`](#cargo-xtask-bench-check)). Always TCG, whatever `SERAPH_ACCEL` says. On x86_64 the `-cpu` model also takes `-x2apic`: QEMU's icount cannot serve the x2APIC timer (`Bad icount read` once the kernel arms it), so the kernel runs its xAPIC paths. The bench cell's boots ([§ `cargo xtask bench-check`](#cargo-xtask-bench-check)); a functional boot does not take it |
 | `--display` | What the guest presents for display (see Attached devices): `window`, QEMU std VGA in a display window; `framebuffer`, the adapter with no window (`-display none`), on a host with or without a graphical backend, so the bootloader hands the kernel a GOP framebuffer and devmgr spawns the framebuffer driver: the framebuffer device cell ([docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage tiers); `headless`, no adapter, so devmgr spawns no framebuffer driver. Default: `window` for the interactive boot, `headless` with `--runs`, which refuses `window` |
 | `--debug-listen` | Expose the guest's gdbstub without pausing it (QEMU `-s`, tcp::1234), so a wedged guest can be attached to post hoc: `gdb -ex 'target remote :1234'`. With `--runs`, requires `--parallel 1` (one gdbstub port). Conflicts with `--gdb` |
@@ -656,7 +659,7 @@ boots ktest, which runs no svcmgr to launch the stub.
 | `--fail-grace-secs` | `10` | After the first `--fail` match, the first launch-failed or death line of rule 2 below, or the first refusal line of rule 3, wait this many seconds (bounded by `--timeout`) before SIGKILL, so the trailing fault dump still lands in the log. A crashed run thus aborts ~grace seconds after the first match instead of idling to `--timeout` |
 | `--hold-on-hang` | off | On a hard-timeout `HANG` (no `--fail` match), do not kill QEMU: print the attach instructions and block until the instance is terminated externally, preserving the wedged guest for a debugger. Pair with `--debug-listen`. Requires `--parallel 1` |
 | `--ktest-only-ok` | off | Accept an image whose ktest a focused build made (`build --ktest-only`), as the image's pack recorded it in `sysroot/.image-harness`, whatever ktest a later build installed: without it `--runs` refuses such an image, since a focused boot validates nothing, and with it the default `--pass` is the focused run's marker. Refused for an image that boots no focused ktest |
-| `--save-logs` | off | Also copy every run's log, whatever its outcome, to `DIR/<arch>-<cpus>cpu-<run>.log`, with a trailer line `[run] arch=<a> cpus=<n> accel=<kvm\|tcg\|...> icount=<on\|off> run=<r> outcome=<STATUS> wall_s=<secs> clocksource=<name>` appended, `clocksource` being the host kernel's clocksource as the run ended (`/sys/devices/system/clocksource/clocksource0/current_clocksource`, `unknown` on a host that reports none). DIR is created if absent and never purged, and a file of the same name is overwritten. The copies are what `ktest-timing`, `bench-check` and `bench-baseline` read |
+| `--save-logs` | off | Also copy every run's log, whatever its outcome, to `DIR/<arch>-<cpus>cpu-<run>.log`, with a trailer line `[run] arch=<a> cpus=<n> accel=<kvm\|tcg\|...> icount=<on\|off> run=<r> outcome=<STATUS> wall_s=<secs> clocksource=<name> commit=<sha\|->` appended, `commit` being the one the run counts at (§ `cargo xtask runs-report`), `-` for none, and `clocksource` being the host kernel's clocksource as the run ended (`/sys/devices/system/clocksource/clocksource0/current_clocksource`, `unknown` on a host that reports none). DIR is created if absent and never purged, and a file of the same name is overwritten. The copies are what `ktest-timing`, `bench-check` and `bench-baseline` read |
 
 The default `--fail` regex matches the cross-harness terminal marker
 `[<harness>] SOME TESTS FAILED` ([docs/testing.md](../docs/testing.md)) plus the
@@ -1032,7 +1035,7 @@ a plain repack would restore the removed recipes):
 
 ```sh
 cargo xtask mkdisk --repack-only --svctest ci --arch x86_64
-cargo xtask run --arch x86_64 --test-devices
+cargo xtask run --arch x86_64 --test-devices --suspend
 ```
 
 Example — boot the staged svctest set from a 4Kn disk, then with the data
@@ -1040,9 +1043,9 @@ partition on a second disk:
 
 ```sh
 cargo xtask mkdisk --repack-only --block-size 4096
-cargo xtask run --arch x86_64
+cargo xtask run --arch x86_64 --suspend
 cargo xtask mkdisk --repack-only --split-data
-cargo xtask run --arch x86_64 --second-disk disk-data.img
+cargo xtask run --arch x86_64 --suspend --second-disk disk-data.img
 ```
 
 Example — switch to ktest, run, then switch back to regular init:
@@ -1169,7 +1172,7 @@ options it takes:
 | `pstore` | x86_64 (3), riscv64 (3) | ktest | ktest | none |
 | `varstore` | x86_64 (5), riscv64 (1) | ktest | ktest | none |
 | `pstore-logd` | x86_64 (3), riscv64 (3) | init | usertest | none |
-| `shutdown` | x86_64 (11), riscv64 (10) | init | usertest | `--cause` |
+| `shutdown` | x86_64 (12), riscv64 (11) | init | usertest | `--cause` |
 | `debug-port` | x86_64 (2), riscv64 (2) | init | host run | `--port`, `--gdb` |
 | `signing` | x86_64 (16), riscv64 (16) | init | usertest | `--release` |
 | `dma-confinement` | x86_64 (2), riscv64 (2) | init | usertest | none |
@@ -1609,9 +1612,9 @@ cargo xtask test shutdown [--arch x86_64|riscv64] [--cause NAME[,NAME...]] [--cp
 
 | Option | Default | Description |
 |---|---|---|
-| `--cause` | every cause of the arch | The causes to boot for, one boot each, in the order below however they are named: `reboot`, `power-button` (x86_64 only), `memmgr`, `memmgr-loop`, `memmgr-deadlock`, `procmgr` (a request worker), `procmgr-reaper` (procmgr's reaper thread), `svcmgr`, `devmgr`, `vfsd`, `logd`; repeatable, or comma-separated |
+| `--cause` | every cause of the arch | The causes to boot for, one boot each, in the order below however they are named: `reboot`, `power-button` (x86_64 only), `wake-devmgr`, `memmgr`, `memmgr-loop`, `memmgr-deadlock`, `procmgr` (a request worker), `procmgr-reaper` (procmgr's reaper thread), `svcmgr`, `devmgr`, `vfsd`, `logd`; repeatable, or comma-separated |
 
-Without `--cause` the case makes eleven boots on x86_64 and ten on riscv64. A cause the arch does
+Without `--cause` the case makes twelve boots on x86_64 and eleven on riscv64. A cause the arch does
 not have is refused. Each boot is headless with a QMP socket, and passes on QMP's `SHUTDOWN` event
 giving the cause's reason, with QEMU exiting on its own; each boot to its marker is bounded by
 five minutes.
@@ -1631,17 +1634,34 @@ event;
 [docs/testing.md](../docs/testing.md#reboot-shutdown-case) § Reboot says what each architecture's
 path is. The QMP socket is `reboot.qmp` in the case's socket directory ([§ Cases](#cases)).
 
-**Power button** (x86_64 only: QEMU's riscv64 `virt` machine has no fixed power button). Boots the
-current sysroot, and waits up to five minutes for acpid's `events armed` line and the terminal's
-READY line. It then presses the ACPI power button with QMP `system_powerdown` and waits on the same
-connection for QMP's `SHUTDOWN` event. It passes when pwrmgr's `power button: shutting down` line,
+**Power button** (x86_64 only: QEMU's riscv64 `virt` machine has no fixed power button). Presses the
+button before a sleep, to end one, and on the running machine, in one boot. It stages the
+`suspend-press` recipe (svctest's `suspend` role, seeded with `pwrmgr.suspend`) as the reboot boot
+stages its own, boots the current sysroot as `run --suspend` does with QEMU's gdbstub on a unix
+socket, and waits up to five minutes for the fixture's `suspend fixture: the first request follows`
+line. It stops the machine at a hardware
+breakpoint on devmgr's last step before the sleep, presses the ACPI power button with QMP
+`system_powerdown` and lets it run on: the fixture must be answered `INTERRUPTED`. In the second
+request it waits for QMP's `SUSPEND` event and wakes the machine with `system_wakeup`: the fixture
+must be answered `SUCCESS`, with no shutdown begun. It then presses the button once more. It passes
+when pwrmgr's `power button: shutting down` line,
 then sessiond's `every session ended for shutdown` line, then pwrmgr's `sessions ended: ` line,
-then acpid's `sleep: entering S5, PM1a_CNT=` line appear, in that order, within a minute of the
+then acpid's `sleep: entering S5, PM1a_CNT=` line appear, in that order, within a minute of that
 press, with acpid's `power button pressed` line anywhere before the last, the `SHUTDOWN` event's
 reason is `guest-shutdown`, and QEMU exits on its own within 30 seconds;
-[docs/testing.md](../docs/testing.md#power-button-shutdown-case) § Power button says what the
-press runs through. The QMP socket is `power-button.qmp` in the case's socket directory
-([§ Cases](#cases)).
+[docs/testing.md](../docs/testing.md#power-button-shutdown-case) § Power button says what each
+press runs through. The sockets are `power-button.qmp` and `power-button.gdb` in the case's socket
+directory ([§ Cases](#cases)).
+
+**Failed wake** (`wake-devmgr`: devmgr stops answering as the machine wakes). Stages the
+`suspend-alarm` recipe (the same role, asking for one sleep of 5 s), boots as the power-button boot
+does, sets a hardware breakpoint on devmgr's first step after a wake once the fixture's line has
+appeared, and wedges devmgr at that stop by writing a jump to itself there. It passes when QMP's
+`SHUTDOWN` event gives reason `guest-shutdown` 175 to 240 seconds after the wedge, pwrmgr's
+180-second bound on one step being what ends the wait, and QEMU exits on its own;
+[docs/testing.md](../docs/testing.md#failed-wake-shutdown-case) § Failed wake says why devmgr is
+wedged and not killed. The sockets are `wake-devmgr.qmp` and `wake-devmgr.gdb` in the case's socket
+directory ([§ Cases](#cases)).
 
 **Core death** (`memmgr`, `procmgr`, `procmgr-reaper`, `svcmgr`, `devmgr`, `vfsd`, `logd`: the death
 of a core or critical service powers the system off). Each boot kills its cause's service by moving
@@ -2534,8 +2554,8 @@ host fails at once naming it, or with `--wait-host` waits for it, printing what 
 ### `cargo xtask cells`
 
 Print the CI cells a change owes ([docs/conventions.md](../docs/conventions.md#ci-gating) § CI
-Gating), which `build-test.yml`'s `select` job runs to build its `validate` and `bench`
-matrices, and the local fuzz and proof runs a pull request's change owes.
+Gating), which `build-test.yml`'s `select` job runs to build its `validate`, `one-cpu`, `build`
+and `bench` matrices, and the local fuzz and proof runs a pull request's change owes.
 
 ```
 cargo xtask cells [--since <COMMIT> | --since-green <REV> | --since-covered <REV>]
@@ -2547,7 +2567,7 @@ cargo xtask cells [--since <COMMIT> | --since-green <REV> | --since-covered <REV
 | `--since <COMMIT>` | no base | The change from the merge base of this commit and `HEAD` to the working tree |
 | `--since-green <REV>` | no base | The change from the newest commit of `REV`'s first-parent history, 200 commits at most, whose `build-test` run on a push to `master` passed (`gh run list`, the 200 newest runs); every cell, after a `WARNING:` line, when there is none or the runs cannot be read. A push to `master` takes this base, so `master`'s own runs prove every commit, and a cell a red or cancelled run left unproven stays owed |
 | `--since-covered <REV>` | no base | As `--since-green`, but a commit whose run has not finished counts too, unless a newer commit of the history has a red or cancelled run, which took that change in and failed: a pull request takes this base, so it is not charged the change a running `master` run is proving; a red or cancelled run's change stays owed, and a merge on a running tip joins its batch under the merge gate's rule (`gate-base-green`) |
-| `--github-output <FILE>` | none | Append the workflow's outputs to `FILE` (`$GITHUB_OUTPUT`): `validate`, `build` and `bench`, each a matrix's `include` list, `build` holding one tree per architecture and profile a `validate` cell is owed in and the release trees when the `bench` cell is owed, those with `bench` true; `validate-owed`, `build-owed` and `bench-owed`, whether the list is not empty; `ktest-bench`, whether the `bench` cell's ktest boots are owed; `base`, the base commit the selection measured from, empty when there is none |
+| `--github-output <FILE>` | none | Append the workflow's outputs to `FILE` (`$GITHUB_OUTPUT`): `validate`, `one-cpu`, `build` and `bench`, each a matrix's `include` list, `one-cpu` holding each architecture when the svctest cells are owed, `build` holding one tree per architecture and profile a `validate` cell is owed in and the release trees when the `bench` cell is owed, those with `bench` true; `validate-owed`, `one-cpu-owed`, `build-owed` and `bench-owed`, whether the list is not empty; `ktest-bench`, whether the `bench` cell's ktest boots are owed; `base`, the base commit the selection measured from, empty when there is none |
 
 Without a base, every cell is owed. With one, the command places each changed file (`git diff
 --name-only` from the merge base of the base and `HEAD` to the working tree, a rename as both its
@@ -2573,27 +2593,27 @@ command, naming it ("add its row"), so a crate moved to a directory no row holds
 misplaced; a deleted file no rule places is `build`.
 
 The change owes the cells of its most demanding file, in the order `docs`, `host`, `programs`,
-`services`, `kernel`, `build`: `kernel` and `build` owe every `validate` cell and the `bench`
-cell with its ktest boots; `services` owes the svctest and usertest cells and the `bench` cell's
-ubench boots; `programs` owes the usertest cells alone, since no image but usertest's holds a file
-of the programs layer; `docs` and `host` owe no boot. The host tests check that every
-tracked file is placed, that every row holds a tracked file, that no module of xtask a cell runs
-uses one the record calls `host`, and that each layer owes exactly the cells whose images hold its
-files (`layers::Image`).
+`services`, `kernel`, `build`: `kernel` and `build` owe every `validate` cell, the one-CPU cell and
+the `bench` cell with its ktest boots; `services` owes the svctest, one-CPU and usertest cells and
+the `bench` cell's ubench boots; `programs` owes the usertest cells alone, since no image but
+usertest's holds a file of the programs layer; `docs` and `host` owe no boot. The host tests check
+that every tracked file is placed, that every row holds a tracked file, that no module of xtask a
+cell runs uses one the record calls `host`, and that each layer owes exactly the cells whose images
+hold its files (`layers::Image`).
 
 The local fuzz runs a change owes are listed apart from the cells: no CI run of a pull request
-fuzzes, so its author runs each owed target at the default count (`cargo xtask fuzz <target>`) and
-reports it in the PR body (docs/testing.md § Fuzzing). A target fuzzes the crate its checked-in
-inputs lie in (`<crate>/fuzz/<target>/`) and each crate of the `xtask/fuzz/targets` manifest its
-source names by path (`<crate>::`); a target placed in no crate is owed by every change. A file the
-change alters in comment and blank lines alone owes none, unless a source embeds its text. Every
-target is owed by a change to an input of every build, to a file of `xtask/fuzz/targets` but its
-Markdown, to an input of the build of the engine or of the wrapper shim, or to
-`src/commands/fuzz.rs`, `src/fuzz_targets.rs` or `src/rust_src.rs`, which list, build and run them;
-and without a base. Otherwise each target is owed an input of whose crates' builds, theirs or a
-crate's they depend on, the change changes, and no target for any other change. The command prints
-`==> local fuzz runs owed:` with each target and the file that owes it, then the `run:` line of the
-command.
+fuzzes, so its author runs each owed target at the default count (`cargo xtask fuzz <target>`), and
+`pr-check` looks for the run's record (`pr-fuzz-runs`; docs/testing.md § Fuzzing). A target fuzzes
+the crate its checked-in inputs lie in (`<crate>/fuzz/<target>/`) and each crate of the
+`xtask/fuzz/targets` manifest its source names by path (`<crate>::`); a target placed in no crate is
+owed by every change. A file the change alters in comment and blank lines alone owes none, unless a
+source embeds its text. Every target is owed by a change to an input of every build, to a file of
+`xtask/fuzz/targets` but its Markdown, to an input of the build of the engine or of the wrapper
+shim, or to `src/commands/fuzz.rs`, `src/fuzz_targets.rs` or `src/rust_src.rs`, which list, build
+and run them; and without a base. Otherwise each target is owed an input of whose crates' builds,
+theirs or a crate's they depend on, the change changes, and no target for any other change. The
+command prints `==> local fuzz runs owed:` with each target and the file that owes it, then the
+`run:` line of the command.
 
 The local proof runs a change owes (docs/testing.md § Bounded verification, Local sizing) are the
 harnesses it adds and those whose body, bounds, `kani::any` sizes or property it changes, between
@@ -2694,11 +2714,12 @@ Each file of a cell's two sysroots is compared by its format:
 | The bootloader bundle | Its header, its entry names in order, and each entry's parts as an image, named `entry <name>: <part>`; an entry's offset and size move with bytes no loader maps and are not compared |
 | Any other file, or an image whose headers do not parse | Its bytes, as the part `contents` |
 
-A file in one sysroot only is reported as `added` or `removed`. The symbol tables, the debug
-information, `.comment`, and a file's size are not compared. The disk image is not compared
-either: `xtask/src/disk.rs` packs it from the compared files, and a change to that code is under
-`xtask/`, whose lines, and those of the crates xtask's build compiles in, the class leaves to the
-coverage screens.
+A file in one sysroot only is reported as `added` or `removed`; `.built-from`, the record of the
+build itself (§ `cargo xtask runs-report`), is left out. The symbol tables, the debug information,
+`.comment`, and a file's size are not compared. The disk image is not compared either:
+`xtask/src/disk.rs` packs it from the compared files, and a change to that code is under `xtask/`,
+whose lines, and those of the crates xtask's build compiles in, the class leaves to the coverage
+screens.
 
 The command prints, for each cell, its file count and each difference as `<path>: <part>`, then
 the verdict line, and writes the same text to
@@ -3242,6 +3263,70 @@ rule a script cannot decide alone.
 A merge commit is exempt from the four subject rules, as § Commit Messages says; the other rules,
 `commit-body-columns` among them, apply to it.
 
+### `cargo xtask runs-report`
+
+Print the report of the local runs made on a branch, as the block the pull request's body carries
+in its `## Validation` section ([docs/conventions.md](../docs/conventions.md) § PR-body checklist
+discipline), or write it into a file of the body.
+
+```
+cargo xtask runs-report [--head REV] [--body-file FILE]
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `--head` | `HEAD` | The branch's head, whose own commits' runs the report holds |
+| `--body-file` | | Write the block into this file of the body, in place of the one it holds or at the end of its `## Validation` section, instead of printing it |
+
+**Records.** Each of these commands writes a record of its run: `run --runs`, `test <case>` and
+`test --cell`, `fuzz` (`--list` and `--self-test` aside), `kani` (`--list` aside), `compare-images`,
+and `bench-check --mode host`, which also keeps its whole report. The unit tests and `lint-docs`
+write none, since CI runs both. A record is a JSON file in `seraph-runs/` of the git common
+directory, which every worktree of the checkout shares and which outlives a worktree. It holds the
+command line, the commit the run counts at, the image's own build and pack commands and harnesses,
+the accelerator, the clocksource, whether another QEMU ran beside it, one of the command's own
+included, the outcome, and each thing the command ran (a boot, a case, a target, a harness, a cell,
+a measurement off its baseline) with its outcome, its time and what its kind adds: a target's
+executions, a harness's unwind bound and the run's peak resident memory. The record is written when
+the host admits the command, with the outcome `UNFINISHED`, and again when the command ends, so a
+killed run shows. A command the host refuses leaves none, nor does a CI runner. A run that an
+interrupt ended, or that failed before anything it runs had ended, stays `UNFINISHED`; one that an
+interrupt ended after a run of the set had failed by its log or its timeout, a case or a fuzz target
+had failed, or a harness was refuted, is a failure.
+
+A command that writes a record first removes each one older than 30 days that no open pull request
+can need: one that counts at no commit, or at a commit `origin/master` holds, or at one no branch
+reaches, local or remote.
+
+**The commit.** A run counts at a commit when what ran was built from that commit's tracked files.
+For a fuzz or proof run that is `HEAD`, when no tracked file differs from it as the command starts
+and as it ends. For a boot it is the commit the image was built from, which `build` and `mkdisk`
+record in `sysroot/.built-from`: one commit for the whole image, each `--component` build and each
+pack included, with no tracked file changed, and a checkout that still holds the same build inputs
+when it boots. Both are read once the host admits the command, and a boot whose image was built or
+packed again before it took its copy counts nowhere, as does a case whose sysroot was built again
+while it ran, or that compiles a bootloader from a tree that changed. `compare-images` counts at its
+`--head`, and `bench-check` at the commit every log's trailer names. Markdown that no build embeds
+is no build input, so neither a commit nor an edit of it matters. A run that fails any of these
+counts at no commit: the command says why as it ends, and `runs-report` names it on stderr and
+leaves it out.
+
+**The report.** It holds the runs that count at the branch's own commits, the first parents of the
+head that `origin/master` does not hold, grouped by launch: one command line on one image, as its
+build and pack commands made it. A launch lists every run at the newest commit it ran at, and counts
+those at earlier ones by outcome. A listed run is marked replaced where
+[docs/testing.md](../docs/testing.md) § Coverage tiers, When the runs are owed, has another's
+outcome stand for it and the records show which: an `UNFINISHED` run and a `QEMU-CRASH` by any later
+run of the launch, and a `HANG` beside another QEMU by a later `--alone` one. Every other failure
+stands, one a later run passed included.
+
+The last line, `Host runs digest:`, is a digest of the rows an audit judges, the boots, cases,
+benchmark and image comparisons, and each standing failure of any kind, or `none`. The audit's
+record states it (§ `cargo xtask review-ledger`), and the merge gate compares the two
+(`gate-host-runs-unaudited`).
+
+---
+
 ### `cargo xtask pr-check`
 
 Check a pull request against the rules of [docs/conventions.md](../docs/conventions.md) that a
@@ -3263,9 +3348,12 @@ It runs every `commit-check` rule on the PR's commits (`origin/<base>..<head>`),
 | `pr-refs-unread` | warning | Every `#N` after the start of a `Refs` list on its body line is read as a referenced Issue (a line with the word but no list, such as a rule name or prose, is not checked): one the `Refs` list does not reach, because other text stands between it and the number before it, is named with its line, since its ticks and state go unchecked. A reference into another repository is not counted. |
 | `pr-closing-in-prose` | warning | No closing reference stands inside a sentence: a closing keyword before an Issue reference closes that Issue when the PR merges, whatever the sentence says and even inside backticks. A line of closing references alone (`Fixes #N`), with or without a list or quote marker before it, is the intended form. |
 | `pr-validation` | error | The body has a `## Validation` section that names a validated head: the first word of that section that is a commit hash in the clone, the words of a quoted `compare-images` verdict line or report path aside, since they name the base commit before the head (docs/conventions.md § PR-body checklist discipline). |
-| `pr-validated-head` | error | The validated head is the PR head; or it is a commit of the branch (one the head holds and the base branch does not), the section says the delta since it is documentation or comments only (a phrase that pairs `only` with comments, Markdown, or documentation, such as `comment-only`, `Markdown only`, or `only in comments`, not after a `not` within three words and outside a template placeholder `<…>`; whether the phrase is about the delta stays with the auditor), and `git diff <validated> <head>` alters, Markdown (`*.md` in any letter case) aside, only comment lines and no file a build embeds (a path a tracked Rust source at the head names as the literal argument of an `include_str!` or `include_bytes!` call outside comments and literals, resolved against that source's directory; [docs/testing.md](../docs/testing.md) § Coverage tiers). A binary change, a mode change, and any non-blank line of a file type whose comment syntax the command does not know (it knows Rust, TOML, YAML, and shell) count as changes. When a merge of the base branch lies between the two heads, the command compares the PR's own change at each, `git diff <merge base> <validated>` and `git diff <merge base> <head>`, as multisets of changed lines per file, whitespace included, instead of the delta: they must differ only in comment or Markdown lines and in no file a build embeds, two binary changes agree only when their `index` lines match (the same blobs before and after, and the same mode), a change to a final newline alone is a change, as is a different mode for a file the PR adds or deletes at both heads (an added or deleted file is otherwise judged by its lines, so a file of comments alone stays comment-only), each difference is reported with the head it stands at; a line the PR reordered or moved within its own files since the validated head, which the multisets cannot see, is read from `git diff <validated> <head>` over those files less the sync's incoming diff, and a code line of it in a file whose own change compares equal is reported as moved or reordered; and the section must say the delta is documentation or comments only when the two differ at all. |
-| `pr-validated-sync` | warning | No merge of the base branch lies between a validated head that passes `pr-validated-head` and the PR head. After one the body states that the incoming diff touches none of the PR's files, or that its change to them is comment-only (§ Syncing with `master`, which judges the incoming diff restricted to the PR's files); a reader decides the overlap and the kind of that restricted diff, the command cannot. |
-| `pr-proof-runs` | error | The `## Validation` section names each harness whose local run the change from the merge base to the PR head owes, as `cargo xtask cells` lists them (§ `cargo xtask cells`; docs/conventions.md § PR-body checklist discipline): its name as a whole word, on a line that also gives its module, or its package when the module is shared too, when two owed harnesses share the name. Whether the report gives the time, the memory, the bounds and the head stays with the auditor. |
+| `pr-validated-head` | error | The validated head is the PR head; or it is a commit of the branch (one the head holds and the base branch does not), the section says the delta since it is documentation or comments only (a phrase that pairs `only` with comments, Markdown, or documentation, such as `comment-only`, `Markdown only`, or `only in comments`, not after a `not` within three words and outside a template placeholder `<…>`; whether the phrase is about the delta stays with the auditor), and the PR's own change since it alters, Markdown (`*.md` in any letter case) aside, only comment lines and no file a build embeds (a path a tracked Rust source at the head names as the literal argument of an `include_str!` or `include_bytes!` call outside comments and literals, resolved against that source's directory; [docs/testing.md](../docs/testing.md) § Coverage tiers). A binary change, a mode change, and any non-blank line of a file type whose comment syntax the command does not know (it knows Rust, TOML, YAML, and shell) count as changes. The command reads that change along the branch's own line (first parents): each run of the PR's own commits by its net diff, and each sync, a merge of a commit the base branch holds, by what its merge commit changes beyond git's own merge of its parents (`git merge-tree --write-tree`), so what a sync brings in is not counted. A validated head that is not on that line is an error. |
+| `pr-validated-sync` | error | No sync between the validated head and the PR head resolved a conflict in code: git's merge of its two parents reports a conflict in no file but Markdown that no build embeds (§ Syncing with `master`). The error names the sync and the files; the validation set is owed again at the synced head. |
+| `pr-runs-report` | error | The body holds one runs report, equal to what `cargo xtask runs-report` makes now of the records of the PR head's own commits (§ `cargo xtask runs-report`). Line ends and trailing blanks are not compared. The records are those of the clone the command runs in. |
+| `pr-runs-failed` | warning | No run the report lists failed, hung or stayed unfinished with no other run's outcome standing for it. The reader confirms that each one named blocks nothing the change owes ([docs/testing.md](../docs/testing.md) § Coverage tiers, Hangs at oversubscription). An image comparison that found differences is not one. |
+| `pr-proof-runs` | error | Each harness whose local run the change from the merge base to the PR head owes, as `cargo xtask cells` lists them (§ `cargo xtask cells`; docs/conventions.md § PR-body checklist discipline), has a recorded passing run at a commit of the branch since which the harness, with all it is read with, has not changed, by the PR or by a sync. A harness is matched by its package and the end of its path, so one whose path can end another's of the package, owed or not, needs as many proved harnesses as share it. |
+| `pr-fuzz-runs` | error | Each fuzz target the change from the merge base to the PR head owes, as `cargo xtask cells` lists them, has a recorded passing run of at least the default count at a commit of the branch since which the PR's own change, read as `pr-validated-head` reads it, does not reach the target. When its run failed there and a line of the `## Validation` prose names the target and an Issue, it is a warning: the reader confirms that the Issue records the failure and that the change did not make it ([docs/testing.md](../docs/testing.md) § Fuzzing, Predating defects). The selection reads a work tree, so the PR's head must be checked out in a worktree of the clone, and the rule fails when it is not. |
 | `pr-milestone` | error | The pull request carries no milestone (§ Milestones). |
 | `pr-closes-rolling` | error | The PR closes no rolling follow-up Issue (§ Follow-up Issues). |
 | `pr-refs-rolling` | error | Every rolling follow-up Issue the body references with `Refs` is open and carries the current milestone: it is the rolling Issue of its scope in that milestone, not a rolling Issue of an earlier milestone with the same title, which step 7 of § Release Production closed after moving its open items on. |
@@ -3295,17 +3383,20 @@ fails the gate.
 | `gate-base-green` | error | The base branch's tip admits the merge (docs/conventions.md § CI Gating). A commit's run is the newest `build-test.yml` run on the push of that commit (`gh run list --commit`), and the batch is the base branch's first-parent commits from the tip back to the newest one whose run finished green, of which the command reads at most four. An empty batch, a tip whose run finished green, admits the merge. While the tip's run is pending or has not started, the batch admits it, for a head that contains the tip as for a disjoint one, when it holds fewer than four commits, no run of one of them finished red or without a verdict (cancelled, skipped), and each run could be read; the error otherwise names the run to wait for, the tip's when a run of the batch failed and the oldest commit's when the batch is full. When the tip's run failed or ended without a verdict, only a head that contains the tip passes, when the newest `select` job of the head's newest `build-test.yml` run on the pull request, of any attempt (the one whose cells a re-run of the failed jobs alone keeps), started after the tip's run ended (its `started_at` against the tip run's `updatedAt`), so it proved the tip's change too. A state that cannot be read is an error. The command prints the batch on a `batch:` line: its case (`closed`, `open`, `full`, `red` or `unread`), then each commit with its pull request and its run's state. |
 | `gate-base-fresh` | error | The clone's `origin/<base>` is the base branch's tip on GitHub (`gh api`), since the two rules above read that ref: a stale one is refused with the advice to `git fetch origin`. |
 | `gate-proof-run` | warning | The newest run of `kani-fuzz.yml` on the base branch that has a verdict passed; the warning names the run, its commit and its failed jobs, and refuses no merge, since the proofs and the fuzz tier hold none (docs/conventions.md § CI Gating). A cancelled or skipped run has no verdict, nor has one that has not finished, but a re-run in progress keeps the failure of the attempt before it, whose failed jobs the warning then names. The 200 newest runs are read, those of a dispatch on the base branch among them. The command prints the verdict on a `proofs:` line, passed or failed: the run, its commit, how many merges of the base branch follow that commit, which the run does not cover, and each newer run that has not finished, since one can wait while another runs; or that no run has a verdict. Runs that cannot be read are a warning too. |
-| `gate-audit-not-run` | error | The last run record for the PR head is not a run of the reviewer alone (`audit_verdict` `NOT RUN`): the audit is still owed at that head, as an `audit` record with a greater `stats.run`. |
+| `gate-audit-not-run` | error | The last run record for the PR head is not a run of the reviewer alone (`audit_verdict` `NOT RUN`) whose audit is still owed. None is owed when the PR's latest audit passed at an earlier head, with no section of another run kind (`record-run-kind`), and nothing but syncs without a conflict in code (`pr-validated-sync`) lies between that head and this one, read as `pr-validated-head` reads it: that audit stands. Every record of the PR must then be well-formed. Otherwise the audit is owed as an `audit` record at the head with a greater `stats.run`. |
+| `gate-sync-unreviewed` | error | When the last run at the PR head is an `audit` record, a run with the reviewer precedes it, whose head is on the branch's own line, and no sync lies between that head and the PR head: a sync owes a `delta` run with the reviewer. |
 | `record-run-kind` | error | The last run record for the PR head, when it is a `full` or `delta` record of the defect form, has no audit section of another run kind (§ `cargo xtask review-ledger`). |
-| `gate-review-record` | error | The last run record for the PR head in `target/xtask/review/pr<N>/` is well-formed and has `AUDIT PASS`, no failed agent, and the reviewer verdict `READY TO MERGE` (or, in a record of the earlier form, `NON-BLOCKING ISSUES ONLY`). The last run at a head is the record there with the greatest `stats.run`; an earlier passing run does not count. When that record is an `audit` record that completes a run of the reviewer alone (the latest `NOT RUN` record at the head with only `audit` records after it), that run must have no failed agent and a passing verdict too. Every record at the head must be well-formed, since a malformed one cannot be placed, and two with one `stats.run` are refused. A record is at the head when its name states the head's first digits; one whose `stats.head` names another commit is refused. |
+| `gate-review-record` | error | The last run record for the PR head in `target/xtask/review/pr<N>/` is well-formed and has `AUDIT PASS` (its own, or that of the audit that stands, `gate-audit-not-run`), no failed agent, and the reviewer verdict `READY TO MERGE` (or, in a record of the earlier form, `NON-BLOCKING ISSUES ONLY`). The last run at a head is the record there with the greatest `stats.run`; an earlier passing run does not count. When that record is an `audit` record that completes a run of the reviewer alone (the latest `NOT RUN` record at the head with only `audit` records after it), that run must have no failed agent and a passing verdict too. Every record at the head must be well-formed, since a malformed one cannot be placed, and two with one `stats.run` are refused. A record is at the head when its name states the head's first digits; one whose `stats.head` names another commit is refused. |
 | `gate-added-files` | error | The files the PR adds can be read from the clone, which the next rule needs. |
 | `gate-release-approval` | warning | The PR adds no `docs/releases/v<X>.<Y>.<Z>.md`. One that does is the release PR of § Release Production, whose merge is the maintainer's approval of the release (step 6 there); the command cannot read an approval, so it names the PR for its reader. |
 | `gate-findings-recorded` | warning | A record of the earlier form with the verdict `NON-BLOCKING ISSUES ONLY` leaves no finding on the surface that needs a reader: one an Issue had to record (a class other than `style`, or a MUST violation), or one of any class whose `status` is `contested`. When the last record is an `audit` record that completes a run of the reviewer alone, that run's verdict and findings count too. The reader confirms each counted finding is recorded and none is contested; the command cannot. |
 | `gate-defects-recorded` | warning | No defect-form record of the PR lists a defect off the surface (`recorded`). The reader confirms that each one it counts is recorded on its Issue before the merge (§ Findings); the command cannot. |
+| `gate-host-runs-unaudited` | error | The audit the gate relies on judged the host runs the runs report holds now: its record's `audit.host_runs` is the report's digest (§ `cargo xtask runs-report`). A host run recorded since, or a run that failed, owes the audit again; a passing proof or fuzz run does not change the digest. Checked once the review records pass the other rules. |
+| `gate-body-wording` | warning | The audit the gate relies on lists no wording finding: no section whose name contains `body wording`, in any letter case, holds an item. The auditor, not the command, tells a correction of the body's words from a change of its facts (docs/conventions.md § Pre-merge review), and lists the first kind there without failing the audit. The reader confirms that each is corrected and that no edit since the audit changed a fact; the command cannot. |
 
 The command does not judge what needs a reader: whether the body's claims match the diff, whether
-an acceptance item is delivered, and which local host runs the change owes, save the proof runs
-`pr-proof-runs` reads. Those stay with the pre-merge review's audit.
+an acceptance item is delivered, and which local host runs the change owes, save the proof and fuzz
+runs `pr-proof-runs` and `pr-fuzz-runs` read. Those stay with the pre-merge review's audit.
 
 ### `cargo xtask review-ledger`
 
@@ -3331,8 +3422,8 @@ apart: `stats.run` orders the runs. It is one JSON object:
 | Key | Value |
 |---|---|
 | `verdict` | The reviewer verdict: `READY TO MERGE` or `BLOCKING ISSUES`. In an `audit` record, the reviewer verdict the audit states; in one that completes a run of the reviewer alone, that run's. |
-| `audit_verdict` | `AUDIT PASS` or `AUDIT FAIL`; in a `full` or `delta` record of the reviewer alone, run while the PR body reports a run as pending, `NOT RUN`. |
-| `audit` | `verdict` (as `audit_verdict`) and `sections`, a list of objects with `name`, `verdict`, and `items`; `null` in a record of the reviewer alone. |
+| `audit_verdict` | `AUDIT PASS` or `AUDIT FAIL`; in a `full` or `delta` record of the reviewer alone, `NOT RUN`. |
+| `audit` | `verdict` (as `audit_verdict`), `sections`, a list of objects with `name`, `verdict`, and `items`, and `host_runs`, the digest of the runs report's host runs the audit states it judged (§ `cargo xtask runs-report`), which the gate compares with the report's (`gate-host-runs-unaudited`); `null` in a record of the reviewer alone. |
 | `findings` | The defects on the review surface. In an `audit` record, those of the last run with the reviewer that the delta leaves unfixed; in one that completes a run of the reviewer alone, that run's. |
 | `recorded` | The defects off the surface. |
 | `ledgered` | The findings the reviewer listed as held by the ledger. |
@@ -3365,8 +3456,9 @@ checks of the auditor-only run and of the audit that completes a run of the revi
 which only an `audit` record's run kind selects (`.claude/agents/pr-auditor.md` steps 2a, 11
 and 12), so the audit of that run with the reviewer is run again with the run-kind line
 `Run kind: with-reviewer` (`.claude/skills/pr-review/SKILL.md` § The record). A record of the
-earlier form, and one at an older head, are read as they were written, since their audits ran
-before the run-kind line existed or cannot be run again.
+earlier form is read as it was written, since its audit ran before the run-kind line existed. A
+record at an older head is not reported, since its audit cannot be run again, but an audit there
+with such a section does not stand at the head, which then owes one (`gate-audit-not-run`).
 
 The ledger is a sorted list without duplicates of each record's `recorded` and `dropped`
 findings, its `contested` findings, and, in an earlier-form record whose verdict is
@@ -3899,7 +3991,7 @@ error prints no `tip:` lines. An argument that is not valid UTF-8 is refused wit
 `InvalidUtf8` error wherever it stands, a path value among them, which clap passed on as its
 bytes.
 
-`src/argparse/reference/` holds the evidence: every help screen of the table (113), and 7341 command
+`src/argparse/reference/` holds the evidence: every help screen of the table (115), and 7352 command
 lines with their outcome (the command and the values parsed, or the error's kind and message),
 recorded from clap 4.6 before the parser replaced it. `cargo xtask test` parses each command line
 and prints each screen through the table, and fails on any difference. A change to the table that

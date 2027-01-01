@@ -688,9 +688,9 @@ A system sleep clears every PCI function's configuration, and no IOMMU translate
 until its driver has committed. [power-management.md](power-management.md#devices) § Devices owns
 the order of the whole device phase; this section states what devmgr saves and restores of each
 function, and in which order. The logic is `firmware::sleep` (`Configuration`), which refuses a step
-taken out of this order. devmgr's device phase (`services/devmgr/src/sleep.rs`) runs it. The steps
-after the wake have run only on machines that did not sleep, in svctest's `devmgr_sleep` and
-`swap_sleep` phases, so no configuration that a sleep cleared has been restored yet.
+taken out of this order. devmgr's device phase (`services/devmgr/src/sleep.rs`) runs it. svctest's
+`system_sleep` phase restores what a sleep of the machine cleared, and its `devmgr_sleep`,
+`swap_sleep` and `system_sleep_abort` phases take the steps on a machine that does not sleep.
 
 **What is saved.** For each PCI record not removed: the header's BARs, expansion ROM, cache line and
 interrupt line, and for a bridge its bus numbers, windows and Bridge Control; the Device, Link, Slot

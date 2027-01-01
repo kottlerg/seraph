@@ -284,6 +284,12 @@ fn assert_instance_recorded(path: &str, nonce: u64, phase: &str)
     );
 }
 
+/// [`assert_instance_recorded`] of the worker-fault fixture.
+pub(super) fn assert_worker_recorded(nonce: u64, phase: &str)
+{
+    assert_instance_recorded(WORKER_INSTANCE, nonce, phase);
+}
+
 /// The boot-fault fixture's token, which an instance that finds it removes
 /// before it dies (`services/fixtures/service-modes/src/crasher.rs` `BOOT_FAULT_TOKEN`, there
 /// named in the fixture's own namespace), in the state directory its recipe's
@@ -533,7 +539,7 @@ pub(super) fn probe_nonce(fixture: u64, phase: &str, what: &str) -> u64
 /// down, and until then a call can be taken by a receive the stopped instance
 /// was parked in; the teardown ends such a call with `Interrupted`, and it is
 /// made again.
-fn probe_restarted(fixture: u64, phase: &str, what: &str) -> u64
+pub(super) fn probe_restarted(fixture: u64, phase: &str, what: &str) -> u64
 {
     use ipc::restart_probe_labels as probe;
     let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -844,7 +850,7 @@ fn check_source_contained(authority: u64, phase: &str)
     use ipc::stopsrc_labels as src;
     assert_ne!(
         authority, 0,
-        "{phase}: no debug-authority cap in slot 36 (debug_authority = yes)"
+        "{phase}: no debug-authority cap in slot 37 (debug_authority = yes)"
     );
     let fixture = provided_endpoint(src::NAME, phase);
     let before = badges_named(authority, STOPSRC_PATH);
@@ -915,7 +921,7 @@ fn svcmgr_stop_service_phase(caps: &Caps)
     let stop_cap = caps.stop_authority;
     assert_ne!(
         stop_cap, 0,
-        "{phase}: no stop-authority cap in slot 37 (stop_authority = yes)"
+        "{phase}: no stop-authority cap in slot 38 (stop_authority = yes)"
     );
 
     let staged = fixtures::staged(Fixture::CrasherWorker);
@@ -1055,7 +1061,7 @@ fn svcmgr_gate_phase(caps: &Caps)
 
     assert_ne!(
         caps.stop_authority, 0,
-        "{phase}: no stop-authority cap in slot 37 (stop_authority = yes)"
+        "{phase}: no stop-authority cap in slot 38 (stop_authority = yes)"
     );
     let stop = GateCheck {
         table: &svcmgr_labels::STOP_TABLE,
@@ -1322,6 +1328,7 @@ const SEED_ONLY_NAMES: &[&[u8]] = &[
     ipc::published_names::ACPID_POWER_TEST,
     ipc::published_names::SWAPD_RESTORE,
     ipc::published_names::PWRMGR_SHUTDOWN_TEST,
+    ipc::published_names::PWRMGR_SUSPEND,
     ipc::published_names::TIMED_TEST,
     ipc::published_names::SESSIOND_OPERATOR,
     ipc::published_names::SESSIOND_CONSOLE,
@@ -1433,6 +1440,7 @@ fn assert_seed_only_seeds(caps: &Caps)
         (caps.timed_test, "timed.test"),
         (caps.devmgr_sleep, "devmgr.sleep"),
         (caps.devmgr_phase, "devmgr.phase"),
+        (caps.pwrmgr_suspend, "pwrmgr.suspend"),
         (caps.sessiond_operator, "sessiond.operator"),
         (caps.sessiond_shutdown, "sessiond.shutdown"),
         (caps.crashd_core, "crashd.core"),

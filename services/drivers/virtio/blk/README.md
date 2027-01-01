@@ -22,6 +22,8 @@ virtio/blk/
     │                          #   bound), sweep queues, outcome-to-reply mapping, request timing
     │                          #   (host-tested)
     ├── jobs.rs                # The queue of the devmgr thread's work (host-tested)
+    ├── line.rs                # The binding of a wired line, given up for a system sleep
+    │                          #   (host-tested)
     ├── sleep.rs               # The hold of a system sleep, and the control thread's side of it
     │                          #   (host-tested)
     ├── main.rs                # Driver entry, IPC service loop, region handlers, sweeper, reaper
@@ -492,18 +494,20 @@ liveness cap: that post settles the region, frees its place in the queue, and ha
 driver's own cap of the Notification deleted.
 
 A client derives what it likes from its partition cap, its region cap, its liveness cap and the
-Memory cap it registered, so how long the end of the driver's copies takes is
-the client's choice. The service loop takes an ended region from the table, the devmgr thread has
-it unmapped, and the capabilities go to a reaper thread, which
-deletes the Memory cap (what the client derived from its own copy stays the
-client's) and revokes and deletes the driver's parent of the region cap. A retired grant's endpoint
-goes the same way: the reaper revokes every cap minted from it, deletes it, which fails the calls
-still queued on it, and gives its memory back. One turn of the reaper covers one region or grant
-until its caps are gone or the kernel ends a revoke at the descendants one call covers
-(`Interrupted`), and an unfinished one goes behind the others, so a client that derived a large tree
-puts one turn ahead of another client's region, not the tree. The thread and its queue are the
-shared [`cap-reaper`](../../../../shared/cap-reaper/README.md) crate's; room in the queue is
-promised at the registration of a region or a grant, so neither end fails for want of it.
+Memory cap it registered, so how long the end of the driver's copies takes is the client's choice.
+The service loop takes an ended region from the table, the devmgr thread has it unmapped, and the
+capabilities go to a reaper thread, which deletes the Memory cap (what the client derived from its
+own copy stays the client's) and revokes and deletes the driver's parent of the region cap. A
+retired grant's endpoint goes the same way: the reaper revokes every cap minted from it, deletes it,
+which fails the calls still queued on it, and gives its memory back. One turn of the reaper covers
+one region or grant until its caps are gone or the kernel ends a revoke at the descendants one call
+covers (`Interrupted`), and an unfinished one goes behind the others, so a client that derived a
+large tree puts one turn ahead of another client's region, not the tree. The reaper makes those
+calls in the fair class, below the driver's level, so a tree keeps no service from a CPU for longer
+than one call ([shared/cap-reaper § The level](../../../../shared/cap-reaper/README.md#the-level)).
+The thread and its queue are the shared [`cap-reaper`](../../../../shared/cap-reaper/README.md)
+crate's; room in the queue is promised at the registration of a region or a grant, so neither end
+fails for want of it.
 
 An ended region stays unsettled, and charged to the badge it was registered through, until
 its post is applied, which takes its client's drop of the liveness cap, and the reaper has finished
@@ -590,7 +594,13 @@ is answered `BUSY`, which aborts the sleep, and the loop goes on serving. In the
 
 1. resets the device and waits for the reset to be acknowledged, after which the device reaches no
    memory and raises no interrupt;
-2. has the interrupt-service thread acknowledge what was delivered so far and stop.
+2. has the interrupt-service thread acknowledge what was delivered so far and stop;
+3. unbinds a wired line. Another disk on it is suspended later, and each of its interrupts until
+   then would leave a binding of this driver owing an acknowledgement, upon which the kernel refuses
+   the sleep. A binding goes with its `Interrupt` capability, so the driver binds a derivation of
+   the one devmgr gave it, and deletes that here. It first derives the one it binds next, and
+   answers `FAILED` if it cannot, so that it needs no memory for it after the wake. An MSI-X vector
+   is the device's alone and stays bound.
 
 A device that does not acknowledge the reset is answered `FAILED`, and serves nothing until a
 `RESUME`.
@@ -608,11 +618,11 @@ neither verb waiting.
 and the queue over the rings it has, which it zeroes once the reset is acknowledged. The rings' and
 the regions' device addresses stand, since devmgr keeps the mappings. A device that accepts other
 features, or reports another geometry or a smaller queue, is not the one the clients hold, and the
-answer is `FAILED`, as for one that does not come back. The interrupt-service thread starts again
-last. A `RESUME` to a loop whose device serves changes nothing and succeeds. The control thread
-passes every one on, because the loop can have taken a `SUSPEND` just as its bound passed: it is
-then down although devmgr was answered `BUSY`, and the `RESUME` that follows every refusal brings it
-back.
+answer is `FAILED`, as for one that does not come back. A wired line is bound again after that, and
+the interrupt-service thread starts again last. A `RESUME` to a loop whose device serves changes
+nothing and succeeds. The control thread passes every one on, because the loop can have taken a
+`SUSPEND` just as its bound passed: it is then down although devmgr was answered `BUSY`, and the
+`RESUME` that follows every refusal brings it back.
 
 A driver that lost a request before the sleep (§ DMA Discipline) resets the device again and stays
 failed: its clients go on being answered `DEVICE_FAULT`, and both verbs succeed.
@@ -624,10 +634,11 @@ failed: its clients go on being answered `DEVICE_FAULT`, and both verbs succeed.
 The driver keeps three capabilities for each region, the liveness Notification's until the region
 is settled, and one for each partition grant, so its
 `CSpace`'s slots grow with its clients. The service loop holds its headroom above a low-water mark
-before each registration, of a region or of a partition, through `std::os::seraph::CSpaceHeadroom`,
-whose rule [runtime/ruststd/README.md](../../../../runtime/ruststd/README.md) § CSpace slot headroom
-states: below `CSPACE_LOW_WATER`, the slots one registration takes, it funds the slot-page pool from
-memmgr for `CSPACE_TOPUP_SLOTS` ([`headroom.rs`](src/headroom.rs); values:
+before each registration, of a region or of a partition, and before it unbinds a wired line
+(§ System Sleep), through `std::os::seraph::CSpaceHeadroom`, whose rule
+[runtime/ruststd/README.md](../../../../runtime/ruststd/README.md) § CSpace slot headroom states:
+below `CSPACE_LOW_WATER`, the slots one registration takes, it funds the slot-page pool from memmgr
+for `CSPACE_TOPUP_SLOTS` ([`headroom.rs`](src/headroom.rs); values:
 [docs/limits.md](../../../../docs/limits.md)). When memmgr refuses the top-up and the free slots do
 not cover the registration, it is refused with nothing taken, a region's with `REGION_LIMIT` and a
 partition's with `REGISTER_REJECTED`, and every transfer goes on being served, since none takes a

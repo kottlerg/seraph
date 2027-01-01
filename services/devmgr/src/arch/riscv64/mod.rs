@@ -18,9 +18,9 @@ use firmware_tables::EcamLocation;
 /// Arch-specific authority caps devmgr holds after bootstrap.
 pub struct ArchCaps
 {
-    // Steady-state holder of the platform power-state SBI authority: a
-    // Reset-only `SbiControl` cap from init, which is reaped. devmgr
-    // serves pwrmgr a Reset-only derivation of it on
+    // Steady-state holder of the platform power-state SBI authority: an
+    // `SbiControl` cap from init, which is reaped, with the Reset and Suspend
+    // rights alone. devmgr serves pwrmgr a derivation of it on
     // `QUERY_SHUTDOWN_DEVICE`. devmgr itself never forwards an SBI call —
     // it only holds and brokers the cap.
     sbi_control_cap: u64,
@@ -35,7 +35,7 @@ impl ArchCaps
     }
 
     /// Store the `SVCMGR_BUNDLE` round's shutdown-authority cap: on RISC-V,
-    /// the Reset-only `SbiControl` derivation.
+    /// the `SbiControl` derivation with the Reset and Suspend rights.
     pub fn absorb_shutdown_authority(&mut self, cap: u64)
     {
         self.sbi_control_cap = cap;
@@ -312,9 +312,9 @@ pub fn platform_line(_irq_range: &IrqRangeAllocator, line: u32, mode: u64, _isa:
 }
 
 /// Reply to an admitted `QUERY_SHUTDOWN_DEVICE` with
-/// pwrmgr's shutdown actuator cap, a Reset-only `SbiControl` derivation;
-/// `NO_DEVICE` when devmgr holds no `SbiControl` cap, and `INVALID_REQUEST`
-/// when the derivation fails.
+/// pwrmgr's shutdown actuator cap, an `SbiControl` derivation with the Reset
+/// right and, for its sleep call, the Suspend right; `NO_DEVICE` when devmgr
+/// holds no `SbiControl` cap, and `INVALID_REQUEST` when the derivation fails.
 pub fn reply_shutdown_device(firmware: &Firmware, reply: &mut Reply)
 {
     if firmware.arch.sbi_control_cap == 0
@@ -322,8 +322,10 @@ pub fn reply_shutdown_device(firmware: &Firmware, reply: &mut Reply)
         reply.set_status(ipc::devmgr_errors::NO_DEVICE);
         return;
     }
-    // pwrmgr needs only system reset (SRST); attenuate to the minimum.
-    let Ok(sbi) = syscall::cap_derive(firmware.arch.sbi_control_cap, syscall::RIGHTS_SBI_RESET)
+    // pwrmgr needs system reset (SRST) and the sleep call; attenuate to the
+    // minimum.
+    let rights = syscall::RIGHTS_SBI_RESET | syscall::RIGHTS_SBI_SUSPEND;
+    let Ok(sbi) = syscall::cap_derive(firmware.arch.sbi_control_cap, rights)
     else
     {
         reply.set_status(ipc::devmgr_errors::INVALID_REQUEST);

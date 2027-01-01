@@ -25,12 +25,12 @@
 use std::cell::Cell;
 use std::time::Duration;
 
-use held_disk::{Next, Phase, Sending, expired};
+use held_disk::{Next, Phase, Sending, expired, held_off};
 use ipc::IpcMessage;
 use namespace_protocol::NsError;
 use syscall_abi::SyscallError;
 
-use crate::hold::{Hold, Server, pause, server};
+use crate::hold::{Hold, Server, server};
 
 /// Bound on what one request waits for filesystem drivers. The namespace
 /// threads serve every walk of the system's tree, and a session wait set's
@@ -107,13 +107,13 @@ impl<'a> Deadline<'a>
         self.refused.get()
     }
 
-    /// The error of a request that no driver answered: `Busy`, on which a client
+    /// The error of a request that no driver answered: `Held`, on which a client
     /// asks again, for one given up to keep a thread free.
     pub fn error(&self) -> NsError
     {
         if self.refused()
         {
-            NsError::Busy
+            NsError::Held
         }
         else
         {
@@ -185,7 +185,12 @@ impl<'a> Deadline<'a>
     /// Ask what holds the driver, an open phase waited out.
     fn wait_out(&self) -> Next
     {
-        let next = expired(self, self.began.get(), self.bound);
+        self.counts_from(expired(self, self.began.get(), self.bound))
+    }
+
+    /// Take what the rule decided.
+    fn counts_from(&self, next: Next) -> Next
+    {
         match next
         {
             Next::GiveUp =>
@@ -203,6 +208,14 @@ impl<'a> Deadline<'a>
     pub fn goes_on(&self) -> bool
     {
         !self.refused() && matches!(self.wait_out(), Next::Again { .. })
+    }
+
+    /// Whether to make a request again that was answered `Held`
+    /// (`held_disk::held_off`).
+    fn held_off(&self) -> bool
+    {
+        let next = held_off(self, self.began.get(), self.bound);
+        matches!(self.counts_from(next), Next::Again { .. })
     }
 
     /// Wait an open phase out before a request that cannot be made twice.
@@ -313,13 +326,14 @@ impl<'a> Deadline<'a>
     }
 
     /// Make the walk `attempt` again after an `IoError`, which one its bound
-    /// ended gives, and after a `Busy`, which vfsd's own namespace answers for a
-    /// phase. One that a driver answers with an error of its own is given up at
-    /// once with no phase since it began, and after one more walk with one.
+    /// ended gives, and after a `Held`, which vfsd's own namespace answers for a
+    /// phase and which is asked again within the bound. One that a driver answers
+    /// with an error of its own is given up at once with no phase since it began,
+    /// and after one more walk with one.
     ///
     /// # Errors
     ///
-    /// The walk's, and `Busy` for one that is [`Deadline::refused`].
+    /// The walk's, and `Held` for one that is [`Deadline::refused`].
     pub fn walk<T>(&self, mut attempt: impl FnMut() -> Result<T, NsError>) -> Result<T, NsError>
     {
         if !self.enter()
@@ -330,11 +344,19 @@ impl<'a> Deadline<'a>
         {
             match attempt()
             {
-                Err(e @ (NsError::IoError | NsError::Busy)) =>
+                Err(e @ (NsError::IoError | NsError::Held)) =>
                 {
-                    if !self.goes_on()
+                    let again = if e == NsError::Held
                     {
-                        return Err(if self.refused() { NsError::Busy } else { e });
+                        self.held_off()
+                    }
+                    else
+                    {
+                        self.goes_on()
+                    };
+                    if !again
+                    {
+                        return Err(if self.refused() { NsError::Held } else { e });
                     }
                 }
                 walked => return walked,
@@ -375,6 +397,6 @@ impl held_disk::Waiter for Deadline<'_>
 
     fn pause(&self)
     {
-        pause();
+        held_disk::pause();
     }
 }

@@ -11,8 +11,9 @@
 //!   After each wake every CPU runs threads and ends their timed sleeps, each takes
 //!   an interrupt where a user-mode write can raise one, the alarm's line is masked
 //!   until its binding acknowledges it, the monotonic clock did not count the sleep,
-//!   and a thread's vector registers survive. Before them, where the machine has an
-//!   operand it ignores, a sleep with that ends with `NotSupported`.
+//!   `WokeAtUs` names that clock's value at the sleep, and a thread's vector
+//!   registers survive. Before them, where the machine has an operand it ignores, a
+//!   sleep with that ends with `NotSupported` and leaves `WokeAtUs`.
 //! - [`rival_callers`]: two threads that ask for a sleep at once get one attempt each,
 //!   and a caller whose thread is deleted in one keeps no later caller out. Each
 //!   attempt stops every CPU and is refused at the last check, over a line that owes
@@ -129,8 +130,20 @@ impl Drop for Line
 /// The monotonic clock (ms).
 fn clock_ms() -> Result<u64, &'static str>
 {
+    clock_us().map(|us| us / 1000)
+}
+
+/// Where the monotonic clock went on after the last sleep (us), 0 for none.
+fn woke_at_us() -> Result<u64, &'static str>
+{
+    system_info(SystemInfoType::WokeAtUs as u64)
+        .map_err(|_| "system_sleep: system_info(WokeAtUs) failed")
+}
+
+/// The monotonic clock (us).
+fn clock_us() -> Result<u64, &'static str>
+{
     system_info(SystemInfoType::ElapsedUs as u64)
-        .map(|us| us / 1000)
         .map_err(|_| "system_sleep: system_info(ElapsedUs) failed")
 }
 
@@ -172,9 +185,14 @@ pub fn wakes(ctx: &TestContext) -> TestResult
 fn stays_awake(ctx: &TestContext, cpus: u32, operand: u64) -> TestResult
 {
     let authority = sleep::authority(ctx).ok_or("system_sleep: ktest holds no authority")?;
+    let woke = woke_at_us()?;
     if syscall::system_sleep(authority, operand) != Err(SyscallError::NotSupported as i64)
     {
         return Err("system_sleep: a sleep the machine ignored did not end with NotSupported");
+    }
+    if woke_at_us()? != woke
+    {
+        return Err("system_sleep: a sleep the machine ignored moved the time of the last wake");
     }
     every_cpu_runs(ctx, cpus, &Notification::new(ctx)?)
 }
@@ -256,12 +274,23 @@ fn sleep_until_alarm(alarm: &sleep::Alarm, line: &Line, authority: u64, operand:
     for _ in 0..ATTEMPTS
     {
         let clock = clock_ms()?;
+        let asked = clock_us()?;
+        if woke_at_us()? >= asked
+        {
+            return Err("system_sleep: the last wake is not in the past");
+        }
         let wall = alarm.now_ms();
         alarm.wake_in(lead);
         match syscall::system_sleep(authority, operand)
         {
             Ok(()) =>
             {
+                // The wake is the clock's value at the sleep, so between the call and
+                // its return.
+                if !(asked..=clock_us()?).contains(&woke_at_us()?)
+                {
+                    return Err("system_sleep: the time of the last wake is not this sleep's");
+                }
                 let counted = clock_ms()?
                     .checked_sub(clock)
                     .ok_or("system_sleep: the monotonic clock went back over the sleep")?;

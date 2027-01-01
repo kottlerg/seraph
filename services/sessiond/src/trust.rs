@@ -44,9 +44,10 @@
 //! held across neither; the configuration reader holds its own lock across
 //! the walk and the record's write (`crate::statement`).
 
+use std::io;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
 
+use held_disk::Wait;
 use ipc::procmgr_labels::{
     INDEX_ADMIT_MAX, INDEX_HANDLES_PER_PROCESS, LocalRoot, OPEN_INDEX, OPEN_INDEX_MAX_WORDS,
     OpenIndexReply, OpenIndexRequest, RELEASE_TREE_CREATOR, TRUST_DIR_MACHINE, TRUST_EXTEND,
@@ -55,7 +56,7 @@ use ipc::{IpcMessage, procmgr_errors};
 use sessiond_config::policy::MachineConfig;
 use sessiond_owners::sequence::{self, Bounds};
 
-use crate::calls;
+use crate::{calls, sleeps};
 
 /// The directory of the machine's provisioning statement
 /// (docs/filesystem-layout.md).
@@ -108,12 +109,22 @@ impl Admission
     }
 }
 
-/// `op`, its calls bounded together by [`STATE_TIMEOUT_MS`].
-pub fn bounded<R>(op: impl FnOnce() -> R) -> R
+/// The outcome of `op`, a file operation that may be made twice, its calls
+/// bounded together by [`STATE_TIMEOUT_MS`], a device phase of a system sleep not
+/// counted (`crate::sleeps`).
+///
+/// # Errors
+/// `op`'s last.
+pub fn bounded<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T>
 {
-    let now = Instant::now();
-    let until = now.checked_add(Duration::from_millis(STATE_TIMEOUT_MS));
-    std::os::seraph::with_call_deadline(until.unwrap_or(now), op)
+    state_wait().run(sleeps::unread, op)
+}
+
+/// The wait [`bounded`] gives an operation, for a batch of them that has it
+/// together.
+pub fn state_wait() -> Wait<'static>
+{
+    sleeps::wait(STATE_TIMEOUT_MS)
 }
 
 /// The floor sessiond's machine state records, read once at start.

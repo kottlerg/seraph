@@ -70,15 +70,16 @@ session paths of the entries to grant, whether to grant the launched entry's own
    ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Requests that
    wait on a sender's server); the view service sends it again after `ipc::procmgr_busy`'s pause,
    for `PROCMGR_BUSY_WAIT_MS` (5 s) at most from the first attempt, or, for a leader's adoption,
-   until `ADOPT_DEADLINE_MS` ends it when that comes first (`viewd_apps::wait_admitted`). The thread
-   serves nothing meanwhile. procmgr serves these requests of the view service one at a time,
-   so a jobs thread's read yields to the others: it is held back, as if refused `BUSY`, while the
-   main thread's read or a seal's verification waits (`viewd_apps::Precedence`). The places the read
-   waits for can be held by requests that wait on this view service, so the wait is bounded, not a
-   promise of admission. A `BUSY` still standing then, a seal that does not match, or a manifest
-   that does not read, decode or agree, or that states no such entry, is refused `MANIFEST_REFUSED`
-   and logged, a `BUSY` with that cause. An entry whose `callers` is `leader` is launched only on a
-   badge carrying `JOB_RIGHT_LEADER`.
+   until `ADOPT_DEADLINE_MS` ends it when that comes first (`viewd_apps::wait_admitted`), and sends
+   it again for as long once a system sleep's device phase that overlapped the wait is over. The
+   thread serves nothing meanwhile. procmgr serves these requests of the view service one at a
+   time, so a jobs thread's read yields to the others: it is held back, as if refused `BUSY`, while
+   the main thread's read or a seal's verification waits (`viewd_apps::Precedence`). The places the
+   read waits for can be held by requests that wait on this view service, so the wait is bounded,
+   not a promise of admission. A `BUSY` still standing then, a seal that does not match, or a
+   manifest that does not read, decode or agree, or that states no such entry, is refused
+   `MANIFEST_REFUSED` and logged, a `BUSY` with that cause. An entry whose `callers` is `leader` is
+   launched only on a badge carrying `JOB_RIGHT_LEADER`.
 4. **Composes the grant** (§ The grant), and holds the app's groups when its entry declares
    `storage` (§ The launch view's tree). A launch naming a path beyond the job's ceiling, or one
    covered only by an ask on consent (§ The rules), ends here: it is referred to the leader and
@@ -91,11 +92,12 @@ session paths of the entries to grant, whether to grant the launched entry's own
    leader's `/scratch` is not the job's, so the path names another tree in the child. On a launch
    view's badge, as in an `INHERIT_VIEW`, the launcher is in the job and the path passes. A launch
    that names none gives the child none. A path outside the tmpfs trees on a launch view's badge is
-   walked only once the jobs threads admit the walk, and is refused `CWD_BUSY` otherwise, the
-   launcher sending it again ([view.md](view.md) § Threads); whether it would be admitted is
-   checked before step 1, once the request decodes and its badge resolves, so such a launch is
-   answered `CWD_BUSY` after the refusals of its decoding and its badge, and before any refusal or
-   referral of the steps above.
+   walked only once the jobs threads admit the walk, and is refused `CWD_BUSY` otherwise, or
+   `CWD_HELD` while a system sleep holds the disks ([view.md](view.md) § A held disk), the launcher
+   sending it again ([view.md](view.md) § Threads); whether it would be admitted is checked before
+   step 1, once the request decodes and its badge resolves, so such a launch is answered so after
+   the refusals of its decoding and its badge, and before any refusal or referral of the steps
+   above.
 6. **Installs the view** through the view installer sessiond handed over with `ADOPT_LEADER`
    (`INSTALL_VIEW`): the launch view's root, the tree of the child's own app as its bundle, the
    working directory, its job badge as `viewd.job`, and a copy of each named capability the launch
@@ -419,9 +421,9 @@ lock, held for a lookup or a change, never across a call, and never with the vol
 | `REFERRAL_TIMEOUT_MS` | 5000 ms a ticket stays pending | the ticket ends timed out |
 | Ticket serials | 2^64 - 1 per session | `LAUNCH_VIEW` refused `REFERRALS_FULL` |
 | `EVENTS` | 2048 event queue entries, and as many places: a share of `PROCESSES_PER_JOB` for each job held, and the places jobs that ended left taken | `JOB_BADGE` refused `LIMIT` when no whole share is left |
-| `FORWARDS_PER_JOB` | 2 calls a job's launch views make through forwarded entries at once ([view.md](view.md) § Threads) | the walk answered `Busy`, sent again for `BUSY_WAIT_MS` (20 s) at most |
-| Launch views' calls | 3 at once, `NAMESPACE_THREADS` (4) less `LEADER_SHARE` (1) | the walk answered `Busy`, sent again for `BUSY_WAIT_MS` (20 s) at most |
-| Working-directory walks outside the tmpfs trees | 1 a job and 2 in all at once, `JOB_THREADS` (3) less one ([view.md](view.md) § Threads) | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `CWD_BUSY`, sent again for `BUSY_WAIT_MS` (20 s) at most |
+| `FORWARDS_PER_JOB` | 2 calls a job's launch views make through forwarded entries at once ([view.md](view.md) § Threads) | the walk answered `Busy`, sent again for `BUSY_WAIT_MS` (20 s) at most, or `Held` while a system sleep holds the disks |
+| Launch views' calls | 3 at once, `NAMESPACE_THREADS` (4) less `LEADER_SHARE` (1) | the walk answered `Busy`, sent again for `BUSY_WAIT_MS` (20 s) at most, or `Held` while a system sleep holds the disks |
+| Working-directory walks outside the tmpfs trees | 1 a job and 2 in all at once, `JOB_THREADS` (3) less one ([view.md](view.md) § Threads) | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `CWD_BUSY`, sent again for `BUSY_WAIT_MS` (20 s) at most, or `CWD_HELD` while a system sleep holds the disks |
 
 A job whose first process was never launched is never observed, and holds its place until the
 session ends. The view service binds each observer with no flags, so procmgr posts it its end

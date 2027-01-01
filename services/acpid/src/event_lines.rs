@@ -20,6 +20,7 @@ use std::sync::mpsc::Sender;
 
 use acpid::event_device::{self, EventLine, Lines, Reason, Sources};
 use acpid::events::Trigger;
+use acpid::sleep::Hold;
 use aml::{Evaluator, Namespace};
 
 use crate::devmgr::{Devmgr, EventLineGrant};
@@ -47,6 +48,8 @@ pub struct EventLines
     /// The wait set over the notifications, each badged with its line's index;
     /// `0` with no line.
     wait_set: u64,
+    /// Where a sleep holds the thread that waits for the lines.
+    hold: Arc<Hold>,
 }
 
 impl EventLines
@@ -141,7 +144,26 @@ impl EventLines
             lines,
             taken: Arc::new(taken),
             wait_set,
+            hold: Arc::default(),
         }
+    }
+
+    /// The lines taken.
+    pub fn lines(&self) -> &[EventLine]
+    {
+        &self.lines
+    }
+
+    /// The lines taken, as the library reaches them.
+    pub fn controller(&self) -> Bound<'_>
+    {
+        Bound(&self.taken)
+    }
+
+    /// Where a sleep holds the thread of [`EventLines::watch`].
+    pub fn hold(&self) -> &Hold
+    {
+        &self.hold
     }
 
     /// How many lines were taken.
@@ -162,11 +184,12 @@ impl EventLines
             return;
         }
         let (taken, wait_set, ended) = (Arc::clone(&self.taken), self.wait_set, ended.clone());
+        let hold = Arc::clone(&self.hold);
         let spawned = std::thread::Builder::new()
             .name("acpid-lines".into())
             .spawn(move || {
                 let _watched = Watched::new("event-line", ended);
-                wait(&taken, wait_set, fired);
+                wait(&taken, wait_set, &hold, fired);
             });
         if let Err(e) = spawned
         {
@@ -187,8 +210,12 @@ impl EventLines
             return;
         };
         // Before the method and the acknowledgement: a signal from here on is
-        // not covered by this run and queues another.
-        taken.queued.store(false, Ordering::Release);
+        // not covered by this run and queues another. A sleep's last take ran a
+        // run that waited, and left none.
+        if !taken.queued.swap(false, Ordering::AcqRel)
+        {
+            return;
+        }
         let number = line.interrupt.number;
         std::os::seraph::log!(debug: "event line {number}: running its method");
         let mut ev = Evaluator::new(ns, platform);
@@ -231,9 +258,9 @@ fn bind(grant: &EventLineGrant, wait_set: u64, index: u64) -> Result<Taken, i64>
     bound
 }
 
-/// The event-line thread: unmask each line, then hand on each that fires. It
-/// runs no AML and makes no IPC.
-fn wait(taken: &[Taken], wait_set: u64, fired: impl Fn(usize))
+/// The event-line thread: unmask each line, then hand on each that fires, in a
+/// turn of `hold`. It runs no AML and makes no IPC.
+fn wait(taken: &[Taken], wait_set: u64, hold: &Hold, fired: impl Fn(usize))
 {
     for line in taken
     {
@@ -244,6 +271,8 @@ fn wait(taken: &[Taken], wait_set: u64, fired: impl Fn(usize))
         let index = match syscall::wait_set_wait(wait_set)
         {
             Ok(badge) => usize::try_from(badge).unwrap_or(usize::MAX),
+            // An upcall or a stop of this thread ended the wait, not the set.
+            Err(e) if e == syscall_abi::SyscallError::Interrupted as i64 => continue,
             Err(e) =>
             {
                 std::os::seraph::log!(error: "waiting for the event lines failed, err={e}");
@@ -255,10 +284,12 @@ fn wait(taken: &[Taken], wait_set: u64, fired: impl Fn(usize))
         {
             continue;
         };
-        if signalled(line) && !line.queued.swap(true, Ordering::AcqRel)
-        {
-            fired(index);
-        }
+        hold.pass(|| {
+            if signalled(line) && !line.queued.swap(true, Ordering::AcqRel)
+            {
+                fired(index);
+            }
+        });
     }
 }
 
@@ -269,13 +300,18 @@ fn signalled(line: &Taken) -> bool
 }
 
 /// The taken lines as the library reaches them.
-struct Bound<'a>(&'a [Taken]);
+pub struct Bound<'a>(&'a [Taken]);
 
 impl Lines for Bound<'_>
 {
+    /// Takes a run that waits on the evaluation thread too, whose signal the
+    /// event-line thread took.
     fn take(&mut self, index: usize) -> bool
     {
-        self.0.get(index).is_some_and(signalled)
+        self.0.get(index).is_some_and(|line| {
+            let queued = line.queued.swap(false, Ordering::AcqRel);
+            signalled(line) || queued
+        })
     }
 
     fn acknowledge(&mut self, index: usize)

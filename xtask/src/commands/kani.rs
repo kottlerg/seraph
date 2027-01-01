@@ -33,6 +33,7 @@ use crate::affected::{self, Input, Workspace};
 use crate::cli::KaniArgs;
 use crate::context::Context as BuildContext;
 use crate::error::{Context, Result, bail, err};
+use crate::run_record::{self, Kind, Source, Start};
 use crate::util::step;
 
 /// The inputs of every crate's verification beside those of every build
@@ -879,6 +880,16 @@ pub fn run(ctx: &BuildContext, args: &KaniArgs) -> Result<()>
     {
         return Ok(());
     }
+    run_record::recorded(
+        ctx,
+        || Start::of(Kind::Proof, Source::Tree),
+        || verify_crates(ctx, args, &crates),
+    )
+}
+
+/// Verify the harnesses `args` picks of `crates`.
+fn verify_crates(ctx: &BuildContext, args: &KaniArgs, crates: &[Harnessed]) -> Result<()>
+{
     // Every process of the run is held to MEMORY_LIMIT_GIB, and the host
     // admits the run while the limits of the kani runs it holds fit its RAM
     // (xtask/README.md § Host launch rules).
@@ -886,7 +897,7 @@ pub fn run(ctx: &BuildContext, args: &KaniArgs) -> Result<()>
     let kani_version = check_version(&ctx.root)?;
     let shard = args.shard.as_deref().map(Shard::parse).transpose()?;
     // The key is taken before Kani runs, so it names the inputs verified.
-    let pass = match (&args.pass_record, shard, crates.as_slice())
+    let pass = match (&args.pass_record, shard, crates)
     {
         (Some(dir), Some(shard), [harnessed]) =>
         {
@@ -913,12 +924,13 @@ pub fn run(ctx: &BuildContext, args: &KaniArgs) -> Result<()>
     }
     let (failed, outcomes, asked) = prove(
         &ctx.root,
-        &crates,
+        crates,
         args.harness.as_deref(),
         shard,
         &reused,
         part.as_mut(),
     );
+    record_parts(&ctx.root, crates, &outcomes)?;
     if let Some(shard) = shard
     {
         let proved = outcomes
@@ -945,6 +957,97 @@ pub fn run(ctx: &BuildContext, args: &KaniArgs) -> Result<()>
         record_pass(dir, &key, &asked, &reused, &outcomes)?;
     }
     Ok(())
+}
+
+/// Add each harness's outcome to the command's record, as its package and its
+/// path, with the unwind bound its source gives it.
+fn record_parts(root: &Path, crates: &[Harnessed], outcomes: &[(String, Outcome)]) -> Result<()>
+{
+    let files = tracked_files(root)?;
+    for harnessed in crates
+    {
+        let of_crate: Vec<&Outcome> = outcomes
+            .iter()
+            .filter(|(package, _)| *package == harnessed.package)
+            .map(|(_, outcome)| outcome)
+            .collect();
+        if of_crate.is_empty()
+        {
+            continue;
+        }
+        let sources: Vec<String> = files
+            .iter()
+            .filter(|f| affected::under(f, &harnessed.dir))
+            .filter(|f| Path::new(f).extension().is_some_and(|e| e == "rs"))
+            .filter_map(|f| std::fs::read_to_string(root.join(f)).ok())
+            .collect();
+        for outcome in of_crate
+        {
+            let name = outcome.harness.rsplit("::").next().unwrap_or_default();
+            let bound = match unwind_bounds(&sources, name)
+            {
+                bounds if bounds.is_empty() => "no unwind bound".to_owned(),
+                bounds => format!("unwind {}", bounds.join(" or ")),
+            };
+            run_record::part(run_record::Part {
+                name: format!("{} {}", harnessed.package, outcome.harness),
+                outcome: if outcome.verdict == Verdict::Passed
+                {
+                    run_record::PASS.to_owned()
+                }
+                else
+                {
+                    outcome.verdict.label().to_owned()
+                },
+                ms: outcome
+                    .seconds
+                    .and_then(|s| std::time::Duration::try_from_secs_f64(s).ok())
+                    .and_then(|d| u64::try_from(d.as_millis()).ok()),
+                count: None,
+                note: Some(match &outcome.detail
+                {
+                    Some(detail) => format!("{bound}, {detail}"),
+                    None => bound,
+                }),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The bounds the `#[kani::unwind(..)]` attributes of the harnesses named
+/// `name` in `sources` give, each once, in order: one, unless harnesses of
+/// several modules share the name.
+fn unwind_bounds(sources: &[String], name: &str) -> Vec<String>
+{
+    let declared = format!("fn {name}(");
+    let mut bounds: Vec<String> = Vec::new();
+    for source in sources
+    {
+        let lines: Vec<&str> = source.lines().map(str::trim).collect();
+        for (at, _) in lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.split_once(declared.as_str()).is_some())
+        {
+            let bound = lines
+                .get(..at)
+                .unwrap_or_default()
+                .iter()
+                .rev()
+                .take_while(|line| line.starts_with('#') || line.starts_with("//"))
+                .find_map(|line| {
+                    line.strip_prefix("#[kani::unwind(")
+                        .and_then(|rest| rest.strip_suffix(")]"))
+                });
+            if let Some(bound) = bound
+                && !bounds.iter().any(|b| b == bound)
+            {
+                bounds.push(bound.to_owned());
+            }
+        }
+    }
+    bounds
 }
 
 /// Run Kani over each of `crates` ([`verify`]), on the harnesses
@@ -3263,6 +3366,32 @@ mod tests
     use std::fmt::Write;
 
     use super::*;
+
+    // Defect caught: a harness recorded with the bound of the one above it, or
+    // of one whose name holds its own.
+    #[test]
+    fn a_harness_s_unwind_bound_is_the_one_above_its_own_declaration()
+    {
+        let source = [
+            "    #[kani::proof]",
+            "    #[kani::unwind(9)]",
+            "    // why",
+            "    fn walk()",
+            "",
+            "    #[kani::proof]",
+            "    fn walk_all()",
+            "    #[kani::unwind(N + 1)]",
+            "    fn rest()",
+        ]
+        .join("\n");
+        let other = "#[kani::unwind(3)]\nfn walk()\n";
+        let sources = [source, other.to_owned()];
+        assert_eq!(unwind_bounds(&sources[..1], "walk"), ["9"]);
+        assert_eq!(unwind_bounds(&sources, "walk"), ["9", "3"]);
+        assert_eq!(unwind_bounds(&sources, "walk_all"), [""; 0]);
+        assert_eq!(unwind_bounds(&sources, "rest"), ["N + 1"]);
+        assert_eq!(unwind_bounds(&sources, "absent"), [""; 0]);
+    }
 
     /// A harness's output as Kani 0.68.0 prints it, each check's status given.
     fn harness_output(name: &str, statuses: &[&str], result: &str) -> String

@@ -426,8 +426,9 @@ impl<Id: Copy> Phase<Id>
     /// One step of the abort: the bus mastering back, or one driver resumed.
     ///
     /// # Errors
-    /// [`Refusal::NotOwner`], or [`Refusal::OutOfOrder`] once the first step
-    /// after the wake was taken.
+    /// [`Refusal::NotOwner`], [`Refusal::OutOfOrder`] once the first step
+    /// after the wake was taken, or [`Refusal::NoInterruptRoute`] once that
+    /// path lost the interrupts.
     pub fn abort_step(
         &mut self,
         badge: u64,
@@ -448,10 +449,8 @@ impl<Id: Copy> Phase<Id>
                 Ok(self.resume_next(machine))
             }
             Stage::Aborting => Ok(self.resume_next(machine)),
-            Stage::Restored | Stage::Resuming | Stage::Over | Stage::Failed =>
-            {
-                Err(Refusal::OutOfOrder)
-            }
+            Stage::Failed => Err(Refusal::NoInterruptRoute),
+            Stage::Restored | Stage::Resuming | Stage::Over => Err(Refusal::OutOfOrder),
         }
     }
 
@@ -460,8 +459,8 @@ impl<Id: Copy> Phase<Id>
     ///
     /// # Errors
     /// [`Refusal::NotOwner`], [`Refusal::OutOfOrder`] unless every function
-    /// was quiet, or [`Refusal::NoInterruptRoute`], after which nothing
-    /// follows.
+    /// was quiet, or [`Refusal::NoInterruptRoute`], which every later step
+    /// answers too.
     pub fn wake_step(
         &mut self,
         badge: u64,
@@ -492,7 +491,8 @@ impl<Id: Copy> Phase<Id>
                 }
             },
             Stage::Resuming => Ok(self.resume_next(machine)),
-            Stage::Before | Stage::Refused | Stage::Aborting | Stage::Over | Stage::Failed =>
+            Stage::Failed => Err(Refusal::NoInterruptRoute),
+            Stage::Before | Stage::Refused | Stage::Aborting | Stage::Over =>
             {
                 Err(Refusal::OutOfOrder)
             }
@@ -952,6 +952,20 @@ mod tests
         phase.finish_alone(&mut fake);
         assert_eq!(fake.did, []);
         assert!(!phase.over());
+        // An owner that asks later, after the phase took these steps itself,
+        // is told the devices are lost, not that no phase is open.
+        for _ in 0..2
+        {
+            assert_eq!(
+                phase.wake_step(OWNER, &mut fake),
+                Err(Refusal::NoInterruptRoute)
+            );
+            assert_eq!(
+                phase.abort_step(OWNER, &mut fake),
+                Err(Refusal::NoInterruptRoute)
+            );
+        }
+        assert_eq!(fake.did, []);
     }
 
     // Defect caught: a second caller steering a phase, or a step taken out of

@@ -26,6 +26,7 @@ use crate::error::{Context, Result, bail};
 use crate::cli::FuzzArgs;
 use crate::context::Context as BuildContext;
 use crate::fuzz_targets::{is_planted, target_names};
+use crate::run_record::{self, Kind, Part, Source, Start};
 use crate::rust_src;
 use crate::util::{CI_CARGO_ENV, run_cmd, run_cmd_capture, step};
 
@@ -104,11 +105,23 @@ pub fn run(ctx: &BuildContext, args: &FuzzArgs) -> Result<()>
     {
         bail!("--replay runs one target");
     }
-    let bin_dir = build(ctx)?;
     if args.self_test
     {
-        return self_test(ctx, &bin_dir);
+        return self_test(ctx, &build(ctx)?);
     }
+    run_record::recorded(
+        ctx,
+        || Start::of(Kind::Fuzz, Source::Tree),
+        || fuzz(ctx, args, &selected),
+    )
+}
+
+/// Build the fuzz targets and run each of `selected`.
+fn fuzz(ctx: &BuildContext, args: &FuzzArgs, selected: &[String]) -> Result<()>
+{
+    // `main` had the host admit the command as a build.
+    run_record::admitted();
+    let bin_dir = build(ctx)?;
     let cap = cap(args);
     let jobs = args
         .jobs
@@ -120,10 +133,14 @@ pub fn run(ctx: &BuildContext, args: &FuzzArgs) -> Result<()>
             .env("RUST_BACKTRACE", "1");
         command
     };
+    // As each ends, so that an interrupt of a later one takes nothing from it.
+    let record = |name: &str, status: Option<ExitStatus>| {
+        run_record::part(recorded_part(name, status, cap, executions(args)));
+    };
     let ended: Vec<(String, Option<ExitStatus>)> = if selected.len() == 1 || jobs <= 1
     {
         let mut ended = Vec::new();
-        for name in &selected
+        for name in selected
         {
             step(&format!("Fuzzing {name}"));
             let status = run_capped(&mut command(name), cap, &crate::term::signal::interrupted)
@@ -135,6 +152,7 @@ pub fn run(ctx: &BuildContext, args: &FuzzArgs) -> Result<()>
                     cap.map_or(0, |c| c.as_secs())
                 );
             }
+            record(name, status);
             ended.push((name.clone(), status));
         }
         ended
@@ -154,9 +172,46 @@ pub fn run(ctx: &BuildContext, args: &FuzzArgs) -> Result<()>
                 })
             })
             .collect::<Result<Vec<Run>>>()?;
-        run_parallel(runs, jobs, cap, &crate::term::signal::interrupted)?
+        run_parallel(runs, jobs, cap, &crate::term::signal::interrupted, &record)?
     };
     judge(&ended, cap, args.replay.as_deref())
+}
+
+/// The executions a run of `args` gives each target; `None` for one that
+/// another bound ends, or that runs given inputs alone.
+fn executions(args: &FuzzArgs) -> Option<u64>
+{
+    let counted = args.time.is_none() && args.replay.is_none() && !args.minimize;
+    counted.then(|| args.runs.unwrap_or(DEFAULT_RUNS))
+}
+
+/// The part the run of the target `name` that ended with `status` (`None` when
+/// `cap` stopped it) adds to the command's record, `count` being the
+/// executions it was asked for.
+fn recorded_part(
+    name: &str,
+    status: Option<ExitStatus>,
+    cap: Option<Duration>,
+    count: Option<u64>,
+) -> Part
+{
+    let (outcome, note) = match status.map(|status| (status, status.code()))
+    {
+        Some((_, Some(0))) => (run_record::PASS, None),
+        Some((_, Some(EXIT_FAILED))) => (run_record::FAIL, Some("a failing input".to_owned())),
+        Some((status, _)) => (run_record::FAIL, Some(status.to_string())),
+        None => (
+            run_record::FAIL,
+            Some(format!("over the {} s cap", cap.map_or(0, |c| c.as_secs()))),
+        ),
+    };
+    Part {
+        name: name.to_owned(),
+        outcome: outcome.to_owned(),
+        ms: None,
+        count,
+        note,
+    }
 }
 
 /// Judge the runs that `ended`, each a target's name and its exit status, or
@@ -403,16 +458,17 @@ struct Running
 /// Make `runs`, at most `jobs` at a time, in the order given, each in a
 /// process group of its own with its output in its log: each run's exit
 /// status, or `None` when `cap`, timed from the run's own start, stopped
-/// it, in the order the runs ended. As each ends, its log is printed whole
-/// under its name, so the outputs of runs side by side do not interleave.
-/// Once `interrupted` reports Ctrl+C, every run under way is killed with
-/// its group and the call fails; any other failure kills them too before the
-/// call returns it.
+/// it, in the order the runs ended. As each ends, `on_end` is told its name
+/// and status, and its log is printed whole under its name, so the outputs of
+/// runs side by side do not interleave. Once `interrupted` reports Ctrl+C,
+/// every run under way is killed with its group and the call fails; any other
+/// failure kills them too before the call returns it.
 fn run_parallel(
     runs: Vec<Run>,
     jobs: usize,
     cap: Option<Duration>,
     interrupted: &dyn Fn() -> bool,
+    on_end: &dyn Fn(&str, Option<ExitStatus>),
 ) -> Result<Vec<(String, Option<ExitStatus>)>>
 {
     let mut pending = runs.into_iter();
@@ -483,6 +539,7 @@ fn run_parallel(
                 }
             };
             let run = running.0.remove(index);
+            on_end(&run.name, status);
             step(&format!("Fuzzing {}", run.name));
             let log = fs::read(&run.log).unwrap_or_default();
             print!("{}", String::from_utf8_lossy(&log));
@@ -855,6 +912,35 @@ mod tests
         }
     }
 
+    // Defect caught: a target that failed, or that the cap stopped, recorded
+    // as passed; and a run of fewer executions, or of none counted, recorded as
+    // one of the default count.
+    #[test]
+    fn a_target_s_record_gives_its_outcome_and_its_executions()
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        let cap = Some(Duration::from_secs(9));
+        let ended = |wait: i32| {
+            let part = recorded_part("gpt", Some(ExitStatus::from_raw(wait)), cap, Some(5));
+            (part.outcome, part.count, part.note.is_some())
+        };
+        assert_eq!(ended(0), ("PASS".to_owned(), Some(5), false));
+        assert_eq!(ended(EXIT_FAILED << 8), ("FAIL".to_owned(), Some(5), true));
+        assert_eq!(ended(9), ("FAIL".to_owned(), Some(5), true));
+        let capped = recorded_part("gpt", None, cap, None);
+        assert_eq!(capped.outcome, "FAIL");
+        assert_eq!(capped.note.as_deref(), Some("over the 9 s cap"));
+        assert_eq!(executions(&args()), Some(DEFAULT_RUNS));
+        let mut few = args();
+        few.runs = Some(5);
+        assert_eq!(executions(&few), Some(5));
+        few.time = Some(60);
+        assert_eq!(executions(&few), None);
+        let mut replay = args();
+        replay.replay = Some("x".into());
+        assert_eq!(executions(&replay), None);
+    }
+
     // Defect caught: the gating run of the default count left without its
     // cap, so a slow target holds the job for hours; or a cap put on a timed
     // run, a replay or a minimization, or an explicit `--cap` ignored.
@@ -1135,7 +1221,8 @@ mod tests
             ),
             run("d", "sleep 30"),
         ];
-        let ended = run_parallel(runs, 2, Some(Duration::from_secs(2)), &|| false).unwrap();
+        let ended =
+            run_parallel(runs, 2, Some(Duration::from_secs(2)), &|| false, &|_, _| {}).unwrap();
         let get = |name: &str| ended.iter().find(|(n, _)| n == name).unwrap().1;
         assert_eq!(get("a").unwrap().code(), Some(0));
         assert_eq!(get("b").unwrap().code(), Some(4));
@@ -1146,24 +1233,33 @@ mod tests
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // Defect caught: Ctrl+C during runs side by side leaving them running.
+    // Defect caught: Ctrl+C during runs side by side leaving them running, or
+    // losing the failure of one that had ended.
     #[test]
     fn an_interrupt_kills_every_run_side_by_side()
     {
         let dir = std::env::temp_dir().join(format!("xtask-fuzz-par-int-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let start = Instant::now();
-        let runs = ["a", "b"]
-            .map(|name| Run {
+        let runs = [("failed", "exit 1"), ("a", "sleep 30"), ("b", "sleep 30")]
+            .map(|(name, script)| Run {
                 name: name.to_owned(),
-                command: sh("sleep 30"),
+                command: sh(script),
                 log: dir.join(format!("{name}.log")),
             })
             .into_iter()
             .collect::<Vec<Run>>();
-        let at = Instant::now() + Duration::from_millis(300);
-        let error = run_parallel(runs, 2, None, &|| Instant::now() >= at).unwrap_err();
+        let ended = std::cell::RefCell::new(Vec::new());
+        let on_end = |name: &str, status: Option<ExitStatus>| {
+            ended
+                .borrow_mut()
+                .push((name.to_owned(), status.and_then(|s| s.code())));
+        };
+        // Once the failed one has ended.
+        let interrupted = || !ended.borrow().is_empty();
+        let error = run_parallel(runs, 2, None, &interrupted, &on_end).unwrap_err();
         assert!(error.to_string().contains("interrupted"));
+        assert_eq!(*ended.borrow(), [("failed".to_owned(), Some(1))]);
         assert!(start.elapsed() < Duration::from_secs(10));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1189,7 +1285,7 @@ mod tests
                 log: dir.join("missing").join("second.log"),
             },
         ];
-        let error = run_parallel(runs, 2, None, &|| false).unwrap_err();
+        let error = run_parallel(runs, 2, None, &|| false, &|_, _| {}).unwrap_err();
         assert!(error.to_string().contains("creating"), "{error}");
         std::thread::sleep(Duration::from_millis(1500));
         assert!(!alive.exists());

@@ -8,37 +8,14 @@ architecture's test proves.
 
 ## Implementation Status
 
-No service asks for a sleep today. These parts of the path exist:
+Implemented on both architectures: a client that holds pwrmgr's suspend right asks for a sleep, the
+machine sleeps and wakes, and its devices come back. No recipe of the product seeds that right, so
+only the test recipes' processes ask
+([services/pwrmgr/README.md](../services/pwrmgr/README.md) § Suspend). The launch of a machine that
+can sleep is `cargo xtask run --suspend` ([build-system.md](build-system.md) § QEMU and Firmware).
 
-- The kernel's: the call, `SYS_SYSTEM_SLEEP` ([syscalls.md](../core/kernel/docs/syscalls.md)
-  § `SYS_SYSTEM_SLEEP`), with everything § The Sleep Entry, § The Monotonic Clock and § An event
-  that arrives before the sleep say the kernel does. The machine sleeps and wakes on both
-  architectures. ktest is its one caller.
-- devmgr's device phase, § Before the sleep and § After the wake. devmgr takes it on request, and
-  nothing but svctest requests it. Every kept driver suspends and resumes. The steps after the wake
-  have run only on machines that did not sleep.
-- acpid's event devices, § Wake Sources: a press of the control-method button powers the machine off
-  as the fixed button's does, on both architectures
-  ([services/acpid/README.md](../services/acpid/README.md) § Event devices). acpid's library also
-  gives which of these sources can wake the machine and the last take of § An event that arrives
-  before the sleep, which nothing calls until
-  [#1941](https://github.com/kottlerg/seraph/issues/1941).
-- The disk tier's pause, § What a client sees: swapd's requests wait in the suspended driver's
-  queue, and every process a wake runs through but acpid is a node of memmgr's system reserve
-  ([memmgr Memory Pool](../services/memmgr/docs/memory-pool.md#disk-tier) § Disk tier, **A system
-  sleep**).
-
-Design intent; not yet implemented: every other statement about a sleep in this document. The launch
-of a machine that can sleep exists, `cargo xtask run --suspend` ([build-system.md](build-system.md)
-§ QEMU and Firmware). The statements about what exists already (the driver restart, the IOMMU driver
-restart, the interrupt debt, S5, the power button) describe the code, and each links the document
-that owns it. § Evidence records what QEMU does, as measured with a throwaway EFI program that
-enters the sleep state itself.
-
-The work left is v0.1.9's: acpid and pwrmgr
-([#1941](https://github.com/kottlerg/seraph/issues/1941)), the test cases
-([#1942](https://github.com/kottlerg/seraph/issues/1942)) and the wall clock
-([#72](https://github.com/kottlerg/seraph/issues/72)).
+§ Evidence records what QEMU does, as measured with a throwaway EFI program that enters the sleep
+state itself.
 
 ---
 
@@ -50,7 +27,7 @@ hibernation (S4), per-device runtime power states, idle states or frequency scal
 exists. S5, reset and the power button's shutdown are pwrmgr's and acpid's
 ([services/pwrmgr/README.md](../services/pwrmgr/README.md),
 [services/acpid/README.md](../services/acpid/README.md)). Each wire form and each bound's constant
-is owned by its component's documents once implemented.
+is owned by its component's documents.
 
 ---
 
@@ -72,8 +49,8 @@ drivers again. A sleep runs in this order:
 5. On the wake the kernel restores the CPUs and the interrupt controllers, with every line masked,
    and the call returns. pwrmgr has acpid return the hardware to ACPI mode, where the platform has
    that mode, clear the wake status and run `\_WAK(3)`.
-6. pwrmgr asks devmgr to resume the devices (§ After the wake), then has timed read the clock again
-   and logd its wall-time offset, in that order.
+6. pwrmgr asks devmgr to resume the devices (§ After the wake). Each process that holds a wall-time
+   offset finds by itself that the machine slept, and reads the clock again (§ The Monotonic Clock).
 
 A step before the sleep that fails, and a sleep the kernel refuses, abort: the steps already taken
 are undone in the reverse order, and the request is answered with the reason.
@@ -199,10 +176,17 @@ until a consumer needs one.
   (`RESTART_WINDOW_NS`) of svcmgr, vfsd and devmgr; oomd's windows; and every settle and reply
   bound of devmgr, the ones below included.
 - **The wall clock.** timed computes the wall time from an RTC reading and the monotonic clock, so
-  its offset is stale after a wake, and so is the copy logd keeps. pwrmgr has timed read the RTC
-  again once devmgr has resumed the RTC's driver, and then logd ask timed again. A wall-time read
-  between the wake and that point is slow by the suspended time. After it, the time is as exact as
-  the RTC, one second on x86-64.
+  its offset is void after a wake, and so are the copies logd and logdisk keep. The kernel says
+  where its clock stood still: `SYS_SYSTEM_INFO(WokeAtUs)` is the clock's value at which it went on
+  after the last sleep ([syscalls.md](../core/kernel/docs/syscalls.md)), and an offset read at or
+  before it is void. Each holder asks the kernel before it uses its offset, so nobody has to be told
+  of a sleep, and none misses one by dying or by starting late. At the first request after a wake
+  timed reads the RTC again, and waits for its driver to be resumed, for at most a minute; meanwhile
+  and past that it answers that it has no wall clock, never a time it knows to be wrong
+  ([services/timed/README.md](../services/timed/README.md)). logd and logdisk ask timed again when
+  they have a line to show, and keep the offset of each stretch between two sleeps for the lines of
+  that stretch ([sinks.md](../services/logd/docs/sinks.md) § Wall time). The time read after a wake
+  is as exact as the RTC, one second on x86-64.
 
 ---
 
@@ -238,11 +222,14 @@ serves one at a time, and gives one up only after 50 s.
 
 - **`SUSPEND`** lets no further request reach the device, waits at most 10 s for the one in flight,
   leaves the device quiet and every interrupt line acknowledged, and replies; past the 10 s it
-  refuses. From then on the driver acknowledges no line. A client's request for the device waits.
-  The `tpm` and `rtc` drivers hold it at a gate that their service loop passes before it touches the
-  device. `virtio-blk` passes the verb to its service loop, which takes the device down between two
-  requests, leaves its filesystem and swap clients' requests in their queues, and goes on answering
-  its service endpoint, on which vfsd bounds its wait ([its
+  refuses. From then on the driver acknowledges no line, so one whose line devmgr may share unbinds
+  it: every delivery on a line leaves each binding owing an acknowledgement, and another disk on it,
+  suspended later, still interrupts (§ An event that arrives before the sleep). `virtio-blk` does
+  so; the `rtc` drivers' lines are their devices' alone, and the `tpm` driver has none. A client's
+  request for the device waits. The `tpm` and `rtc` drivers hold it at a gate that their service
+  loop passes before it touches the device. `virtio-blk` passes the verb to its service loop, which
+  takes the device down between two requests, leaves its filesystem and swap clients' requests in
+  their queues, and goes on answering its service endpoint, on which vfsd bounds its wait ([its
   README](../services/drivers/virtio/blk/README.md) § System Sleep).
 - **`RESUME`** sets the device up from nothing and serves again. After a `SUSPEND` that was refused
   it only serves, and without a `SUSPEND` before it, it does nothing and succeeds, so devmgr can
@@ -394,15 +381,26 @@ without a volatile write cache
 to flush it in its `SUSPEND`.
 
 The shutdown must not depend on the disk that failed. The processes on this path (procmgr, memmgr,
-svcmgr, vfsd, devmgr, the IOMMU and `block` drivers, pwrmgr) hold no page that can be swapped out,
-and acpid's recipe takes `reserve = yes` to join them. pwrmgr is also the last resort. It asks
+svcmgr, vfsd, devmgr, the IOMMU and `block` drivers, acpid, pwrmgr) hold no page that can be swapped
+out. pwrmgr is also the last resort. It asks
 devmgr for the device phase one step at a time (§ Before the sleep), and devmgr answers each with
 whether another follows. No driver but the IOMMU's is started in a step, and that one from the copy
 devmgr keeps in memory. A step waits for one driver at most, for no longer than the 60 s of a
 `RESUME`, after the at most 10 s a withdrawal may hold it (§ Before the sleep), and reads no file,
 so the number of drivers does not enter pwrmgr's bound: it waits at most 180 s for one step, three
-times that, and takes devmgr for hung past it. Then pwrmgr aborts before the sleep, and after the
-wake it powers the machine off itself, with an abrupt end.
+times that, and takes devmgr for hung past it. Then pwrmgr aborts before the sleep. After the wake
+it powers the machine off itself, with an abrupt end, and so it does when a step of the abort is not
+answered within the same bound or finds no route for the interrupts: the devices are held, and
+nobody else brings them back. devmgr's own end of the phase, 60 s after its last answer (§ Before
+the sleep), covers an owner that went away and no more. It runs on the thread that takes the steps,
+so a devmgr that hangs in a step, or that died, never reaches it, and a phase that failed for want
+of an interrupt route has no end. The power-off needs no driver: it is the one pwrmgr holds for the
+death of a core service.
+
+That 60 s also bounds the time from devmgr's last step before the sleep to the kernel's call, during
+which acpid runs the firmware's `\_PTS`: past it devmgr would bring the devices back under a machine
+about to sleep. pwrmgr makes the call only within 45 s of that step's answer, and otherwise undoes
+the sleep.
 
 ### Abort
 
@@ -413,14 +411,21 @@ bound of that `RESUME` is treated as in § Failure after the wake.
 
 ### What a client sees
 
-- **A kept driver's client** sees nothing but a delay: its call waits until the driver serves again.
-  swapd is one, so from the `SUSPEND` of the swap disk's driver to its `RESUME` no page is written
-  to disk, and a process that touches a page on disk waits until the page is read after that
-  `RESUME`. vfsd bounds its own calls to a `block` driver (`BLK_ANSWER_TIMEOUT_MS`, 60 s), and
-  `virtio-blk` answers them throughout the phase, so the bound tells a failed driver from a held
-  one: a partition is registered and retired as ever, and a read of a partition table is answered
-  that the disk serves no transfer yet.
-- **The swap partition of a held disk that was not read yet** is the one exception. vfsd trusts a
+- **A kept driver's client** that bounds no call to it sees nothing but a delay: its call waits
+  until the driver serves again, whether the machine slept or the phase was aborted. swapd is one,
+  so from the `SUSPEND` of the swap disk's driver to its `RESUME` no page is written to disk, and a
+  process that touches a page on disk waits until the page is read after that `RESUME`. timed is
+  another, of the `rtc` driver: it reads the clock on a thread of its own, so a held read holds
+  timed's own clients for a minute at most (`CLOCK_WAIT`), and it reads the clock again after one,
+  since the time then says nothing of when it was read. vfsd bounds its own calls to a `block`
+  driver (`BLK_ANSWER_TIMEOUT_MS`, 60 s), and `virtio-blk` answers them throughout the phase, so the
+  bound tells a failed driver from a held one: a partition is registered and retired as ever, and a
+  read of a partition table is answered that the disk serves no transfer yet.
+- **entropyd** bounds each read of an `hwrng` driver (`READ_TIMEOUT_MS`, 2 s), so that one that
+  never answers keeps it from no other. A read that the `tpm` driver holds ends at that bound and
+  gives nothing, as one of a failed driver does, and the next pass asks again
+  ([services/entropyd/README.md](../services/entropyd/README.md)).
+- **The swap partition of a held disk that was not read yet** is an exception too. vfsd trusts a
   `block` driver less than itself, and a driver can say without end that it is held, so vfsd waits 5
   s (`REGION_WAIT`), sets the disk aside unread and goes on. A `GET_SWAP_PARTITION` for a partition
   of the disk fails until the wake, and each later one looks at the disk again, so the first after
@@ -436,8 +441,21 @@ bound of that `RESUME` is treated as in § Failure after the wake.
   back past vfsd's 10 s. When many requests wait at once, vfsd answers some that they are to be sent
   again, to keep a thread for the requests that need no disk
   ([namespace-composition.md](../services/vfsd/docs/namespace-composition.md#a-held-disk) § A held
-  disk). Services that bound their own calls to a filesystem driver do not ask, and a phase longer
-  than their bounds fails those calls ([#2817](https://github.com/kottlerg/seraph/issues/2817)).
+  disk).
+- **A service that bounds its own calls to a server of files** follows the same rule, on a SEND of
+  its own: procmgr's reads of a binary or an app
+  ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Requests
+  that wait on a sender's server), svcmgr's file operations
+  ([services/svcmgr/docs/restart-protocol.md](../services/svcmgr/docs/restart-protocol.md) § Launch
+  retry), sessiond's waits on files and on what reads them
+  ([services/sessiond/README.md](../services/sessiond/README.md)), each session's view service
+  ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § A held disk), and crashd's
+  writing of a core ([services/crashd/docs/operation.md](../services/crashd/docs/operation.md) § A
+  sleep during a core). What they do for a client so takes as much longer as the phase lasts. One
+  that cannot be asked twice is not repeated.
+- **A program** that opens, reads or lists files waits, as `std::fs` has no bound of its own, and
+  one that sets a call deadline has its call fail at it, `TimedOut`, whatever holds the disk
+  ([runtime/ruststd/README.md](../runtime/ruststd/README.md) § Call deadline).
 - **Any other driver's client** sees a restart, and recovers by the class watch as it does from a
   crash ([services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md) §
   Clients). Input that arrives during the sleep's device phases is lost.
@@ -563,18 +581,20 @@ asks for a sleep type that QEMU ignores, and checks that the call is refused wit
 It proves the kernel's part of the two items below, and no more. Its launch passes `--suspend`;
 without it the machine offers no `\_S3_` and no SUSP, and the case skips.
 
-**The system.** Design intent; not yet implemented,
-[#1942](https://github.com/kottlerg/seraph/issues/1942). The suspend case is one case on both
-architectures: it asks for a sleep with a delay, the RTC's
-alarm wakes the machine, and every service answers. The abort case refuses a sleep after the device
-phase and checks that every driver serves again. What the suspend case proves differs, because of
-what QEMU's machines do:
+**The system.** Two phases of svctest ask pwrmgr for a sleep with a delay, on both architectures. In
+`system_sleep` the RTC's alarm wakes the machine, every driver serves again, files load, and pages
+that were on the swap disk read back ([testing.md](testing.md) § System sleep). In
+`system_sleep_abort` the alarm passes before the kernel's call, which is refused, and every device
+resumes ([testing.md](testing.md) § Refused sleep). The `shutdown` case adds a devmgr that never
+answers after the wake, on both, and on x86-64 the button: a press that aborts, one that wakes and
+one that shuts down ([testing.md](testing.md) § Power button and § Failed wake). What a sleep in a
+test proves differs, because of what QEMU's machines do:
 
-- **x86-64: a real loss of state.** QEMU resets every CPU and every device, so the case proves the
+- **x86-64: a real loss of state.** QEMU resets every CPU and every device, so a test proves the
   resume of the CPUs, the interrupt controllers, the IOMMU, the PCI configuration, the drivers and
   the clock. It proves nothing about real firmware or real devices. It boots the default OVMF
   build, not the Secure Boot one (§ Evidence).
-- **riscv64: the kernel's path and the wake.** OpenSBI's test device powers nothing down. The case
+- **riscv64: the kernel's path and the wake.** OpenSBI's test device powers nothing down. A test
   proves the call, the stop and restart of every hart, the restore of the hart's own state, which
   SUSP does lose, the wake by a device's interrupt through the APLIC and IMSIC, and the order of
   the device phases; it cannot show that a device or the IOMMU was restored, since none lost its

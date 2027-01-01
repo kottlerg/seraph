@@ -4,7 +4,7 @@
 # `provides` makes svcmgr create acpid's service endpoint, serve its RECV as
 # bootstrap cap[0], and publish a SEND on it, acpid.power:client+power, the
 # client kind carrying POWER_AUTHORITY, for the sleep, reset and power-button
-# (WAIT_EVENT) requests; seed-only, and pwrmgr is the only recipe seeding it.
+# (WAIT_EVENT) requests and the steps around a sleep of the machine; seed-only, and pwrmgr is the only recipe seeding it.
 # The svctest and test images stage tests/acpid.svc over this recipe, which
 # also publishes acpid.deny:client, a twin carrying no right that acpid's
 # request gate refuses, and the seed-only acpid.power.test, for svctest to
@@ -27,14 +27,23 @@
 # crash-restart; acpid re-acquires its capabilities from devmgr and runs its
 # start-up again; devmgr keeps the results of the first start (and the
 # memory regions it granted).
+# `reserve = yes`: acpid works while a machine that goes to sleep or wakes has
+# its swap disk held, and a failed wake shuts the machine down through it, so
+# it holds no page that can be swapped out (docs/power-management.md § Failure
+# after the wake).
 # `critical = no`: devmgr never waits on acpid, so the system runs on
 # without it, without the _OSC grant and the routes it pushes, and on x86-64
 # without pwrmgr's shutdown and reboot, whose requests then fail after
 # pwrmgr's 30 s bound on each acpid call, and without the power button.
+#
+# `argv = acpid` names the process for procmgr's LIST_PROCESSES, through
+# which a debugger finds it.
 binary    = /system/services/acpid
+argv      = acpid
 priority  = 16
 restart   = on_failure
 critical  = no
 namespace = none
 provides  = acpid.power:client+power
 seed      = devmgr.acpi logd.flush
+reserve   = yes

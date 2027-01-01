@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// services/acpid/src/server.rs
+// services/acpid/src/server/mod.rs
 
 //! acpid's service once start-up is done (services/acpid/docs/startup.md
 //! § Threads): the evaluation thread's work loop, the receivers that serve
@@ -26,7 +26,13 @@
 //! `ipc_recv`, on the evaluation thread's answer to a request it forwarded, or,
 //! for `WAIT_EVENT`, on the event mailbox. At most one `WAIT_EVENT` waits at a
 //! time, a later one taking its place, so the other receiver is free for
-//! `SLEEP` and `RESET`.
+//! the other requests.
+//!
+//! Around a sleep the machine wakes from ([`suspend`]), the evaluation thread
+//! holds the event thread and the event-line thread, which then take no event
+//! and acknowledge no line.
+
+mod suspend;
 
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -36,6 +42,7 @@ use acpid::event_device;
 use acpid::events::{self, Fired, Handled, Handler, Layout, Presses, Start};
 use acpid::hotplug::{self, Event, Held, HotplugJob, HotplugSlots, Outcome};
 use acpid::power::{self, Derived, Request};
+use acpid::sleep::{Hold, WakeDevice};
 use aml::namespace::NodeId;
 use aml::{Evaluator, Namespace};
 use ipc::gate::gate;
@@ -51,13 +58,13 @@ use crate::startup::path;
 
 /// How long a sleep keeps the events quiesced after its sleep register
 /// writes return before it takes the platform to be still running and enables
-/// the GPEs again ([`events::resume`]): ACPICA's wait before it takes an S4 or S5 write as not taken. A
-/// platform entering the state stops well within it, with only its wake
-/// events enabled.
+/// the GPEs again ([`events::resume`]): ACPICA's wait before it takes an S4 or
+/// S5 write as not taken. A platform entering the state stops well within it,
+/// with only its wake events enabled.
 const SLEEP_GRACE: Duration = Duration::from_secs(10);
 
 /// The receiver threads on acpid's endpoint (`docs/limits.md`): one can
-/// hold a `WAIT_EVENT` while the other serves `SLEEP` and `RESET`.
+/// hold a `WAIT_EVENT` while the other serves the other requests.
 const RECEIVERS: usize = 2;
 
 /// Work for the evaluation thread.
@@ -70,6 +77,10 @@ enum Work
     /// A `QUERY_SLEEP` of the state a receiver forwards, and where its
     /// answer goes.
     QuerySleep(u8, SyncSender<Result<SleepControl, u64>>),
+    /// A `SLEEP_PREPARE` with the drivers' wake sources a receiver forwards, and
+    /// where its answer goes: the wake sources armed and the sleep call's
+    /// operand.
+    Prepare(u64, SyncSender<Result<[u64; 2], u64>>),
     /// The power button was pressed, which is logged.
     Pressed,
     /// A press of the fixed power button was delivered: clear its status and
@@ -124,6 +135,9 @@ struct Mail
     waitable: bool,
     /// The presses not yet delivered.
     pending: Presses,
+    /// Whether a press was delivered since the last `WAIT_EVENT` came: its
+    /// caller may not have acted on it yet.
+    delivered: bool,
     /// The number of the latest `WAIT_EVENT`; an earlier one sees it change
     /// and is superseded.
     waiter: u64,
@@ -131,6 +145,20 @@ struct Mail
 
 impl Mailbox
 {
+    /// With nothing to wait for yet, no press and no `WAIT_EVENT`.
+    fn new() -> Self
+    {
+        Self {
+            mail: Mutex::new(Mail {
+                waitable: false,
+                pending: Presses::default(),
+                delivered: false,
+                waiter: 0,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Mail>
     {
         self.mail.lock().unwrap_or_else(PoisonError::into_inner)
@@ -162,6 +190,8 @@ pub struct Sources
     pub events: Option<EventSource>,
     /// The event devices' lines it took.
     pub event_lines: EventLines,
+    /// The devices that can wake the machine by a GPE.
+    pub wake_devices: Vec<WakeDevice>,
     /// What the hotplug thread takes.
     pub hotplug: HotplugSource,
 }
@@ -184,6 +214,12 @@ struct Armed
     /// The events [`events::arm`] enables, whose GPEs a sleep that returns
     /// enables again ([`events::resume`]).
     handled: Handled,
+    /// The SCI's `Interrupt` cap.
+    sci: u64,
+    /// The notification the SCI signals.
+    notification: u64,
+    /// Where a sleep holds the event thread.
+    hold: Arc<Hold>,
 }
 
 /// Arm the events, start the receivers on `service`, the event-line thread and
@@ -204,44 +240,39 @@ pub fn serve(
     let Sources {
         events,
         event_lines,
+        wake_devices,
         hotplug,
     } = sources;
     let (work, jobs) = mpsc::channel();
     let mut hotplug = start_hotplug(hotplug, &work, ended);
-    let mailbox = Arc::new(Mailbox {
-        mail: Mutex::new(Mail {
-            waitable: false,
-            pending: Presses::default(),
-            waiter: 0,
-        }),
-        changed: Condvar::new(),
-    });
+    let mailbox = Arc::new(Mailbox::new());
     let armed = events.and_then(|source| arm(source, ns.as_deref(), &mailbox, &work, ended));
     let gpes = armed.as_ref().map_or(0, |armed| armed.handled.gpes.len());
     if event_device::reported(platform.buttons(), event_lines.count(), gpes)
     {
         mailbox.lock().waitable = true;
     }
-    {
-        let work = work.clone();
-        event_lines.watch(
-            move |index| {
-                let _ = work.send(Work::EventLine(index));
-            },
-            ended,
-        );
-    }
+    let signalled = work.clone();
+    event_lines.watch(
+        move |index| {
+            let _ = signalled.send(Work::EventLine(index));
+        },
+        ended,
+    );
     start_receivers(service, &mailbox, &work, ended);
+    let mut suspend = suspend::Suspend::new(
+        armed.as_ref(),
+        &event_lines,
+        &wake_devices,
+        power,
+        &mailbox,
+        &work,
+    );
     loop
     {
         // The `Notify` calls of start-up's evaluations, then of each work
         // item's.
-        if platform.take_press()
-        {
-            // Logged first, so the line precedes the sleep the press brings.
-            std::os::seraph::log!("power button pressed");
-            mailbox.post(Presses::CONTROL_METHOD);
-        }
+        post_press(platform, &mailbox);
         if let Some(ns) = ns.as_deref_mut()
         {
             hotplug.route_hotplug_notes(ns, platform);
@@ -266,7 +297,12 @@ pub fn serve(
                         sleep(state, flush, ns.as_deref_mut(), platform, power, events)
                     }
                     Request::Reset(flush) => reset(power, flush),
-                    Request::QuerySleep(_) | Request::WaitEvent => acpid_errors::INVALID_REQUEST,
+                    Request::SleepLeft(end) => suspend.left(ns.as_deref_mut(), platform, end),
+                    Request::SleepDone => suspend.done(ns.as_deref_mut(), platform),
+                    Request::QuerySleep(_) | Request::WaitEvent | Request::SleepPrepare(_) =>
+                    {
+                        acpid_errors::INVALID_REQUEST
+                    }
                 };
                 let _ = status.send(code);
             }
@@ -278,6 +314,10 @@ pub fn serve(
                 {
                     let _ = syscall::cap_delete(control.derived.cap);
                 }
+            }
+            Work::Prepare(sources, answer) =>
+            {
+                let _ = answer.send(suspend.prepare(ns.as_deref_mut(), platform, sources));
             }
             Work::Gpe(gpe) =>
             {
@@ -300,6 +340,18 @@ pub fn serve(
                 hotplug.end_hotplug_job(ns.as_deref_mut(), platform, slot, answer);
             }
         }
+    }
+}
+
+/// Post a press of a control-method power button the evaluations made since the
+/// last call.
+fn post_press(platform: &mut Platform<'_>, mailbox: &Mailbox)
+{
+    if platform.take_press()
+    {
+        // Logged first, so the line precedes the sleep the press brings.
+        std::os::seraph::log!("power button pressed");
+        mailbox.post(Presses::CONTROL_METHOD);
     }
 }
 
@@ -605,14 +657,16 @@ fn arm(
         power_button,
         gpes: handlers.iter().map(|h| h.gpe).collect(),
     };
-    let (gsi, start) = (events.gsi(), events.start());
+    let (gsi, start, sci) = (events.gsi(), events.start(), events.sci());
     // SAFETY: the evaluation thread bound the blocks at acquisition, and the
     // event thread binds them before it reads or writes a register.
     let regs = Arc::new(Mutex::new(unsafe { events.ports() }));
     let (ready_tx, ready) = mpsc::sync_channel(1);
     let (go, go_rx) = mpsc::sync_channel(1);
+    let hold = Arc::new(Hold::default());
     let spawned = {
-        let (regs, mailbox, work, ended) = (
+        let (hold, regs, mailbox, work, ended) = (
+            Arc::clone(&hold),
             Arc::clone(&regs),
             Arc::clone(mailbox),
             work.clone(),
@@ -620,23 +674,32 @@ fn arm(
         );
         std::thread::Builder::new()
             .name("acpid-sci".into())
-            .spawn(move || watch(&events, &regs, &mailbox, &work, &ready_tx, &go_rx, ended))
+            .spawn(move || {
+                let Some(notification) = take_sci(&events, &ready_tx, &go_rx)
+                else
+                {
+                    return;
+                };
+                let _watched = Watched::new("event", ended);
+                watch(&events, notification, &hold, &regs, &mailbox, &work);
+            })
     };
     let taken = match spawned
     {
-        Ok(_) => ready.recv().unwrap_or(false),
+        Ok(_) => ready.recv().unwrap_or(None),
         Err(e) =>
         {
             std::os::seraph::log!(error: "event thread not spawned: {e}");
-            false
+            None
         }
     };
-    if !taken
+    let Some(notification) = taken
+    else
     {
         std::os::seraph::log!(warn: "the SCI is not taken");
         events::clear(&mut *lock(&regs), &layout);
         return None;
-    }
+    };
     let fired = events::arm(&mut *lock(&regs), &layout, &handled);
     mailbox.lock().waitable = power_button;
     std::os::seraph::log!(
@@ -656,21 +719,16 @@ fn arm(
         regs,
         handlers,
         handled,
+        sci,
+        notification,
+        hold,
     })
 }
 
-/// The event thread: bind the blocks and register the SCI, and report
-/// whether both worked on `ready`; once `go` says the enables are set, take
-/// each SCI for acpid's lifetime.
-fn watch(
-    events: &Events,
-    regs: &Mutex<Ports>,
-    mailbox: &Mailbox,
-    work: &Sender<Work>,
-    ready: &SyncSender<bool>,
-    go: &Receiver<()>,
-    ended: Sender<&'static str>,
-)
+/// The event thread's start: bind the blocks and register the SCI, and send the
+/// notification it signals on `ready`, or none when either failed; the
+/// notification, once `go` says the enables are set.
+fn take_sci(events: &Events, ready: &SyncSender<Option<u64>>, go: &Receiver<()>) -> Option<u64>
 {
     let thread = std::os::seraph::thread::current_thread_cap();
     let notification =
@@ -699,26 +757,53 @@ fn watch(
             }
         },
     };
-    let _ = ready.send(registered.is_some());
-    let (Some(notification), Ok(())) = (registered, go.recv())
-    else
-    {
-        return;
-    };
-    let _watched = Watched::new("event", ended);
+    let _ = ready.send(registered);
+    go.recv().ok().and(registered)
+}
+
+/// The event thread: take each SCI, which signals `notification`, for acpid's
+/// lifetime, each in a turn of `hold`.
+fn watch(
+    events: &Events,
+    notification: u64,
+    hold: &Hold,
+    regs: &Mutex<Ports>,
+    mailbox: &Mailbox,
+    work: &Sender<Work>,
+)
+{
     let layout = events.layout();
     loop
     {
-        let fired = events::scan(&mut *lock(regs), &layout);
-        deliver(&fired, mailbox, work);
-        // The registration leaves the line masked until its first
-        // acknowledgement, and each later one follows a scan that disabled
-        // what fired, so a level-triggered SCI is no longer asserted.
-        let _ = syscall::irq_ack(events.sci());
-        if let Err(e) = syscall::notification_wait(notification)
+        hold.pass(|| {
+            let fired = events::scan(&mut *lock(regs), &layout);
+            deliver(&fired, mailbox, work);
+            // The registration leaves the line masked until its first
+            // acknowledgement, and each later one follows a scan that disabled
+            // what fired, so a level-triggered SCI is no longer asserted.
+            let _ = syscall::irq_ack(events.sci());
+        });
+        if let Err(e) = next_sci(notification)
         {
             std::os::seraph::log!(error: "waiting for the SCI failed, err={e}");
             return;
+        }
+    }
+}
+
+/// Wait until the SCI signals `notification`. An upcall or a stop of the
+/// thread ends a wait, not the signal, so it waits again here: a turn of the
+/// hold without a signal would count as an event while a sleep is prepared.
+fn next_sci(notification: u64) -> Result<(), i64>
+{
+    loop
+    {
+        match syscall::notification_wait(notification)
+        {
+            Ok(_) => return Ok(()),
+            Err(e) if e == syscall_abi::SyscallError::Interrupted as i64 =>
+            {}
+            Err(e) => return Err(e),
         }
     }
 }
@@ -797,9 +882,27 @@ fn receive(service: u64, mailbox: &Mailbox, work: &Sender<Work>) -> !
             Ok(Request::WaitEvent) => wait_event(mailbox, work, service, ipc_buf, &mut slot),
             Ok(Request::QuerySleep(state)) =>
             {
-                reply_sleep_control(ask_sleep(state, work), &mut slot);
+                let control = ask(work, |answer| Work::QuerySleep(state, answer));
+                reply_sleep_control(control.unwrap_or(Err(acpid_errors::NO_DEVICE)), &mut slot);
             }
-            Ok(request) => reply(forward(request, work), &mut slot),
+            Ok(Request::SleepPrepare(sources)) =>
+            {
+                let prepared = ask(work, |answer| Work::Prepare(sources, answer));
+                match prepared.unwrap_or(Err(acpid_errors::NO_DEVICE))
+                {
+                    Ok(words) => slot.set(
+                        IpcMessage::builder(acpid_errors::SUCCESS)
+                            .words(0, &words)
+                            .build(),
+                    ),
+                    Err(status) => reply(status, &mut slot),
+                }
+            }
+            Ok(request) =>
+            {
+                let status = ask(work, |status| Work::Power(request, status));
+                reply(status.unwrap_or(acpid_errors::NO_DEVICE), &mut slot);
+            }
             Err(code) => reply(code, &mut slot),
         }
     }
@@ -811,28 +914,13 @@ fn reply(status: u64, slot: &mut Reply)
     slot.set_status(status);
 }
 
-/// Forward `request` to the evaluation thread and wait for its status;
-/// `NO_DEVICE` when the thread cannot take it.
-fn forward(request: Request, work: &Sender<Work>) -> u64
-{
-    let (status, answer) = mpsc::sync_channel(1);
-    if work.send(Work::Power(request, status)).is_err()
-    {
-        return acpid_errors::NO_DEVICE;
-    }
-    answer.recv().unwrap_or(acpid_errors::NO_DEVICE)
-}
-
-/// Forward a `QUERY_SLEEP` of `state` to the evaluation thread and wait
-/// for its answer; `NO_DEVICE` when the thread cannot take it.
-fn ask_sleep(state: u8, work: &Sender<Work>) -> Result<SleepControl, u64>
+/// Hand the evaluation thread the work `job` makes of a channel for its answer,
+/// and wait for the answer; `None` when the thread cannot take it.
+fn ask<T>(work: &Sender<Work>, job: impl FnOnce(SyncSender<T>) -> Work) -> Option<T>
 {
     let (answer, answered) = mpsc::sync_channel(1);
-    if work.send(Work::QuerySleep(state, answer)).is_err()
-    {
-        return Err(acpid_errors::NO_DEVICE);
-    }
-    answered.recv().unwrap_or(Err(acpid_errors::NO_DEVICE))
+    work.send(job(answer)).ok()?;
+    answered.recv().ok()
 }
 
 /// Reply to a `QUERY_SLEEP` with `control`: its derivation, its register's
@@ -876,6 +964,7 @@ fn wait_event(
         drop(mail);
         return reply(acpid_errors::NO_DEVICE, slot);
     }
+    mail.delivered = false;
     mail.waiter = mail.waiter.wrapping_add(1);
     let me = mail.waiter;
     mailbox.changed.notify_all();
@@ -887,6 +976,7 @@ fn wait_event(
         }
         if mail.pending != Presses::default()
         {
+            mail.delivered = true;
             break core::mem::take(&mut mail.pending);
         }
         mail = mailbox

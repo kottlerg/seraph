@@ -12,7 +12,10 @@
 //! driver, which declares itself undebuggable and so is out of every in-guest
 //! debugger's reach. A wedge leaves the process alive and serving nothing: the
 //! `shutdown` case's `memmgr-loop` and `memmgr-deadlock` causes wedge memmgr
-//! so.
+//! so, and its `wake-devmgr` cause devmgr. The same stop also times what the
+//! host does to the machine rather than to the process ([`run_at_breakpoint`]):
+//! the `power-button` cause presses the button while devmgr takes the last step
+//! before a sleep.
 
 use std::path::Path;
 use std::thread;
@@ -192,6 +195,47 @@ pub fn act_at_breakpoint<T: Send + 'static>(
 ) -> Result<Killed<T>>
 {
     let pc_reg = debug_stub::rsp_arch(arch).pc_regnum();
+    at_breakpoint(arch, sock, bias, function, take, trigger, |stub, pc| {
+        act_on(stub, arch, act, pc, pc_reg).with_context(|| format!("acting ({act:?})"))
+    })
+}
+
+/// Over QEMU's gdbstub at `sock`, break on `function` at `bias`, run `during`
+/// while the CPU that reached it, and the whole VM with it, is stopped there,
+/// and let the VM go on as it was.
+pub fn run_at_breakpoint(
+    arch: Arch,
+    sock: &Path,
+    bias: u64,
+    function: &Function,
+    during: impl FnOnce() -> Result<()>,
+) -> Result<()>
+{
+    at_breakpoint(
+        arch,
+        sock,
+        bias,
+        function,
+        Take::Any,
+        || (),
+        |_, _| during(),
+    )
+    .map(|_| ())
+}
+
+/// The breakpoint both functions above share: `act` is given the stopped CPU,
+/// selected, and its program counter.
+fn at_breakpoint<T: Send + 'static>(
+    arch: Arch,
+    sock: &Path,
+    bias: u64,
+    function: &Function,
+    take: Take,
+    trigger: impl FnOnce() -> T + Send + 'static,
+    act: impl FnOnce(&mut Stub, u64) -> Result<()>,
+) -> Result<Killed<T>>
+{
+    let pc_reg = debug_stub::rsp_arch(arch).pc_regnum();
     let sp_reg = sp_regnum(arch)?;
     let at = bias.wrapping_add(function.address);
     let kind = breakpoint_kind(arch);
@@ -228,8 +272,7 @@ pub fn act_at_breakpoint<T: Send + 'static>(
                     .with_context(|| format!("reading stop {stop}'s stack pointer"))?,
             )
             {
-                act_on(&mut stub, arch, act, pc, pc_reg)
-                    .with_context(|| format!("acting ({act:?}) on stop {stop} at {pc:#x}"))?;
+                act(&mut stub, pc).with_context(|| format!("at stop {stop}, {pc:#x}"))?;
                 break (pc, thread.saturating_sub(FIRST_CPU_THREAD));
             }
             passed = passed.saturating_add(1);

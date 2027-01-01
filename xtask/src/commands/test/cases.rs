@@ -331,11 +331,11 @@ pub fn case(case: TestCase) -> Case
         },
         // One boot per cause the architecture has.
         TestCase::Shutdown => Case {
-            arches: &[(Arch::X86_64, 11), (Arch::Riscv64, 10)],
+            arches: &[(Arch::X86_64, 12), (Arch::Riscv64, 11)],
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[CaseOption::Cause],
-            weight: Some(300),
+            weight: Some(550),
             run: shutdown::run,
         },
         // The echo fixture's boot, then the GDB stub's.
@@ -653,6 +653,9 @@ pub fn run_cell(ctx: &Context, tester: Tester, args: &TestArgs) -> Result<()>
     let lanes = check_lanes(args)?;
     if lanes > 1 && names.len() > 1
     {
+        // The lanes' own commands ask the host for their boots.
+        crate::run_record::side_by_side();
+        crate::run_record::admitted();
         let failed = super::lanes::run(ctx, tester, arch, &names, args, lanes)?;
         return cell_outcome(tester, &names, &failed);
     }
@@ -666,6 +669,7 @@ pub fn run_cell(ctx: &Context, tester: Tester, args: &TestArgs) -> Result<()>
             let entry = case(name);
             let result =
                 check_ready(ctx, name, &entry, arch).and_then(|()| (entry.run)(ctx, &resolved));
+            record_case(name, &result);
             if let Err(e) = result
             {
                 eprintln!("{} cell: {} case: FAIL: {e:#}", tester.name(), name.name());
@@ -711,6 +715,22 @@ fn check_lanes(args: &TestArgs) -> Result<u32>
         );
     }
     Ok(lanes)
+}
+
+/// Add the outcome of a cell's case `name`, whose run ended with `result`, to
+/// the command's record.
+pub(super) fn record_case<T, E>(name: TestCase, result: &Result<T, E>)
+{
+    let outcome = match result
+    {
+        Ok(_) => crate::run_record::PASS,
+        Err(_) => crate::run_record::FAIL,
+    };
+    crate::run_record::part(crate::run_record::Part {
+        name: name.name(),
+        outcome: outcome.to_owned(),
+        ..crate::run_record::Part::default()
+    });
 }
 
 /// The outcome of `tester`'s cell, which ran `names` and saw `failed` fail.

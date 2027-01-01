@@ -11,6 +11,8 @@
 //! thread call it in a tight loop. The binary passes the call, the pause and
 //! what each event does.
 
+use core::time::Duration;
+
 use ipc::reply::{self, Fault};
 use ipc::{IpcMessage, acpid_errors, acpid_labels};
 
@@ -31,17 +33,31 @@ pub enum Event
     NoEvents,
 }
 
-/// Watch for events: make `call`, report its answer to `on`, and make it
-/// again after `pause`, whatever the answer, until acpid says that it has no
-/// event to wait for. acpid keeps an event that comes in the pause for the
-/// next call, so the pause loses none. The failed calls of a run, which a
-/// press or a superseded call ends, are reported once. Every capability an
-/// answer delivers is deleted with `delete`.
+/// How long the watch waits before it makes the call again, unless a press was
+/// kept from shutting the machine down: an acpid that died holding the call,
+/// which svcmgr restarts on the same endpoint, or one whose answers come at
+/// once.
+pub const WAIT_EVENT_RETRY: Duration = Duration::from_secs(1);
+
+/// How long the watch waits after a press that a sleep dropped or that ended
+/// one. A press is judged when it is collected, so one made in the pause after
+/// another is judged as if it were made at the pause's end: the pause is
+/// shorter than a person takes to press twice, and still keeps an acpid that
+/// answers with presses alone from spinning the thread.
+pub const PRESS_RETRY: Duration = Duration::from_millis(20);
+
+/// Watch for events: make `call`, report its answer to `on`, and make it again
+/// after `pause`, until acpid says that it has no event to wait for. The pause
+/// is the one `on` answers with, and [`WAIT_EVENT_RETRY`] after an answer that
+/// is not reported. acpid keeps an event that comes in the pause for the next
+/// call, so the pause loses none. The failed calls of a run, which a press or a
+/// superseded call ends, are reported once. Every capability an answer delivers
+/// is deleted with `delete`.
 pub fn watch(
     mut call: impl FnMut() -> Result<IpcMessage, i64>,
-    mut pause: impl FnMut(),
+    mut pause: impl FnMut(Duration),
     mut delete: impl FnMut(u64),
-    mut on: impl FnMut(Event),
+    mut on: impl FnMut(Event) -> Duration,
 )
 {
     let mut failing = false;
@@ -53,17 +69,17 @@ pub fn watch(
             Err(e) => Some(Event::Failed(e)),
         };
         let failed = matches!(event, Some(Event::Failed(_) | Event::Malformed));
-        if let Some(event) = event
-            && !(failed && failing)
+        let again = match event
         {
-            on(event);
-        }
+            Some(event) if !(failed && failing) => on(event),
+            _ => WAIT_EVENT_RETRY,
+        };
         if event == Some(Event::NoEvents)
         {
             return;
         }
         failing = failed;
-        pause();
+        pause(again);
     }
 }
 
@@ -87,6 +103,7 @@ fn read(answer: &IpcMessage, delete: impl FnMut(u64)) -> Option<Event>
 mod tests
 {
     use super::*;
+    use crate::suspend::{PRESS_WINDOW, Press, Presses};
     use std::cell::{Cell, RefCell};
 
     /// What a watch did over `answers`, which end it.
@@ -113,9 +130,12 @@ mod tests
                 }
                 answers.borrow_mut().next().unwrap()
             },
-            || paused.set(true),
+            |_| paused.set(true),
             |cap| deleted.push(cap),
-            |event| events.push(event),
+            |event| {
+                events.push(event);
+                WAIT_EVENT_RETRY
+            },
         );
         assert!(answers.borrow_mut().next().is_none(), "ended early");
         Watched {
@@ -174,6 +194,65 @@ mod tests
             assert_eq!(seen.unpaused, 0, "{event:?}");
             let expected: Vec<_> = event.into_iter().chain([Event::NoEvents]).collect();
             assert_eq!(seen.events, expected);
+        }
+    }
+
+    // Defect caught: a second press inside the window after a wake or an ended
+    // sleep left in acpid until the window is over, and then taken for one that
+    // shuts the machine down; or a press after the window lost.
+    #[test]
+    fn every_press_of_the_window_is_dropped_and_the_next_shuts_down()
+    {
+        for slept in [true, false]
+        {
+            let mut presses = Presses::new();
+            presses.set_ready();
+            assert!(presses.begin());
+            assert!(!slept || presses.commit());
+            // When each press is made, counted from the window's start.
+            let window = PRESS_WINDOW.as_millis();
+            let made = [0, 1, 400, window - 100, window + 200]
+                .map(|ms| Duration::from_millis(u64::try_from(ms).unwrap()));
+            let mut waiting = made.into_iter();
+            let now = Cell::new(Duration::ZERO);
+            let mut seen = Vec::new();
+            watch(
+                || {
+                    let Some(at) = waiting.next()
+                    else
+                    {
+                        return Ok(answer(acpid_errors::NO_DEVICE, &[], &[]));
+                    };
+                    // acpid keeps a press for the next call, and holds the call
+                    // until there is one.
+                    now.set(now.get().max(at));
+                    Ok(answer(acpid_errors::SUCCESS, &[1], &[]))
+                },
+                |time| now.set(now.get() + time),
+                |_| {},
+                |event| {
+                    if event != Event::PowerButton
+                    {
+                        return WAIT_EVENT_RETRY;
+                    }
+                    if now.get() >= PRESS_WINDOW
+                    {
+                        presses.finish();
+                    }
+                    let press = presses.press();
+                    seen.push(press);
+                    press.again()
+                },
+            );
+            let kept = if slept
+            {
+                Press::Dropped
+            }
+            else
+            {
+                Press::Cancelled
+            };
+            assert_eq!(seen, [kept, kept, kept, kept, Press::ShutDown]);
         }
     }
 

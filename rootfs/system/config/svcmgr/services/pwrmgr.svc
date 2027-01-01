@@ -1,24 +1,27 @@
-# /system/services/pwrmgr — power manager (platform shutdown / reboot).
+# /system/services/pwrmgr — power manager (platform shutdown, reboot and sleep).
 #
 # svcmgr launches pwrmgr post-handover as a provider. `provides` makes
 # svcmgr create pwrmgr's service endpoint, serve its RECV as bootstrap
-# cap[0], and publish a SEND on it, pwrmgr.shutdown:client+shutdown, the
+# cap[0], and publish two SENDs on it: pwrmgr.shutdown:client+shutdown, the
 # client kind carrying SHUTDOWN_AUTHORITY, for consumers permitted to power
-# the platform off; seed-only, so only recipes that seed it hold it. The
-# svctest and test images stage tests/pwrmgr.svc over this recipe, which also
+# the platform off, and pwrmgr.suspend:client+suspend, which carries
+# SUSPEND_AUTHORITY, for consumers permitted to put it to sleep. Both are
+# seed-only, so only recipes that seed them hold them, and no shipped recipe
+# seeds pwrmgr.suspend. The svctest and test images stage tests/pwrmgr.svc over this recipe, which also
 # publishes pwrmgr.deny:client, a twin carrying no right that pwrmgr's request
 # gate refuses, for svctest and the hello tester to assert the deny path, and
 # the seed-only pwrmgr.shutdown.test, a SEND|GRANT with the right, for svctest
 # to assert the gate's other refusals; the default image publishes neither.
-# `seed = devmgr.shutdown acpid.power logd.flush sessiond.shutdown` delivers
-# cap[1] to cap[4]:
+# `seed = devmgr.shutdown acpid.power logd.flush sessiond.shutdown devmgr.sleep`
+# delivers cap[1] to cap[5]:
 #   * devmgr.shutdown — the SEND on devmgr's registry whose client badge
 #     carries REGISTRY_QUERY_AUTHORITY and SHUTDOWN_DEVICE_AUTHORITY; on
 #     RISC-V pwrmgr acquires its SbiControl through QUERY_SHUTDOWN_DEVICE.
 #     pwrmgr is the only recipe seeding it.
 #   * acpid.power — the SEND on acpid's endpoint carrying POWER_AUTHORITY;
 #     pwrmgr waits in acpid's WAIT_EVENT for the power button, and on x86-64
-#     powers off and resets through its SLEEP(5) and RESET
+#     powers off and resets through its SLEEP(5) and RESET; a sleep is
+#     prepared and ended through its SLEEP_PREPARE, SLEEP_LEFT and SLEEP_DONE
 #     (services/acpid/README.md § Power requests). svcmgr launches acpid
 #     before pwrmgr because of this seed.
 #   * logd.flush — the LOG_FLUSH_AUTHORITY-tokened SEND on the master log
@@ -38,11 +41,15 @@
 #     § Reconciliation). An image
 #     without sessiond leaves the slot absent, and pwrmgr skips the step.
 #     No other recipe but svctest's seeds it.
+#   * devmgr.sleep — the SEND on devmgr's registry carrying SLEEP_AUTHORITY
+#     alone, through which pwrmgr takes every driver and device into a sleep
+#     and back out of it, one step at a time (docs/power-management.md
+#     § Devices). No other recipe but svctest's seeds it.
 # x86-64 uses no devmgr.shutdown and deletes it. devmgr is the hardware
 # authority and acpid holds the ACPI registers; on x86-64 pwrmgr also holds a
 # derivation from acpid's QUERY_SLEEP of its capability over PM1a_CNT, or
 # over SLEEP_CONTROL_REG on a hardware-reduced platform, for its core-death
-# power-off.
+# power-off and for the kernel's sleep call.
 #
 # `restart = on_failure`: svcmgr re-creates pwrmgr from /system/services/pwrmgr and
 # re-serves a fresh RECV on the persistent endpoint, so a SHUTDOWN_AUTHORITY
@@ -52,7 +59,7 @@
 # shutdown actuator: when a `critical = yes` service is permanently down,
 # svcmgr calls SHUTDOWN through a SEND it derives from pwrmgr's endpoint
 # with the `pwrmgr.shutdown` entry's SHUTDOWN_AUTHORITY badge, and serves
-# pwrmgr as cap[5] the RECV-only derivation of the core-death queue, on
+# pwrmgr as cap[6] the RECV-only derivation of the core-death queue, on
 # which pwrmgr observes the death of svcmgr, memmgr and procmgr and powers
 # the platform off. svcmgr creates pwrmgr pinned (CREATE_PINNED) for this role.
 # `argv = pwrmgr` names its process, by which a debugger finds it in procmgr's
@@ -69,7 +76,7 @@ priority          = 16
 restart           = on_failure
 critical          = no
 namespace         = none
-provides          = pwrmgr.shutdown:client+shutdown
-seed              = devmgr.shutdown acpid.power logd.flush sessiond.shutdown
+provides          = pwrmgr.shutdown:client+shutdown pwrmgr.suspend:client+suspend
+seed              = devmgr.shutdown acpid.power logd.flush sessiond.shutdown devmgr.sleep
 reserve           = yes
 shutdown_actuator = pwrmgr.shutdown

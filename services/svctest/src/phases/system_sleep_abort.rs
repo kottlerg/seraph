@@ -38,7 +38,8 @@ use super::process_kill::IOMMU_NAME;
 use super::procmgr::logd_newest_seq;
 use super::progress::Progress;
 use super::system_sleep::{
-    SLEPT_AT_LEAST, assert_iommu, assert_served_again, assert_sleep_lines, suspend, time_of_day,
+    SLEPT_AT_LEAST, Units, assert_iommu, assert_served_again, assert_sleep_lines, suspend,
+    time_of_day,
 };
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
@@ -137,7 +138,7 @@ fn abort_phase(caps: &Caps)
         iommu,
         "{PHASE}: the IOMMU driver after the sleep asked for, and before it"
     );
-    assert_iommu(caps, since, false, PHASE);
+    assert_iommu(caps, since, Units::Kept, PHASE);
     let rounds = load.stop();
     assert_serves(
         block,

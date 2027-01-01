@@ -159,10 +159,20 @@ pub(super) fn assert_sleep_lines(query: u64, since: u64, expected: [&str; 4], ph
     );
 }
 
+/// What an attempt to sleep did to the IOMMU's units.
+#[derive(Clone, Copy)]
+pub(super) enum Units
+{
+    /// The machine slept: a new driver set them up.
+    SetUpAnew,
+    /// The sleep was refused: the running driver kept them.
+    Kept,
+}
+
 /// Assert, from logd's history after `since`, that an IOMMU driver set its units
-/// up once if `anew` and never otherwise, and that no interrupt was refused for
-/// want of a remapping entry. Nothing on a machine that runs no such driver.
-pub(super) fn assert_iommu(caps: &Caps, since: u64, anew: bool, phase: &str)
+/// up as `units` says, and that no interrupt was refused for want of a remapping
+/// entry. Nothing on a machine that runs no such driver.
+pub(super) fn assert_iommu(caps: &Caps, since: u64, units: Units, phase: &str)
 {
     if super::crash::badge_named(caps.debug_authority, IOMMU_NAME.as_bytes()).is_none()
     {
@@ -170,7 +180,11 @@ pub(super) fn assert_iommu(caps: &Caps, since: u64, anew: bool, phase: &str)
         return;
     }
     let told = arch::current::IOMMU_ANEW;
-    let expected = if anew { told } else { &[] };
+    let expected = match units
+    {
+        Units::SetUpAnew => told,
+        Units::Kept => &[],
+    };
     let mut lines: Vec<String> = logd_history_with(caps.logd_query, None, |entry| {
         let line = String::from_utf8_lossy(entry.bytes);
         let of_units = told.iter().any(|what| line.contains(what));
@@ -324,7 +338,7 @@ fn sleep_phase(caps: &Caps)
         ],
         PHASE,
     );
-    assert_iommu(caps, since, true, PHASE);
+    assert_iommu(caps, since, Units::SetUpAnew, PHASE);
     super::wall_clock::assert_read_again(PHASE, caps.logd_query, since, || time_of_day(rtc));
     let rounds = load.stop();
     let pages = on_disk.read_back(caps.debug_authority);

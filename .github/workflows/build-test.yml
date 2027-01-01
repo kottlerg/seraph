@@ -464,23 +464,27 @@ jobs:
         # its boot carries); the worst passes are beside the values. The
         # worsts are of the 16 passing master runs from 2026-12-20 09:30 to
         # 2026-12-22 00:27 UTC, heads d03217b4d to 9d3370ef4 (11 of them
-        # booted the ktest cells), but for the x86_64 release ktest cell's:
-        # its worst there was 141.0 s, and it keeps the higher worst of the
-        # 174 build-test runs from 2026-11-17 22:44 to 2026-11-18 15:28 UTC.
-        # The ktest cells' worsts leave out the 10 s that two sleeps add
-        # (integration::system_sleep_wakes), which their budgets hold.
+        # booted the ktest cells), with two exceptions. The x86_64 release
+        # ktest cell's worst there was 141.0 s, and it keeps the higher worst
+        # of the 174 build-test runs from 2026-11-17 22:44 to 2026-11-18 15:28
+        # UTC. The svctest cells' worsts are of the two passing runs of
+        # 2027-01-01 00:34 and 01:05 UTC, heads a8bdf5050 and 3aa0670e2, which
+        # are the first to hold the disks for 65 s (svctest's vfsd_held_disk).
+        # The worsts leave out what the sleeps add, which the budgets hold:
+        # 10 s on the ktest cells (integration::system_sleep_wakes, two), and
+        # up to 27 s on the svctest cells (svctest's system_sleep).
         run: |
           case "${{ matrix.arch }}-${{ matrix.profile }}-${{ matrix.tester }}" in
-            riscv64-debug-svctest)    budget=1980 ;;  # worst pass 646.0 s
+            riscv64-debug-svctest)    budget=2340 ;;  # worst pass 738.0 s
             riscv64-debug-usertest)   budget=360 ;;   # worst pass 104.7 s
             riscv64-debug-ktest)      budget=420 ;;   # worst pass 121.1 s
-            riscv64-release-svctest)  budget=1200 ;;  # worst pass 395.4 s
+            riscv64-release-svctest)  budget=1920 ;;  # worst pass 612.2 s
             riscv64-release-usertest) budget=180 ;;   # worst pass 59.6 s
             riscv64-release-ktest)    budget=300 ;;   # worst pass 82.6 s
-            x86_64-debug-svctest)     budget=1260 ;;  # worst pass 403.1 s
+            x86_64-debug-svctest)     budget=2160 ;;  # worst pass 676.6 s
             x86_64-debug-usertest)    budget=240 ;;   # worst pass 69.4 s
             x86_64-debug-ktest)       budget=540 ;;   # worst pass 167.0 s
-            x86_64-release-svctest)   budget=1020 ;;  # worst pass 326.1 s
+            x86_64-release-svctest)   budget=1620 ;;  # worst pass 501.0 s
             x86_64-release-usertest)  budget=180 ;;   # worst pass 43.3 s
             x86_64-release-ktest)     budget=600 ;;   # worst pass 175.8 s
             *) echo "no budget for this cell" >&2; exit 1 ;;

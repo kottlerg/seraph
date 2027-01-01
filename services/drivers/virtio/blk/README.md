@@ -494,18 +494,20 @@ liveness cap: that post settles the region, frees its place in the queue, and ha
 driver's own cap of the Notification deleted.
 
 A client derives what it likes from its partition cap, its region cap, its liveness cap and the
-Memory cap it registered, so how long the end of the driver's copies takes is
-the client's choice. The service loop takes an ended region from the table, the devmgr thread has
-it unmapped, and the capabilities go to a reaper thread, which
-deletes the Memory cap (what the client derived from its own copy stays the
-client's) and revokes and deletes the driver's parent of the region cap. A retired grant's endpoint
-goes the same way: the reaper revokes every cap minted from it, deletes it, which fails the calls
-still queued on it, and gives its memory back. One turn of the reaper covers one region or grant
-until its caps are gone or the kernel ends a revoke at the descendants one call covers
-(`Interrupted`), and an unfinished one goes behind the others, so a client that derived a large tree
-puts one turn ahead of another client's region, not the tree. The thread and its queue are the
-shared [`cap-reaper`](../../../../shared/cap-reaper/README.md) crate's; room in the queue is
-promised at the registration of a region or a grant, so neither end fails for want of it.
+Memory cap it registered, so how long the end of the driver's copies takes is the client's choice.
+The service loop takes an ended region from the table, the devmgr thread has it unmapped, and the
+capabilities go to a reaper thread, which deletes the Memory cap (what the client derived from its
+own copy stays the client's) and revokes and deletes the driver's parent of the region cap. A
+retired grant's endpoint goes the same way: the reaper revokes every cap minted from it, deletes it,
+which fails the calls still queued on it, and gives its memory back. One turn of the reaper covers
+one region or grant until its caps are gone or the kernel ends a revoke at the descendants one call
+covers (`Interrupted`), and an unfinished one goes behind the others, so a client that derived a
+large tree puts one turn ahead of another client's region, not the tree. The reaper makes those
+calls in the fair class, below the driver's level, so a tree keeps no service from a CPU for longer
+than one call ([shared/cap-reaper § The level](../../../../shared/cap-reaper/README.md#the-level)).
+The thread and its queue are the shared [`cap-reaper`](../../../../shared/cap-reaper/README.md)
+crate's; room in the queue is promised at the registration of a region or a grant, so neither end
+fails for want of it.
 
 An ended region stays unsettled, and charged to the badge it was registered through, until
 its post is applied, which takes its client's drop of the liveness cap, and the reaper has finished

@@ -2945,7 +2945,7 @@ pub(crate) fn release_registry(registry: &process_table::ThreadRegistry)
 }
 
 /// Run `release`, whose length the capabilities a client made decide, on the
-/// calling thread at [`ipc::sched_policy::PROCMGR_RELEASE_PRIORITY`], and
+/// calling thread at [`ipc::sched_policy::RELEASE_PRIORITY`], and
 /// return the thread to [`ipc::sched_policy::PROCMGR_PRIORITY`]. At procmgr's
 /// own level it would keep every thread below it from its CPU for as long as
 /// the client chose; in the fair class it shares the CPU, and every thread of
@@ -2960,10 +2960,10 @@ pub(crate) fn release_registry(registry: &process_table::ThreadRegistry)
 /// at the thread's own level.
 pub(crate) fn at_release_priority(release: impl FnOnce())
 {
-    use ipc::sched_policy::{PROCMGR_PRIORITY, PROCMGR_RELEASE_PRIORITY};
+    use ipc::sched_policy::{PROCMGR_PRIORITY, RELEASE_PRIORITY};
     let thread = std::os::seraph::thread::current_thread_cap();
     let sched = std::os::seraph::startup_info().sched_control_cap;
-    let lowered = syscall::thread_set_priority(thread, PROCMGR_RELEASE_PRIORITY, sched).is_ok();
+    let lowered = syscall::thread_set_priority(thread, RELEASE_PRIORITY, sched).is_ok();
     release();
     if lowered && let Err(e) = syscall::thread_set_priority(thread, PROCMGR_PRIORITY, sched)
     {

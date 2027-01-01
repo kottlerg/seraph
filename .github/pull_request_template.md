@@ -14,12 +14,11 @@ this PR fixes); tick items completed by this PR>
 - [ ]
 
 ## Test plan
+<!-- CI's builds and boots need no box (docs/testing.md § Coverage tiers, What a PR runs
+locally). -->
 - [ ] `cargo xtask lint-docs`
-- [ ] `cargo xtask build` (x86_64)
-- [ ] boot on x86_64 (`cargo xtask run`, or `run --runs 1`), terminal pass
-      marker observed
-- [ ] `cargo xtask build --arch riscv64`
-- [ ] boot on riscv64, terminal pass marker observed
+- [ ] `cargo xtask test`
+- [ ] each local run the change owes, reported under Validation, or none owed
 - [ ] additional component-specific checks: <…>
 
 ## Validation

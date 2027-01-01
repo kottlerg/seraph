@@ -2351,6 +2351,22 @@ The matrix CI exercises is exhaustive in three dimensions, over the cells a chan
 fixed in the rest. Coverage is tiered so the fixed dimensions still get exercised — just
 not on every push.
 
+**What a PR runs locally.** A PR owes locally only the runs CI does not make. CI makes every launch
+that a job of `build-test.yml` makes, for the cells its `select` job picks for the change
+(`cargo xtask cells`, [conventions.md § CI Gating](conventions.md#ci-gating)). No such launch is
+owed locally, nor is a build that only serves one: the build and the 4-CPU boots of each
+architecture are CI's alone, and a cell the change does not owe in CI is not owed locally either.
+The accelerator a host would boot with is not a difference that owes a run. The workflow decides,
+not a list here: a launch that a job of it gains is no longer owed locally from then on. What stays
+local is what no job of it makes: the local host runs below, for a change to the surface that owes
+each, and the runs [Benchmarks](#benchmarks-bench-cell), [Fuzzing](#fuzzing) and
+[Bounded verification](#bounded-verification) owe. A PR's validation set is those runs with `cargo
+xtask test` and `cargo xtask lint-docs`; a documentation-only or comment-only PR's is `cargo xtask
+lint-docs` alone.
+
+What this gives up: a failure that only a developer's host shows, such as one of a boot under KVM
+where CI boots under TCG, is found at the release host runs and not at the PR.
+
 **Dimension inventory.** Exhaustive per CI run, over the cells its change owes
 ([conventions.md § CI Gating](conventions.md#ci-gating)): architecture (x86_64,
 riscv64) × profile (debug, release) × harness (ktest, svctest, usertest), and the `bench` cell

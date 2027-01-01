@@ -591,18 +591,17 @@ A process's end has three parts, each on the threads that can afford it (`src/en
    process leaves its job once all of it is done, so the job's end is posted after the end of each
    of its processes, and with the memory of each back.
 
-**At what level.** The release of the kernel objects runs at `PROCMGR_RELEASE_PRIORITY` (20), the
-top of the fair class, and the thread is back at `PROCMGR_PRIORITY` before it calls memmgr, posts an
-end, or takes a lock (`process::at_release_priority`). At procmgr's own level a client's million
-capabilities would keep every thread below it off a CPU, the only one of a one-CPU machine, for as
-long as their release takes, one release after another. In the fair class the release gives way to
-every service of the levels above, and shares the CPU with the rest, between its syscalls and
-within the longest of them: the delete of the `CSpace`, whose length the client chose, and that of
-the address space give up the CPU between two steps
-([core/kernel/docs/scheduler.md](../../core/kernel/docs/scheduler.md) § Kernel-Mode Preemption
-Points), so a service woken on that CPU waits for one step. So under load an ended process's
-memory comes back, and its end is posted, later: the release waits while threads of the
-strict-priority class keep every CPU, as memmgr's compression worker at the same level does
+**At what level.** The release of the kernel objects runs at `RELEASE_PRIORITY` (20), the top of the
+fair class, by the rule every service above that class keeps for what a client's capabilities make
+long ([`shared/cap-reaper`](../../shared/cap-reaper/README.md#the-level) § The level), and the
+thread is back at `PROCMGR_PRIORITY` before it calls memmgr, posts an end, or takes a lock
+(`process::at_release_priority`). In the fair class the release gives way to every service of the
+levels above, and shares the CPU with the rest, between its syscalls and within the longest of them:
+the delete of the `CSpace`, whose length the client chose, and that of the address space give up the
+CPU between two steps ([core/kernel/docs/scheduler.md](../../core/kernel/docs/scheduler.md) §
+Kernel-Mode Preemption Points), so a service woken on that CPU waits for one step. So under load an
+ended process's memory comes back, and its end is posted, later: the release waits while threads of
+the strict-priority class keep every CPU, as memmgr's compression worker at the same level does
 ([core/kernel/docs/scheduler.md](../../core/kernel/docs/scheduler.md) § Priority Authority). Only a
 service the image trusts gets a band that reaches that class. The caps of a crash service that is
 gone are released the same way, on the crash decliner's thread (§ Concurrency), and so are the
@@ -613,14 +612,14 @@ deletes procmgr's cap. When an attach had handed copies of that cap out, a debug
 capabilities lie below it, so the sweep only takes the thread off the list, and the **retire
 thread** (`procmgr-retire`) ends them (`process_table::retire`, host-tested): it takes the processes
 with such threads in turn, one `SYS_CAP_REVOKE` each, at most 256 capabilities, at
-`PROCMGR_RELEASE_PRIORITY` with no lock held, and finds the thread again by its process's badge and
+`RELEASE_PRIORITY` with no lock held, and finds the thread again by its process's badge and
 its cap's handle before it deletes the cap. The registry is the queue: the thread stays in it,
 counted against its process's own bound, so nothing is allocated for it, and a teardown that comes
 first ends it with the rest. While services keep every CPU from the retire thread the copies stay,
 and only the process whose threads they name can reach its bound for it
 ([docs/ipc-interface.md](docs/ipc-interface.md) § Label 22: `REGISTER_THREAD`). It is no
-`shared/cap-reaper`, whose thread takes a lock that procmgr's workers would wait for under the table
-lock, and which this one, at its level, could be kept from giving back.
+`shared/cap-reaper`: that keeps what is owed in a queue of its own, with room promised for each end,
+where the registry already holds what procmgr owes.
 
 A declaration ends the same copies for a process that runs on, on the worker that serves it, since
 the declarer waits for that end: at most 16 calls a request at procmgr's own level, about a quarter
@@ -732,7 +731,7 @@ The shared state is behind these locks:
   that takes the crash endpoint back from a crash service that is gone, which every worker makes
   before it serves a request. No holder does work whose length a client chose: a take-back leaves
   the caps in the record and wakes the crash decliner, which revokes and deletes them with no lock
-  held, at `PROCMGR_RELEASE_PRIORITY` (§ Process Ends), before it receives again. A registration
+  held, at `RELEASE_PRIORITY` (§ Process Ends), before it receives again. A registration
   waits for that release on the lock's condition variable, `RELEASE_WAIT` (1 s) at most, then claims
   the record under the lock, waits for the decliner to park, at most about `PARK_CHECK_MS`, with no
   lock held, and takes the lock again to record its service; a second registration is refused

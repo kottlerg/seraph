@@ -721,6 +721,9 @@ pub struct Ledger<S, W>
     /// keeps for its life: its page tables, its `CSpace` growth and its
     /// eviction worker ([`Self::add_own_pages`]).
     own_pages: u64,
+    /// The part of `own_pages` donated to memmgr's own `CSpace`
+    /// ([`Self::add_cspace_pages`]).
+    cspace_pages: u64,
     /// The first memory object that nothing names any more, whose frames wait
     /// to go to the pool, the others chained through [`MemObject::owned`]
     /// ([`Self::retire_drained`]).
@@ -776,6 +779,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             zero_frames: NODE_NULL,
             zero_frame_count: 0,
             own_pages: 0,
+            cspace_pages: 0,
             draining: NODE_NULL,
             released: NODE_NULL,
             records: NODE_NULL,
@@ -829,6 +833,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     pub const fn add_own_pages(&mut self, pages: u64)
     {
         self.own_pages = self.own_pages.saturating_add(pages);
+    }
+
+    /// Count `pages` pool pages donated to memmgr's own `CSpace`
+    /// ([`Self::add_own_pages`]), which a selection inside another growth can
+    /// make: [`Self::ensure_slots`] charges them to no region.
+    pub const fn add_cspace_pages(&mut self, pages: u64)
+    {
+        self.add_own_pages(pages);
+        self.cspace_pages = self.cspace_pages.saturating_add(pages);
     }
 
     /// Pool pages the compressed store holds, which count in `pool_total`
@@ -4691,8 +4704,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// slots record, draw the pool pages the growth took from its metadata
     /// bound ([`Ledger::draw_meta`]). `grow` adds one arena page, taking its
     /// page and any page tables its map needs from the pool, and returns
-    /// `false` when it cannot. Returns `false` when `grow` fails first; the
-    /// pages taken before are drawn all the same.
+    /// `false` when it cannot. Pages a selection of the growth donated to
+    /// memmgr's own `CSpace` ([`Ledger::add_cspace_pages`]) are not the
+    /// region's and are not drawn. Returns `false` when `grow` fails first;
+    /// the pages taken before are drawn all the same.
     pub fn ensure_slots(
         &mut self,
         n: u64,
@@ -4701,6 +4716,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ) -> bool
     {
         let free = self.pool.free_pages();
+        let donated = self.cspace_pages;
         let mut grown = true;
         while self.arena.available() < n
         {
@@ -4715,7 +4731,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             // The growth's own selections can pool deferred runs, so the pool
             // falls by at most what the growth took; the rest came from those
             // runs.
-            self.draw_meta(reg, free.saturating_sub(self.pool.free_pages()));
+            let donated = self.cspace_pages.saturating_sub(donated);
+            let fell = free.saturating_sub(self.pool.free_pages());
+            self.draw_meta(reg, fell.saturating_sub(donated));
         }
         grown
     }
@@ -5735,11 +5753,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// [`RESERVING_WINDOWS_MAX`], a window passed over going to the chain's
     /// end, so it releases every window that can be released within one
     /// bounded hold of the ledger lock. The caller's own selection came up
-    /// short before the call. `None` once the pass ends with `pick` unmet.
+    /// short before the call. `restock` runs before every batch, so the caller
+    /// can make good what its earlier splits spent: a split refused for want
+    /// of it leaves a window's chunks reserved. `None` once the pass ends with
+    /// `pick` unmet.
     pub fn select_releasing<T, E>(
         &mut self,
         batch: u32,
         mut pick: impl FnMut(&mut Self) -> Result<T, E>,
+        mut restock: impl FnMut(&mut Self),
         mut cuts: impl WindowCuts<S>,
     ) -> Option<T>
     {
@@ -5747,6 +5769,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let mut left = self.pool.chained_windows();
         while left > 0 && self.pool.reserved_pages() > 0
         {
+            restock(self);
             let (released, looked) = self.release_oldest(batch.max(1), left, &mut cuts);
             if looked == 0
             {
@@ -12153,6 +12176,7 @@ mod tests
                 .select_releasing(
                     1,
                     |l| l.pool.select(&mut l.arena, 16, fit, counting_split(&picks)),
+                    |_| (),
                     counting_split(&cuts),
                 )
                 .unwrap();
@@ -12179,6 +12203,7 @@ mod tests
                 |l| l
                     .pool
                     .select(&mut l.arena, 16, Fit::Contiguous, |_, _| Some(1)),
+                |_| (),
                 no_split
             )
             .is_none()
@@ -12342,6 +12367,7 @@ mod tests
                     Err(())
                 }
             },
+            |_| (),
             counting_split(&cuts),
         );
         assert_eq!(met, Some(()));
@@ -12360,6 +12386,7 @@ mod tests
         let refused = l.select_releasing(
             8,
             |_| Err::<(), ()>(()),
+            |_| (),
             |_, _| {
                 tries.set(tries.get() + 1);
                 None
@@ -12367,6 +12394,65 @@ mod tests
         );
         assert_eq!(refused, None);
         assert_eq!(tries.get(), RESERVING_WINDOWS_MAX);
+    }
+
+    // Defect caught: a pass that ran on past the splits its caller's `CSpace`
+    // had room for, each later one refused, so windows kept their reservations
+    // and a selection failed that the pool could meet. The splits of one batch
+    // are all the caller holds; restocked before each batch, none is refused.
+    #[test]
+    fn a_pass_restocked_before_each_batch_has_no_split_refused()
+    {
+        let batch = 8;
+        let held = batch * (u64::from(SUPERPAGE_CHUNKS) - 1);
+        for restocked in [true, false]
+        {
+            let (mut l, rec, reg) = windows_ledger(RESERVING_WINDOWS_MAX);
+            open_to_the_bound(&mut l, rec, reg);
+            for i in 0..RESERVING_WINDOWS_MAX
+            {
+                for k in (2..u64::from(SUPERPAGE_CHUNKS)).step_by(2)
+                {
+                    let f = l.take_reserved_chunk(reg, nth_chunk(i, k)).unwrap();
+                    l.back_chunk(rec, reg, f).unwrap();
+                }
+            }
+            let left = Cell::new(held);
+            let refused = Cell::new(false);
+            let cuts = Cell::new(0);
+            let met = l.select_releasing(
+                8,
+                |l| {
+                    if l.pool.reserved_pages() == 0
+                    {
+                        Ok(())
+                    }
+                    else
+                    {
+                        Err(())
+                    }
+                },
+                |_| {
+                    if restocked
+                    {
+                        left.set(held);
+                    }
+                },
+                |cap, offset| {
+                    let Some(now) = left.get().checked_sub(1)
+                    else
+                    {
+                        refused.set(true);
+                        return None;
+                    };
+                    left.set(now);
+                    counting_split(&cuts)(cap, offset)
+                },
+            );
+            assert_eq!(met.is_some(), restocked);
+            assert_eq!(refused.get(), !restocked);
+            assert_eq!(l.pool.reserved_pages() == 0, restocked);
+        }
     }
 
     /// Window cuts that split as [`counting_split`] does and whose arena map
@@ -18410,6 +18496,31 @@ mod tests
         assert!(!l.ensure_slots(2 * crate::SLOTS_PER_PAGE, None, &mut fail_second));
         assert_eq!(l.uncommitted_free(), free - 3);
         promised(&l);
+    }
+
+    // Defect caught: the pages a selection inside a region's arena growth
+    // donated to memmgr's own `CSpace` drawn from the region's metadata bound,
+    // which then no longer covered the region's own growth.
+    #[test]
+    fn a_cspace_donation_inside_a_growth_is_not_drawn_from_the_region()
+    {
+        let mut l = ledger_with_pool(1000);
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let chunks = 200;
+        let reg = l
+            .add_region(rec, region(BASE, chunks * CHUNK), Commit::Committed)
+            .unwrap();
+        let meta = l.commitment(reg).unwrap().meta_left;
+        assert!(meta > 1);
+        let promised0 = promised(&l);
+        fill_arena(&mut l);
+        assert!(l.ensure_slots(1, Some(reg), |l| {
+            let (_, pages, _) = take(l, 16, crate::Fit::Contiguous);
+            l.add_cspace_pages(u64::from(pages));
+            grow_from_pool(l)
+        }));
+        assert_eq!(l.commitment(reg).unwrap().meta_left, meta - 1);
+        assert_eq!(promised(&l), promised0 - 1);
     }
 
     #[test]

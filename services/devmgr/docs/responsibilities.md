@@ -614,7 +614,7 @@ transfers](../../init/docs/bootstrap.md#per-stage-authority-transfers). See
 | Memory (firmware tables) | Map (read-only) | Parse ACPI RSDP / Device Tree blob; broker read-only ACPI tables via `QUERY_ACPI_TABLE`; read the DMAR's VT-d units, scopes, and RMRRs on x86-64, and the RIMT's PCI IOMMUs and ID mappings on riscv64 |
 | Memory (boot modules, MODULE rounds) | As held by init | Boot-bundle driver images (virtio-blk and the IOMMU driver, `iommu-vtd` on x86-64 and `iommu-riscv` on riscv64) and any platform description table a root mount needs, untagged and held in `DevmgrCaps.modules`, and the boot-time policy (`/system/config/boot/policy.conf`), told by its name; a driver is spawned via `procmgr_labels::CREATE_PROCESS` by the declaration devmgr reads from it (above), a table is parsed, the policy is read into `DevmgrCaps::dma_confinement` and released; a module that is neither, or that fails to read, is logged and released. The IOMMU driver's module is released once devmgr has copied its image into contiguous pages it allocates, from which every restart spawns the driver |
 | svcmgr publish authority (Endpoint, SVCMGR_BUNDLE round) | Send, Grant (`PUBLISH_AUTHORITY` badge) | Register service caps in svcmgr's registry; held but unused today, reserved for future devmgr publications |
-| SchedControl (baseline, via `ProcessInfo`) | band `[1, 26]` (`sched_policy::DEVMGR_BAND_MAX`) | Place spawned drivers at their assigned levels (each driver of the boot tier from a boot module, the IOMMU driver and each PCI-bound one, at 26; every other driver, the serial, framebuffer and RTC drivers included, at 25 — the `CREATE_PRIORITY` field of each driver spawn) and set devmgr's own threads' priorities (the DMA thread at 26, the IOMMU fault-log thread at 24, through `std::os::seraph::thread::BuilderExt::spawn_at_priority`). Like every process, devmgr receives this from procmgr (`ProcessInfo.sched_control_cap`); init requests the deliberately-elevated ceiling (above devmgr's own level 24) via the create label's `CREATE_BAND_MAX` field |
+| SchedControl (baseline, via `ProcessInfo`) | band `[1, 26]` (`sched_policy::DEVMGR_BAND_MAX`) | Place spawned drivers at their assigned levels (each driver of the boot tier from a boot module, the IOMMU driver and each PCI-bound one, at 26; every other driver, the serial, framebuffer and RTC drivers included, at 25 — the `CREATE_PRIORITY` field of each driver spawn) and set devmgr's own threads' priorities (the DMA thread at 26, the IOMMU fault-log thread at 24, through `std::os::seraph::thread::BuilderExt::spawn_at_priority`; the reaper's thread at 20 for its capability syscalls, § Withdrawal). Like every process, devmgr receives this from procmgr (`ProcessInfo.sched_control_cap`); init requests the deliberately-elevated ceiling (above devmgr's own level 24) via the create label's `CREATE_BAND_MAX` field |
 
 IOMMU register regions are not pre-minted as distinct capabilities.
 `devmgr` discovers VT-d units from the DMAR, carves an `Mmio` cap for each
@@ -683,16 +683,24 @@ body of each `Mmio`, `IoPort`, and `Interrupt` derivation, draws whole pages fro
 growth budget the slot pages come from, and each page it takes lowers the capacity by a page's
 slots. devmgr holds its headroom above a low-water mark through `std::os::seraph::CSpaceHeadroom`,
 whose rule [runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § CSpace slot headroom
-states: below `CSPACE_LOW_WATER` plus a page's slots, or a growth budget below a page, it funds
-the slot-page pool from memmgr for `CSPACE_TOPUP_SLOTS`, twice the mark (`src/headroom.rs`).
+states, with two marks (`firmware/src/headroom.rs`): below a growth budget of the arena pages
+`CSPACE_BODIES` take, or a headroom of `CSPACE_LOW_WATER` plus those pages' slots, it funds the
+slot-page pool from memmgr for `CSPACE_TOPUP_SLOTS`, three times the slot mark, and those pages.
 
-The mark is the most one record's bind takes, at the declaration bound of resources
-(`spawn::MAX_BOUND_RESOURCES`): devmgr's carved cap and the driver's copy of each resource, the
-spawn's other copies (the end round's endpoints, the badged creator, the argv and env, procmgr's
-create reply, the death observer's copy), and the arena pages the bodies of those caps take,
-counted as the slots of those pages, with the requests the registry's workers and the DMA thread
-serve meanwhile: about 450 slots. The page `CSpaceHeadroom` holds beyond the mark keeps the first
-of those arena pages funded.
+Together the marks are the most one record's bind takes, its carves and its driver's spawn, at the
+declaration bound of resources (`spawn::MAX_BOUND_RESOURCES`), with what the other threads take
+meanwhile, so a bind the hold admits lacks neither a slot nor a body:
+
+- **`CSPACE_BODIES`**, 163 bodies, six arena pages: devmgr's carved cap and the driver's copy of
+  each resource, the function's configuration page and the bind's copy of it, its MSI-X table's
+  pages, and the requests the registry's workers and the DMA thread serve meanwhile, any of which
+  may make one (on x86-64 a worker derives the `IoPort` cap of a fixed ACPI register block). They
+  are held as growth budget, apart from the slots, because the headroom also counts the free slots
+  of pages the `CSpace` already has, which hold no body.
+- **`CSPACE_LOW_WATER`**, 236 slots: one for each of those bodies; the device's DMA capability, the
+  driver's endpoints with their slabs and the copy of its binary; the spawn's other copies (the end
+  round's endpoints, the badged creator, the argv and env, procmgr's create reply, the death
+  observer's copy); and a page's slots for a directory page the `CSpace` may spend as it grows.
 
 devmgr holds it before each turn of the control thread's loop (acpid's requests, hotplug jobs,
 withdrawals, and the bind passes they start), before each record's carves (PCI and platform), before
@@ -702,7 +710,7 @@ add job, before each registry request a worker serves but one that takes no slot
 failed top-up is retried at the next hold; the control thread logs a run of them once, whichever
 thread's top-up failed.
 
-While the headroom is short of the mark and its top-up was refused, devmgr takes no capability it
+While the `CSpace` is short of either mark and its top-up was refused, devmgr takes no capability it
 would keep, so the slots left and the IPC receive reserve the next top-up's reply needs stay free: a
 record's carves and a driver spawn fail, logged, and the record is not bound; a hotplug slot whose
 grant has come waits, logged once, and a later turn manages it or leaves it to the firmware, either
@@ -787,9 +795,11 @@ hotplug jobs, acpid and the system's sleep, waits for none of it. The thread giv
 each capability one bounded call (`SYS_CAP_REVOKE`, at most 256 capabilities,
 [docs/limits.md](../../../docs/limits.md)), which ends all a driver of the tree derives; what a call
 leaves, devmgr's reaper thread carries on
-([shared/cap-reaper](../../../shared/cap-reaper/README.md), `services/devmgr/src/ends.rs`), and it
-signals the control thread when an end a withdrawal waits for is done. The withdrawal is then *under
-way*: steps 1 to 4 have run, and the rest follow in later turns of the control loop. The room of the
+([shared/cap-reaper](../../../shared/cap-reaper/README.md), `services/devmgr/src/ends.rs`), in the
+fair class, below devmgr's level (that README's § The level), so a driver's copies keep no service
+from a CPU for longer than one call, and end later while services keep every CPU busy. It signals
+the control thread when an end a withdrawal waits for is done. The withdrawal is then *under way*:
+steps 1 to 4 have run, and the rest follow in later turns of the control loop. The room of the
 reaper's queue for every end a driver can owe is promised before the driver is started; a driver
 whose room cannot be had is not started, logged.
 

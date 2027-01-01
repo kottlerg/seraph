@@ -524,15 +524,18 @@ which vfsd then deletes, so that neither is in the other's subtree:
 To end an endpoint, vfsd revokes the receive half itself, one call that reaches
 the driver's one cap: a receive the driver waits in ends, and it can start no
 other, so from then on it takes no request on the endpoint, whatever caps on it
-still stand. One it took before may still finish. It hands both halves to its reaper
-([`shared/cap-reaper`](../../../shared/cap-reaper/README.md)), one thread that
-carries the revoke of each on in turns and deletes it. A call that waits on the
-endpoint fails when the receive half is deleted, and a cap a client holds is
+still stand. One it took before may still finish. It hands both halves to its
+reaper ([`shared/cap-reaper`](../../../shared/cap-reaper/README.md)), one thread
+that carries the revoke of each on in turns and deletes it. A call that waits on
+the endpoint fails when the receive half is deleted, and a cap a client holds is
 gone when the revoke of the clients' half has reached it. A client that derived
 a large tree so delays the other ends by one turn each time, and no request. The
-room for the end of both halves is promised before the endpoint is made, so an
-endpoint that exists can always be ended; a mount or a session's reach for which
-the heap has no such room fails.
+reaper makes those revokes in the fair class, below vfsd's level, so a tree
+keeps no service from a CPU for longer than one call ([shared/cap-reaper § The
+level](../../../shared/cap-reaper/README.md#the-level)). The room for the end of
+both halves is promised before the endpoint is made, so an endpoint that exists
+can always be ended; a mount or a session's reach for which the heap has no such
+room fails.
 
 A filesystem driver also derives what it likes, from a cap that came with a request
 vfsd relayed to it (§ Session endpoints), and a client can be the driver's accomplice.

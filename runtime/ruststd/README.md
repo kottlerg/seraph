@@ -401,22 +401,24 @@ if HEADROOM.failure_to_report() {     // once per run of refused top-ups
 ```
 
 - **`hold`** tops the pool up, through `fund_cspace_slot_budget` for `TOPUP_SLOTS`, when the
-  headroom is below `LOW_WATER` plus a page's slots or the growth budget below a page
-  (`syscall_abi::cspace_topup_pages`). One thread at a time reads and funds the pool; a thread that
-  finds another doing so goes on at once, so the mark is sized to cover every allocation the
-  process's threads make while one tops up. A refused top-up is retried at the next hold. `hold`
-  returns `false` when the headroom was short and its top-up was refused, and the result must be
-  used: a capability received by IPC takes a general slot while one is free and then a slot of the
-  IPC receive reserve, which the next top-up's own reply needs past the one exhaustion the slot
-  reserve above recovers, so after `false` an operation that receives capabilities goes on only
-  while `cspace_slot_headroom` covers what it receives, and otherwise fails as if refused for
-  memory. A caller whose intake it does not yet bound discards the result explicitly and says so
-  where it does. The body arena takes its pages from the same growth budget and lowers the capacity
-  by a page's slots for each, so the page beyond the mark covers the first arena page an operation
-  takes. No greater mark covers a second, since the headroom counts the free slots of pages the
-  `CSpace` already has, which hold no body: an operation that takes more than 31 bodies
-  (`CSPACE_BODIES_PER_PAGE`; many memory splits or derivations of range capabilities) holds again
-  before each 31 of them.
+  headroom is below `LOW_WATER` plus a page's slots or the growth budget below a page, or below the
+  pages `with_bodies` states (`syscall_abi::cspace_topup_pages_for`). One thread at a time reads and
+  funds the pool; a thread that finds another doing so goes on at once, so the mark is sized to
+  cover every allocation the process's threads make while one tops up. A refused top-up is retried
+  at the next hold. `hold` returns `false` when the headroom was short and its top-up was refused,
+  and the result must be used: a capability received by IPC takes a general slot while one is free
+  and then a slot of the IPC receive reserve, which the next top-up's own reply needs past the one
+  exhaustion the slot reserve above recovers, so after `false` an operation that receives
+  capabilities goes on only while `cspace_slot_headroom` covers what it receives, and otherwise
+  fails as if refused for memory. A caller whose intake it does not yet bound discards the result
+  explicitly and says so where it does. The body arena takes its pages from the same growth budget
+  and lowers the capacity by a page's slots for each, so the page beyond the mark covers the first
+  arena page an operation takes. No greater mark covers a second, since the headroom counts the free
+  slots of pages the `CSpace` already has, which hold no body.
+- **`with_bodies(n)`**, on the constructor, states the bodies the process's threads make between two
+  holds, for a service that makes more than 31 (`CSPACE_BODIES_PER_PAGE`; many memory splits or
+  derivations of range capabilities): `hold` then keeps the arena pages of `n` bodies as growth
+  budget, and their slots beyond `LOW_WATER`, in place of the one page.
 - **`failure_to_report`** answers `true` once per run of refused top-ups, to the first caller
   that asks, whichever thread's top-up was refused; a hold that finds the pool covered or tops it
   up ends the run. `hold` logs nothing, since a thread serving logd, or a driver logd writes

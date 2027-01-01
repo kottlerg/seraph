@@ -782,11 +782,21 @@ fn self_aspace() -> u64
     SELF_ASPACE.load(Ordering::Acquire)
 }
 
-/// Record memmgr's own `AddressSpace` cap and draw the arena base (ASLR,
-/// #39). Called once at boot, before any page is carved. A failed draw — a
-/// kernel-contract violation once the pool is seeded — degrades to the
-/// deterministic default base.
-fn ledger_init(self_aspace_cap: u64)
+/// memmgr's own `CSpace` cap, for the top-up inside a selection
+/// ([`restock_cspace`]). Set once at boot, before any other thread starts, and
+/// only read after.
+static SELF_CSPACE: AtomicU64 = AtomicU64::new(0);
+
+fn self_cspace() -> u64
+{
+    SELF_CSPACE.load(Ordering::Acquire)
+}
+
+/// Record memmgr's own `AddressSpace` and `CSpace` caps and draw the arena
+/// base (ASLR, #39). Called once at boot, before any page is carved. A failed
+/// draw — a kernel-contract violation once the pool is seeded — degrades to
+/// the deterministic default base.
+fn ledger_init(self_aspace_cap: u64, self_cspace: u64)
 {
     let low_base =
         match syscall::random_u64()
@@ -796,6 +806,7 @@ fn ledger_init(self_aspace_cap: u64)
             Err(_) => META_ARENA_BASE_DEFAULT,
         };
     SELF_ASPACE.store(self_aspace_cap, Ordering::Release);
+    SELF_CSPACE.store(self_cspace, Ordering::Release);
     let mut held = lock_ledger();
     let l = &mut *held;
     *l = Ledger::new(
@@ -940,10 +951,11 @@ fn merge(parent: u64, tail: u64) -> bool
 /// once more (services/memmgr/docs/memory-pool.md § Per-CPU caches), then
 /// releases the runs reserved for superpage windows' chunks in one pass over
 /// the chain of windows, [`RELEASE_WINDOWS`] windows at a time, the oldest
-/// first, with a selection after each batch (§ Superpage windows), so no
-/// reservation fails a draw the pool could meet, then rechecks the deferred
-/// runs, unless this section of G already has, and, when one moved to the
-/// pool, selects once more (§ Reclamation).
+/// first, with a top-up of memmgr's `CSpace` before each batch when it is
+/// short ([`restock_cspace`]) and a selection after it (§ Superpage windows),
+/// so no reservation fails a draw the pool could meet, then rechecks the
+/// deferred runs, unless this section of G already has, and, when one moved to
+/// the pool, selects once more (§ Reclamation).
 fn select(l: &mut MemLedger, want: u32, fit: Fit) -> Result<Grant, u64>
 {
     select_with(l, |l| select_pooled(l, want, fit))
@@ -1000,7 +1012,7 @@ fn select_with(
         // selection cannot reach: release them, a batch of windows at a time
         // in one pass over the chain of windows, until it is met (§ Superpage
         // windows).
-        if let Some(grant) = l.select_releasing(RELEASE_WINDOWS, &mut pick, Cuts)
+        if let Some(grant) = l.select_releasing(RELEASE_WINDOWS, &mut pick, restock_cspace, Cuts)
         {
             return Ok(grant);
         }
@@ -7832,6 +7844,22 @@ fn cspace_low_water() -> u64
         .saturating_add(per_thread.saturating_mul(RECEIVE_THREADS.load(Ordering::Relaxed)))
 }
 
+/// The bodies of memmgr's `CSpace` arena [`hold_cspace_headroom`] keeps growth
+/// budget for: one for every slot of [`CSPACE_LOW_WATER`], since a fault's run
+/// and a superpage window's release take splits alone, with no inner beside
+/// them, and for every receive thread the splits of a cache refill. The base
+/// covers one batch of [`RELEASE_WINDOWS`] windows' releases, 31 splits each;
+/// a pass of more restocks before each ([`restock_cspace`]). The slots cannot
+/// stand in for them: the headroom also counts the free slots of pages the
+/// `CSpace` already has, which hold no body.
+fn cspace_bodies() -> u64
+{
+    CSPACE_LOW_WATER.saturating_add(
+        u64::from(free_pool::CACHE_CHUNKS_MAX)
+            .saturating_mul(RECEIVE_THREADS.load(Ordering::Relaxed)),
+    )
+}
+
 /// Pool pages one top-up donates (`CSPACE_SLOTS_PER_PAGE` slots each).
 const CSPACE_TOPUP_PAGES: u32 = 16;
 
@@ -7848,11 +7876,11 @@ fn cspace_headroom(self_cspace: u64) -> u64
         .saturating_sub(syscall_abi::CSPACE_IPC_RECV_RESERVE)
 }
 
-/// Keep memmgr's `CSpace` above [`CSPACE_LOW_WATER`] general slots, with a page
-/// of growth budget beyond them for its body arena, by donating pool frames to
-/// its slot-page pool (`pool_donate`), so its own splits and derivations never
-/// meet an exhausted `CSpace` and its receives keep the IPC receive reserve
-/// (services/memmgr/docs/memory-pool.md § `CSpace` headroom). The donated pages
+/// Keep memmgr's `CSpace` above [`cspace_low_water`] general slots, with the
+/// arena pages of [`cspace_bodies`] bodies as growth budget beyond them, by
+/// donating pool frames to its slot-page pool (`pool_donate`), so its own
+/// splits and derivations never meet an exhausted `CSpace` and its receives
+/// keep the IPC receive reserve (services/memmgr/docs/memory-pool.md § `CSpace` headroom). The donated pages
 /// leave the free pool for good, like the metadata arena's: they stay in
 /// `pool_total` as memmgr-owned metadata. memmgr cannot ask anyone else for
 /// this memory, which is why it funds itself from its own pool. A failed top-up
@@ -7892,42 +7920,64 @@ fn sole_receiver_cspace_used(self_cspace: u64) -> Option<u64>
 /// Whether memmgr's own `CSpace` `self_cspace` is below the headroom
 /// [`hold_cspace_headroom`] keeps. Every grant's split takes a body from the
 /// arena as well as a slot, and the arena draws whole pages from the same
-/// growth budget, so a page of it is held beyond the slots
-/// (`syscall_abi::cspace_topup_pages`).
+/// growth budget, so the pages of [`cspace_bodies`] are held beyond the slots
+/// (`syscall_abi::cspace_topup_pages_for`).
 fn cspace_short(self_cspace: u64) -> bool
 {
     let budget = syscall::cap_info(self_cspace, syscall_abi::CAP_INFO_CSPACE_BUDGET).unwrap_or(0);
-    syscall_abi::cspace_topup_pages(cspace_headroom(self_cspace), budget, cspace_low_water()) != 0
+    syscall_abi::cspace_topup_pages_for(
+        cspace_headroom(self_cspace),
+        budget,
+        cspace_low_water(),
+        cspace_bodies(),
+    ) != 0
 }
 
 /// Grow memmgr's own `CSpace` `self_cspace` by a run from its pool
 /// ([`hold_cspace_headroom`]).
 fn top_up_cspace(l: &mut MemLedger, self_cspace: u64)
 {
-    let Ok(grant) =
+    if let Ok(grant) =
         select(l, CSPACE_TOPUP_PAGES, Fit::Contiguous).or_else(|_| select(l, 1, Fit::Contiguous))
-    else
     {
-        return;
-    };
+        donate_to_cspace(l, self_cspace, &grant);
+    }
+}
+
+/// Top memmgr's own `CSpace` up, when it is short, before a batch of a
+/// selection's window releases ([`select_with`]), under the selection's hold
+/// of G: the batch's splits find the slots and bodies they take, at most 248
+/// of each. The run comes from the free pool as it stands
+/// ([`select_pooled`]), where the batch before put chunks, so this selection
+/// starts no pass of its own.
+fn restock_cspace(l: &mut MemLedger)
+{
+    let cspace = self_cspace();
+    if cspace_short(cspace)
+        && let Ok(grant) = select_pooled(l, CSPACE_TOPUP_PAGES, Fit::Contiguous)
+            .or_else(|_| select_pooled(l, 1, Fit::Contiguous))
+    {
+        donate_to_cspace(l, cspace, &grant);
+    }
+}
+
+/// Donate `grant`'s one run to memmgr's own `CSpace` `self_cspace`, or return
+/// it to the pool when the kernel refuses it, without growing the arena
+/// ([`return_taken`]): a growth selects, and the selection this one can run
+/// inside would start again.
+fn donate_to_cspace(l: &mut MemLedger, self_cspace: u64, grant: &Grant)
+{
     let (outer, pages, phys) = grant.entries[0];
     if syscall::pool_donate(outer, self_cspace, u64::from(pages)).is_ok()
     {
-        l.add_own_pages(u64::from(pages));
+        l.add_cspace_pages(u64::from(pages));
         // The donation holds its own reference on the frame's Memory object;
         // the outer cap's slot is returned.
         let _ = syscall::cap_delete(outer);
     }
     else
     {
-        insert_run(
-            l,
-            FreeRun {
-                cap_slot: outer,
-                page_count: u64::from(pages),
-                phys_base: phys,
-            },
-        );
+        return_taken(l, outer, pages, phys);
     }
 }
 
@@ -8140,10 +8190,10 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
         syscall::system_info(syscall_abi::SystemInfoType::CpuCount as u64).unwrap_or(1),
     );
 
-    // The ledger maps arena and index pages into memmgr's own AS; record the
-    // cap and draw the arena base before the first run is ingested (whose
-    // insert carves the first arena page).
-    ledger_init(startup.self_aspace);
+    // The ledger maps arena and index pages into memmgr's own AS and tops up
+    // its CSpace; record the caps and draw the arena base before the first run
+    // is ingested (whose insert carves the first arena page).
+    ledger_init(startup.self_aspace, startup.self_cspace);
     // The disk tier's per-boot key, drawn before any request can use it.
     disk::init();
 

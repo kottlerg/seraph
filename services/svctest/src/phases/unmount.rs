@@ -32,6 +32,7 @@
 //! svctest's cwd set to it, as the phases before them found it.
 
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
+use std::os::seraph::thread::BuilderExt;
 use std::os::seraph::{current_ipc_buf, startup_info};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -41,6 +42,7 @@ use ipc::gate::{Refusal, refusal_of};
 use crate::bootstrap::Caps;
 use crate::ipc_util::fs::{fs_open, fs_read_memory};
 use crate::ipc_util::ns::ns_lookup;
+use crate::phases::destroy_share::MEASURE_LEVEL;
 use crate::phases::logd_restart::contains;
 use crate::phases::progress::Progress;
 use crate::runner::Phase;
@@ -261,6 +263,95 @@ pub(super) fn derive_many(cap: u64, rights: u64, count: usize, phase: &str) -> V
                 .unwrap_or_else(|e| panic!("{phase}: copy {n} of a client's cap ({e})"))
         })
         .collect()
+}
+
+/// Copies [`assert_copies_end_apart`] is given a round: a revoke to their end
+/// takes at least 64 calls of at most 256 capabilities each
+/// (core/kernel/docs/syscalls.md § `SYS_CAP_REVOKE`), where a request of the
+/// server's makes one.
+pub(super) const TREE: usize = 16_384;
+
+/// Slots a phase that derives [`TREE`] copies takes beside them.
+const CSPACE_MARGIN: u64 = 64;
+
+/// Room in svctest's `CSpace` for `count` copies and what their phase takes beside
+/// them.
+pub(super) fn fund_copies(count: usize, phase: &str)
+{
+    assert!(
+        std::os::seraph::fund_cspace_slot_budget(
+            std::os::seraph::startup_info().self_cspace,
+            CSPACE_MARGIN.saturating_add(count as u64)
+        ),
+        "{phase}: funding svctest's CSpace for {count} copies"
+    );
+}
+
+/// Copies between two that [`assert_copies_end_apart`] reads: the most one
+/// call ends, so the reads take a small part of the time the copies' end does.
+const SAMPLE_STEP: usize = 256;
+
+/// The most rounds of [`assert_copies_end_apart`]. One round in which the
+/// copies outlive the reply is enough: a host that takes the reading thread's
+/// CPU away for a round only adds rounds, and a server that ends the copies
+/// before its client runs leaves none in any.
+const APART_ROUNDS: u64 = 16;
+
+/// At most one part in this many of the copies read may have ended at the
+/// reply.
+const ENDED_SHARE: usize = 4;
+
+/// Assert that a server answers the request that ends a client's cap while
+/// most of the [`TREE`] copies the client derived from it still stand, and that
+/// every one ends after it. `request` derives the copies of its round, makes the
+/// request and returns them once it is answered, with how long the answer took
+/// and what `settle` takes when they have ended. Both run at [`MEASURE_LEVEL`],
+/// the lowest strict-priority level: on a machine of one CPU a server that ends
+/// the copies on any thread above it, whichever answered, has ended all of them
+/// when `request` returns.
+pub(super) fn assert_copies_end_apart<T: 'static>(
+    phase: &'static str,
+    mut request: impl FnMut(u64) -> (Vec<u64>, Duration, T) + Send + 'static,
+    mut settle: impl FnMut(u64, T) + Send + 'static,
+)
+{
+    let read = TREE.div_ceil(SAMPLE_STEP);
+    let (ended, rounds) = std::thread::Builder::new()
+        .spawn_at_priority(MEASURE_LEVEL, move || {
+            let (mut ended, mut round) = (read, 0);
+            while round < APART_ROUNDS && ended.saturating_mul(ENDED_SHARE) > read
+            {
+                round = round.saturating_add(1);
+                let (copies, answered, rest) = request(round);
+                let begun = Instant::now();
+                let gone = copies
+                    .iter()
+                    .take(TREE)
+                    .step_by(SAMPLE_STEP)
+                    .filter(|&&copy| !is_live(copy))
+                    .count();
+                ended = ended.min(gone);
+                assert_copies_end(&copies, phase);
+                std::os::seraph::log!(
+                    "{phase}: round {round}: answered after {} us, the last copy ended {} us later",
+                    answered.as_micros(),
+                    begun.elapsed().as_micros()
+                );
+                settle(round, rest);
+            }
+            (ended, round)
+        })
+        .unwrap_or_else(|e| panic!("{phase}: spawning the measuring thread failed: {e}"))
+        .join()
+        .unwrap_or_else(|_| panic!("{phase}: the measuring thread panicked"));
+    std::os::seraph::log!(
+        "{phase}: {TREE} copies, {ended} of the {read} read ended at the reply, in {rounds} rounds"
+    );
+    assert!(
+        ended.saturating_mul(ENDED_SHARE) <= read,
+        "{phase}: {ended} of {read} copies read had ended at the reply, more than one part in \
+         {ENDED_SHARE}, in each of {rounds} rounds: the client waited for their end"
+    );
 }
 
 /// Whether `copy`, a cap of svctest's, still names what it was derived from.

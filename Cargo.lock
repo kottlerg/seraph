@@ -85,6 +85,7 @@ version = "0.1.8"
 name = "cap-reaper"
 version = "0.1.8"
 dependencies = [
+ "ipc",
  "syscall",
  "syscall-abi",
 ]

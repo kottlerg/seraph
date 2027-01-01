@@ -155,7 +155,7 @@ services/svctest/
         ├── devmgr.rs          # Block, shutdown, bind, class-kind deny; the registry's gate;
         │                      #   input ordinal; on-demand driver bind; DMA confinement and
         │                      #   the DMA endpoint's gate; MSI delivery, forge, churn, and
-        │                      #   release
+        │                      #   release, with the CPU left to a thread below devmgr
         ├── acpi.rs            # acpid's results read from devmgr (`acpi_host_bridges`); the
         │                      #   `ACPI_AUTHORITY` gate (`acpi_authority_deny`); acpid's
         │                      #   request gate (`acpid_gate`)
@@ -307,7 +307,8 @@ services/svctest/
         │                      #   many grants' regions, unregistration, a killed child's
         │                      #   registration ended, devmgr suspended with a map and an unmap
         │                      #   outstanding, one grant's backlog delaying no other,
-        │                      #   a retire ending its holder's caps
+        │                      #   a retire ending its holder's caps, and one that does not
+        │                      #   wait for what was derived from them
         ├── app_read.rs        # procmgr's read of an app's file by its seal: a program file
         │                      #   returned as stored, an unlisted name refused, each refusal
         │                      #   fixture refused as its defect says, and more seals than
@@ -431,12 +432,13 @@ services/svctest/
         ├── vfsd_sessions.rs   # vfsd's session-minter labels on `vfsd.sessions.test`: a session's
         │                      #   open, its refusals and its end, the dead caps of an ended
         │                      #   session, a receive side revoked with a call queued, a session's
-        │                      #   walks while a driver is silent, its roots (a
-        │                      #   synthetic node, an anchor and vfsd's refusals on it, an owner
-        │                      #   directory's first and second session), the anchors of one
-        │                      #   session and the sessions of vfsd to their bounds,
-        │                      #   `RESET_SESSIONS`, and the owners watch across an unmount
-        │                      #   and remount of `/data/owners`
+        │                      #   end that does not wait for what was derived from its caps
+        │                      #   nor for all of another session's, a session's walks while a
+        │                      #   driver is silent, its roots (a synthetic node, an anchor and
+        │                      #   vfsd's refusals on it, an owner directory's first and second
+        │                      #   session), the anchors of one session and the sessions of
+        │                      #   vfsd to their bounds, `RESET_SESSIONS`, and the owners watch
+        │                      #   across an unmount and remount of `/data/owners`
         ├── vfsd_relay_caps.rs # The end of a cap vfsd lent the `/esp` driver, which derived more
         │                      #   from it than one revoke call ends and did not answer: the
         │                      #   relaying thread makes one call, and vfsd's reaper the rest

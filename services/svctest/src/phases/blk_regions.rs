@@ -57,6 +57,11 @@
 //!   runs included: none is served after it. A second retire is refused
 //!   `OUT_OF_BOUNDS`. The range registered again is a new grant, which
 //!   registers a region, and the phase retires it at its end.
+//!
+//! `blk_grant_copies_end_apart`: a client derives [`TREE`] caps from its
+//! partition cap, and the retire of its grant is answered while most of them
+//! still stand, so their end keeps no thread below the driver's level from the CPU
+//! (`unmount::assert_copies_end_apart`). Every one ends after it.
 
 use std::cell::RefCell;
 use std::os::seraph::{current_ipc_buf, startup_info};
@@ -70,15 +75,22 @@ use ipc::{IpcMessage, blk_errors, blk_labels};
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
 use crate::phases::progress::Progress;
+use crate::phases::unmount::{TREE, assert_copies_end_apart, derive_many, fund_copies};
 use crate::runner::Phase;
 use crate::suspend::Suspended;
 
 pub fn phases() -> &'static [Phase]
 {
-    &[Phase {
-        name: "blk_regions",
-        run: blk_regions_phase,
-    }]
+    &[
+        Phase {
+            name: "blk_regions",
+            run: blk_regions_phase,
+        },
+        Phase {
+            name: "blk_grant_copies_end_apart",
+            run: grant_copies_end_apart_phase,
+        },
+    ]
 }
 
 /// Byte offset on the disk of the scratch partition: past the GPT's entry
@@ -1758,6 +1770,28 @@ fn retire_ends_the_holder(disk: u64, scratch: &Scratch)
     .unwrap_or_else(|label| panic!("blk_regions: a region on the new grant refused ({label:#x})"));
     region.unregister("region on the new grant");
     end_scratch(&again, "the retire of the new grant");
+}
+
+/// See the module documentation.
+fn grant_copies_end_apart_phase(caps: &Caps)
+{
+    let phase = "blk_grant_copies_end_apart";
+    assert_ne!(caps.block_class, 0, "{phase}: no devmgr.class.block seed");
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let disk = unsafe { ipc::first_device(caps.block_class, current_ipc_buf()) }
+        .unwrap_or_else(|e| panic!("{phase}: QUERY_DEVICE on the block class ({e:?})"));
+    fund_copies(TREE, phase);
+    let retire_grant = move |_| {
+        let scratch = scratch_partition(disk);
+        let mut copies = derive_many(scratch.cap, syscall::RIGHTS_EP_SEND, TREE, phase);
+        let asked = Instant::now();
+        end_scratch(&scratch, "the retire of a grant with many copies");
+        let answered = asked.elapsed();
+        copies.push(scratch.cap);
+        (copies, answered, ())
+    };
+    assert_copies_end_apart(phase, retire_grant, |_, ()| ());
+    let _ = syscall::cap_delete(disk);
 }
 
 /// Retire `scratch` and delete its grant cap. The driver ends the partition

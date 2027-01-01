@@ -351,6 +351,7 @@ mod tests
 
     use super::*;
     use crate::cap::object::ObjectType;
+    use crate::cap::object::tests::while_queued_for_teardown;
     use crate::host::arch::with_interrupts;
     use crate::ipc::source::Source;
     use crate::ipc::wait_set::{WaitSetState, waitset_add, waitset_try_wait};
@@ -387,6 +388,7 @@ mod tests
                             NonNull::dangling(),
                         ),
                         state: null_mut(),
+                        deferred_next: null_mut(),
                     },
                     state: NotificationState::new(),
                 }));
@@ -649,5 +651,27 @@ mod tests
         // SAFETY: the state lives for ever, and one thread uses it.
         let mark = unsafe { &*bench.sigs[0] }.unfinished.mark;
         assert_eq!(mark, Mark::Unlisted);
+    }
+
+    // Defect guarded: a list that reads the teardown's link as a live count, which
+    // corrupts the link and lists an object that is then freed.
+    #[test]
+    fn a_notification_queued_for_its_teardown_is_not_listed()
+    {
+        let bench = Bench::new();
+        for _ in 0..3
+        {
+            bench.joins_and_times_out(0);
+        }
+        let object = object_of(bench.sigs[0]);
+        // SAFETY: the object lives for ever.
+        assert_eq!(unsafe { object.as_ref() }.dec_ref(), 0);
+        let signal = || {
+            assert_eq!(bench.signal(0), None);
+            assert!(bench.list.is_empty());
+        };
+        // SAFETY: the last reference is gone, and the object is on no stack.
+        unsafe { while_queued_for_teardown(object, signal) };
+        assert_eq!(bench.references(0), 0);
     }
 }

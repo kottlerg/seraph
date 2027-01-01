@@ -297,14 +297,16 @@ impl KernelObjectHeader
     /// an object reached through a pointer no reference backs, but whose
     /// storage something else keeps from being freed: a thread's address
     /// space, read under the thread's `sched_lock` while the thread is not
-    /// `Exited` (`sched::pin_thread_aspace`), or a `CSpace`'s wrapper, the
+    /// `Exited` (`sched::pin_thread_aspace`), a `CSpace`'s wrapper, the
     /// `CSpace` resolved through the registry under `DERIVATION_LOCK` (an IPC
-    /// transfer that grows its receiver). A count of zero means the object's last
-    /// reference is gone and its teardown has begun or is about to, so the pin
-    /// is refused rather than revive it; a dealloc cascade keeps the link of an
-    /// address space it queues outside the count, so the count reads zero
-    /// until the space is freed ([`CascadeStack`]). The pin is bounded like every syscall
-    /// pin (one per thread in a syscall), so no ceiling check is made.
+    /// transfer that grows its receiver), or the notification the kernel log is
+    /// bound to, under the binding's lock (`ipc::interrupt_signals`). A count of
+    /// zero means the object's last reference is gone and its teardown has begun
+    /// or is about to, so the pin is refused rather than revive it; a dealloc
+    /// cascade and the reaper's queue keep the link of an object of these types
+    /// outside the count, so the count reads zero until the object is freed
+    /// ([`CascadeStack`]). Syscall pins are one per thread in a syscall, and the
+    /// CPUs' lists hold one on a notification, so no ceiling check is made.
     ///
     /// Returns whether the reference was taken.
     pub fn inc_ref_if_live(&self) -> bool
@@ -318,8 +320,9 @@ impl KernelObjectHeader
             {
                 return false;
             }
-            // Slot references stop at REF_COUNT_LIMIT and pins are one per
-            // thread in a syscall, so the add never saturates.
+            // Slot references stop at REF_COUNT_LIMIT, pins are one per thread
+            // in a syscall, and the CPUs' lists hold one, so the add never
+            // saturates.
             match self.ref_count.compare_exchange_weak(
                 cur,
                 cur.saturating_add(1),
@@ -2806,9 +2809,14 @@ unsafe impl Sync for EndpointObject {}
 pub struct NotificationObject
 {
     pub header: KernelObjectHeader,
-    /// Pointer to the notification's mutable state, inline in the same retype
-    /// slot.
+    /// Pointer to the notification's mutable state, inline at
+    /// `wrapper + size_of::<NotificationObject>()` (32) in the same retype slot.
     pub state: *mut crate::ipc::notification::NotificationState,
+    /// As [`ThreadObject::deferred_next`]. The link is here and not in the
+    /// header because the kernel log's signal reaches the count of a notification
+    /// that the log is bound to, which holds no reference, through
+    /// [`KernelObjectHeader::inc_ref_if_live`] while the notification is queued.
+    pub deferred_next: *mut KernelObjectHeader,
 }
 
 // SAFETY: NotificationObject is accessed only under the scheduler lock.
@@ -3246,9 +3254,12 @@ const CASCADE_LINK_BITS: u32 = 56;
 /// through [`KernelObjectHeader::inc_ref_if_live`], which refuses only a count
 /// of 0. A link in the count would read as a live count there, and the pin
 /// would both corrupt the link and revive an object whose teardown is under
-/// way. A `Thread` and an `Endpoint` have one too: the reaper's queue, which is
-/// linked through the same words ([`crate::cap::reaper`]), can hold an endpoint
-/// that still has references.
+/// way. A `Notification` keeps its link in its wrapper for the same reason
+/// ([`NotificationObject::deferred_next`]): the kernel log's binding names it
+/// with no reference, and a CPU's list pins it through that
+/// (`ipc::interrupt_signals`). A `Thread` and an `Endpoint` have one too: the
+/// reaper's queue, which is linked through the same words
+/// ([`crate::cap::reaper`]), can hold an endpoint that still has references.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CascadeStack
 {
@@ -3315,8 +3326,8 @@ impl CascadeStack
     }
 
     /// Where `obj` keeps its link outside its header: the `deferred_next` of an
-    /// `AddressSpace`, a `CSpace`, a `Thread` and an `Endpoint`, which one stack
-    /// or queue uses at a time (the reaper's queue hands its objects to
+    /// `AddressSpace`, a `CSpace`, a `Thread`, an `Endpoint` and a
+    /// `Notification`, which one stack or queue uses at a time (the reaper's queue hands its objects to
     /// [`dealloc_object`] only after taking them). `None` for every other type,
     /// whose link is in its header.
     ///
@@ -3347,12 +3358,15 @@ impl CascadeStack
             ObjectType::Endpoint => Some(unsafe {
                 core::ptr::addr_of_mut!((*raw.cast::<EndpointObject>()).deferred_next)
             }),
+            // SAFETY: as above.
+            ObjectType::Notification => Some(unsafe {
+                core::ptr::addr_of_mut!((*raw.cast::<NotificationObject>()).deferred_next)
+            }),
             ObjectType::Memory
             | ObjectType::Mmio
             | ObjectType::Interrupt
             | ObjectType::IoPort
             | ObjectType::SchedControl
-            | ObjectType::Notification
             | ObjectType::EventQueue
             | ObjectType::WaitSet
             | ObjectType::SbiControl
@@ -3453,9 +3467,9 @@ impl CascadeStack
     /// owner" is a `CSpace` wrapper's arena pages' `owner` back-pointer, used
     /// only for the wrapper's `cs_pool.lock` and `arena_free`
     /// (`free_arena_chunk`), never its header; and the bound
-    /// threads of an `AddressSpace` or a `CSpace`, whose pointer reaches only
-    /// its count, through [`KernelObjectHeader::inc_ref_if_live`], which the
-    /// stack leaves at 0.
+    /// threads of an `AddressSpace` or a `CSpace` and the kernel log's binding of
+    /// a `Notification`, whose pointer reaches only its count, through
+    /// [`KernelObjectHeader::inc_ref_if_live`], which the stack leaves at 0.
     pub(super) unsafe fn push(&mut self, obj: NonNull<KernelObjectHeader>)
     {
         // SAFETY: caller contract (a live header).
@@ -3463,9 +3477,9 @@ impl CascadeStack
         debug_assert_eq!(refs, 0, "cascade: pushed object is still referenced");
         // SAFETY: caller contract: the link fields are ours alone; the other
         // references it allows, a `CSpace` wrapper's arena-page `owner`
-        // back-pointer and the bound threads of an `AddressSpace` or a
-        // `CSpace`, never write them, and those two keep their link out of
-        // their count.
+        // back-pointer, the bound threads of an `AddressSpace` or a `CSpace`,
+        // and the log's binding of a `Notification`, never write them, and those
+        // three types keep their link out of their count.
         unsafe { Self::write_next(obj, self.top) };
         if self.top.is_none()
         {
@@ -4876,7 +4890,7 @@ unsafe fn free_thread(ptr: NonNull<KernelObjectHeader>, stack: &mut CascadeStack
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-pub(super) mod tests
+pub(crate) mod tests
 {
     // A dying CSpace frees its threads' port-binding tables by a walk of every
     // live thread, and makes that walk only while it counts a table out of its
@@ -5243,6 +5257,7 @@ pub(super) mod tests
             core::mem::offset_of!(CSpaceKernelObject, deferred_next),
             core::mem::offset_of!(ThreadObject, deferred_next),
             core::mem::offset_of!(EndpointObject, deferred_next),
+            core::mem::offset_of!(NotificationObject, deferred_next),
         ];
         let mut end = 0;
         let mut i = 0;
@@ -5307,6 +5322,29 @@ pub(super) mod tests
         let header = unsafe { core::ptr::addr_of_mut!((*raw).header) };
         // SAFETY: `header` is the address of a field of a live object, so it is non-null.
         unsafe { NonNull::new_unchecked(header) }
+    }
+
+    /// Run `f` while `obj` is on a cascade stack, with an object beneath it, so
+    /// that its link names one.
+    ///
+    /// # Safety
+    /// As for [`CascadeStack::push`].
+    pub(crate) unsafe fn while_queued_for_teardown(
+        obj: NonNull<KernelObjectHeader>,
+        f: impl FnOnce(),
+    )
+    {
+        let beneath = alloc_models(&[ObjectType::WaitSet], &[0]);
+        let mut stack = CascadeStack::new();
+        // SAFETY: an unreferenced model header with a raw source, queued once.
+        unsafe { stack.push(model_header(beneath[0])) };
+        // SAFETY: contract.
+        unsafe { stack.push(obj) };
+        f();
+        assert_eq!(stack.pop(), Some(obj));
+        assert_eq!(stack.pop(), Some(model_header(beneath[0])));
+        assert_eq!(stack.pop(), None);
+        free_models(beneath);
     }
 
     /// Reclaim the objects [`alloc_models`] returned.
@@ -5627,16 +5665,21 @@ pub(super) mod tests
         assert_eq!(CascadeStack::decode(0), None);
     }
 
-    // Defect guarded: a queued address space or CSpace whose count word holds
-    // its cascade link, so a pin that reaches it through a pointer that holds no
-    // reference (a bound thread's space, `sched::pin_thread_aspace`; a message's
-    // receiver, `syscall::ipc::ReceiverPin`) reads the link as a live count,
+    // Defect guarded: a queued address space, CSpace or notification whose count
+    // word holds its cascade link, so a pin that reaches it through a pointer that
+    // holds no reference (a bound thread's space, `sched::pin_thread_aspace`; a
+    // message's receiver, `syscall::ipc::ReceiverPin`; the kernel log's reader,
+    // `ipc::interrupt_signals`) reads the link as a live count,
     // takes a reference on an object whose teardown is under way, and corrupts
     // the link.
     #[test]
-    fn a_queued_address_space_and_cspace_refuse_a_live_pin()
+    fn a_queued_object_that_a_pin_can_reach_refuses_it()
     {
-        for ty in [ObjectType::AddressSpace, ObjectType::CSpaceObj]
+        for ty in [
+            ObjectType::AddressSpace,
+            ObjectType::CSpaceObj,
+            ObjectType::Notification,
+        ]
         {
             let objects = alloc_models(&[ObjectType::WaitSet, ty, ObjectType::WaitSet], &[0; 3]);
             let mut stack = CascadeStack::new();

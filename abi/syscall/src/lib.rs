@@ -174,7 +174,7 @@ pub const fn retype_class_bytes(bytes: u64) -> u64
 }
 
 /// Raw retype debit of one `Notification`, in bytes.
-pub const NOTIFICATION_RETYPE_BYTES: u64 = 80;
+pub const NOTIFICATION_RETYPE_BYTES: u64 = 88;
 
 /// Largest member capacity of a `WaitSet` (`SYS_CAP_CREATE` arg3 is
 /// in `1..=WAIT_SET_MAX_MEMBERS`).

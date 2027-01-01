@@ -80,7 +80,7 @@ unsafe impl Send for NotificationState {}
 unsafe impl Sync for NotificationState {}
 
 // Pins the retype-slot budget assumed by `cap::retype::dispatch_for(Notification)`:
-// `NOTIFICATION_RAW_BYTES` (the 24 B `NotificationObject` wrapper plus this state,
+// `NOTIFICATION_RAW_BYTES` (the 32 B `NotificationObject` wrapper plus this state,
 // asserted equal in `cap::retype` to the ABI `NOTIFICATION_RETYPE_BYTES` that
 // `dispatch_for` and `cap::object::source_bytes` charge) must fit BIN_128
 // (128 B). Catches a future field addition that would overflow the bin.

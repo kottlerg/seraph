@@ -629,12 +629,14 @@ reference, so no teardown runs nested in another on its CPU.
 **The stack of what is left** (`CascadeStack`) is linked through the objects' own headers: an object
 on it has a reference count of 0, so its `ref_count` and the header's three padding bytes hold the
 link to the next, while the type and `ancestor` fields its teardown reads stay intact, and the link
-is cleared when it is popped. Four types keep their link in their wrapper's `deferred_next` instead
+is cleared when it is popped. Five types keep their link in their wrapper's `deferred_next` instead
 (`CascadeStack::outside_link`), because their count can be read while they are queued, and a link in
 it would read as a live count. A thread still bound to a queued `AddressSpace` reaches the space's
 count through `pin_thread_aspace` ([§ Kernel Object Reference
 Counting](#kernel-object-reference-counting), "Thread address-space pins"), an IPC transfer reaches
-a queued `CSpace`'s through the registry when it pins its receiver's (`ReceiverPin`), and an
+a queued `CSpace`'s through the registry when it pins its receiver's (`ReceiverPin`), the kernel
+log's signal reaches a queued `Notification`'s through the log's binding
+([wait-protocol.md](wait-protocol.md) § An Event in an Interrupt), and an
 `Endpoint` can go to the reaper with a live reference ([§ Reaper](#reaper)); a `Thread` has the
 field too, so every type the reaper stops threads for has it. An object reaches zero once, so only
 the call that took it there queues it, at most once at a time, and the stack holds any number of
@@ -1138,8 +1140,9 @@ pub struct KernelObjectHeader
     /// The high 24 bits of the link while the object is queued on a dealloc
     /// cascade or for the reaper (its low 32 bits sit in `ref_count`, whose
     /// count is then 0); zero at every other time. An `AddressSpace`, a
-    /// `CSpace`, a `Thread` and an `Endpoint` keep the link in their wrapper's
-    /// `deferred_next` instead, and neither field ever holds one of theirs.
+    /// `CSpace`, a `Thread`, an `Endpoint` and a `Notification` keep the link in
+    /// their wrapper's `deferred_next` instead, and neither field ever holds one
+    /// of theirs.
     cascade_link_hi: [u8; 3],
     /// The Memory object this object's bytes were retyped from.
     ancestor: AtomicPtr<KernelObjectHeader>,

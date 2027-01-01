@@ -66,9 +66,9 @@
 //! no thread of the fair class runs ahead of, and the phase allows nothing for
 //! it. Under the CPU-bound load the phase causes little: the record readers
 //! below, and the output of the probe's own log lines, by the serial driver and
-//! by logdisk's writes through vfsd, the filesystem driver and virtio-blk. The
-//! start of a boot server is not little, and the phase keeps it out. An earlier
-//! phase that held memory critical had oomd stop the boot servers, and sessiond
+//! by logdisk's writes through the filesystem driver and virtio-blk. The start
+//! of a boot server is not little, and the phase keeps it out. An earlier phase
+//! that held memory critical had oomd stop the boot servers, and sessiond
 //! starts each again 10 s later. The start makes two processes, the session's
 //! view service and its leader, in procmgr and the services its load reads
 //! through, all at strict-priority levels: on a riscv64 debug boot at one CPU,
@@ -314,11 +314,11 @@ const REPLY_WAIT_MS: u64 = QUEUE_TURN_MS;
 /// not excuse: the two waits ([`LOGD_AWAY_MS`], [`REPLY_WAIT_MS`], 316 ms),
 /// and a quarter more for the terms the bound adds that this layout does not
 /// count in turns: the work of the queued requests, the switches, the RT work
-/// on the two CPUs (the record readers' wakes, and the drivers and filesystem
-/// services that write logd's output), and the host time the late-tick
-/// record does not show, a period at most of each hold. A hold that ends while
-/// its CPU runs in the kernel is counted in no term: a call it delays past the
-/// bound fails the phase as a timing failure (the module documentation).
+/// on the two CPUs (the record readers' wakes, and the drivers that write
+/// logd's output, the filesystem driver among them), and the host time the
+/// late-tick record does not show, a period at most of each hold. A hold that
+/// ends while its CPU runs in the kernel is counted in no term: a call it
+/// delays past the bound fails the phase as a timing failure (the module documentation).
 const LOGD_CALL_BOUND: Duration =
     Duration::from_millis((LOGD_AWAY_MS + REPLY_WAIT_MS) + (LOGD_AWAY_MS + REPLY_WAIT_MS) / 4);
 

@@ -260,13 +260,11 @@ fn run_waves(
             .with_context(|| format!("creating --save-logs dir {}", dir.display()))?;
     }
     // What the image is, so that each run can tell whether the copy it boots
-    // is of the same one.
-    let stamp = built_from::stamp(&ctx.sysroot);
-    // A saved log names the commit its run counts at, if it does.
-    let commit = args
-        .save_logs
-        .as_ref()
-        .and_then(|_| built_from::image_at(ctx).commit().map(str::to_owned));
+    // is of the same one, and the commit its run counts at, if it does, which
+    // a saved log names.
+    let (stamp, at) = run_record::admitted_image(ctx);
+    let commit = at.commit().map(str::to_owned);
+    let own = run_record::command_line(&ctx.root);
     let execution = args.launch.execution();
     let accel = execution.accel(args.launch.arch).name();
 
@@ -352,7 +350,7 @@ fn run_waves(
             let qemu_binary = qemu_binary.clone();
             let save_logs = args.save_logs.clone();
             let commit = commit.clone();
-            let stamp = stamp.clone();
+            let (stamp, own) = (stamp.clone(), own.clone());
             let sysroot = ctx.sysroot.clone();
             let symbols = ctx.symbols_dir();
 
@@ -379,7 +377,8 @@ fn run_waves(
                 // A build removes the stamp before it changes the sysroot,
                 // and a pack adds itself to it, so the same one after the
                 // copies means they are of the image it describes.
-                let same_image = built_from::stamp(&sysroot) == stamp;
+                let now = built_from::stamp(&sysroot);
+                let same_image = built_from::same_image(stamp.as_ref(), now.as_ref(), &own);
                 if !same_image
                 {
                     run_record::counts_nowhere("the image was built again while it ran");

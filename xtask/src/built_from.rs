@@ -371,11 +371,27 @@ fn push_new(commands: &mut Vec<String>, command: String)
     }
 }
 
-/// Where a boot of the sysroot's images counts: at the commit they were built
-/// from, when the tree of the command that boots them is the same build.
-pub fn image_at(ctx: &BuildContext) -> At
+/// Whether the sysroot's image is the one `first` describes when its stamp is
+/// `now`, for the command line `own`, whose own packs change nothing another
+/// run of it would not. A build under way leaves no stamp, and no stamp says
+/// what an image is.
+pub fn same_image(first: Option<&Stamp>, now: Option<&Stamp>, own: &str) -> bool
 {
-    stamp(&ctx.sysroot).map_or_else(
+    let packs = |stamp: &Stamp| -> Vec<String> {
+        let packs = stamp.packs.iter();
+        packs.filter(|pack| *pack != own).cloned().collect()
+    };
+    first.zip(now).is_some_and(|(first, now)| {
+        (&first.at, &first.builds) == (&now.at, &now.builds) && packs(first) == packs(now)
+    })
+}
+
+/// Where a boot of the sysroot's images counts, `stamp` being the sysroot's:
+/// at the commit they were built from, when the tree of the command that boots
+/// them is the same build.
+pub fn image_at(ctx: &BuildContext, stamp: Option<&Stamp>) -> At
+{
+    stamp.map_or_else(
         || At::Nowhere("its sysroot has no build stamp; build it again".to_owned()),
         |stamp| {
             join(
@@ -455,6 +471,12 @@ pub(crate) mod tests
         }
     }
 
+    /// Where a boot of `ctx`'s sysroot counts as it is now.
+    fn boots_at(ctx: &BuildContext) -> At
+    {
+        image_at(ctx, stamp(&ctx.sysroot).as_ref())
+    }
+
     /// Build `ctx`'s sysroot, as `xtask build` stamps it.
     fn build(ctx: &BuildContext, installs: Installs, command: &str)
     {
@@ -498,20 +520,47 @@ pub(crate) mod tests
         let repo = Repo::new("image");
         let ctx = repo.ctx();
         let built = repo.commit();
-        assert!(image_at(&ctx).reason().unwrap().contains("no build stamp"));
+        assert!(boots_at(&ctx).reason().unwrap().contains("no build stamp"));
         build(&ctx, Installs::Every, "build");
-        assert_eq!(image_at(&ctx), At::Commit(built.clone()));
+        assert_eq!(boots_at(&ctx), At::Commit(built.clone()));
         // Markdown committed since: the image's commit still.
         repo.put("notes.md", "two\n");
         repo.commit();
-        assert_eq!(image_at(&ctx), At::Commit(built));
+        assert_eq!(boots_at(&ctx), At::Commit(built));
         repo.put("lib.rs", "// edited\n");
         let edited = repo.commit();
-        let reason = image_at(&ctx);
+        let reason = boots_at(&ctx);
         assert!(
             reason.reason().unwrap().contains(short(&edited)),
             "{reason:?}"
         );
+    }
+
+    // Defect caught: an image another command built or packed while a run
+    // waited to copy it, taken for the one the run was admitted with; a build
+    // under way at both reads among them.
+    #[test]
+    fn an_image_is_the_same_by_its_stamp_but_for_the_runs_own_packs()
+    {
+        let image = |builds: &[&str], packs: &[&str]| Stamp {
+            at: At::Commit("abc".to_owned()),
+            builds: builds.iter().map(|b| (*b).to_owned()).collect(),
+            packs: packs.iter().map(|p| (*p).to_owned()).collect(),
+        };
+        let first = image(&["build"], &["mkdisk"]);
+        let same = |now: Option<&Stamp>| same_image(Some(&first), now, "run");
+        assert!(same(Some(&first)));
+        assert!(same(Some(&image(&["build"], &["mkdisk", "run"]))));
+        assert!(!same(Some(&image(
+            &["build"],
+            &["mkdisk", "mkdisk --ubench"]
+        ))));
+        assert!(!same(Some(&image(&["build --release"], &["mkdisk"]))));
+        let mut moved = first.clone();
+        moved.at = At::Commit("def".to_owned());
+        assert!(!same(Some(&moved)));
+        assert!(!same(None));
+        assert!(!same_image(None, None, "run"));
     }
 
     // Defect caught: a stamp a failed build leaves, which would count a run of

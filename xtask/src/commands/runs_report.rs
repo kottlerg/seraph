@@ -400,7 +400,8 @@ fn row(record: &Record, replaced: Option<&str>) -> String
         facts.push(
             match (record.alone, record.beside)
             {
-                (true, _) => "`--alone`",
+                (true, true) => "`--alone`, but not alone: another QEMU ran beside it",
+                (true, false) => "`--alone`",
                 (false, true) => "beside another QEMU",
                 (false, false) => "no other QEMU seen",
             }
@@ -673,6 +674,12 @@ mod tests
         assert_eq!(standing(vec![hang(true), pass(2)]), ["1-7"]);
         assert_eq!(standing(vec![hang(false), alone.clone()]), ["1-7"]);
         assert_eq!(standing(vec![hang(true), alone.clone()]), [""; 0]);
+        // One whose own QEMUs ran side by side was not alone, and says so.
+        let mut crowded = alone.clone();
+        crowded.beside = true;
+        assert!(row(&crowded, None).ends_with("another QEMU ran beside it"));
+        assert!(row(&alone, None).ends_with("`--alone`"));
+        assert_eq!(standing(vec![hang(true), crowded]), ["1-7"]);
         // The re-run's outcome is the one that stands.
         alone.parts[0].outcome = "HANG".to_owned();
         FAIL.clone_into(&mut alone.outcome);

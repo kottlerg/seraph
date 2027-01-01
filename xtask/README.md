@@ -3273,8 +3273,8 @@ executions, a harness's unwind bound and the run's peak resident memory. The rec
 the host admits the command, with the outcome `UNFINISHED`, and again when the command ends, so a
 killed run shows. A command the host refuses leaves none, nor does a CI runner. A run that an
 interrupt ended, or that failed before anything it runs had ended, stays `UNFINISHED`; one that an
-interrupt ended after a run of the set had failed by its log or its timeout, or a harness was
-refuted, is a failure.
+interrupt ended after a run of the set had failed by its log or its timeout, a case or a fuzz target
+had failed, or a harness was refuted, is a failure.
 
 A command that writes a record first removes each one older than 30 days that no open pull request
 can need: one that counts at no commit, or at a commit `origin/master` holds, or at one no branch

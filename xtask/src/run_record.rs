@@ -25,7 +25,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use json::{Value, json};
 
-use crate::built_from::{self, At, join, strings, tree_at};
+use crate::built_from::{self, At, Stamp, join, strings, tree_at};
 use crate::context::Context as BuildContext;
 use crate::error::{Context as _, Result};
 use crate::host_lock;
@@ -374,11 +374,12 @@ impl Start
     }
 }
 
-/// The image in the sysroot of `ctx`, which the command line `command` boots.
-fn image_of(ctx: &BuildContext, command: &str) -> Image
+/// The image in the sysroot of `ctx`, whose stamp is `stamp` and which the
+/// command line `command` boots.
+fn image_of(ctx: &BuildContext, stamp: Option<&Stamp>, command: &str) -> Image
 {
     let (builds, mut packs) =
-        built_from::stamp(&ctx.sysroot).map_or_default(|stamp| (stamp.builds, stamp.packs));
+        stamp.map_or_default(|stamp| (stamp.builds.clone(), stamp.packs.clone()));
     // A case packs its own image, which an earlier run of the same case did
     // too: what it boots is the same.
     packs.retain(|pack| pack != command);
@@ -397,6 +398,8 @@ struct Open
     store: PathBuf,
     record: Record,
     source: Source,
+    /// The sysroot's stamp when the host admitted a run of its images.
+    stamp: Option<Stamp>,
     /// Whether a run of the sysroot's images compiled from the tree too.
     compiled: bool,
     /// Whether the record is on disk: the host admitted the command.
@@ -469,6 +472,7 @@ pub fn recorded(
                 parts: Vec::new(),
             },
             source: start.source,
+            stamp: None,
             compiled: false,
             written: false,
         });
@@ -494,6 +498,31 @@ pub fn admitted()
         opened.write();
         opened.written = true;
         prune(&opened.ctx.root, &opened.store, SystemTime::now());
+    }
+}
+
+/// The stamp of the image a boot of the sysroot of `ctx` runs, and where it
+/// counts: as the process's record read them when the host admitted the
+/// command, or as they are now in a process without a record.
+pub fn admitted_image(ctx: &BuildContext) -> (Option<Stamp>, At)
+{
+    if let Some(opened) = open().as_ref().filter(|opened| opened.written)
+    {
+        return (opened.stamp.clone(), opened.record.at.clone());
+    }
+    let stamp = built_from::stamp(&ctx.sysroot);
+    let at = built_from::image_at(ctx, stamp.as_ref());
+    (stamp, at)
+}
+
+/// Say that the process has just copied the tree it compiles some of what it
+/// runs from, if it has a record: the run counts nowhere when the tree is not
+/// the one it was admitted with. A change after the copy takes nothing from it.
+pub fn copied_tree()
+{
+    if let Some(opened) = open().as_mut()
+    {
+        opened.join_tree();
     }
 }
 
@@ -546,14 +575,17 @@ pub fn part(part: Part)
 /// `part` of a run of `kind`, or the same part unfinished when it can have
 /// failed because the user stopped the command: the interrupt kills what runs,
 /// so only an outcome it cannot cause stands after it, a verdict read from a
-/// boot's log or its clock, or a proof Kani refuted.
+/// boot's log or its clock, a proof Kani refuted, or a fuzz target's, whose
+/// process the interrupt does not reach and which is recorded only once it
+/// ended.
 fn as_ended(mut part: Part, kind: Kind, ending: Ending) -> Part
 {
     let own = match kind
     {
         Kind::Boot => matches!(part.outcome.as_str(), FAIL | "HANG" | "RESET"),
         Kind::Proof => part.outcome == "FAILED",
-        Kind::Case | Kind::Fuzz | Kind::Images | Kind::Bench => false,
+        Kind::Fuzz => true,
+        Kind::Case | Kind::Images | Kind::Bench => false,
     };
     if ending == Ending::Interrupted && part.outcome != PASS && !own
     {
@@ -586,13 +618,15 @@ impl Open
         self.record.at = match &self.source
         {
             Source::Tree => tree_at(&self.ctx.root),
-            Source::Image => built_from::image_at(&self.ctx),
+            Source::Image =>
+            {
+                self.stamp = built_from::stamp(&self.ctx.sysroot);
+                let stamp = self.stamp.as_ref();
+                self.record.image = Some(image_of(&self.ctx, stamp, &self.record.command));
+                built_from::image_at(&self.ctx, stamp)
+            }
             Source::Given(at) => at.clone(),
         };
-        if matches!(self.source, Source::Image)
-        {
-            self.record.image = Some(image_of(&self.ctx, &self.record.command));
-        }
     }
 
     /// Leave the run to count nowhere when what it ran changed since
@@ -603,9 +637,8 @@ impl Open
         let record = &mut self.record;
         if matches!(self.source, Source::Image) && record.kind != Kind::Boot
         {
-            let now = built_from::stamp(&self.ctx.sysroot);
-            let built = record.image.as_ref().map(|image| &image.builds);
-            let now = match now
+            let built = self.stamp.as_ref().map(|stamp| &stamp.builds);
+            let now = match built_from::stamp(&self.ctx.sysroot)
             {
                 Some(stamp) if Some(&stamp.builds) == built => stamp.at,
                 _ => At::Nowhere("the sysroot was built again".to_owned()),
@@ -614,13 +647,20 @@ impl Open
         }
         if self.compiled || matches!(self.source, Source::Tree)
         {
-            record.at = join(
-                &self.ctx.root,
-                &record.at,
-                &tree_at(&self.ctx.root),
-                "the tree changed while it ran",
-            );
+            self.join_tree();
         }
+    }
+
+    /// Leave the run to count nowhere when the tree is not the one it counts
+    /// at.
+    fn join_tree(&mut self)
+    {
+        self.record.at = join(
+            &self.ctx.root,
+            &self.record.at,
+            &tree_at(&self.ctx.root),
+            "the tree changed while it ran",
+        );
     }
 
     /// Write the record with how the command ended, `result`.
@@ -1013,6 +1053,7 @@ pub(crate) mod tests
             (Kind::Boot, "HANG", "HANG"),
             (Kind::Boot, "ERR rc=130", UNFINISHED),
             (Kind::Case, FAIL, UNFINISHED),
+            (Kind::Fuzz, FAIL, FAIL),
             (Kind::Proof, "FAILED", "FAILED"),
             (Kind::Proof, "FAILED (no verdict)", UNFINISHED),
         ]
@@ -1044,6 +1085,7 @@ pub(crate) mod tests
                 store: store(&repo.0).unwrap(),
                 record: boot(1, "abc"),
                 source,
+                stamp: None,
                 compiled: false,
                 written: true,
             };

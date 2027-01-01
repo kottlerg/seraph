@@ -657,18 +657,6 @@ pub fn run_cell(ctx: &Context, tester: Tester, args: &TestArgs) -> Result<()>
         crate::run_record::side_by_side();
         crate::run_record::admitted();
         let failed = super::lanes::run(ctx, tester, arch, &names, args, lanes)?;
-        for name in names.iter().map(|name| name.name())
-        {
-            let outcome = if failed.contains(&name)
-            {
-                crate::run_record::FAIL
-            }
-            else
-            {
-                crate::run_record::PASS
-            };
-            record_case(name, outcome);
-        }
         return cell_outcome(tester, &names, &failed);
     }
     let staged = read_staged(ctx)?;
@@ -681,15 +669,7 @@ pub fn run_cell(ctx: &Context, tester: Tester, args: &TestArgs) -> Result<()>
             let entry = case(name);
             let result =
                 check_ready(ctx, name, &entry, arch).and_then(|()| (entry.run)(ctx, &resolved));
-            let outcome = if result.is_ok()
-            {
-                crate::run_record::PASS
-            }
-            else
-            {
-                crate::run_record::FAIL
-            };
-            record_case(name.name(), outcome);
+            record_case(name, &result);
             if let Err(e) = result
             {
                 eprintln!("{} cell: {} case: FAIL: {e:#}", tester.name(), name.name());
@@ -737,15 +717,17 @@ fn check_lanes(args: &TestArgs) -> Result<u32>
     Ok(lanes)
 }
 
-/// Add the outcome of a cell's case `name`, [`run_record::PASS`] or
-/// [`run_record::FAIL`], to the command's record.
-///
-/// [`run_record::PASS`]: crate::run_record::PASS
-/// [`run_record::FAIL`]: crate::run_record::FAIL
-fn record_case(name: String, outcome: &str)
+/// Add the outcome of a cell's case `name`, whose run ended with `result`, to
+/// the command's record.
+pub(super) fn record_case<T, E>(name: TestCase, result: &Result<T, E>)
 {
+    let outcome = match result
+    {
+        Ok(_) => crate::run_record::PASS,
+        Err(_) => crate::run_record::FAIL,
+    };
     crate::run_record::part(crate::run_record::Part {
-        name,
+        name: name.name(),
         outcome: outcome.to_owned(),
         ..crate::run_record::Part::default()
     });

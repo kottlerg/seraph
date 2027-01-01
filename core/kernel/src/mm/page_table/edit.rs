@@ -50,8 +50,9 @@ pub const PROMOTE_BATCH: usize = 16;
 /// [`root`](Self::root) is the space's live root, and the lock excludes every
 /// other edit and every walk that relies on it. When
 /// [`flush_here`](Self::flush_here) or [`invalidate`](Self::invalidate)
-/// returns, each CPU it covers has dropped what the [`Flush`] names. [`in_flight`](Self::in_flight) is the same
-/// record on each call, and no other space's.
+/// returns, each CPU it covers has dropped what the [`Flush`] names.
+/// [`in_flight`](Self::in_flight) is the same record on each call, and no other
+/// space's.
 pub unsafe trait Edited
 {
     /// Disable preemption on this CPU, which each call of the others but
@@ -657,7 +658,11 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
     fn release(&mut self, locked: Locked<'a, S, F>, changed: Owed, found: Owed)
     {
         let space = self.debt.space;
-        self.debt.owe(changed);
+        // Tested before the rest, since most pages a piece maps were unmapped.
+        if changed != Owed::Nothing
+        {
+            self.debt.owe(changed);
+        }
         if changed > Owed::LeavesHere
         {
             debug_assert!(found <= changed, "its own debt covers what it found");

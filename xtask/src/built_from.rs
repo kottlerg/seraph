@@ -23,8 +23,7 @@ use std::path::Path;
 
 use json::{Value, json};
 
-use crate::affected::{git, is_markdown};
-use crate::commands::pr_check::embedded_at;
+use crate::affected::{embedded_at, git, is_markdown};
 use crate::context::Context as BuildContext;
 use crate::error::{Context as _, Result};
 

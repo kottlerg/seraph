@@ -1146,8 +1146,8 @@ as host mode gates nothing.
 A PR states a performance purpose when its body states that its purpose is to make a benchmarked
 path faster, or rests a claim on the time a benchmark measures. Such a PR, unless its changes
 outside Markdown are all inert, owes the host-mode runs above, 5 of each boot, at a head that covers
-the merge head (Coverage tiers, When the runs are owed), and its body carries their `bench-check
---mode host` report with that head. Each measurement whose verdict is not `ok` is accounted for in
+the merge head (Coverage tiers, When the runs are owed), and a `bench-check
+--mode host` of their logs, which records it for the body's runs report. Each measurement whose verdict is not `ok` is accounted for in
 the body: one with no baseline or no band (`NEW`, `NO-BAND`), or one the PR moved on purpose, has
 its baseline, and its band if it had none, written from those logs (`cargo xtask bench-baseline
 --host --bands`), with the reason. For a measurement the PR did not mean to move, the PR boots its
@@ -3070,8 +3070,13 @@ PR's own diff. A run at head H covers a later head M when the
 PR's own diff makes the same non-inert changes to that run's surface at H and at M. An update from
 `master` that leaves those changes as they were therefore owes no run; one whose conflict
 resolution alters them does. A fix round that alters them breaks the
-coverage of the runs that surface owes, and those runs MUST be run again at a head after it. The PR
-body MUST report each run it owes with its `--runs` count, its outcome, and the head it ran at, or
+coverage of the runs that surface owes, and those runs MUST be run again at a head after it. The head
+a run ran at is the commit its image was built from, with no tracked file changed since but
+Markdown that no build embeds; a run of an image built from an edited tree, or of components of two
+commits, counts at none. `run` records each run with that commit, and the PR body carries the
+report `cargo xtask runs-report` makes of the records
+([conventions.md](conventions.md#pr-body-checklist-discipline) § PR-body checklist discipline). The
+body's prose MUST say which runs the PR owes, or
 state that none is owed and why: that its changes outside Markdown are all inert, or that its
 non-inert lines change none of the CPU-count, memory, and device surfaces and it states no
 concurrency-fix purpose as Repeat count defines it and no performance purpose as
@@ -3082,7 +3087,8 @@ above quotes the command's verdict line and gives the head it ran at.
 PR's own diff does not change, that HANGs (outlives its `--timeout` budget) or fails with a defect
 an open Issue for that boundary already names is not the PR's defect: the preserved log is recorded
 on the open Issue for that boundary, or on a new Issue when that boundary has none, and the run
-does not block the PR. The PR body reports such a run as HANG or FAIL with a link to that record.
+does not block the PR. The PR body gives the link to that record beside the run's row in its runs
+report.
 Any other HANG or failure of a run the PR does not owe (a memory-variation or device-cell HANG or
 failure, or a boundary failure no open Issue for that boundary names), and any HANG or failure of a
 run the PR owes, blocks the PR. Of a run that ran beside another QEMU and HANGs or fails a timing
@@ -3339,8 +3345,8 @@ after a documentation- or comment-only fix round included; the PR body MUST
 carry what
 [conventions.md](conventions.md#pr-body-checklist-discipline) § PR-body checklist
 discipline requires (the validated head, that the delta is documentation or
-comments only, and the local host runs the PR as a whole owes, each with its
-count, its outcome, and its head, or that none is owed and why), and the pre-merge review's
+comments only, the runs report, and which local host runs the PR as a whole owes, or that none is
+owed and why), and the pre-merge review's
 audit MUST check that against the diff.
 
 **Known boundaries**, established empirically (QEMU 11.0.1; update this
@@ -3489,7 +3495,7 @@ fails as the search did, on any host. The run exits non-zero.
 | Tier | Where | When | Runs |
 |---|---|---|---|
 | Master | CI, the `fuzz` job of `kani-fuzz.yml` | every push to `master` (one run at a time; a newer push replaces a waiting run, never one that started) and manual dispatch; it gates no merge, and a failure is a defect of `master`, recorded and fixed before the release ([conventions.md § CI Gating](conventions.md#ci-gating)) | `cargo xtask fuzz --self-test`, then every target side by side, as many as the runner has CPUs, each for the default 200,000 executions from seed 0, from the checked-in inputs alone, under a wall-clock cap of 16 minutes |
-| Pull request | developer host | a pull request whose change reaches a target: the target, its checked-in inputs, or the code of a crate it fuzzes, the engine, the targets' crate or the fuzz driver, as `cargo xtask cells` lists them (`==> local fuzz runs owed`), which leaves out a file the change alters in comment and blank lines alone (§ Coverage tiers, Documentation-only and comment-only changes) | `cargo xtask fuzz <target>` for each, at the default count, reported with its outcome and head in the PR body's `## Validation` section; no CI run of a pull request fuzzes |
+| Pull request | developer host | a pull request whose change reaches a target: the target, its checked-in inputs, or the code of a crate it fuzzes, the engine, the targets' crate or the fuzz driver, as `cargo xtask cells` lists them (`==> local fuzz runs owed`), which leaves out a file the change alters in comment and blank lines alone (§ Coverage tiers, Documentation-only and comment-only changes) | `cargo xtask fuzz <target>` for each, at the default count, which the runs report in the PR body's `## Validation` section holds; no CI run of a pull request fuzzes |
 | Campaign | CI, `fuzz.yml` | a manual dispatch, one on `master` for each release | every target for 30 minutes, one job per target side by side, from a seed that changes each run, over the checked-in inputs and the target's working corpus of an earlier run when the Actions cache still holds one; failing inputs upload as an artifact |
 | Local | developer host | at will | `cargo xtask fuzz <target>` with `--runs` or `--time` |
 
@@ -3681,9 +3687,14 @@ from the measured full run on CI's runner below, not a bound a harness is sized 
 it is a defect of the harness, made to fit the same way, by a narrower bound or a split into
 harnesses that together cover the property. A failed, undetermined or unwinding-incomplete check is
 not a sizing result: it is a defect in the code or the harness, fixed as such, and MUST NOT be
-bounded away. The PR body's `## Validation` section states, for each such harness, the verification
-time Kani reports, the peak resident memory of the run (the maximum resident set size of its largest
-process, as GNU `time -v` reports it), and the unwind bounds the harness carries. This run is owed
+bounded away. The run MUST be of a commit, with no tracked file changed, and the command records, for
+each harness, the verification
+time Kani reports, the unwind bounds the harness carries, and the peak resident memory of the run
+(the maximum resident set size of its largest process, as GNU `time -v` reports it), which the runs
+report of the PR's body gives. The run is owed again when the harness, or anything it is read with
+([xtask/README.md](../xtask/README.md#cargo-xtask-cells) § `cargo xtask cells`), differs at the PR's
+head, a change a sync with `master` brings in included
+([conventions.md](conventions.md#syncing-with-master) § Syncing with `master`). This run is owed
 whatever § Coverage tiers owes, since a harness change is inert there.
 
 **Measured time.** The whole set, 204 harnesses, took 86 minutes run serially on GitHub's standard

@@ -287,7 +287,15 @@ finding is, never the PR's author, and lists the wording findings in a section o
 does not fail the audit. Each MUST be corrected in the body before the merge, and the correction
 owes no new audit run. An edit of the body that changes one of those facts after the audit owes the
 audit again. What this gives up: nobody but the gate's reader reads the corrected words before the
-merge. A runs report that a command generates from the run records is not audited as prose.
+merge.
+
+The runs report (§ PR-body checklist discipline) is made from the run records by a command, so the
+audit reads it as fact and not as prose. What the audit judges is the host runs in it: whether they
+are the ones the PR owes, at heads that cover the merge head, and whether each outcome that is not a
+pass blocks. The report states the digest of those rows, the audit's record states the digest the
+audit read, and the merge gate refuses an audit whose digest is not the report's now. So a host run
+made, or a run that failed, after the audit owes the audit again, and a passing proof or fuzz run
+made after it owes only the report's refresh, since a script checks those two kinds.
 
 The reviewer verdict is:
 
@@ -412,6 +420,14 @@ owes the PR's validation set ([testing.md](testing.md#coverage-tiers) § Coverag
 runs locally) again at the synced head, each local host run under its own rule (When the runs are
 owed), and an audit of the new report. A conflict is in code when git's merge of the sync's two
 parents (`git merge-tree --write-tree`) reports it in any file but Markdown that no build embeds.
+
+One run a sync can owe with no conflict at all is a proof. A harness the PR owes a local run of
+(§ PR-body checklist discipline) is proved as the head holds it, and a sync can bring in a change to
+what the harness is made of: a helper, a property function or a constant it reads. Its run is then
+owed again at the synced head, and the runs report is made again with it; the validated head and the
+audit stand, since that run passed and a script checks it. `cargo xtask pr-check` names each such
+harness (`pr-proof-runs`). A fuzz run is owed again only by the PR's own change, which a sync
+without a conflict in code leaves as it was.
 
 What this gives up: a failure that the PR's change and the incoming one cause together, and that no
 CI cell shows, is found at the release host runs and not at the PR; and a claim of the PR body that
@@ -612,38 +628,46 @@ gives the PR-level linear view.
   § Coverage tiers, What a PR runs locally) last passed. For a documentation-only or comment-only
   delta since that head, it MUST say so. A sync since that head needs no statement; § Syncing with
   `master` says whether the head stands.
-- Every PR body MUST report, in its `## Validation` section, each local host
-  run [testing.md](testing.md#coverage-tiers) § Coverage tiers owes (each
+- Every PR body MUST carry, in its `## Validation` section, the runs report: the block
+  `cargo xtask runs-report` makes of the records the local runs leave
+  ([xtask/README.md](../xtask/README.md#cargo-xtask-runs-report)), which gives each run's command,
+  the commit it counts at, its outcome and its measurements. No one writes or edits a line of it:
+  it is made again after each run, and `cargo xtask pr-check` fails when it is not what the records
+  give. A run counts at the commit that holds what it ran (the one its image was built from, for a
+  boot), when no tracked file differed from that commit but Markdown that no build embeds. One that
+  counts at no commit of the branch is not in the report and is not evidence.
+- The prose of that section MUST say which local host runs
+  [testing.md](testing.md#coverage-tiers) § Coverage tiers owes (each
   boundary run, the memory variation, and each device cell: the storage cells,
   the no-IOMMU variant, the framebuffer cell, the debug-port cell, and the hotplug cell, per
-  architecture, and the CET and TPM cells on x86_64), with its
-  `--runs` count, its
-  outcome, and the head it ran at (a run the PR does not owe that HANGs or
-  fails as that section allows, with the link to its record), or state that
+  architecture, and the CET and TPM cells on x86_64), or that
   none is owed and why (that the PR's changes outside Markdown are all inert,
   or that its non-inert lines change none of the CPU-count, memory, and device
   surfaces that section names and it states no concurrency-fix purpose as that
-  section defines it). A PR whose lines are inert because its images are
+  section defines it). Of a run the PR does not owe that HANGs or fails as that section allows, it
+  gives the link to its record. A PR whose lines are inert because its images are
   identical (that section's Identical images) quotes the verdict line of
   `cargo xtask compare-images` and gives the head it ran at and the path of
   the report the command wrote; the pre-merge audit reads that report and
   checks its base, its head, its four cells, and its verdict.
 - Every PR body whose PR states a performance purpose, as
   [testing.md](testing.md#benchmarks-bench-cell) § Benchmarks defines it, MUST carry in its
-  `## Validation` section the `cargo xtask bench-check --mode host` report of the host-mode
-  runs that section owes, with their `--runs` count and the head they ran at, and the account
-  that section requires of each measurement whose verdict is not `ok`.
-- Every PR body whose diff adds a proof harness or changes one's body, bounds or `kani::any`
+  `## Validation` section the account that section requires of each measurement whose verdict is not
+  `ok`. The runs report lists those measurements, from the `cargo xtask bench-check --mode host` of
+  the host-mode runs that section owes.
+- Every PR whose diff adds a proof harness or changes one's body, bounds or `kani::any`
   sizes, or its property, as `cargo xtask cells` lists them (`==> local proof runs owed`), MUST
-  report, in its `## Validation` section, the local sizing run of each such harness that
-  [testing.md](testing.md#bounded-verification) § Bounded verification owes: its verification
-  time, the peak resident memory of the run, its unwind bounds, and the head it ran at. That
+  have in its runs report a passing local sizing run of each such harness, as
+  [testing.md](testing.md#bounded-verification) § Bounded verification owes it, at a commit that
+  holds the harness as the head does. That
   run is the PR's proof of the harness: no CI run of a pull request proves one (§ CI Gating).
-  `cargo xtask pr-check` fails when the section does not name such a harness.
-- Every PR body whose change owes local fuzz runs, as `cargo xtask cells` lists them
-  (`==> local fuzz runs owed`, [testing.md](testing.md#fuzzing) § Fuzzing), MUST report in its
-  `## Validation` section each owed target's run at the default count (`cargo xtask fuzz <target>`),
-  its outcome and the head it ran at: no CI run of a pull request fuzzes (§ CI Gating).
+- Every PR whose change owes local fuzz runs, as `cargo xtask cells` lists them
+  (`==> local fuzz runs owed`, [testing.md](testing.md#fuzzing) § Fuzzing), MUST have in its
+  runs report a passing run of each owed target at the default count (`cargo xtask fuzz <target>`), at
+  a commit since which the PR's own change does not reach the target: no CI run of a pull request
+  fuzzes (§ CI Gating). A target whose run fails on a defect of `master` ([testing.md](testing.md#fuzzing)
+  § Fuzzing, Predating defects) is named in the prose with the Issue that records the defect.
+  `cargo xtask pr-check` checks both kinds of run.
 
 ## CI Gating
 
@@ -750,8 +774,8 @@ A pull request proves its own harnesses and fuzz targets locally instead: a harn
 changes, or whose property its change changes, as `cargo xtask cells` lists them, by the local run
 § PR-body checklist discipline names, and a fuzz target its change reaches (the target, its seeds,
 or the code it fuzzes, as `cargo xtask cells` lists them) by a local run of that target at the
-default count (`cargo xtask fuzz <target>`), reported in the PR body's `## Validation` section with
-its outcome and head ([testing.md](testing.md#fuzzing) § Fuzzing). A proof or a parser defect a
+default count (`cargo xtask fuzz <target>`), in the runs report of the PR's body
+([testing.md](testing.md#fuzzing) § Fuzzing). A proof or a parser defect a
 change brings in elsewhere shows on `kani-fuzz.yml`'s run of the merge, or of a newer tip. A failure
 of that run is a defect of `master`: it is recorded on the rolling Issue of the scope of the failing
 crate or target, or on an Issue of its own, and fixed before the release (§ Release Production).

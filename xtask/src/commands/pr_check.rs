@@ -32,6 +32,7 @@ use std::process::Command;
 use crate::error::{Context, Result, bail};
 use json::Value;
 
+use crate::affected::embedded_at;
 use crate::cli::{CommitCheckArgs, PrCheckArgs};
 use crate::commands::cells::FuzzSelector;
 use crate::commands::runs_report::{self, Report};
@@ -998,47 +999,6 @@ pub fn embedded_paths(names: &str, embedded: &[String]) -> Vec<String>
         .filter(|name| !name.is_empty() && embedded.iter().any(|e| e == name))
         .map(str::to_owned)
         .collect()
-}
-
-/// The files the tracked Rust sources at `head` embed, each a repository
-/// path, read from each source that names an embedding macro. `git grep`
-/// exits 1 when nothing matches, which is an empty result, not a failure.
-pub fn embedded_at(root: &Path, head: &str) -> Result<Vec<String>>
-{
-    let output = Command::new("git")
-        .args([
-            "grep",
-            "-l",
-            "-E",
-            "include_(str|bytes)",
-            head,
-            "--",
-            "*.rs",
-        ])
-        .current_dir(root)
-        .output()
-        .context("failed to launch git grep")?;
-    let sources = match output.status.code()
-    {
-        Some(0) => String::from_utf8_lossy(&output.stdout).into_owned(),
-        Some(1) => String::new(),
-        _ => bail!(
-            "git grep failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ),
-    };
-    let mut embedded = Vec::new();
-    for line in sources.lines()
-    {
-        // `git grep` over a tree names each file `<tree>:<path>`.
-        let path = line
-            .strip_prefix(head)
-            .and_then(|l| l.strip_prefix(':'))
-            .unwrap_or(line);
-        let text = git(root, &["show", &format!("{head}:{path}")])?;
-        embedded.extend(crate::embeds::embedded_by(path, &text));
-    }
-    Ok(embedded)
 }
 
 /// Where the validated head a body states stands relative to the PR head.

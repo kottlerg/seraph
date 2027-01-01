@@ -279,9 +279,9 @@ The review is the `pr-reviewer` and `pr-auditor` run of § Review, never a deleg
   of its phases leaves the next phase's brief (the approved mechanism, the PR grouping, the call
   sites) as a comment on that Issue. No other PR leaves a handover plan.
 - Fill `.github/pull_request_template.md` completely. The Validation section names the validated
-  head, says when later commits are comment-only or Markdown-only, and lists each owed local
-  host run with its `--runs` count, outcome and head, or says that none is owed and why. Until
-  the host runs exist it says "pending".
+  head, says when later commits are comment-only or Markdown-only, and says which local host
+  runs are owed, or that none is and why, above the runs report the command writes. Until the owed
+  host runs exist it says "pending".
 - A finding off the review surface is recorded, never dropped, on the Issue
   docs/conventions.md § Recording findings names. When the scope has no rolling Issue, draft one
   and name its path; the orchestrator files it.
@@ -290,9 +290,11 @@ The review is the `pr-reviewer` and `pr-auditor` run of § Review, never a deleg
 
 Local validation uses one shared host. The commands that load it apply its launch rules
 themselves (`xtask/README.md` § Host launch rules): a build or a boot the rules refuse fails
-before it starts, naming the load read and its limit or what is in the way. State, for each run
-the PR body's `## Validation` section reports, that its command was admitted. Tell the command
-what the run is:
+before it starts, naming the load read and its limit or what is in the way. Each run is recorded by
+its command, and the PR body carries the report `cargo xtask runs-report` makes of the records: make
+it again after each run, and write no line of it yourself. A run counts at the commit its image was
+built from, so commit before the build whose boot is to count; a boot of an edited tree's image is
+for you alone. Tell the command what the run is:
 
 - A build (`cargo xtask build`, `cargo xtask clean`, `cargo xtask test`,
   `cargo xtask compare-images`), and a boot of 4 vCPUs or fewer, a run docs/testing.md
@@ -344,7 +346,7 @@ Orchestrated:
   docs/conventions.md § Syncing with `master` says what a sync owes: green CI and a `delta` run with
   the reviewer at the synced head, always, and the validation set and an audit again only when the
   merge resolved a conflict in code. Otherwise the validated head and the audit stand, and the body
-  needs no edit. A PR whose files `master` has not changed since its merge base, apart from Markdown
+  needs no edit, unless the sync owes a proof run (below). A PR whose files `master` has not changed since its merge base, apart from Markdown
   that may merge without a sync, merges without a sync when the other conditions of
   docs/conventions.md § Syncing with `master` hold too: one merge base, GitHub's `MERGEABLE`, and a
   `master` tip that admits the merge (a green CI run, or a batch with room, docs/conventions.md § CI
@@ -362,7 +364,10 @@ The validation set is what docs/testing.md § Coverage tiers, What a PR runs loc
 or boot that CI makes is in it.
 Run the three coverage screens of § Coverage tiers on your own diff and state which local host
 runs they owe, each at `--runs 1`. An owed run that fails or hangs blocks: report it with the
-log before any re-run, apart from the one re-run alone above. A PR that states a performance
+log before any re-run, apart from the one re-run alone above. The runs a sync can owe are the validation set after a
+conflict in code, and, with no conflict, a proof run whose harness the sync changed: `cargo xtask
+pr-check <N>` names it (`pr-proof-runs`), the run owes the runs report made again, and no audit
+(docs/conventions.md § Syncing with `master`). A PR that states a performance
 purpose (docs/testing.md § Benchmarks) owes that section's host-mode runs too, under a timing
 grant.
 
@@ -381,8 +386,8 @@ skill describes at once, while CI runs (docs/conventions.md § Pre-merge review)
 without waiting for the CI of the head it replaces. A red CI is read and fixed as a defect, and
 its fix owes what the delta rules say. Before every run:
 
-- Refresh the PR body to the head the run reviews: the validated head, the Validation report,
-  the Acceptance ticks, every claim.
+- Refresh the PR body to the head the run reviews: the validated head, the runs report
+  (`cargo xtask runs-report`), the Acceptance ticks, every claim.
 - Run `cargo xtask pr-check <N>` and fix what it reports, so the audit spends its run on what
   needs a reader. While the body reports a run as pending, make the run with the reviewer alone
   (the `pr-review` skill § The run); the audit follows once the runs are reported.

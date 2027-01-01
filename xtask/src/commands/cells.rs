@@ -395,7 +395,7 @@ fn fuzz_changed(root: &Path, base: &str, changed: &[String]) -> Result<Vec<Strin
             "--",
         ],
     )?;
-    let embedded = pr_check::embedded_at(root, "HEAD")?;
+    let embedded = affected::embedded_at(root, "HEAD")?;
     Ok(beyond_comments(changed, &diff, &embedded))
 }
 

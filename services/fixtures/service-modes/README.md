@@ -173,7 +173,7 @@ budget](../../logd/docs/handover-protocol.md#console-budget)). So an init-logd t
 would meet the whole flood. One that keeps it is sent a message whenever it has room for one, and
 while it has none the threads, which share the fair class with the services that start, leave them
 the CPU, the only one of a one-CPU machine. Where init-logd takes a message of blank lines no faster
-than the budget refills, it has room for them throughout: a riscv64 machine of one CPU under TCG
+than the budget refills, it seldom lacks room for one: a riscv64 machine of one CPU under TCG
 took 2381 messages in 15 s. The fixture registers no display name and says in each message that it
 did (`ipc::stream_labels::SENDER_NAMED`): init-logd takes such a message, and logd answers it
 `NAME_UNKNOWN`, on which the thread stops. Once every thread has stopped so, the fixture registers

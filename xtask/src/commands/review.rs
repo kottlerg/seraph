@@ -379,10 +379,10 @@ fn check_verdicts(out: &mut Vec<Diag>, name: &str, record: &Value)
 /// carries no section of another run kind: one there shows the auditor was
 /// not given its run kind, or misread it, and the audit is re-run with the
 /// run-kind line (.claude/skills/pr-review/SKILL.md § The run). The gate
-/// asks it of the last run at its head, the one audit whose verdict it
-/// relies on and the one that can still be run again; a record at an older
-/// head, or of the earlier form, which audits wrote before the run-kind line
-/// existed, is not asked it.
+/// reports it of the last run at its head, whose audit can still be run
+/// again, and asks it of an audit at an older head only to let that audit
+/// stand (`standing_audit`); a record of the earlier form, which audits wrote
+/// before the run-kind line existed, is not asked it.
 fn check_run_kind(name: &str, record: &Value) -> Vec<Diag>
 {
     let mut out = Vec::new();

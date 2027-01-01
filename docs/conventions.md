@@ -548,8 +548,8 @@ shares with the change of another first-parent merge since that tag, and in them
 change breaks an assumption, an invariant, a lock or ordering rule, or a documented contract that
 another relies on. It reports no other defect, and none on code only one PR touched. A defect it
 finds goes to the worker of the merged PR while it still holds the context, and is fixed in a new
-PR, or collected when its correction is Markdown-only (§ Recording findings); a defect in work an
-open Issue names is recorded there. The run's report is saved as
+PR, or collected when § Recording findings has its Markdown-only correction collected; a defect in
+work an open Issue names is recorded there. The run's report is saved as
 `target/xtask/review/pr<N>/composition-<merge>.md`.
 
 A Markdown-only merge, one whose own change names only Markdown files that no build embeds, owes no

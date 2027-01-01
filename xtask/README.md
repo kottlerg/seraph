@@ -3366,8 +3366,9 @@ checks of the auditor-only run and of the audit that completes a run of the revi
 which only an `audit` record's run kind selects (`.claude/agents/pr-auditor.md` steps 2a, 11
 and 12), so the audit of that run with the reviewer is run again with the run-kind line
 `Run kind: with-reviewer` (`.claude/skills/pr-review/SKILL.md` § The record). A record of the
-earlier form, and one at an older head, are read as they were written, since their audits ran
-before the run-kind line existed or cannot be run again.
+earlier form is read as it was written, since its audit ran before the run-kind line existed. A
+record at an older head is not reported, since its audit cannot be run again, but an audit there
+with such a section does not stand at the head, which then owes one (`gate-audit-not-run`).
 
 The ledger is a sorted list without duplicates of each record's `recorded` and `dropped`
 findings, its `contested` findings, and, in an earlier-form record whose verdict is

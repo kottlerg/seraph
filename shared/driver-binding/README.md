@@ -11,8 +11,8 @@ it depends on `shared/ipc`, `shared/syscall`, `abi/process-abi`, and `abi/syscal
   `decode`). The descriptor is a version header and a list of kind, length, and payload fields:
   name, class, match keys (a PCI vendor and device, a PCI class under a mask, an ACPI `_HID` or
   `_CID`, an SPCR interface type, a platform key, an IOMMU family key, `boot-framebuffer`),
-  instance limit, interrupt need, DMA, DMA address width, physical access, withdrawal reset, and
-  priority tier.
+  instance limit, interrupt need, DMA, DMA address width, physical access, withdrawal reset,
+  priority tier, and whether the driver is kept through a system sleep.
   Every field has a fixed bound, and a descriptor that breaks one, repeats a field, or carries an
   unknown kind is rejected whole (`DeclError`). The wire format is specified in `src/decl.rs`.
 - **The note** (`note`): the `driver_declaration!` macro, which places one `seraph`-owned note in
@@ -48,9 +48,12 @@ to the round trip through `encode`. Its drivers are the fuzz target `driver-bind
 of those seeds and any `fuzz/driver-binding/regressions/` in the crate's tests; and the Kani proofs
 in `decl.rs`, whose module comment states their bounds and how they compose into the property.
 
-The crate names standards and the system's own structure only: no driver, device, or device
-class appears in it, so it does not grow with the drivers a deployment ships
-([docs/driver-binding.md](../../docs/driver-binding.md#principle) § Principle). No stability
+The crate names standards and the system's own structure only: no driver or device appears in it,
+so it does not grow with the drivers a deployment ships
+([docs/driver-binding.md](../../docs/driver-binding.md#principle) § Principle). It names a device
+class in one place, `decl::KEPT_CLASSES`, the classes whose drivers may be kept through a system
+sleep. A new class whose driver must be kept extends that list, and with it the sleep's order in
+devmgr (`firmware::phase::Kept::of_class`); any other new class changes nothing here. No stability
 obligation; internal code reuse only.
 
 ---

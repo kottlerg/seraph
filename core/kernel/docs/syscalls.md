@@ -3866,6 +3866,17 @@ pub enum SystemInfoType
     /// § The test entry): only a kernel built with debug assertions answers it,
     /// and every other one answers InvalidArgument.
     CpuStop             = 23,
+
+    /// The ElapsedUs value at which the monotonic clock went on after the last
+    /// system sleep (SYS_SYSTEM_SLEEP), 0 when the machine has not slept since
+    /// boot. The clock stands while the machine sleeps
+    /// (docs/power-management.md § The Monotonic Clock), so what a holder worked
+    /// out at an earlier uptime from that clock and one that runs on, as a
+    /// wall-time offset, no longer holds when this is at or past that uptime. A
+    /// sleep that is refused or that the firmware ignored leaves it. Written
+    /// before any thread runs after the wake. Takes no argument; the same for
+    /// every caller, readable by any process with no capability.
+    WokeAtUs            = 24,
 }
 ```
 

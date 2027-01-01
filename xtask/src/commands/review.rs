@@ -674,7 +674,8 @@ fn since_run(record: &Value, since: ReadSince<'_>) -> Option<Since>
 }
 
 /// The audit that stands at the head when the last run there is the reviewer
-/// alone: the PR's latest audit, when it passed and only syncs without a
+/// alone: the PR's latest audit, when it passed with the checks of its own run
+/// kind and only syncs without a
 /// conflict in code lie between its head and this one (docs/conventions.md
 /// § Syncing with `master`).
 fn standing_audit<'a>(records: &'a [Record], since: ReadSince<'_>) -> Option<&'a Record>
@@ -683,35 +684,35 @@ fn standing_audit<'a>(records: &'a [Record], since: ReadSince<'_>) -> Option<&'a
         .iter()
         .filter(|(_, r)| r["audit_verdict"] != NOT_RUN)
         .max_by_key(|(_, r)| run_number(r))
-        .filter(|(_, r)| audit_passes(r))
+        .filter(|(name, r)| audit_passes(r) && check_run_kind(name, r).is_empty())
         .filter(|(_, r)| since_run(r, since).is_some_and(|s| s.synced && s.syncs_only))
 }
 
-/// The error of an auditor-only run made over a sync, which owes a run with
-/// the reviewer (docs/conventions.md § Syncing with `master`): `last`, the last
-/// run at the head, is an audit, and a sync lies between the head the latest
-/// run with the reviewer reviewed and this one.
+/// The error of an auditor-only run that no run with the reviewer precedes,
+/// or made over a sync, which owes one (docs/conventions.md § Syncing with
+/// `master`): `last`, the last run at the head, is an audit, and no run with
+/// the reviewer exists, or a sync lies between the head the latest one
+/// reviewed and this one.
 fn unreviewed_sync(records: &[Record], last: &Record, since: ReadSince<'_>) -> Option<Diag>
 {
     if field(&last.1, "/stats/mode") != "audit"
     {
         return None;
     }
-    let (_, reviewer) = records
+    let reviewed = records
         .iter()
         .filter(|(_, r)| field(r, "/stats/mode") != "audit")
-        .max_by_key(|(_, r)| run_number(r))?;
-    since_run(reviewer, since)
-        .is_none_or(|s| s.synced)
-        .then(|| {
-            Diag::error(
-                "gate-sync-unreviewed",
-                last.0.as_str(),
-                "the last run at this head is an audit, and a sync lies between the last run \
-                 with the reviewer and this head, or that run's head is not on the branch's own \
-                 line; the head owes a `delta` run of the reviewer",
-            )
-        })
+        .max_by_key(|(_, r)| run_number(r))
+        .and_then(|(_, reviewer)| since_run(reviewer, since));
+    reviewed.is_none_or(|s| s.synced).then(|| {
+        Diag::error(
+            "gate-sync-unreviewed",
+            last.0.as_str(),
+            "the last run at this head is an audit, and no run with the reviewer precedes it on \
+             the branch's own line, or a sync lies between that run and this head; the head owes \
+             a `delta` run of the reviewer",
+        )
+    })
 }
 
 /// The merge condition's record part (docs/conventions.md § Pre-merge
@@ -1825,6 +1826,17 @@ mod tests
         let audited = vec![earlier(1, "AUDIT PASS"), audit];
         assert_eq!(gate(&audited, &over(true, true)), ["gate-sync-unreviewed"]);
         assert_eq!(gate(&audited, &over(false, false)), [] as [&str; 0]);
+        // No run with the reviewer at all, and an audit misled by another run
+        // kind's checks at the earlier head.
+        assert_eq!(
+            gate(&audited[1..], &over(false, false)),
+            ["gate-sync-unreviewed"]
+        );
+        let (name, mut r) = earlier(1, "AUDIT PASS");
+        r["stats"]["form"] = json!("defects");
+        let misled = with_sections(r, "full", &["PR-body claims", "Auditor-only checks"]);
+        let records = vec![(name, misled), records[1].clone()];
+        assert_eq!(gate(&records, &over(true, true)), ["gate-audit-not-run"]);
     }
 
     #[test]

@@ -1243,8 +1243,9 @@ fn add_changes(
 
 /// Add to `delta` what the sync `merge`, of `theirs` into `ours`, did beyond
 /// git's own merge of the two: the conflicts it resolved in code, or else the
-/// changes made in the merge commit itself. A conflict is in code when it is
-/// in any file but Markdown that no build embeds.
+/// changes made in the merge commit itself, which are the PR's own. A conflict
+/// is in code when it is in any file but Markdown that no build embeds; the
+/// resolution of one in such Markdown is the sync's.
 fn add_sync(
     root: &Path,
     (ours, theirs, merge): (&str, &str, &str),
@@ -1254,6 +1255,13 @@ fn add_sync(
 {
     delta.synced = true;
     let trial = trial_merge(root, ours, theirs)?;
+    let names = git(
+        root,
+        &["diff", "--name-only", "--no-renames", &trial.tree, merge],
+    )?;
+    delta.moved |= names
+        .lines()
+        .any(|path| !path.is_empty() && !trial.conflicts.iter().any(|c| c == path));
     let in_code: Vec<String> = trial
         .conflicts
         .into_iter()
@@ -2071,10 +2079,9 @@ pub fn shared_files(ours: &str, theirs: &str) -> Vec<String>
 /// names its old and its new path: the files a merge of the two would
 /// combine. A shared file holds the merge back unless it is Markdown that no
 /// build embeds at either side (docs/conventions.md § Syncing with
-/// `master`) and, for a PR that changes anything else, the base branch
-/// changed it only since its previous release tag, which the composition check
-/// after the merge reads from; when every shared file is such Markdown, a
-/// trial merge decides.
+/// `master`) and the base branch changed it only since its previous release
+/// tag, which the composition check after the merge reads from; when every
+/// shared file is such Markdown, a trial merge decides.
 fn master_case(root: &Path, base: &str, head: &str) -> Result<MasterCase>
 {
     if git_ok(root, &["merge-base", "--is-ancestor", base, head])
@@ -2109,13 +2116,7 @@ fn master_case(root: &Path, base: &str, head: &str) -> Result<MasterCase>
         {
             return Ok(MasterCase::Overlap(blocking));
         }
-        // The composition check reads no Markdown-only merge, so the tag it
-        // reads from bounds nothing for a PR that changes such files alone.
-        let markdown_only = ours
-            .lines()
-            .filter(|path| !path.is_empty())
-            .all(|path| is_markdown(path) && !embedded.iter().any(|e| e == path));
-        if !markdown_only && let Some(tag) = edited_before_release(root, base, merge_base, &shared)?
+        if let Some(tag) = edited_before_release(root, base, merge_base, &shared)?
         {
             return Ok(MasterCase::MarkdownBeforeRelease { tag, shared });
         }
@@ -4300,6 +4301,24 @@ mod tests
         );
     }
 
+    // Defect caught: a Markdown or comment edit made in a sync's merge commit
+    // taken for the base branch's change, so that an audit that never saw it
+    // stands.
+    #[test]
+    fn a_document_changed_inside_a_clean_merge_is_the_prs_own_change()
+    {
+        let repo = Repo::new("sync-evil-markdown");
+        let validated = repo.commit("notes.md", "# A\n");
+        repo.on_master("b.rs", "fn b() {}\nfn c() {}\n");
+        repo.git(&["merge", "-q", "--no-commit", "master"]);
+        repo.commit("notes.md", "# A\n\nMore.\n");
+        let line = read_own_line(&repo.root, "master", &validated, &repo.head())
+            .unwrap()
+            .expect("on the line");
+        assert!(line.synced && !line.syncs_only());
+        assert_eq!(rules(&repo.check(&validated, ".")), ["pr-validated-head"]);
+    }
+
     // Defect caught: a code line edited in a sync's merge commit, where no
     // conflict stood, passed as the base branch's change.
     #[test]
@@ -4651,15 +4670,8 @@ mod tests
         let joins = check_master(&case, "MERGEABLE", Some(&pending), None, "master", &head);
         assert_eq!(joins, [] as [Diag; 0]);
 
-        // The composition check reads no Markdown-only merge, so a tag after
-        // master's edit holds back only a PR that changes another file too.
         let (repo, head) = markdown_overlap("master-md-released", 5);
         repo.git(&["tag", "v0.0.1", "master"]);
-        assert!(matches!(
-            master_case(&repo.root, "master", &head).unwrap(),
-            MasterCase::MarkdownOverlap { .. }
-        ));
-        let head = repo.commit("d.rs", "fn d() {}\n");
         let case = master_case(&repo.root, "master", &head).unwrap();
         assert_eq!(
             case,

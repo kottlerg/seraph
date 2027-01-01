@@ -324,16 +324,22 @@ which comes before it starts its log sender, so the line is sent first.
 
 The code is voluntary, so a supervisor restarts the process for it only where its policy restarts
 a clean exit: devmgr restarts no driver that exited ([devmgr § Driver
-Restart](../services/devmgr/docs/responsibilities.md#driver-restart)), and svcmgr restarts no
-voluntary exit of a `restart = never` or `restart = on_failure` service, but restarts a
-`restart = always` one, into the same failure, until its restart budget is spent, and then routes
-it as a permanent death ([Restart Protocol § Decision
+Restart](../services/devmgr/docs/responsibilities.md#driver-restart)), apart from an IOMMU driver
+that fails its setup in a restart or after a sleep (below), and svcmgr restarts no voluntary exit
+of a `restart = never` or `restart = on_failure` service, but restarts a `restart = always` one,
+into the same failure, until its restart budget is spent, and then routes it as a permanent death
+([Restart Protocol § Decision
 tree](../services/svcmgr/docs/restart-protocol.md#decision-tree)). What follows the exit depends on
 who observes the process:
 
 - **A driver**: devmgr takes the death from its death queues, withdraws the device and leaves it
   without a driver, logged, as it does any driver that dies before its batch settles, and does not
   restart it.
+- **An IOMMU driver**: devmgr sees that the instance did not report ready, and does not read its
+  exit code. At boot it starts no other and withdraws no device: DMA runs unconfined, or, where the
+  boot-time policy requires confinement, every DMA-capable device is refused. In a restart, or
+  after a sleep, the next attempt follows within the restart budget
+  ([device-management.md](device-management.md#iommu-driver-restart) § IOMMU Driver Restart).
 - **devmgr**: every setup failure of devmgr comes before its registry serves, so before the
   handover, and no supervisor reads it. A failure before its bootstrap rounds end is a death init
   sees, which init logs as `FATAL: devmgr died in bootstrap, exit reason 0xf11` before its logged

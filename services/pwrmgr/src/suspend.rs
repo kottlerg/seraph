@@ -219,12 +219,20 @@ fn suspend_devices(machine: &mut impl Machine, delay_ms: u64) -> Result<u64, Out
 fn prepare(machine: &mut impl Machine, delay_ms: u64, sources: u64) -> Result<u64, Outcome>
 {
     let reply = machine.prepare(sources).map_err(|_| Outcome::Failed)?;
-    let refusals = [acpid_errors::EVENT_PENDING, acpid_errors::NO_DEVICE];
+    let refusals = [
+        acpid_errors::EVENT_PENDING,
+        acpid_errors::ALARM_NOT_ARMED,
+        acpid_errors::NO_DEVICE,
+    ];
     let (armed, operand) =
         match reply::take_with::<2, 0>(&reply, &refusals, |cap| machine.delete(cap))
         {
             Ok((words, [])) => words.into(),
             Err(Fault::Refused(acpid_errors::EVENT_PENDING)) => return Err(Outcome::Interrupted),
+            Err(Fault::Refused(acpid_errors::ALARM_NOT_ARMED)) =>
+            {
+                return Err(Outcome::NoWakeSource);
+            }
             Err(Fault::Refused(acpid_errors::NO_DEVICE)) => return Err(Outcome::NotSupported),
             Err(_) => return Err(Outcome::Failed),
         };
@@ -757,6 +765,11 @@ mod tests
         let interrupted = SyscallError::Interrupted as i64;
         let unsupported = SyscallError::NotSupported as i64;
         for (prepared, entered, outcome) in [
+            (
+                Ok(refusal(acpid_errors::ALARM_NOT_ARMED)),
+                None,
+                Outcome::NoWakeSource,
+            ),
             (
                 Ok(refusal(acpid_errors::EVENT_PENDING)),
                 None,

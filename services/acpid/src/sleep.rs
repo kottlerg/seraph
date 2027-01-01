@@ -232,12 +232,51 @@ pub struct Fixed<'a, R, S>
     pub handled: &'a Handled,
 }
 
+/// The machine's fixed hardware and what acpid holds of it.
+pub enum FixedEvents<'a, R, S>
+{
+    /// Hardware-reduced ACPI has none: the clock's alarm wakes the machine by
+    /// its own interrupt line.
+    Reduced,
+    /// The machine has it, and acpid could not take its events.
+    NotHeld,
+    /// Its events, which acpid holds.
+    Held(Fixed<'a, R, S>),
+}
+
+impl<'a, R, S> FixedEvents<'a, R, S>
+{
+    /// The events acpid holds.
+    const fn held(&mut self) -> Option<&mut Fixed<'a, R, S>>
+    {
+        match self
+        {
+            Self::Held(fixed) => Some(fixed),
+            Self::Reduced | Self::NotHeld => None,
+        }
+    }
+}
+
+/// Why [`Machine::prepare`] prepared no sleep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotPrepared
+{
+    /// An event had fired that acpid had not taken, or not finished with. The
+    /// events are set up as before, and those named, disabled, wait to be
+    /// handled as after [`events::scan`]; an event line's is handled already.
+    Event(Fired),
+    /// The clock's alarm is to wake the machine, which it does through the
+    /// fixed hardware's RTC event, and acpid holds none of its events
+    /// ([`FixedEvents::NotHeld`]). Nothing was touched.
+    Alarm,
+}
+
 /// What a sleep needs of the machine, while the threads that take events are
 /// held ([`Hold`]).
 pub struct Machine<'a, R, S, L>
 {
-    /// The fixed hardware's events; `None` on hardware-reduced ACPI.
-    pub fixed: Option<Fixed<'a, R, S>>,
+    /// The fixed hardware's events.
+    pub fixed: FixedEvents<'a, R, S>,
     /// The event devices' lines taken.
     pub lines: &'a [EventLine],
     /// Those lines at the interrupt controller.
@@ -262,15 +301,18 @@ impl<R: Registers, S: Sci, L: Lines> Machine<'_, R, S, L>
     ///
     /// # Errors
     ///
-    /// An event had fired that acpid had not taken, or not finished with. The
-    /// events are then set up as before, and those returned, disabled, wait to
-    /// be handled as after [`events::scan`]; an event line's is handled here.
-    pub fn prepare(&mut self, ev: &mut Evaluator<'_>, sources: u64) -> Result<u64, Fired>
+    /// [`NotPrepared`]; nothing of the sleep is left.
+    pub fn prepare(&mut self, ev: &mut Evaluator<'_>, sources: u64) -> Result<u64, NotPrepared>
     {
-        if let Some(fixed) = &mut self.fixed
+        if sources & devmgr_labels::WAKE_RTC_ALARM != 0
+            && matches!(self.fixed, FixedEvents::NotHeld)
+        {
+            return Err(NotPrepared::Alarm);
+        }
+        if let Some(fixed) = self.fixed.held()
             && events::unfinished(fixed.regs, fixed.layout, fixed.handled)
         {
-            return Err(Fired::default());
+            return Err(NotPrepared::Event(Fired::default()));
         }
         self.run_root(ev, "\\_PTS");
         let prepared = self.arm(ev, sources);
@@ -278,14 +320,14 @@ impl<R: Registers, S: Sci, L: Lines> Machine<'_, R, S, L>
         {
             self.undo(ev);
         }
-        prepared
+        prepared.map_err(NotPrepared::Event)
     }
 
     fn arm(&mut self, ev: &mut Evaluator<'_>, sources: u64) -> Result<u64, Fired>
     {
         self.set_wake(ev, STATE);
         let mut armed = 0;
-        if let Some(fixed) = &mut self.fixed
+        if let Some(fixed) = self.fixed.held()
         {
             let (mut fired, quiesced) = events::quiesce(fixed.regs, fixed.layout);
             if fired != Fired::default()
@@ -308,7 +350,7 @@ impl<R: Registers, S: Sci, L: Lines> Machine<'_, R, S, L>
                 armed |= acpid_labels::ARMED_DEVICE_EVENT;
             }
         }
-        let signalled = self.fixed.as_mut().is_some_and(|fixed| fixed.sci.take());
+        let signalled = self.fixed.held().is_some_and(|fixed| fixed.sci.take());
         if self.take_lines(ev) || signalled
         {
             let latched = self.rearm();
@@ -338,7 +380,7 @@ impl<R: Registers, S: Sci, L: Lines> Machine<'_, R, S, L>
     pub fn left(&mut self, ev: &mut Evaluator<'_>, end: End)
     {
         if end == End::Woke
-            && let Some(fixed) = &mut self.fixed
+            && let Some(fixed) = self.fixed.held()
         {
             events::woke(fixed.regs, fixed.layout);
         }
@@ -361,7 +403,7 @@ impl<R: Registers, S: Sci, L: Lines> Machine<'_, R, S, L>
     /// which disables those that latched.
     fn rearm(&mut self) -> Fired
     {
-        self.fixed.as_mut().map_or_else(Fired::default, |fixed| {
+        self.fixed.held().map_or_else(Fired::default, |fixed| {
             events::arm(fixed.regs, fixed.layout, fixed.handled)
         })
     }
@@ -370,7 +412,7 @@ impl<R: Registers, S: Sci, L: Lines> Machine<'_, R, S, L>
     /// acknowledge it.
     fn acknowledge_sci(&mut self)
     {
-        if let Some(fixed) = &mut self.fixed
+        if let Some(fixed) = self.fixed.held()
         {
             let _ = fixed.sci.take();
             fixed.sci.acknowledge();
@@ -589,7 +631,7 @@ mod tests
         ) -> T
         {
             let mut machine = Machine {
-                fixed: Some(Fixed {
+                fixed: FixedEvents::Held(Fixed {
                     regs: &mut self.regs,
                     sci: &mut self.sci,
                     layout: &self.layout,
@@ -729,7 +771,10 @@ mod tests
             raise(&mut hw.regs);
             events::scan(&mut hw.regs, &hw.layout);
             let before = hw.enables();
-            assert_eq!(hw.run(|m, ev| m.prepare(ev, ALARM)), Err(Fired::default()));
+            assert_eq!(
+                hw.run(|m, ev| m.prepare(ev, ALARM)),
+                Err(NotPrepared::Event(Fired::default()))
+            );
             assert_eq!(hw.enables(), before);
             assert_eq!(hw.stored("\\PTSA"), 0xFF);
         }
@@ -743,23 +788,29 @@ mod tests
         // Latched, with its SCI not yet taken.
         let mut hw = Hardware::new();
         hw.regs.raise(GPE_STS, 1 << 1);
-        let fired = hw.run(|m, ev| m.prepare(ev, ALARM)).unwrap_err();
-        assert_eq!(fired.gpes, [1]);
+        assert_eq!(
+            hw.run(|m, ev| m.prepare(ev, ALARM)),
+            Err(NotPrepared::Event(Fired {
+                power_button: false,
+                gpes: vec![1],
+            }))
+        );
         // The GPE stays off for its method.
         assert_eq!(hw.enables(), (PWRBTN, 0));
         assert_eq!((hw.stored("\\WAKA"), hw.stored("\\DSWE")), (3, 0));
 
+        let pending = Err(NotPrepared::Event(Fired::default()));
         // An SCI alone, which is acknowledged, since its thread is held.
         let mut hw = Hardware::new();
         hw.sci.signalled = true;
-        assert_eq!(hw.run(|m, ev| m.prepare(ev, ALARM)), Err(Fired::default()));
+        assert_eq!(hw.run(|m, ev| m.prepare(ev, ALARM)), pending);
         assert_eq!(hw.sci.acknowledged, 1);
         assert_eq!(hw.enables(), AWAKE);
 
         // An event line, handled and acknowledged, the SCI left alone.
         let mut hw = Hardware::new();
         hw.controller.signalled = vec![1];
-        assert_eq!(hw.run(|m, ev| m.prepare(ev, ALARM)), Err(Fired::default()));
+        assert_eq!(hw.run(|m, ev| m.prepare(ev, ALARM)), pending);
         assert_eq!(hw.controller.acknowledged, [1]);
         assert_eq!(hw.sci.acknowledged, 0);
         assert_eq!(hw.enables(), AWAKE);
@@ -772,7 +823,7 @@ mod tests
     {
         let mut hw = Hardware::new();
         let mut machine = Machine::<'_, Regs, Line, Controller> {
-            fixed: None,
+            fixed: FixedEvents::Reduced,
             lines: &hw.lines,
             controller: &mut hw.controller,
             buttons: &hw.buttons,
@@ -785,6 +836,27 @@ mod tests
         assert_eq!(machine.prepare(&mut ev, ALARM), Ok(0));
         machine.left(&mut ev, End::Woke);
         assert_eq!(machine.done(&mut ev), Fired::default());
+    }
+
+    // Defect caught: a machine of the fixed hardware put to sleep until an
+    // alarm whose RTC event acpid does not hold, and so cannot enable: nothing
+    // would end that sleep.
+    #[test]
+    fn an_alarm_whose_event_acpid_does_not_hold_refuses_the_sleep()
+    {
+        let mut hw = Hardware::new();
+        let mut machine = Machine::<'_, Regs, Line, Controller> {
+            fixed: FixedEvents::NotHeld,
+            lines: &hw.lines,
+            controller: &mut hw.controller,
+            buttons: &hw.buttons,
+            devices: &[],
+            faults: Vec::new(),
+        };
+        let mut ev = Evaluator::new(&mut hw.ns, &mut hw.host);
+        assert_eq!(machine.prepare(&mut ev, ALARM), Err(NotPrepared::Alarm));
+        // Its event lines can still wake it when no alarm is to.
+        assert_eq!(machine.prepare(&mut ev, 0), Ok(BOTH));
     }
 
     // Defect caught: a GPE armed for a device that does not wake the machine

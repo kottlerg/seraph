@@ -379,8 +379,9 @@ services/svctest/
         │                      #   holds the read has it read again; a timed started
         │                      #   after the RTC driver's restart serves the wall clock; the
         │                      #   RTC driver's create refused under memory pressure, retried
-        ├── fair_load.rs       # timed and logd calls with no load, then under seven CPU-bound
-        │                      #   fair threads of svctest (nine timed calls in ten within
+        ├── fair_load.rs       # timed and logd calls with no load, then timed's alone, no log
+        │                      #   line between them, under seven CPU-bound fair threads of
+        │                      #   svctest (nine timed calls in ten within
         │                      #   2 ms, each the kernel delayed holding at most a turn and
         │                      #   a quarter of each spinner beside the probe in spinner
         │                      #   time, 25 ms at 2 CPUs or more, the median within 10

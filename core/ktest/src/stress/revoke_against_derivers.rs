@@ -11,36 +11,44 @@
 //! One call of `SYS_CAP_REVOKE` frees one batch and returns. Between two calls,
 //! and beside each, whoever holds a capability below the root can derive more
 //! below it, on as many CPUs as it has threads. A kernel that let them would
-//! leave the revoker calling for as long as they go on. Each derive therefore
-//! takes two capabilities out of the tree for the one it adds
-//! (core/kernel/docs/capability-internals.md § Unfinished Revokes), so the tree
-//! never grows after the first call.
+//! leave the revoker calling for as long as they go on. Once the first call has
+//! listed the revoke, each derive therefore takes two capabilities out of the
+//! tree for the one it adds (core/kernel/docs/capability-internals.md
+//! § Unfinished Revokes), so there are at most as many derives as that call
+//! left capabilities.
 //!
 //! ## How this exercises it
 //!
 //! Each round the controller, pinned to CPU 0, derives one capability for each
 //! deriver from a fresh notification, copies the notification [`BALLAST`] times,
-//! releases the derivers, and revokes the notification until the revoke ends.
-//! A deriver, one on each other CPU up to [`MOST_DERIVERS`], derives from its own
-//! capability in a loop until that is refused.
+//! and makes the revoke's first call, which leaves most of them. Only then does
+//! it release the derivers, so the tree the bound is stated against is the same
+//! in every round, however long the host holds a CPU. A deriver, one on each
+//! other CPU up to [`MOST_DERIVERS`], copies its own capability in a loop until
+//! that is refused. The copies go to a `CSpace` with room for every one the
+//! kernel may allow. The rounds alternate between two kinds:
 //!
-//! The host decides whether a deriver runs beside the revoke, so while no derive
-//! has succeeded, more rounds run after the fixed ones, up to
-//! [`super::MAX_EXTRA_ROUNDS`].
+//! - **away**: the controller makes no call until every deriver has been
+//!   refused, so what ends them is their own payment alone;
+//! - **beside**: the controller calls until the revoke ends while the derivers
+//!   run. The host decides whether one derives meanwhile, so while none has,
+//!   more rounds of this kind run after the fixed ones, up to
+//!   [`super::MAX_EXTRA_ROUNDS`].
 //!
 //! Required: a deriver's last result is `InvalidCapability`, its capability
-//! gone; the revoke takes at most the calls its tree at the first call needs,
-//! [`SPARE_CALLS`] more allowed for what derivers add before that call and for
-//! calls that wait for the reaper; nothing is left below the notification; and
-//! some derive succeeded beside a revoke.
+//! gone; the derives of a round are at most the capabilities its first call
+//! left; the calls after the first are at most those that free, a whole batch
+//! each but the last, what was left and what was derived; no copy is left; and
+//! some derive succeeded in a round of each kind.
 //!
 //! Needs **≥ 2 CPUs**.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use syscall::{
-    cap_create_notification, cap_create_thread, cap_derive, cap_revoke, notification_send,
-    system_info, thread_configure, thread_exit, thread_set_affinity, thread_start,
+    cap_copy, cap_create_notification, cap_create_thread, cap_derive, cap_revoke,
+    notification_send, system_info, thread_configure, thread_exit, thread_set_affinity,
+    thread_start,
 };
 use syscall_abi::{RIGHTS_ALL, SyscallError, SystemInfoType};
 
@@ -52,16 +60,14 @@ use crate::{ChildStack, TestContext, TestResult, spawn};
 /// This cell's log name.
 const CELL: &str = "stress::revoke_against_derivers";
 
-/// Fixed rounds.
+/// Fixed rounds, half of each kind.
 const ROUNDS: u32 = 8;
-/// Copies of the notification beside the derivers' capabilities: 32 batches.
-const BALLAST: u32 = 8192;
+/// Copies of the notification beside the derivers' capabilities: 16 batches.
+const BALLAST: u32 = 4096;
 /// Most derivers.
 const MOST_DERIVERS: usize = 16;
 /// Capabilities one call frees, the kernel's `MAX_REVOKE_EDITS`.
 const BATCH: u32 = 256;
-/// Calls a revoke may take beyond the batches of its tree.
-const SPARE_CALLS: u32 = 16;
 /// Bound on the wait for a deriver to exit, in 1 ms polls.
 const EXIT_POLLS: u32 = 2000;
 
@@ -71,12 +77,46 @@ static ROUND: AtomicU32 = AtomicU32::new(0);
 static QUIT: AtomicU32 = AtomicU32::new(0);
 /// The capability each deriver derives from in the open round.
 static SOURCES: [AtomicU64; MOST_DERIVERS] = [const { AtomicU64::new(0) }; MOST_DERIVERS];
+/// The `CSpace` the open round's derived capabilities go to.
+static DERIVED_TO: AtomicU64 = AtomicU64::new(0);
 /// The notification each deriver reports the end of its round on.
 static DONE: AtomicU64 = AtomicU64::new(0);
-/// Derives that succeeded.
+/// Derives that succeeded in the open round.
 static DERIVED: AtomicU32 = AtomicU32::new(0);
 /// Results of a derive outside `Ok` and `InvalidCapability`.
 static BAD: BadTally = BadTally::new();
+
+/// Where the controller is while the derivers run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Revoker
+{
+    /// It makes no call until every deriver has been refused.
+    Away,
+    /// It calls until the revoke ends.
+    Beside,
+}
+
+/// What one round, or the most of several, came to.
+#[derive(Clone, Copy, Default)]
+struct Seen
+{
+    /// Derives that succeeded.
+    derived: u32,
+    /// Calls of the revoke after its first.
+    calls: u32,
+}
+
+impl Seen
+{
+    /// The larger of each count.
+    fn most(self, other: Self) -> Self
+    {
+        Self {
+            derived: self.derived.max(other.derived),
+            calls: self.calls.max(other.calls),
+        }
+    }
+}
 
 pub fn run(ctx: &TestContext) -> TestResult
 {
@@ -121,36 +161,45 @@ pub fn run(ctx: &TestContext) -> TestResult
     restored
 }
 
-/// Run the fixed rounds, and more while no derive has succeeded, and report.
+/// Run the fixed rounds, and more beside the derivers while none has derived in
+/// one, and report.
 fn rounds(ctx: &TestContext, done: u64, derivers: usize) -> TestResult
 {
-    let mut most_calls = 0u32;
+    let (mut away, mut beside) = (Seen::default(), Seen::default());
     let mut run = 0u32;
     while run < ROUNDS
-        || (DERIVED.load(Ordering::Acquire) == 0
-            && run < ROUNDS.saturating_add(super::MAX_EXTRA_ROUNDS))
+        || (beside.derived == 0 && run < ROUNDS.saturating_add(super::MAX_EXTRA_ROUNDS))
     {
+        if run < ROUNDS && run.is_multiple_of(2)
+        {
+            away = away.most(round(ctx, done, derivers, Revoker::Away)?);
+        }
+        else
+        {
+            beside = beside.most(round(ctx, done, derivers, Revoker::Beside)?);
+        }
         run = run.saturating_add(1);
-        most_calls = most_calls.max(round(ctx, done, derivers)?);
     }
-    let derived = DERIVED.load(Ordering::Acquire);
     log_cell_u64(CELL, " derivers=", derivers as u64);
     log_cell_u64(CELL, " rounds=", u64::from(run));
-    log_cell_u64(CELL, " derived=", u64::from(derived));
-    log_cell_u64(CELL, " most calls=", u64::from(most_calls));
-    BAD.check(
-        CELL,
-        "stress::revoke_against_derivers: a derive returned a result outside its accepted set",
-    )?;
-    if derived == 0
+    log_cell_u64(CELL, " most derived away=", u64::from(away.derived));
+    log_cell_u64(CELL, " most calls away=", u64::from(away.calls));
+    log_cell_u64(CELL, " most derived beside=", u64::from(beside.derived));
+    log_cell_u64(CELL, " most calls beside=", u64::from(beside.calls));
+    if away.derived == 0 || beside.derived == 0
     {
-        return Err("stress::revoke_against_derivers: no derive ran beside a revoke (never armed)");
+        return Err("stress::revoke_against_derivers: no derive ran during a revoke (never armed)");
     }
     Ok(())
 }
 
-/// One round. Returns the calls the revoke took.
-fn round(ctx: &TestContext, done: u64, derivers: usize) -> Result<u32, &'static str>
+/// One round.
+fn round(
+    ctx: &TestContext,
+    done: u64,
+    derivers: usize,
+    revoker: Revoker,
+) -> Result<Seen, &'static str>
 {
     let root = cap_create_notification(ctx.memory_base)
         .map(Owned)
@@ -162,32 +211,78 @@ fn round(ctx: &TestContext, done: u64, derivers: usize) -> Result<u32, &'static 
         source.store(cap, Ordering::Release);
     }
     let ballast = Children::of(ctx, root.0, BALLAST)?;
-    // The derivers' own capabilities are fewer than one batch.
-    let most = (BALLAST / BATCH).saturating_add(SPARE_CALLS);
+    // The first call frees a whole batch of copies, the newest children first.
+    if cap_revoke(root.0) != Err(SyscallError::Interrupted as i64)
+    {
+        return Err("stress::revoke_against_derivers: the first call did not leave the revoke");
+    }
+    let sources = u32::try_from(derivers).unwrap_or(u32::MAX);
+    let left = BALLAST.saturating_add(sources).saturating_sub(BATCH);
+    // Room for more derives than the kernel may allow, so that one too many
+    // succeeds and is counted.
+    let derived = Children::with_room(ctx, u64::from(left.saturating_add(BATCH)))?;
+    DERIVED_TO.store(derived.cspace(), Ordering::Release);
+    DERIVED.store(0, Ordering::Release);
     ROUND.fetch_add(1, Ordering::AcqRel);
-    let calls = revoke(root.0, most);
+
+    let mut ended = 0u64;
+    let all = (1u64 << derivers).wrapping_sub(1);
+    let mut refused = || {
+        await_all(
+            done,
+            &mut ended,
+            all,
+            "stress::revoke_against_derivers: a deriver outlived its capability",
+        )
+    };
+    let waited = match revoker
+    {
+        Revoker::Away => refused(),
+        Revoker::Beside => Ok(()),
+    };
+    let calls = waited.and_then(|()| revoke(root.0, calls_to_free(left.saturating_mul(2))));
     if calls.is_err()
     {
         // The derivers stop only once their capabilities are gone.
         syscall::cap_revoke_all(root.0).ok();
     }
-    let mut ended = 0u64;
-    let all = (1u64 << derivers).wrapping_sub(1);
-    await_all(
-        done,
-        &mut ended,
-        all,
-        "stress::revoke_against_derivers: a deriver outlived its capability",
-    )?;
-    let calls = calls?;
-    if ballast.all_gone()?
+    refused()?;
+    let seen = Seen {
+        derived: DERIVED.load(Ordering::Acquire),
+        calls: *calls.as_ref().unwrap_or(&0),
+    };
+    if seen.derived > left
     {
-        Ok(calls)
+        log_cell_u64(CELL, " derived=", u64::from(seen.derived));
+        log_cell_u64(CELL, " left by the first call=", u64::from(left));
+        return Err("stress::revoke_against_derivers: more derives than capabilities were left");
+    }
+    BAD.check(
+        CELL,
+        "stress::revoke_against_derivers: a derive returned a result outside its accepted set",
+    )?;
+    calls?;
+    if seen.calls > calls_to_free(left.saturating_add(seen.derived))
+    {
+        log_cell_u64(CELL, " calls=", u64::from(seen.calls));
+        log_cell_u64(CELL, " derived=", u64::from(seen.derived));
+        return Err("stress::revoke_against_derivers: a call before the last freed no whole batch");
+    }
+    if ballast.all_gone()? && derived.all_gone()?
+    {
+        Ok(seen)
     }
     else
     {
         Err("stress::revoke_against_derivers: a copy outlived the revoke")
     }
+}
+
+/// The most calls that free `capabilities`: each but the last frees a whole
+/// batch.
+fn calls_to_free(capabilities: u32) -> u32
+{
+    (capabilities / BATCH).saturating_add(1)
 }
 
 /// Revoke `root` until the revoke ends, in at most `most` calls. Returns the
@@ -243,8 +338,8 @@ fn start_derivers<'a>(ctx: &TestContext, threads: impl Iterator<Item = &'a mut O
     Ok(())
 }
 
-/// Deriver `arg`: in each round, derive from its source until that is refused,
-/// then report on the round's notification; exit once told to quit.
+/// Deriver `arg`: in each round, copy its source until that is refused, then
+/// report on the round's notification; exit once told to quit.
 extern "C" fn deriver_entry(arg: u64) -> !
 {
     let done = DONE.load(Ordering::Acquire);
@@ -260,9 +355,10 @@ extern "C" fn deriver_entry(arg: u64) -> !
         }
         seen = round;
         let from = source.map_or(0, |source| source.load(Ordering::Acquire));
+        let to = DERIVED_TO.load(Ordering::Acquire);
         loop
         {
-            match cap_derive(from, RIGHTS_ALL)
+            match cap_copy(from, to, RIGHTS_ALL)
             {
                 // The revoke frees it; nobody else has its handle.
                 Ok(_) =>

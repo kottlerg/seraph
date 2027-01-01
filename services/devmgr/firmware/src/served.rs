@@ -6,14 +6,18 @@
 //! The drivers the registry serves for one device class, by instance
 //! ordinal.
 //!
-//! devmgr fills a class's [`Served`] list once, when the class's settle batch
-//! settles, with the drivers that reported their device ready, in spawn
-//! (PCI segment, bus, device, function) order: ordinal `i` names the `i`-th
-//! of them for the rest of the boot. A served driver that dies later is
-//! withdrawn ([`Served::withdraw`]) and leaves a tombstone at its ordinal, so
-//! the ordinals after it keep their drivers and a client probing ordinals
-//! `0, 1, ...` (vfsd) skips no live disk. The single-instance classes (serial,
-//! framebuffer, RTC) use the same list with at most one entry, at ordinal 0.
+//! Each settle batch with drivers of a class, once it settles, appends those
+//! that reported their device ready to the class's [`Served`] list, in spawn
+//! (PCI segment, bus, device, function) order: the boot's first, then each
+//! later one, of a restart, a hotplug arrival, `BIND_DRIVERS` or a start after a
+//! system sleep, at the next ordinals. An ordinal names its driver for the rest
+//! of the boot. A served driver that dies or is withdrawn later
+//! ([`Served::withdraw`]) leaves a tombstone at its ordinal, so the ordinals
+//! after it keep their drivers and a client probing ordinals `0, 1, ...` (vfsd)
+//! skips no live disk. A class with one instance at a time (serial, framebuffer,
+//! RTC) has at most one live driver, at its last ordinal, behind a tombstone for
+//! each instance before it, so a lookup of such a class goes past the ordinals
+//! that answer [`Lookup::Withdrawn`] too.
 
 extern crate alloc;
 

@@ -1005,7 +1005,8 @@ pub const fn removal_cause(state: SlotState, status: u16, link_down: bool) -> &'
 {
     if matches!(state, SlotState::Replaced)
     {
-        "its card was removed or replaced while the slot was not polled"
+        "its card was removed or replaced, or not taken back after a sleep, while the slot was \
+         not polled"
     }
     else if matches!(state, SlotState::Pressed { .. })
         && status & SLOTSTA_PRESENT != 0
@@ -1069,8 +1070,8 @@ pub const fn link_changed(status: u16) -> bool
     status != u16::MAX && status & SLOTSTA_LINK_CHANGED != 0
 }
 
-/// What lies behind a slot when it is taken over, as devmgr's records and
-/// the functions' configuration headers tell it.
+/// What lies behind a slot when it is taken over, or after a system sleep, as
+/// devmgr's records and the functions' configuration headers tell it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Behind
 {
@@ -1081,13 +1082,46 @@ pub enum Behind
     Recorded,
     /// Live records lie behind the slot, and a function no longer reads as
     /// its record: the card was removed, or replaced by another, while the
-    /// slot's grant waited.
+    /// slot's grant waited or the machine slept.
     Replaced,
+    /// Each function behind the slot reads as its record, and the record of one
+    /// is leaving ([`RecordState::Leaving`]): its slot is being emptied, or a
+    /// wake did not take it back, as one whose BARs or bus mastering it could
+    /// not set.
+    Refused,
+}
+
+impl Behind
+{
+    /// What the live records behind a slot make of it, each given by whether its
+    /// function reads as the record, or could not be read, and its state.
+    #[must_use]
+    pub fn of(functions: impl Iterator<Item = (bool, RecordState)>) -> Self
+    {
+        let mut behind = Self::Nothing;
+        for (reads, state) in functions
+        {
+            if !reads
+            {
+                return Self::Replaced;
+            }
+            if state == RecordState::Leaving
+            {
+                behind = Self::Refused;
+            }
+            else if behind == Self::Nothing
+            {
+                behind = Self::Recorded;
+            }
+        }
+        behind
+    }
 }
 
 /// The state a slot is taken over in: occupied when live records lie behind
 /// the slot and its functions read as recorded, whatever its Slot Status
-/// reads; replaced when a function no longer does; else empty. A recorded
+/// reads; replaced when a function no longer does, or a wake did not take one
+/// back; else empty. A recorded
 /// card that left while the slot's grant waited is then removed on the first
 /// poll, a card that replaced it is removed and then added, and a present
 /// card with nothing recorded is brought up on it.
@@ -1098,20 +1132,27 @@ pub const fn initial(behind: Behind) -> SlotState
     {
         Behind::Nothing => SlotState::Empty,
         Behind::Recorded => SlotState::Occupied,
-        Behind::Replaced => SlotState::Replaced,
+        Behind::Replaced | Behind::Refused => SlotState::Replaced,
     }
 }
 
 /// The state a slot held in `current` goes on in after a system sleep, which
 /// clears the latches that would tell of another card: replaced when a
-/// function no longer reads as recorded. A card that left, or that arrived in
+/// function no longer reads as recorded or the wake did not take one back, so
+/// the card is removed and, when one is present, powered up anew. A slot whose
+/// removal runs already is asked for another card when the one it holds is not
+/// the one being removed. A card that left, or that arrived in
 /// an empty slot, is seen on the next poll without a latch.
 #[must_use]
 pub const fn after_sleep(current: SlotState, behind: Behind) -> SlotState
 {
     match (current, behind)
     {
-        (SlotState::Occupied | SlotState::Pressed { .. }, Behind::Replaced) => SlotState::Replaced,
+        (SlotState::Occupied | SlotState::Pressed { .. }, Behind::Replaced | Behind::Refused) =>
+        {
+            SlotState::Replaced
+        }
+        (SlotState::Removing { .. }, Behind::Replaced) => SlotState::Removing { asked: true },
         _ => current,
     }
 }
@@ -1290,14 +1331,14 @@ pub struct Removal
     pub returned: Result<usize, (usize, CarveError)>,
 }
 
-/// The function of the record at `index` when it is not removed and lies
-/// behind `slot`.
-fn live_behind(slot: &Slot, records: &PciRecords, index: usize) -> Option<PciDevice>
+/// The function of the record at `index` when it is not removed and `of` holds
+/// for its address.
+fn live_of(of: &impl Fn(Address) -> bool, records: &PciRecords, index: usize) -> Option<PciDevice>
 {
     records
         .devices()
         .get(index)
-        .filter(|d| records.state(index) != Some(RecordState::Removed) && slot.holds(address(d)))
+        .filter(|d| records.state(index) != Some(RecordState::Removed) && of(address(d)))
         .copied()
 }
 
@@ -1308,33 +1349,36 @@ fn live_behind(slot: &Slot, records: &PciRecords, index: usize) -> Option<PciDev
 /// above it and is not one of them.
 pub fn empty(slot: &Slot, records: &mut PciRecords, mut withdraw: impl FnMut(Address))
 {
+    let behind = |at| slot.holds(at);
     let count = records.devices().len();
     for index in 0..count
     {
-        if live_behind(slot, records, index).is_some()
+        if live_of(&behind, records, index).is_some()
         {
             records.mark_leaving(index);
         }
     }
     for index in 0..count
     {
-        if let Some(device) = live_behind(slot, records, index)
+        if let Some(device) = live_of(&behind, records, index)
         {
             withdraw(address(&device));
         }
     }
 }
 
-/// The rest of the removal job of `slot`, once no withdrawal [`empty`] began is
+/// Remove the functions `of` holds for, those behind a slot whose removal job
+/// runs or one a wake found gone, once no withdrawal of a driver of theirs is
 /// under way (`_clear`), so each has given the pages of its device's BAR caps
 /// back to the held BAR pages `held`: turn off each live function's memory
 /// decode (`quiesce`), so it no longer answers at its BARs; then move every
 /// span of `held` inside a BAR span of one of them ([`bar_spans`]) to the
 /// apertures `free`, joined there with the spans of its aperture beside it
-/// ([`return_bars`]); then mark each record removed. The caller powers the slot
-/// off once this returns.
+/// ([`return_bars`]), but one with a page of a live function `of` does not hold
+/// for, which goes with that one; then mark each record removed. A removal job
+/// powers the slot off once this returns.
 pub fn remove<S: Copy + PartialEq>(
-    slot: &Slot,
+    of: impl Fn(Address) -> bool,
     records: &mut PciRecords,
     held: &mut SpanTable<S>,
     free: &mut SpanTable<S>,
@@ -1342,26 +1386,29 @@ pub fn remove<S: Copy + PartialEq>(
     mut quiesce: impl FnMut(Address),
 ) -> Removal
 {
-    let behind = |records: &PciRecords, index: usize| live_behind(slot, records, index);
+    let leaves = |records: &PciRecords, index: usize| live_of(&of, records, index);
+    let stays = |at| !of(at);
     let count = records.devices().len();
     for index in 0..count
     {
-        if let Some(device) = behind(records, index)
+        if let Some(device) = leaves(records, index)
         {
             quiesce(address(&device));
         }
     }
     let returned = return_bars(held, free, |base, end| {
-        (0..count).any(|index| {
-            behind(records, index).is_some_and(|d| {
-                bar_spans(&d).any(|(b, len)| b <= base && end <= b.saturating_add(len))
-            })
-        })
+        let inside = (0..count)
+            .filter_map(|index| leaves(records, index))
+            .any(|d| bar_spans(&d).any(|(b, len)| b <= base && end <= b.saturating_add(len)));
+        let shared = (0..count)
+            .filter_map(|index| live_of(&stays, records, index))
+            .any(|d| bar_spans(&d).any(|(b, len)| b < end && base < b.saturating_add(len)));
+        inside && !shared
     });
     let mut functions = 0usize;
     for index in 0..count
     {
-        if behind(records, index).is_some() && records.remove(index)
+        if leaves(records, index).is_some() && records.remove(index)
         {
             functions = functions.saturating_add(1);
         }
@@ -2425,7 +2472,8 @@ mod tests
         );
         assert_eq!(
             removal_cause(replaced, SLOTSTA_PRESENT, false),
-            "its card was removed or replaced while the slot was not polled"
+            "its card was removed or replaced, or not taken back after a sleep, while the slot \
+             was not polled"
         );
         let after = completed(removing, SLOTSTA_PRESENT);
         assert_eq!(after, SlotState::Empty);
@@ -2441,15 +2489,28 @@ mod tests
         assert_eq!(next(replaced, u16::MAX, false), (replaced, Action::None));
     }
 
-    // Defect caught: a card swapped while the machine slept kept, or a slot
-    // whose removal runs, or that holds none, removed again.
+    // Defect caught: a card swapped while the machine slept, or one the wake did
+    // not take back, kept; a slot whose removal runs, or that holds none, removed
+    // again; or the card that took the place of one being removed left off.
     #[test]
     fn a_card_replaced_in_a_sleep_is_removed_and_nothing_else_moves()
     {
         for held in [SlotState::Occupied, SlotState::Pressed { polls_left: 1 }]
         {
             assert_eq!(after_sleep(held, Behind::Replaced), SlotState::Replaced);
+            assert_eq!(after_sleep(held, Behind::Refused), SlotState::Replaced);
         }
+        let asked = after_sleep(SlotState::Removing { asked: false }, Behind::Replaced);
+        assert_eq!(asked, SlotState::Removing { asked: true });
+        // The poller takes the word of the sleep before the completion, both sent on
+        // the one channel: the other way round the card is off, and stays so.
+        let after = completed(asked, SLOTSTA_PRESENT);
+        assert_eq!(after, SlotState::Empty);
+        assert_eq!(
+            next(after, SLOTSTA_PRESENT, false),
+            (SlotState::Empty, Action::PowerUp)
+        );
+        assert_eq!(completed(asked, 0), SlotState::Empty);
         for (state, behind) in [
             (SlotState::Occupied, Behind::Recorded),
             (SlotState::Occupied, Behind::Nothing),
@@ -2457,10 +2518,33 @@ mod tests
             (SlotState::Off, Behind::Replaced),
             (SlotState::Failed, Behind::Replaced),
             (SlotState::Removing { asked: true }, Behind::Replaced),
+            (SlotState::Removing { asked: false }, Behind::Refused),
+            (SlotState::Empty, Behind::Refused),
         ]
         {
             assert_eq!(after_sleep(state, behind), state);
         }
+    }
+
+    // Defect caught: a function of the same identity the wake did not take back
+    // left in its slot with no driver and no removal.
+    #[test]
+    fn a_function_a_wake_did_not_take_back_makes_its_slot_replaced()
+    {
+        use RecordState::{Bound, Leaving, Unbound};
+        let of = |functions: &[(bool, RecordState)]| Behind::of(functions.iter().copied());
+        assert_eq!(of(&[]), Behind::Nothing);
+        assert_eq!(of(&[(true, Bound), (true, Unbound)]), Behind::Recorded);
+        for refused in [
+            [(true, Bound), (true, Leaving)],
+            [(true, Leaving), (true, Bound)],
+        ]
+        {
+            assert_eq!(of(&refused), Behind::Refused);
+            assert_eq!(initial(of(&refused)), SlotState::Replaced);
+        }
+        assert_eq!(of(&[(true, Leaving), (false, Leaving)]), Behind::Replaced);
+        assert_eq!(of(&[(false, Bound)]), Behind::Replaced);
     }
 
     #[test]
@@ -3154,10 +3238,17 @@ mod tests
         });
         // Defect caught: a function bound behind the slot meanwhile.
         assert_eq!(records.state(1), Some(RecordState::Leaving));
-        let removal = remove(&slot, &mut records, &mut held, &mut free, &clear(), |at| {
-            events.borrow_mut().push(("quiesce", at));
-            assert!(quiesce(&space, (at.1, at.2, at.3)));
-        });
+        let removal = remove(
+            |at| slot.holds(at),
+            &mut records,
+            &mut held,
+            &mut free,
+            &clear(),
+            |at| {
+                events.borrow_mut().push(("quiesce", at));
+                assert!(quiesce(&space, (at.1, at.2, at.3)));
+            },
+        );
         // The port is not behind its own slot; the edu is, withdrawn before it
         // is quiesced.
         assert_eq!(
@@ -3186,9 +3277,14 @@ mod tests
         empty(&slot, &mut records, |_| {
             panic!("a removed function is withdrawn again")
         });
-        let again = remove(&slot, &mut records, &mut held, &mut free, &clear(), |_| {
-            panic!("a removed function is quiesced again")
-        });
+        let again = remove(
+            |at| slot.holds(at),
+            &mut records,
+            &mut held,
+            &mut free,
+            &clear(),
+            |_| panic!("a removed function is quiesced again"),
+        );
         assert_eq!(
             again,
             Removal {
@@ -3197,6 +3293,59 @@ mod tests
             }
         );
         assert_eq!(covered(&free), before);
+    }
+
+    // Defect caught: a function a wake found gone, behind a slot no removal job
+    // empties, removed with its BAR pages still held, so that the card that
+    // takes its place finds no room; or a page taken from a function that
+    // stays; or a start of its driver, pending since before the sleep, made.
+    #[test]
+    fn a_function_gone_in_a_sleep_gives_its_bar_pages_back_alone()
+    {
+        use crate::restart::{RecordId, record_still_bound};
+        let (_, slot, records, mut held, mut free) = removal_fixture();
+        let window = slot.memory.unwrap();
+        // The card has a second function, and a small BAR of each is in the page
+        // after the first one's large BAR.
+        let page = window.base + 0x10_0000;
+        let mut card = records.devices()[1];
+        card.bar_count = 2;
+        (card.bar_phys[1], card.bar_size[1], card.bar_is_mmio[1]) = (page, 0x10, true);
+        let mut other = records.devices()[1];
+        (other.func, other.bar_phys[0], other.bar_size[0]) = (1, page + 0x10, 0x10);
+        free.move_all(&mut held, &[(page, PAGE)], PAGE).unwrap();
+        let mut records = PciRecords::new(std::vec![card, other]).unwrap();
+        let gone = (0, 1, 0, 0);
+        let at = records.live_at(gone).unwrap();
+        assert!(records.mark_bound(at));
+        let pending = RecordId::Pci(records.id(at).unwrap());
+        assert!(record_still_bound(pending, &records, &[]));
+        records.mark_leaving(at);
+        assert!(!record_still_bound(pending, &records, &[]));
+        let removal = remove(
+            |a| a == gone,
+            &mut records,
+            &mut held,
+            &mut free,
+            &clear(),
+            |_| {},
+        );
+        assert_eq!((removal.functions, removal.returned), (1, Ok(1)));
+        assert_eq!(records.live_at(gone), None);
+        assert_eq!(records.state(1), Some(RecordState::Unbound));
+        assert_eq!(covered(&held), [(page, page + PAGE)]);
+        // The page goes with the function that stayed.
+        let rest = remove(
+            |a| a == (0, 1, 0, 1),
+            &mut records,
+            &mut held,
+            &mut free,
+            &clear(),
+            |_| {},
+        );
+        assert_eq!((rest.functions, rest.returned), (1, Ok(1)));
+        assert_eq!(covered(&held), []);
+        each_page_once(window, &[&free], &[]);
     }
 
     /// The removal fixture's `edu` bound and removed: its bind carved the
@@ -3227,9 +3376,16 @@ mod tests
                 held.give_back(carved.span, bar).unwrap();
             }
         });
-        let removal = remove(&slot, &mut records, &mut held, &mut free, &clear(), |at| {
-            quiesce(&space, (at.1, at.2, at.3));
-        });
+        let removal = remove(
+            |at| slot.holds(at),
+            &mut records,
+            &mut held,
+            &mut free,
+            &clear(),
+            |at| {
+                quiesce(&space, (at.1, at.2, at.3));
+            },
+        );
         assert_eq!(removal.functions, 1);
         removal.returned.unwrap();
         assert_eq!(covered(&held), []);
@@ -3311,9 +3467,16 @@ mod tests
             .unwrap();
         let mut asked = 0;
         empty(&slot, &mut records, |_| asked += 1);
-        let removal = remove(&slot, &mut records, &mut held, &mut free, &clear(), |at| {
-            quiesce(&space, (at.1, at.2, at.3));
-        });
+        let removal = remove(
+            |at| slot.holds(at),
+            &mut records,
+            &mut held,
+            &mut free,
+            &clear(),
+            |at| {
+                quiesce(&space, (at.1, at.2, at.3));
+            },
+        );
         assert_eq!(asked, 1);
         assert_eq!(removal.functions, 1);
         assert_eq!(removal.returned, Ok(1));
@@ -3352,9 +3515,16 @@ mod tests
             assert!(table.withdraw(badge).is_some());
             faults.untrack(rid);
         });
-        let removal = remove(&slot, &mut records, &mut held, &mut free, &clear(), |at| {
-            quiesce(&space, (at.1, at.2, at.3));
-        });
+        let removal = remove(
+            |at| slot.holds(at),
+            &mut records,
+            &mut held,
+            &mut free,
+            &clear(),
+            |at| {
+                quiesce(&space, (at.1, at.2, at.3));
+            },
+        );
         assert_eq!(removal.functions, 1);
         // The mapping's commit is refused, and the device, gone, has none.
         assert!(!table.commit(badge, pending.device_addr, crate::dma::PhysBase::new(PAGE)));

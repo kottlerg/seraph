@@ -14,9 +14,11 @@
 //! device it delivers the device's capabilities as one self-describing
 //! resource list ([`resources`]), which the driver decodes.
 //!
-//! The crate names standards and the system's own structure only: no driver,
-//! device, or device class appears in it, so it does not grow with the
-//! drivers a deployment ships.
+//! The crate names standards and the system's own structure only: no driver or
+//! device appears in it, so it does not grow with the drivers a deployment
+//! ships. The one list of device classes in it is [`decl::KEPT_CLASSES`], which
+//! a new class extends only when its driver must be kept through a system sleep,
+//! with devmgr's `firmware::phase::Kept::of_class`.
 
 #![cfg_attr(not(test), no_std)]
 

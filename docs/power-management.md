@@ -505,7 +505,8 @@ control method therefore gives no interrupt: acpid logs a warning that names it,
 its device events neither reach pwrmgr nor wake the machine.
 
 **When the firmware offers less.** acpid and the RTC's driver each answer with what they armed.
-pwrmgr refuses a request that asks for a delay when no alarm was set, and a request without one
+pwrmgr refuses a request that asks for a delay when no alarm was set, or when acpid refuses the
+alarm since it holds no event of the fixed hardware the alarm needs, and a request without one
 when neither a button nor a device event was armed, on both architectures: a machine that nothing
 can wake is not put to sleep. The kernel arms no timer of its own as a substitute.
 

@@ -12,7 +12,7 @@ use std::sync::mpsc::Sender;
 
 use acpid::events::{Fired, Presses};
 use acpid::power;
-use acpid::sleep::{self, End, Fixed, Hold, Machine, Sci, WakeDevice};
+use acpid::sleep::{self, End, Fixed, FixedEvents, Hold, Machine, NotPrepared, Sci, WakeDevice};
 use aml::{Evaluator, Namespace};
 use ipc::acpid_errors;
 
@@ -109,7 +109,7 @@ impl<'a> Suspend<'a>
         };
         let prepared = if undelivered
         {
-            Err(Fired::default())
+            Err(NotPrepared::Event(Fired::default()))
         }
         else
         {
@@ -124,7 +124,16 @@ impl<'a> Suspend<'a>
                 std::os::seraph::log!("sleep: S{} prepared, armed={armed:#x}", sleep::STATE);
                 Ok([armed, operand])
             }
-            Err(fired) =>
+            Err(NotPrepared::Alarm) =>
+            {
+                self.holds().for_each(Hold::release);
+                std::os::seraph::log!(
+                    warn: "sleep: S{} refused, the alarm's RTC event is not held",
+                    sleep::STATE
+                );
+                Err(acpid_errors::ALARM_NOT_ARMED)
+            }
+            Err(NotPrepared::Event(fired)) =>
             {
                 deliver(&fired, self.mailbox, self.work);
                 post_press(platform, self.mailbox);
@@ -229,16 +238,17 @@ impl<'a> Suspend<'a>
         let mut regs = self.armed.map(|armed| lock(&armed.regs));
         let mut sci = self.armed.map(HeldSci);
         let mut controller = self.event_lines.controller();
-        let fixed =
-            self.armed
-                .zip(regs.as_deref_mut())
-                .zip(sci.as_mut())
-                .map(|((armed, regs), sci)| Fixed {
-                    regs,
-                    sci,
-                    layout: &armed.layout,
-                    handled: &armed.handled,
-                });
+        let fixed = match self.armed.zip(regs.as_deref_mut()).zip(sci.as_mut())
+        {
+            Some(((armed, regs), sci)) => FixedEvents::Held(Fixed {
+                regs,
+                sci,
+                layout: &armed.layout,
+                handled: &armed.handled,
+            }),
+            None if self.power.has_fixed_hardware() => FixedEvents::NotHeld,
+            None => FixedEvents::Reduced,
+        };
         let mut machine = Machine {
             fixed,
             lines: self.event_lines.lines(),

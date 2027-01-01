@@ -320,6 +320,15 @@ impl<Id: Copy> Phase<Id>
         self.stage == Stage::Over
     }
 
+    /// Every driver the phase suspended is resumed or lost, and none can follow:
+    /// the phase is over with no driver left to resume, as the root disk's loss
+    /// can leave some, or it failed.
+    #[must_use]
+    pub fn ended(&self) -> bool
+    {
+        self.failed() || (self.over() && self.to_resume().is_none())
+    }
+
     /// The machine may sleep, or have slept without its IOMMU settled yet: no
     /// unit translates, so nothing but the phase's own steps may call the
     /// IOMMU driver.
@@ -905,7 +914,7 @@ mod tests
         fake.lost = vec![4];
         while phase.wake_step(OWNER, &mut fake) == Ok(Answer::More)
         {}
-        assert!(phase.over() && !phase.root_lost());
+        assert!(phase.over() && !phase.root_lost() && phase.ended());
         assert!(fake.did.contains(&Did::Died(4)));
         assert_eq!(fake.did.last(), Some(&Did::Resume(5)));
     }
@@ -928,11 +937,14 @@ mod tests
             }
         };
         assert_eq!(end, Ok(Answer::RootLost));
+        // Defect caught: a client of another disk told that the phase has ended
+        // while that disk is suspended, which gives its healthy driver up.
+        assert!(phase.over() && !phase.ended());
         assert_eq!(phase.wake_step(OWNER, &mut fake), Err(Refusal::OutOfOrder));
         fake.did.clear();
         phase.finish_alone(&mut fake);
         assert_eq!(fake.did, [Did::Resume(4), Did::Resume(6), Did::Resume(5)]);
-        assert!(phase.over() && phase.root_lost());
+        assert!(phase.over() && phase.root_lost() && phase.ended());
     }
 
     // Defect caught: a machine without interrupts taken for a woken one.
@@ -947,7 +959,7 @@ mod tests
             phase.wake_step(OWNER, &mut fake),
             Err(Refusal::NoInterruptRoute)
         );
-        assert!(phase.failed() && !phase.asleep());
+        assert!(phase.failed() && phase.ended() && !phase.asleep());
         fake.did.clear();
         phase.finish_alone(&mut fake);
         assert_eq!(fake.did, []);

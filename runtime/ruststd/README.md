@@ -1386,6 +1386,10 @@ virtio-blk while logd is down failed so. A hold keeps a lock's holders off the l
   opts in too, since a hold sends its lines before the reply: the IOMMU drivers, whose one receive
   loop answers every mapping devmgr makes
   ([iommu/core](../../services/drivers/iommu/core/README.md)).
+- **A driver kept through a system sleep, which logs on its control thread before a reply devmgr
+  bounds, under the gate its requests pass,** opts in too: cmos-rtc, goldfish-rtc and tpm, through
+  `driver_power::start` ([power](../../services/drivers/power/README.md)). virtio-blk, the fourth,
+  has opted in at its start.
 - **Any other process** sends its lines as it logs them.
 
 `std::os::seraph::log::hold()` returns a `LogHold`. While it is alive, every log message the

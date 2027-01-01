@@ -225,11 +225,12 @@ to an add while its `CSpace` headroom is short, or past the slot's budget of add
 ([services/devmgr/docs/hotplug.md](../../devmgr/docs/hotplug.md#acpi-hotplug) § ACPI Hotplug), which
 records nothing. It replies `WITHDRAWING` to an add while a driver behind the slot is still being
 withdrawn, which records nothing, and to a removal whose drivers are still being withdrawn 10 s
-after it began, which goes on without acpid. acpid gives the slot's `_OST` a failure for either
-answer, and runs no `_EJ0` for such a removal: the firmware notifies the eject request again on its
-next GPE. A removal's other reply comes once the drivers are withdrawn and the records removed, so
-the `_EJ0` acpid runs on it lets go of a card that nothing uses
-([services/devmgr/docs/hotplug.md](../../devmgr/docs/hotplug.md#acpi-hotplug) § ACPI Hotplug).
+after it began, or when a system sleep's device phase opens, which goes on without acpid. acpid
+gives the slot's `_OST` a failure for either answer, and runs no `_EJ0` for such a removal: the
+firmware notifies the eject request again on its next GPE. A removal's other reply comes once the
+drivers are withdrawn and the records removed, so the `_EJ0` acpid runs on it lets go of a card that
+nothing uses ([services/devmgr/docs/hotplug.md](../../devmgr/docs/hotplug.md#acpi-hotplug) § ACPI
+Hotplug).
 
 ---
 

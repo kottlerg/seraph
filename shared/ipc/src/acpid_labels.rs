@@ -120,7 +120,9 @@ pub const QUERY_SLEEP: u64 = 4;
 /// armed, a mask of [`ARMED_POWER_BUTTON`] and [`ARMED_DEVICE_EVENT`];
 /// `data[1]` = the call's operand, 0 on RISC-V. Replies
 /// [`super::acpid_errors::EVENT_PENDING`] when an event has arrived that was
-/// not delivered, or not finished with, and
+/// not delivered, or not finished with,
+/// [`super::acpid_errors::ALARM_NOT_ARMED`] when the sources name the clock's
+/// alarm, which needs the fixed RTC event, and acpid holds no fixed event, and
 /// [`super::acpid_errors::NO_DEVICE`] when the tables describe no S3 (never
 /// on RISC-V, where the firmware's SBI decides); nothing is then armed or held.
 pub const SLEEP_PREPARE: u64 = 5;

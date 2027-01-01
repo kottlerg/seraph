@@ -349,10 +349,11 @@ impl IommuClient
         self.link().restarting()
     }
 
-    /// Whether the instance `to` serves now. A DMA-thread
+    /// Whether what the instance `to` answers holds ([`Link::serves`]): it
+    /// serves, or rests for a sleep. A DMA-thread
     /// call made on it records its outcome in the DMA table only when it
-    /// does, deciding under the table's lock: once a death has moved the
-    /// link on, the restart's replay, which reads the table under the same
+    /// does, deciding under the table's lock: once a death or a wake has moved
+    /// the link on, the restart's replay, which reads the table under the same
     /// lock, decides what the next instance holds, and the call is made
     /// again on it ([`crate::dma`]).
     pub fn serves(&self, to: Called) -> bool
@@ -366,13 +367,24 @@ impl IommuClient
     /// call in flight has reported it ([`Self::died`]) before
     /// [`Self::serves`] decides whether the failure is the call's outcome.
     /// An instance that answered `HARDWARE_TIMEOUT` itself, alive, costs the
-    /// call the wait. Made with no lock of the DMA thread's held.
+    /// call the wait. While a sleep holds the units the wait has no bound, as
+    /// [`Self::await_serving`]'s has none: the sleep can have cost the call its
+    /// answer, and after a wake the call is made again on another instance.
+    /// Made with no lock of the DMA thread's held.
     pub fn await_death_report(&self, to: Called)
     {
         let deadline = std::time::Instant::now().checked_add(DEATH_REPORT_WAIT);
         let mut link = self.link();
         while link.serves(to)
         {
+            if link.rests(to)
+            {
+                link = self
+                    .link_moved
+                    .wait(link)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
             let Some(left) = deadline
                 .map(|d| d.saturating_duration_since(std::time::Instant::now()))
                 .filter(|left| !left.is_zero())
@@ -829,8 +841,8 @@ impl IommuClient
         self.step(|link| link.begin_restart(badge))
     }
 
-    /// A sleep takes the units: no call reaches the instance from now on
-    /// ([`Link::rest`]).
+    /// A sleep takes the units: no call is made on the instance from now on
+    /// ([`Link::rest`]); what it answers a call under way still holds.
     pub fn rest(&self)
     {
         self.step(Link::rest);

@@ -94,8 +94,8 @@ The clock's alarm is what ends a sleep with a timed wake. The driver sets it wit
   counts to, a signed 64-bit count, sets none. The answer says whether it was set; whether its line
   can wake the machine is devmgr's to add, from the mark of the platform description table's entry
   ([docs/power-management.md](../../../docs/power-management.md#wake-sources) § Wake Sources).
-* **`RESUME`** turns the alarm and its interrupt off, and logs whether the alarm had passed and the
-  line's notification was signalled, which after a wake it always is
+* **`RESUME`** turns the alarm and its interrupt off, and logs whether the clock held the alarm's
+  match and, only when it did, whether the line's notification was signalled
   (the alarm's item in [`driver_power`](../power/README.md)).
 
 A line that cannot be acknowledged refuses the sleep. A sleep that asked for a timed wake and got

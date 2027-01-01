@@ -111,10 +111,11 @@ itself when it starts:
   and neither does a clock that cannot be read. The answer says whether it was set; whether its line
   can wake the machine is devmgr's to add, from the record's mark
   ([docs/power-management.md](../../../docs/power-management.md#wake-sources) § Wake Sources).
-* **`RESUME`** turns the alarm off, clears what the clock holds, and logs whether the alarm had
-  passed and the line's notification was signalled, which after a wake it always is
-  (the alarm's item in [`driver_power`](../power/README.md)). The time needs nothing: the clock's
-  battery keeps it.
+* **`RESUME`** turns the alarm off, clears what the clock holds, and logs whether the clock held the
+  alarm's match and, only when it did, whether the line's notification was signalled. Without a
+  match either the alarm has not passed, or the clock was reset in the sleep the alarm ended, as
+  QEMU resets a PC's (the alarm's item in [`driver_power`](../power/README.md)). The time needs
+  nothing: the clock's battery keeps it.
 
 A line that cannot be acknowledged refuses the sleep. A sleep that asked for a timed wake and got
 no alarm is refused by the one who asked, not by the driver.

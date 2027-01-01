@@ -177,6 +177,9 @@ needs none of the dead member's pages and no service but a bounded wait on logd:
   address space, the map's page tables funded then (`pwrmgr::power_off` reads the answer). With
   the queue observed, the power-off held and no pager advertised, it logs
   `core-death power-off armed`; otherwise it logs why the power-off is not armed at error level.
+  It logs either line once every thread of its own is started, since a thread's start waits on
+  memmgr and procmgr with no bound; from the armed line on, nothing stands between the main thread
+  and its wait.
   Without a sleep register or a usable `\_S5_`, it is not armed.
 - On an entry pwrmgr arms its allocation guard against its main thread, drains the queue, and
   powers off: SBI SRST on RISC-V; on x86-64 it reads `PM1a_CNT` and writes the S5 sleep type to
@@ -219,7 +222,8 @@ order, `src/system_sleep.rs` the calls):
    refused;
 3. has acpid prepare the hardware (`SLEEP_PREPARE` through `acpid.power`), which answers the events
    it armed and the operand of the kernel's call. Without a delay, a sleep for which neither the
-   button nor a device event was armed is refused;
+   button nor a device event was armed is refused; with one, a sleep whose alarm acpid cannot let
+   wake the machine is (`ALARM_NOT_ARMED`);
 4. makes the kernel's call, `SYS_SYSTEM_SLEEP`, with its own authority: the `SbiControl` derivation
    on RISC-V, and on x86-64 the capability over the register its core-death power-off writes. It
    makes it only within 45 s (`ENTRY_BOUND_MS`) of devmgr's last answer, since devmgr takes a phase
@@ -282,7 +286,8 @@ power-button,wake-devmgr` checks the presses and the power-off
    `REGISTRY_QUERY_AUTHORITY | SHUTDOWN_DEVICE_AUTHORITY`-badged SEND on devmgr's registry as
    bootstrap `cap[1]`, and the `POWER_AUTHORITY`-badged SEND on acpid's endpoint as `cap[2]`, and
    the `LOG_FLUSH_AUTHORITY`-badged SEND on logd's master log endpoint as `cap[3]`, the flush
-   barrier pwrmgr waits on before every power-off and reset, and the SEND on sessiond's shutdown
+   barrier pwrmgr waits on before a sleep and before every power-off and reset but the one after a
+   sleep whose devices did not come back (§ Suspend), and the SEND on sessiond's shutdown
    endpoint carrying `sessiond_labels::SHUTDOWN_AUTHORITY` (right 1) as `cap[4]`, for `END_SESSIONS`
    and `RESUME_SESSIONS`, which no other recipe of the default image seeds, and the
    `SLEEP_AUTHORITY`-badged SEND on devmgr's registry as `cap[5]`, for the steps of a sleep's device

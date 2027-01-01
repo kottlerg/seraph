@@ -159,18 +159,24 @@ struct Polled
     state: SlotState,
 }
 
-/// What the control thread tells the poller of a slot.
+/// What the control thread tells the poller of a slot, each on the one channel,
+/// so the poller learns of a card a sleep changed before the completion of the
+/// removal that ran across the sleep.
 enum Handed
 {
     /// A slot to manage, taken over ([`take_over`]).
     Slot(Polled),
-    /// After a system sleep, a recorded function behind the slot of this index
-    /// no longer reads as its record.
-    Replaced(usize),
+    /// After a system sleep, what lies behind the slot of this index, when a
+    /// recorded function no longer reads as its record or the wake did not take
+    /// one back.
+    Slept(usize, hp::Behind),
+    /// The removal job of the slot of this index completed, so the poller powers
+    /// it off.
+    Removed(usize),
 }
 
-/// devmgr's hotplug slots and the channels between the control thread and
-/// the poller.
+/// devmgr's hotplug slots, the channel of the jobs, and the control thread's
+/// ends of what it shares with the poller.
 pub struct Hotplug
 {
     candidates: Vec<Candidate>,
@@ -183,9 +189,8 @@ pub struct Hotplug
     /// The control thread's job notification, which the poller signals
     /// with each job it posts.
     job_note: u64,
-    /// The poller's channels, of slots to manage and of the slots whose
-    /// removal job completed; `None` until the first slot is managed and the
-    /// poller started.
+    /// What the control thread shares with the poller; `None` until the first
+    /// slot is managed and the poller started.
     poller: Option<Poller>,
     /// The jobs' channel, which the poller and [`Hotplug::post_acpi`] post
     /// on.
@@ -193,18 +198,16 @@ pub struct Hotplug
     jobs: mpsc::Receiver<Job>,
 }
 
-/// The control thread's ends of the poller's channels.
+/// The control thread's ends of what it shares with the poller.
 struct Poller
 {
-    /// The slots to manage, and those a sleep changed.
+    /// The slots to manage, those a sleep changed, and those whose removal job
+    /// completed, in the order the poller is to take them.
     slots: mpsc::Sender<Handed>,
     /// Whether the poller leaves the slots alone, for a system sleep. The
     /// poller holds it for each pass over the slots, and the control thread
     /// only to change it, holding no other lock.
     paused: Arc<Mutex<bool>>,
-    /// The index of each slot whose removal job completed, which the poller
-    /// then powers off.
-    removed: mpsc::Sender<usize>,
 }
 
 impl Hotplug
@@ -555,12 +558,30 @@ impl Hotplug
         }
     }
 
-    /// Whether the function at `at` lies behind a slot devmgr manages.
-    pub fn manages(&self, at: Address) -> bool
+    /// Answer each acpid whose eject waits for a withdrawal `WITHDRAWING`,
+    /// logged, as a system sleep's device phase opens: no removal goes on while
+    /// it is open, and the way into the sleep needs the registry worker each of
+    /// them holds. The removals go on after the phase, and acpid asks again.
+    pub fn answer_ejects(&mut self)
     {
-        self.candidates
-            .iter()
-            .any(|candidate| candidate.grant == Grant::Managed && candidate.slot.holds(at))
+        for candidate in &mut self.candidates
+        {
+            if let Some(leaving) = &mut candidate.leaving
+                && matches!(leaving.owner, Owner::Acpi(_))
+            {
+                let (s, b, d, f) = candidate.slot.port;
+                std::os::seraph::log!(
+                    warn: "hotplug: slot {}:{}:{}.{}: eject request not done before a sleep, a \
+                           driver still being withdrawn",
+                    s,
+                    b,
+                    d,
+                    f
+                );
+                leaving.owner.reply(Reply::status(errors::WITHDRAWING));
+                leaving.owner = Owner::Answered;
+            }
+        }
     }
 
     /// Whether the function at `at` lies behind any hotplug slot.
@@ -573,8 +594,10 @@ impl Hotplug
 
     /// Once a system sleep is over, before [`Self::resume`]: tell the poller
     /// each managed slot behind which a recorded function no longer reads as
-    /// its record ([`behind`]). The sleep cleared the latches that would tell
-    /// it, and what they do not tell the poller reads by itself.
+    /// its record, or the wake did not take one back ([`behind`]), so that it
+    /// asks for the slot's removal. The sleep cleared the latches that would tell
+    /// it of another card, nothing in the slot's registers tells it of a card
+    /// not taken back, and the rest the poller reads by itself.
     pub fn recheck(&self, records: &bind::Records, caps: &mut caps::DevmgrCaps)
     {
         let Some(poller) = &self.poller
@@ -584,10 +607,14 @@ impl Hotplug
         };
         for (index, candidate) in self.candidates.iter().enumerate()
         {
-            if candidate.grant == Grant::Managed
-                && behind(&candidate.slot, records, caps) == hp::Behind::Replaced
+            if candidate.grant != Grant::Managed
             {
-                let _ = poller.slots.send(Handed::Replaced(index));
+                continue;
+            }
+            let behind = behind(&candidate.slot, records, caps);
+            if matches!(behind, hp::Behind::Replaced | hp::Behind::Refused)
+            {
+                let _ = poller.slots.send(Handed::Slept(index, behind));
             }
         }
     }
@@ -629,6 +656,7 @@ impl Hotplug
     ) -> bool
     {
         self.go_on_removing(records, carve.caps);
+        self.remove_gone(records, carve.caps);
         let mut turn = Turn::new(HOTPLUG_JOBS);
         while let Some(job) = turn.next(|| self.jobs.try_recv().ok())
         {
@@ -794,7 +822,8 @@ impl Hotplug
                 {
                     // The slot is powered off whatever the job found, so the
                     // poller never holds it removing.
-                    let sent = self.poller.as_ref().map(|p| p.removed.send(index));
+                    let completed = Handed::Removed(index);
+                    let sent = self.poller.as_ref().map(|p| p.slots.send(completed));
                     if !matches!(sent, Some(Ok(())))
                     {
                         std::os::seraph::log!(
@@ -809,6 +838,73 @@ impl Hotplug
                 {}
             }
             candidate.leaving = None;
+        }
+    }
+
+    /// Remove each function a wake found gone, its record leaving, once the
+    /// withdrawal of its driver is over, in a later turn when that driver
+    /// derived much. A function behind a managed slot, or behind one whose
+    /// removal job waits, is left to that slot's job. Of one behind any other
+    /// slot the held BAR pages go back to the apertures, as a removal job's do,
+    /// for the card that takes its place. The firmware placed what lies behind
+    /// no slot, and nothing is added there: its pages stay held, and its
+    /// registers are left alone.
+    fn remove_gone(&self, records: &mut bind::Records, caps: &mut caps::DevmgrCaps)
+    {
+        for index in 0..records.pci.devices().len()
+        {
+            if records.pci.state(index) != Some(RecordState::Leaving)
+            {
+                continue;
+            }
+            let Some(at) = records.pci.devices().get(index).map(address)
+            else
+            {
+                continue;
+            };
+            let slots = || self.candidates.iter().filter(|c| c.slot.holds(at));
+            if slots().any(|c| c.grant == Grant::Managed || c.leaving.is_some())
+            {
+                continue;
+            }
+            let Some(clear) = caps.withdrawals.clear_of(|other| other == at)
+            else
+            {
+                continue;
+            };
+            let (s, b, d, f) = at;
+            if slots().next().is_none()
+            {
+                records.pci.remove(index);
+                records.release_removed();
+                std::os::seraph::log!("sleep: {}:{}:{}.{}: function gone, removed", s, b, d, f);
+                continue;
+            }
+            let (returned, error) = match take_out(|other| other == at, records, caps, &clear)
+                .returned
+            {
+                Ok(returned) => (returned, None),
+                Err((returned, error)) => (returned, Some(error)),
+            };
+            if let Some(error) = error
+            {
+                std::os::seraph::log!(
+                    warn: "hotplug: {}:{}:{}.{}: held BAR pages not all returned, err={:?}",
+                    s,
+                    b,
+                    d,
+                    f,
+                    error
+                );
+            }
+            std::os::seraph::log!(
+                "hotplug: {}:{}:{}.{}: function gone in a sleep, removed, bar_spans_returned={}",
+                s,
+                b,
+                d,
+                f,
+                returned
+            );
         }
     }
 
@@ -988,18 +1084,17 @@ fn firmware(slot: Slot, osc: Osc, records: &bind::Records, caps: &mut caps::Devm
     Grant::Firmware
 }
 
-/// Start the poller thread, which owns the managed slots it is sent; its
-/// channels, or `None`, logged, when the thread cannot be started.
+/// Start the poller thread, which owns the managed slots it is sent; the
+/// control thread's ends, or `None`, logged, when the thread cannot be started.
 fn start_poller(posted: mpsc::Sender<Job>, job_note: u64, aspace: u64) -> Option<Poller>
 {
     let (sender, slots) = mpsc::channel::<Handed>();
-    let (removed, completions) = mpsc::channel::<usize>();
     let paused = Arc::new(Mutex::new(false));
     let pause = Arc::clone(&paused);
     let started = std::thread::Builder::new()
         .name("hotplug".into())
         .spawn_at_priority(ipc::sched_policy::DEVMGR_PRIORITY, move || {
-            poll_loop(&slots, &completions, &pause, &posted, job_note, aspace);
+            poll_loop(&slots, &pause, &posted, job_note, aspace);
         });
     if started.is_err()
     {
@@ -1009,18 +1104,15 @@ fn start_poller(posted: mpsc::Sender<Job>, job_note: u64, aspace: u64) -> Option
     Some(Poller {
         slots: sender,
         paused,
-        removed,
     })
 }
 
-/// The poller: add each slot as it arrives, taken over already
-/// ([`take_over`]), power off each slot whose removal job completed
-/// ([`power_off`]), then every [`hp::HOTPLUG_POLL_MS`] read and act on each
-/// managed slot's Slot Status, unless it is `paused`. With no slot yet it
+/// The poller: every [`hp::HOTPLUG_POLL_MS`], unless it is `paused`, take what
+/// the control thread handed over, in the order it was sent ([`take_handed`]),
+/// then read and act on each managed slot's Slot Status. With no slot yet it
 /// waits for the first.
 fn poll_loop(
     slots: &mpsc::Receiver<Handed>,
-    completions: &mpsc::Receiver<usize>,
     paused: &Mutex<bool>,
     posted: &mpsc::Sender<Job>,
     job_note: u64,
@@ -1036,21 +1128,14 @@ fn poll_loop(
         if managed.is_empty()
             && let Ok(handed) = slots.recv()
         {
-            take_handed(&mut managed, handed);
+            take_handed(&mut managed, handed, aspace);
         }
         let paused = paused.lock().unwrap_or_else(PoisonError::into_inner);
         if !*paused
         {
-            while let Ok(index) = completions.try_recv()
-            {
-                if let Some(slot) = managed.iter_mut().find(|s| s.index == index)
-                {
-                    power_off(slot, aspace);
-                }
-            }
             while let Ok(handed) = slots.try_recv()
             {
-                take_handed(&mut managed, handed);
+                take_handed(&mut managed, handed, aspace);
             }
             for slot in &mut managed
             {
@@ -1062,18 +1147,27 @@ fn poll_loop(
     }
 }
 
-/// Take what the control thread handed over: a slot to poll, or word that a
-/// sleep changed the card in one, whose first poll then removes it.
-fn take_handed(managed: &mut Vec<Polled>, handed: Handed)
+/// Take what the control thread handed over: a slot to poll, taken over already
+/// ([`take_over`]); word that a sleep changed the card in one, or that the wake
+/// did not take it back, whose next poll then removes it; or a slot whose
+/// removal job completed, powered off ([`power_off`]).
+fn take_handed(managed: &mut Vec<Polled>, handed: Handed, aspace: u64)
 {
     match handed
     {
         Handed::Slot(slot) => add_polled(managed, slot),
-        Handed::Replaced(index) =>
+        Handed::Slept(index, behind) =>
         {
             if let Some(slot) = managed.iter_mut().find(|s| s.index == index)
             {
-                slot.state = hp::after_sleep(slot.state, hp::Behind::Replaced);
+                slot.state = hp::after_sleep(slot.state, behind);
+            }
+        }
+        Handed::Removed(index) =>
+        {
+            if let Some(slot) = managed.iter_mut().find(|s| s.index == index)
+            {
+                power_off(slot, aspace);
             }
         }
     }
@@ -1720,14 +1814,35 @@ fn empty(
     withdrawn
 }
 
-/// The rest of the removal job of `slot` ([`hp::remove`]), once no withdrawal of
-/// a driver behind it is under way (`clear`), each having given the pages of its
+/// Remove the functions `of` holds for ([`hp::remove`]), once no withdrawal of a
+/// driver of theirs is under way (`clear`), each having given the pages of its
 /// device's BAR caps back to the held BAR pages: quiesce each function
 /// ([`hp::quiesce`]); return the held BAR pages inside their BARs to the
 /// apertures, whole, each joined there with the spans of its aperture beside it;
 /// mark the records removed; and return each removed record's instance to its
-/// driver's instance limit ([`bind::Records::release_removed`]). `withdrawn` is
-/// how many drivers the job withdrew. Returns the number of records removed.
+/// driver's instance limit ([`bind::Records::release_removed`]).
+fn take_out(
+    of: impl Fn(Address) -> bool,
+    records: &mut bind::Records,
+    caps: &mut caps::DevmgrCaps,
+    clear: &Clear,
+) -> hp::Removal
+{
+    let mut held = core::mem::take(&mut caps.withdrawals.held);
+    let mut free = core::mem::take(&mut caps.apertures);
+    let removal = hp::remove(of, &mut records.pci, &mut held, &mut free, clear, |at| {
+        let (_, bus, dev, func) = at;
+        let _ = with_function(caps, at, |cfg| hp::quiesce(cfg, (bus, dev, func)));
+    });
+    caps.withdrawals.held = held;
+    caps.apertures = free;
+    records.release_removed();
+    removal
+}
+
+/// The rest of the removal job of `slot`: remove the functions behind it
+/// ([`take_out`]). `withdrawn` is how many drivers the job withdrew. Returns
+/// the number of records removed.
 fn remove(
     slot: &Slot,
     withdrawn: usize,
@@ -1737,15 +1852,7 @@ fn remove(
 ) -> usize
 {
     let (s, b, d, f) = slot.port;
-    let mut held = core::mem::take(&mut caps.withdrawals.held);
-    let mut free = core::mem::take(&mut caps.apertures);
-    let removal = hp::remove(slot, &mut records.pci, &mut held, &mut free, clear, |at| {
-        let (_, bus, dev, func) = at;
-        let _ = with_function(caps, at, |cfg| hp::quiesce(cfg, (bus, dev, func)));
-    });
-    caps.withdrawals.held = held;
-    caps.apertures = free;
-    records.release_removed();
+    let removal = take_out(|at| slot.holds(at), records, caps, clear);
     let returned = match removal.returned
     {
         Ok(returned) => returned,
@@ -1776,18 +1883,26 @@ fn remove(
     removal.functions
 }
 
-/// What lies behind `slot` as it is managed: nothing when no live record
-/// does; replaced, logged, when a recorded function no longer reads as its
-/// record ([`hp::same_function`]), its card removed or replaced while the
-/// slot's grant waited or the machine slept; else recorded. A function whose configuration page
+/// What lies behind `slot` as it is managed or a sleep is over
+/// ([`hp::Behind::of`]). A function that no longer reads as its record
+/// ([`hp::same_function`]) is logged, its card removed or replaced while the
+/// slot's grant waited or the machine slept. One whose configuration page
 /// cannot be read is taken as recorded.
 fn behind(slot: &Slot, records: &bind::Records, caps: &mut caps::DevmgrCaps) -> hp::Behind
 {
-    let mut behind = hp::Behind::Nothing;
-    for record in records.live_pci().filter(|r| slot.holds(address(r)))
-    {
+    let functions = (0..records.pci.devices().len()).filter_map(|index| {
+        let state = records
+            .pci
+            .state(index)
+            .filter(|&state| state != RecordState::Removed)?;
+        let record = records
+            .pci
+            .devices()
+            .get(index)
+            .filter(|record| slot.holds(address(record)))?;
         let at = address(record);
-        if with_function(caps, at, |cfg| hp::same_function(cfg, record)) == Some(false)
+        let reads = with_function(caps, at, |cfg| hp::same_function(cfg, record)) != Some(false);
+        if !reads
         {
             let (s, b, d, f) = slot.port;
             std::os::seraph::log!(
@@ -1804,11 +1919,10 @@ fn behind(slot: &Slot, records: &bind::Records, caps: &mut caps::DevmgrCaps) -> 
                 record.vendor_id,
                 record.device_id
             );
-            return hp::Behind::Replaced;
         }
-        behind = hp::Behind::Recorded;
-    }
-    behind
+        Some((reads, state))
+    });
+    hp::Behind::of(functions)
 }
 
 /// Run `access` on the function at `at` (segment, bus, device, function),

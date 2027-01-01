@@ -47,14 +47,19 @@ What the core keeps is knowledge of standards and of the system's own structure:
   [process-lifecycle.md](process-lifecycle.md));
 - the binding and query mechanism: carving, DMA authorisation, the settle, withdrawal, and
   the class-keyed registry query, in which a device class is an opaque name the core does not
-  interpret (§ Device Classes).
+  interpret (§ Device Classes);
+- the classes whose drivers are kept through a system sleep, and their order in it
+  (§ Declaration Bounds, Kept).
 
 No shared crate, no resident binary's source, and no central table in the core grows with the
 number of drivers. Adding a driver is installing its binary, which the drivers directory's
 signed index then names ([signing.md](signing.md) § Configuration, Directory index), so the
 deployer's signature, not the directory's contents alone, decides which installed drivers
 bind; adding a device class is adding its protocol and its class file, and, for a class whose
-class file grants rights, its row in svcmgr's class table (§ Device Classes).
+class file grants rights, its row in svcmgr's class table (§ Device Classes), and, for a class
+whose driver must be kept through a system sleep, its place among the kept classes
+(`driver_binding::decl::KEPT_CLASSES`) and in devmgr's order of them
+(`firmware::phase::Kept::of_class`).
 The build (`xtask`) and the source tree grow with each module, and MAY list modules by name:
 they build packages, and a deployment chooses which to install.
 

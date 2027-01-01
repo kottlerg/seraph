@@ -180,9 +180,10 @@ pub const NOTIFICATION_RETYPE_BYTES: u64 = 80;
 /// in `1..=WAIT_SET_MAX_MEMBERS`).
 ///
 /// The set is caller-funded ([`wait_set_retype_bytes`]), so the ceiling
-/// protects no shared pool. It bounds the level-readiness walk a wait makes
-/// over every member with interrupts off; a server with more sources splits
-/// them across sets and waiting threads, so the bound only splits work.
+/// protects no shared pool. It bounds the walks over the members and the ready
+/// ring that an add, a remove and a wait make with interrupts off; a server with
+/// more sources splits them across sets and waiting threads, so the bound only
+/// splits work.
 pub const WAIT_SET_MAX_MEMBERS: u32 = 1024;
 
 /// Raw retype debit of one `WaitSet` of `capacity` members, in bytes: the

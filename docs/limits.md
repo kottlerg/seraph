@@ -249,7 +249,7 @@ Tracked by [#638](https://github.com/kottlerg/seraph/issues/638).
 | `EventQueueState` counters | `core/kernel/src/ipc/event_queue.rs` | `u32` | encoding artefact (capacity at most `EVENT_QUEUE_MAX_CAPACITY`) | embedded | correct as is | None |
 | `NotificationState.bits` | `core/kernel/src/ipc/notification.rs` | `u64` | ABI width (64 signal bits) | embedded | correct as is | None |
 | Endpoint, Notification, EventQueue state size asserts | `core/kernel/src/ipc/*.rs` | 128 B bin (an endpoint's wrapper and state, whose layout keeps the fields a call touches in the first 64 B line; its slot hints follow them) | encoding artefact | none | correct as is | Keep |
-| `WAIT_SET_MAX_MEMBERS` | `abi/syscall/src/lib.rs` | 1024, caller-sized below it | per-call bound (the interrupts-off level-readiness walk over every member) | 24 B per member, caller-funded | correct as is | A server with more sources splits them across sets |
+| `WAIT_SET_MAX_MEMBERS` | `abi/syscall/src/lib.rs` | 1024, caller-sized below it | per-call bound (the interrupts-off walks over the members and the ready ring of an add, a remove and a wait that drops drained entries) | 24 B per member, caller-funded | correct as is | A server with more sources splits them across sets |
 | Wait-set member indices | `core/kernel/src/ipc/wait_set.rs` | `u16` | encoding artefact (above `WAIT_SET_MAX_MEMBERS`, asserted) | embedded | correct as is | None |
 | `WaitSetState.waiters` | `core/kernel/src/ipc/wait_set.rs` | unbounded, one link per waiting TCB | none (intrusive through the TCB) | 8 B per set (the queue's tail) | correct as is | None |
 | One wait set per source | `core/kernel/src/ipc/wait_set.rs` | 1 | design choice (bounds no capacity) | 8 B per source | correct as is | None |

@@ -294,6 +294,11 @@ impl Taking<'_>
         if let Some(badge) = badge
             && self.s.objects[on as usize].member
         {
+            // A caller that queued is there to take whatever ends its wait.
+            if self.model.keeps(Rule::QueueMember) && (on == On::Endpoint || self.s.is_ready(on))
+            {
+                self.s.queue_member(small(badge));
+            }
             if !self.over(Queue::WaitSet, ALL).is_empty()
             {
                 return self.past_in_set(on, ALL);
@@ -730,13 +735,42 @@ impl Taking<'_>
             On::WaitSet => offers.extend(
                 (0..)
                     .zip(self.model.scene.members)
-                    .filter(|&(_, &m)| self.s.objects[m as usize].member && self.s.is_ready(m))
+                    .filter(|&(badge, &m)| {
+                        self.s.ring.contains(&Some(small(badge))) && self.s.is_ready(m)
+                    })
                     .map(|(badge, _)| (0, Told::Badge(badge))),
             ),
             On::Notification | On::Endpoint =>
             {}
         }
         offers
+    }
+
+    /// Take the badge of the first member on the ready ring that is ready, which
+    /// goes behind the others, and the entries before it off. False when no entry
+    /// names a ready member: one that is ready and has none has its arrival's
+    /// `ring` still to come.
+    fn take_ready(&mut self) -> bool
+    {
+        while let Some(place) = self.s.ring[0]
+        {
+            self.s.drop_entry(place);
+            if self
+                .s
+                .is_ready(self.model.scene.members[usize::from(place)])
+            {
+                if self.model.keeps(Rule::KeepEntry)
+                {
+                    self.s.queue_member(place);
+                }
+                self.either(|s| {
+                    let told = Told::Badge(u16::from(place));
+                    s.then(&[Do::Unpin(On::WaitSet), Do::Say(told)]);
+                });
+                return true;
+            }
+        }
+        false
     }
 
     pub fn look(&mut self, queue: Queue, for_ticks: u8) -> Result<bool, Broken>
@@ -747,7 +781,15 @@ impl Taking<'_>
         {
             return Err(Broken::Freed);
         }
-        if self.take_offered(on)
+        let taken = match queue
+        {
+            Queue::WaitSet => self.take_ready(),
+            Queue::Notification | Queue::Events | Queue::Send | Queue::Receive =>
+            {
+                self.take_offered(on)
+            }
+        };
+        if taken
         {
             return Ok(false);
         }

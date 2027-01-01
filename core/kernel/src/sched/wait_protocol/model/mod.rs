@@ -29,6 +29,8 @@ pub const THREADS: usize = 4;
 pub const CPUS: usize = 3;
 const ACTS: usize = 3;
 const DEPTH: usize = 14;
+/// The most members of the wait set.
+pub const MEMBERS: usize = 3;
 
 /// The tries on a busy lock that are more than a wait in turn takes.
 const TRIES: u8 = 2;
@@ -578,6 +580,9 @@ pub struct State
     owed: Option<Owed>,
     /// The notification is marked as listed, and is on no list.
     listed_late: bool,
+    /// The ready ring of the wait set: the members that an arrival queued, by
+    /// their places in the scene, the next one to look at first.
+    ring: [Option<u8>; MEMBERS],
 }
 
 /// A guarantee that does not hold.
@@ -734,6 +739,12 @@ pub enum Rule
     /// An idle CPU does not halt while it owes an event the rest: no tick comes
     /// to it.
     HaltClear,
+    /// An event at a member of a wait set queues the member on the set's ready
+    /// ring, whether a thread waits there or not: a wait looks nowhere else.
+    QueueMember,
+    /// A wait that takes a member's badge leaves the member its entry, since what
+    /// the member holds is still there.
+    KeepEntry,
 }
 
 /// What a scene leads to.
@@ -984,6 +995,7 @@ impl Model
             receivers: true,
             owed: None,
             listed_late: false,
+            ring: [None; MEMBERS],
         }
     }
 
@@ -1314,6 +1326,26 @@ impl Model
 
 impl State
 {
+    /// Queue the member at `place` on the ready ring, unless it has its entry.
+    fn queue_member(&mut self, place: u8)
+    {
+        if !self.ring.contains(&Some(place))
+        {
+            let end = self.ring.iter().position(Option::is_none);
+            self.ring[end.expect("a place for each member")] = Some(place);
+        }
+    }
+
+    /// Take the entry of the member at `place` off the ready ring, if it has one.
+    fn drop_entry(&mut self, place: u8)
+    {
+        if let Some(at) = self.ring.iter().position(|&entry| entry == Some(place))
+        {
+            self.ring[at..].rotate_left(1);
+            self.ring[MEMBERS - 1] = None;
+        }
+    }
+
     fn is_ready(&self, on: On) -> bool
     {
         let object = &self.objects[on as usize];

@@ -373,7 +373,8 @@ The guarantees rest on the rules below. The model breaks a guarantee without eac
 #333 and #1886 were defects of a system call that stopped one thread, whose place the hold of an
 address space has taken. Their rules keep the hold and a change of handler from the same defects.
 
-The end of a wait by the word needs these rules too (their scenes are in `rules.rs` beside it):
+The end of a wait by the word needs these rules too, and the ready ring of a wait set the last two
+(their scenes are in `rules.rs` beside it):
 
 | Rule | Without it |
 |---|---|
@@ -399,6 +400,8 @@ The end of a wait by the word needs these rules too (their scenes are in `rules.
 | `StopClear`: a CPU does not stop with an object on its list | A thread waits for the bit that is there |
 | `FinishOneRound`: a finish goes no further with an object for an interrupt that came since that object's turn | The finish lasts for as long as interrupts come |
 | `HaltClear`: an idle CPU does not halt with an object on its list | A thread waits for the bit that is there |
+| `QueueMember`: an event at a member of a wait set queues the member on the set's ready ring, whether a thread waits there or not | A thread waits at the set beside a ready member |
+| `KeepEntry`: a wait that takes a member's badge leaves the member its entry on the ring | The next wait at the set waits beside the member, which is still ready |
 
 ### Defects the model does not hold as a rule
 
@@ -463,8 +466,9 @@ no run of the kernel took.
   wait of the delivery, and the replies to a fault that forward, redirect or decline it. The first
   has its place in the model of the slots and the receive queue (`ipc/recv_park/model.rs`). The
   others are left to ktest.
-- **How a lent turn moves, the ready ring and the hold of several threads.** They have models of
-  their own (`sched/turn.rs`, `ipc/wait_set_member_model.rs`, `sched/hold.rs`).
+- **How a lent turn moves, a member's add, remove and teardown, and the hold of several threads.**
+  They have models of their own (`sched/turn.rs`, `ipc/wait_set_member_model.rs`, `sched/hold.rs`).
+  The turns of the ready ring among many members are the host tests' of `ipc/wait_set.rs`.
 - **An interrupt's list.** The model holds one notification, so a CPU's list has at most one object
   there, and it finishes the event at the latest of the points of § An Event in an Interrupt, before
   the CPU runs user code. That a finish ends while signals of several notifications come in its

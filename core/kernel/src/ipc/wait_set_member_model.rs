@@ -16,7 +16,7 @@
 //! - a signaller holding a pin on the source (`notification_send`,
 //!   `event_queue_post`, `endpoint_call`): the source lock, the back-pointer
 //!   read, the wait-set lock under it (`SetPass::hold`);
-//! - a waiter holding a pin on the wait set (`waitset_wait`'s readiness walk):
+//! - a waiter holding a pin on the wait set (`waitset_wait`'s readiness reads):
 //!   the wait-set lock, then a read of an occupied member's source state;
 //! - a remover and an adder, each pinning both objects (`sys_wait_set_remove`,
 //!   `sys_wait_set_add`): the source lock, then the wait-set lock;

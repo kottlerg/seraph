@@ -4,8 +4,8 @@
 // core/kernel/src/sched/wait_protocol/rules.rs
 
 //! The rules that no past defect gave the protocol: those that the end of a wait
-//! by one word of its thread needs, each with a scene that breaks a guarantee
-//! without it. And the scenes in which waits that are over stand in the way.
+//! by one word of its thread needs, and those of a wait set's ready ring, each
+//! with a scene that breaks a guarantee without it. And the scenes in which waits that are over stand in the way.
 
 use super::conform::Kinds;
 use super::model::{Broken, Do, Explored, Model, Queue, Rule};
@@ -325,6 +325,37 @@ const fn preempted(cpu: usize, scene: Scene) -> Need
 }
 
 const NEEDS: &[Need] = &[
+    need(
+        Rule::QueueMember,
+        Broken::Missed,
+        Scene {
+            members: &[On::Notification],
+            ..scene(
+                &[],
+                &[
+                    on(0, &[Act::WaitAny { for_ticks: 0 }]),
+                    on(1, &[Act::Send(1)]),
+                ],
+            )
+        },
+    ),
+    need(
+        Rule::KeepEntry,
+        Broken::Missed,
+        Scene {
+            members: &[On::Notification],
+            ..scene(
+                &[],
+                &[
+                    on(
+                        0,
+                        &[Act::WaitAny { for_ticks: 0 }, Act::WaitAny { for_ticks: 0 }],
+                    ),
+                    on(1, &[Act::Send(1)]),
+                ],
+            )
+        },
+    ),
     need(
         Rule::QuitBeforeNext,
         Broken::StaleLink,

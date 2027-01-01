@@ -60,9 +60,11 @@ use crate::sched::thread::{IpcThreadState, ThreadControlBlock};
 
 /// Largest member capacity a wait set can be created with; the ABI's
 /// `WAIT_SET_MAX_MEMBERS`. The set is caller-funded, so the ceiling protects
-/// no shared pool. It bounds the level-readiness walk `waitset_wait` makes
-/// over every member under the set's lock, with interrupts off. A server with
-/// more sources splits them across sets and waiting threads.
+/// no shared pool. It bounds the walks over the members and the ready ring that
+/// one hold of the set's lock makes, with interrupts off: an add looks for a
+/// vacant slot, a remove for its member and the member's entry, and a wait drops
+/// the entries of members that are no longer ready. A server with more sources
+/// splits them across sets and waiting threads.
 pub const WAIT_SET_MAX_MEMBERS: usize = syscall::WAIT_SET_MAX_MEMBERS as usize;
 
 // A member index travels as a `u16` (in every source's `WaitSetLink`,
@@ -491,27 +493,6 @@ impl WaitSetState
         // Callers name an occupied member, so the count is at least 1.
         self.member_count = self.member_count.saturating_sub(1);
     }
-
-    /// The badge a wait returns without parking, or `None` when no member is
-    /// ready and the caller parks: the next ready entry of the ring
-    /// ([`Self::pop_ready`]), else the first ready member the backstop walk
-    /// finds, which it queues behind the others.
-    fn next_ready(&mut self, ready: impl Fn(&WaitSetMember) -> bool) -> Option<u64>
-    {
-        if let Some(badge) = self.pop_ready(&ready)
-        {
-            return Some(badge);
-        }
-        let (idx, badge) = self
-            .members()
-            .iter()
-            .enumerate()
-            .find(|(_, m)| m.is_occupied() && ready(m))
-            .map(|(idx, m)| (idx, m.badge))?;
-        #[expect(clippy::cast_possible_truncation, reason = "idx < capacity, a u16")]
-        self.push_ready(idx as u16);
-        Some(badge)
-    }
 }
 
 // ── Public operations ─────────────────────────────────────────────────────────
@@ -648,13 +629,12 @@ unsafe fn wake_next(ws: &mut WaitSetState, saved: u64, badge: u64, pass: &mut Pa
 ///
 /// - If the ready ring holds a ready member, returns `Some(badge)` for it
 ///   without blocking, and queues it again behind the others.
-/// - Else, if a registered member's source is level-ready, queues it and
-///   returns `Some(badge)` for it without blocking
-///   (core/kernel/docs/ipc-internals.md § Wait Path, Wait Set, step 3).
-/// - Otherwise queues `caller` behind any threads already waiting, until
-///   `deadline` when that is not zero ([`crate::ipc::wait_at`]), and returns
-///   `None`: the caller must reach `schedule()`, finish the wait, and then read
-///   `caller.wakeup_value`.
+/// - Otherwise each member is unready, or its arrival has yet to tell the set,
+///   which wakes the caller (core/kernel/docs/ipc-internals.md § Wait Set
+///   Readiness Model, I2): queues `caller` behind any threads already waiting,
+///   until `deadline` when that is not zero ([`crate::ipc::wait_at`]), and
+///   returns `None`: the caller must reach `schedule()`, finish the wait, and
+///   then read `caller.wakeup_value`.
 ///
 /// # Safety
 /// `ws` must be a valid pointer, and `caller` the running thread, whose last wait
@@ -722,21 +702,22 @@ pub unsafe fn waitset_try_wait(ws: *mut WaitSetState) -> Option<u64>
 }
 
 /// The badge a wait returns without parking, read off the live sources
-/// ([`WaitSetState::next_ready`]).
+/// ([`WaitSetState::pop_ready`]).
 ///
 /// # Safety
 /// The caller holds `ws.lock`.
 unsafe fn next_ready_member(ws: &mut WaitSetState) -> Option<u64>
 {
     // An entry is a hint: the member's source is re-checked as it is popped,
-    // so a readiness that lapsed since the push is skipped, and the backstop
-    // walk follows an empty ring; see core/kernel/docs/ipc-internals.md
-    // § Wait Path (Wait Set) steps 2 and 3.
+    // so a readiness that lapsed since the push is skipped. The members are not
+    // searched: one that is ready and has no entry has its arrival still to tell
+    // the set, which needs this lock and wakes whoever parks under it
+    // (core/kernel/docs/ipc-internals.md § Wait Set Readiness Model, I2).
     // SAFETY: ws.lock is held, under which an occupied member's source is not
     // yet freed: its teardown vacates the member under this lock before the
     // free (module docs). The reads are lock-free atomic loads, with no
     // source lock (which would invert the source.lock -> ws.lock order).
-    ws.next_ready(|m| unsafe { m.source().is_ready() })
+    ws.pop_ready(|m| unsafe { m.source().is_ready() })
 }
 
 /// Register `source` in the wait set and link it to the set, under the
@@ -1244,10 +1225,9 @@ mod tests
     }
 
     // Defect guarded: a member returned by a wait lost its entry, so the rest
-    // of its backlog was reachable only through the level walk, which runs
-    // only when the ring holds no ready entry and favours the lowest index; a
-    // lower-indexed member whose arrivals kept landing between the waits was
-    // returned every time and the other member's backlog waited.
+    // of its backlog was returned by no wait until the member's next arrival; a
+    // member whose arrivals kept landing between the waits was returned every
+    // time.
     #[test]
     fn a_returned_member_is_queued_again_behind_the_others()
     {
@@ -1453,7 +1433,7 @@ mod tests
         fn wait(&mut self, ws: &mut WaitSetState, t: usize)
         {
             let work = self.work;
-            let returned = ws.next_ready(|m| work[model_slot(m.badge)] > 0);
+            let returned = ws.pop_ready(|m| work[model_slot(m.badge)] > 0);
             let Some(badge) = returned
             else
             {

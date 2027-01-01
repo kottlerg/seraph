@@ -64,15 +64,17 @@
 //!
 //! The bound has a term for the strict-priority work on the probe's CPU, which
 //! no thread of the fair class runs ahead of, and the phase allows nothing for
-//! it: under the CPU-bound load it runs none but the record readers below, and
-//! lets none that an earlier phase left due run there. An earlier phase that held memory critical had
-//! oomd stop the boot servers, and sessiond starts each again 10 s later. The
-//! start makes two processes, the session's view service and its leader, in
-//! procmgr and the services its load reads through, all at strict-priority
-//! levels: on a riscv64 debug boot at one CPU, over 100 ms at a time in which
-//! no fair thread runs, which the phase would report as guest stalls of calls
-//! the kernel served as it should. So the phase first waits until the servers
-//! run again
+//! it. Under the CPU-bound load the phase causes little: the record readers
+//! below, and the output of the probe's own log lines, by the serial driver and
+//! by logdisk's writes through vfsd, the filesystem driver and virtio-blk. The
+//! start of a boot server is not little, and the phase keeps it out. An earlier
+//! phase that held memory critical had oomd stop the boot servers, and sessiond
+//! starts each again 10 s later. The start makes two processes, the session's
+//! view service and its leader, in procmgr and the services its load reads
+//! through, all at strict-priority levels: on a riscv64 debug boot at one CPU,
+//! over 100 ms at a time in which no fair thread runs, which the phase would
+//! report as guest stalls of calls the kernel served as it should. So the phase
+//! first waits until the servers run again
 //! ([`ServersUp::await_all`](super::session_servers::ServersUp::await_all)).
 //! Any other strict-priority work that delays a timed call is judged as the
 //! guest's.
@@ -312,7 +314,8 @@ const REPLY_WAIT_MS: u64 = QUEUE_TURN_MS;
 /// not excuse: the two waits ([`LOGD_AWAY_MS`], [`REPLY_WAIT_MS`], 316 ms),
 /// and a quarter more for the terms the bound adds that this layout does not
 /// count in turns: the work of the queued requests, the switches, the RT work
-/// on the two CPUs (the record readers' wakes), and the host time the late-tick
+/// on the two CPUs (the record readers' wakes, and the drivers and filesystem
+/// services that write logd's output), and the host time the late-tick
 /// record does not show, a period at most of each hold. A hold that ends while
 /// its CPU runs in the kernel is counted in no term: a call it delays past the
 /// bound fails the phase as a timing failure (the module documentation).

@@ -440,28 +440,21 @@ impl Owed
 /// ends in one, oomd's stop included, is let go at once.
 fn wait(rounds: &Rounds, owed: &mut Owed) -> Result<(), Refusal>
 {
-    let mut reply = Reply::in_wait_set();
     until_ended(
         crate::sleeps::clock(),
         Duration::from_millis(READER_DEADLINE_MS),
-        |left| turn(rounds, &mut reply, owed, left),
+        |left| turn(rounds, owed, left),
     )
     .unwrap_or(Err(Refusal::Deadline))
 }
 
-/// One turn of [`wait`], of at most `left`: send the `reply` the last turn
-/// owes, then wait for a request of the round and answer it, or for the reader's
-/// end, which the turn that sees it returns.
-fn turn(
-    rounds: &Rounds,
-    reply: &mut Reply,
-    owed: &mut Owed,
-    left: Duration,
-) -> Option<Result<(), Refusal>>
+/// One turn of [`wait`], of at most `left`: wait for a request of the round and
+/// answer it, or for the reader's end, which the turn that sees it returns. The
+/// answer is sent within the turn, since no later turn is certain and the send
+/// deletes the caps the reader did not get.
+fn turn(rounds: &Rounds, owed: &mut Owed, left: Duration) -> Option<Result<(), Refusal>>
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-    unsafe { reply.flush(rounds.endpoint, ipc_buf) };
     let left = u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1);
     match syscall::wait_set_wait_timeout(rounds.deaths.ws_cap(), left)
     {
@@ -470,7 +463,10 @@ fn turn(
             // SAFETY: ipc_buf is this thread's registered IPC buffer page.
             if let Ok(msg) = unsafe { ipc::ipc_try_recv(rounds.endpoint, ipc_buf) }
             {
+                let mut reply = Reply::in_wait_set();
                 reply.set_or_delete_caps(owed.answer(&msg, rounds.identity));
+                // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+                unsafe { reply.flush(rounds.endpoint, ipc_buf) };
             }
         }
         Ok(WAKE_READER) =>

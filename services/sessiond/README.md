@@ -406,9 +406,9 @@ the same file, a `RESOLVE_APP`. An `ADOPT_LEADER` is sent again with a new insta
 `ALREADY_ADOPTED` then means that the first was carried out. A view service whose `INIT` was not
 answered is destroyed and another is started, since the leader's root goes with the lost answer. The
 reader runs on. A `PATH_ROOT` or an `OWNER_ROOT` vfsd refuses `BUSY`, to keep a thread free in the
-phase, is sent again every 100 ms until vfsd admits it or the refusals have lasted
-`ROOT_BUSY_WAIT_MS` (30000), counted as the bounds above, when the open fails (`src/vfsd.rs`): only
-devmgr's word extends the wait, never vfsd's answer alone. The reader's round and its end are
+phase, is sent again every 100 ms until vfsd admits it or still refuses it `ROOT_BUSY_WAIT_MS`
+(30000) after it was first sent, counted as the bounds above, when the open fails (`src/vfsd.rs`):
+only devmgr's word extends the wait, never vfsd's answer alone. The reader's round and its end are
 watched during a phase too (`sessiond_table::waits`), so a stop or a crash of it ends its run at
 once. No wait here keeps a phase open: pwrmgr asks sessiond for nothing during one, and a shutdown
 has a thread of its own.

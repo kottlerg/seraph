@@ -386,8 +386,10 @@ mod live
     /// Stop this CPU, `cpu`, when its stop is requested, or, on the boot CPU, make
     /// the sleep it is asked for (`system_sleep`): called by the idle loop, which
     /// finds the request in its run queues (`PerCpuScheduler::request_stop`).
-    /// Returns when none is, or, with interrupts enabled, when the firmware refused
-    /// the stop or the machine did not sleep.
+    /// Returns when none is, when the firmware refused the stop, or when the machine
+    /// did not sleep. Interrupts are then enabled if the CPU was silenced first, as it
+    /// is for a stop and for the last step of a sleep, and as they were at the call
+    /// otherwise, so the caller enables them itself.
     ///
     /// # Safety
     /// The idle thread of `cpu` with interrupts disabled, no lock held, and nothing left

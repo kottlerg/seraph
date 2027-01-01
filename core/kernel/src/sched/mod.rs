@@ -1972,10 +1972,10 @@ fn bsp_stall_check(own_heartbeat: u64)
 /// context): a CPU's
 /// scheduler lock and its `current`'s `sched_lock` for the per-CPU snapshot,
 /// each CPU's sleep-list lock (a leaf; nothing is taken under it) for the
-/// sleep lists, and the registry lock, each walked thread's `sched_lock` and its
-/// blocking source's lock for the registry walk. A contended lock prints as
-/// held and its fields are skipped. Kernel addresses go through
-/// `kprintln_serial!` only; the mirrored lines name threads by id
+/// sleep lists, and the registry lock and each walked thread's `sched_lock` for
+/// the registry walk. It reads no IPC object and takes no lock of one. A
+/// contended lock prints as held and its fields are skipped. Kernel addresses go
+/// through `kprintln_serial!` only; the mirrored lines name threads by id
 /// (core/kernel/docs/cross-boundary-disclosure.md § Kernel console
 /// diagnostics).
 #[cfg(not(test))]
@@ -2397,11 +2397,11 @@ fn watchdog_dump_batch() -> thread_registry::TryBatch
         // TCB allocated.
         unsafe { watchdog_dump_thread(t) }
     };
-    // SAFETY: the closure registers and unregisters no thread, the locks it
-    // takes (each TCB's `sched_lock` and its bound source's lock) are only
-    // try-locked and released before it prints, and the one lock it waits for
-    // is the console's leaf `CONSOLE_LOCK` in `kprintln_direct!` (none in NMI
-    // context, `dump_println!`), as `try_walk_batch`'s contract allows.
+    // SAFETY: the closure registers and unregisters no thread, the one lock it
+    // takes of a thread (its `sched_lock`) is only try-locked and released
+    // before it prints, and the one lock it waits for is the console's leaf
+    // `CONSOLE_LOCK` in `kprintln_direct!` (none in NMI context,
+    // `dump_println!`), as `try_walk_batch`'s contract allows.
     unsafe { thread_registry::try_walk_batch(&DUMP_WALK, dump) }
 }
 
@@ -2413,9 +2413,9 @@ fn watchdog_dump_batch() -> thread_registry::TryBatch
 /// #351 victim is invisible there: it is either a `Blocked` waiter parked on
 /// an IPC object, or a `Ready` thread stranded in a run queue that a wedged
 /// CPU never dispatched (the `mask` bit is set but no dispatch happens). For
-/// `Blocked` threads the blocking-object decode says whether the object
-/// still queues the thread (no wake issued) or holds data while it is no
-/// longer queued (a wake deposited but never linked); for `Ready`/`Stopped`
+/// `Blocked` threads the wait word says whether the wait is live (no event
+/// ended it), over with its wake still owed, or over, whether a queue or a slot
+/// still links the thread, and which server has it; for `Ready`/`Stopped`
 /// threads the scheduling fields say why a runnable thread is neither
 /// dispatched locally nor stolen (`context_saved`/`queued_on`/affinity /
 /// save-window pin).

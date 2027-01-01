@@ -15,7 +15,8 @@
 //!
 //! A clock value is what the kernel stamps, compares and converts. A counter
 //! value is what the hardware compares, so a deadline is turned into one when
-//! it is written to the timer ([`MonotonicClock::counter_at`]). A wait that
+//! it is written to the timer ([`MonotonicClock::counter_at`], and
+//! [`MonotonicClock::armed_at`] for one that can have passed). A wait that
 //! begins and ends between two sleeps may read the counter itself.
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -73,11 +74,28 @@ impl MonotonicClock
     }
 
     /// The counter's value when the clock reads `clock`: what a timer that
-    /// compares the counter is armed with for a deadline on the clock.
+    /// compares the counter is armed with for a deadline still to come. A value from
+    /// before the last set has none once the counter restarted: it wraps to one the
+    /// counter never reaches.
     #[inline]
     pub fn counter_at(&self, clock: u64) -> u64
     {
         clock.wrapping_sub(self.offset.load(Ordering::Relaxed))
+    }
+
+    /// What a timer that compares the counter is armed with for `deadline` on the
+    /// clock, when the counter reads `counter`: `counter` itself once the clock has
+    /// passed the deadline, so that the interrupt comes at once, and the last counter
+    /// value for a deadline past it.
+    #[inline]
+    pub fn armed_at(&self, deadline: u64, counter: u64) -> u64
+    {
+        let now = self.at(counter);
+        if deadline <= since_start(now)
+        {
+            return counter;
+        }
+        counter.saturating_add(deadline.wrapping_sub(now))
     }
 }
 
@@ -241,6 +259,37 @@ mod tests
             assert_eq!(clock.counter_at(deadline), BEFORE + 5 * PERIOD);
             clock.set(held, wake);
             assert_eq!(clock.counter_at(deadline), wake + 5 * PERIOD, "wake {wake}");
+        }
+    }
+
+    // Defect guarded: a deadline that passed before the sleep, armed after a wake that
+    // restarted the counter at a value the counter never reaches, or one past the
+    // counter's last value armed at one it has passed.
+    #[test]
+    fn a_passed_deadline_is_armed_at_once_and_a_later_one_when_it_falls_due()
+    {
+        let passes = |clock: &MonotonicClock, counter: u64| {
+            let now = clock.at(counter);
+            for passed in [0, 1, PERIOD, now - 1, now]
+            {
+                assert_eq!(clock.armed_at(passed, counter), counter, "due {passed}");
+            }
+            for ahead in [1, 5 * PERIOD]
+            {
+                assert_eq!(clock.armed_at(now + ahead, counter), counter + ahead);
+            }
+            assert!(clock.armed_at(u64::MAX, counter) > u64::MAX / 2, "never");
+        };
+        let (clock, held) = slept();
+        passes(&clock, BEFORE);
+        // A CPU whose counter trails the boot CPU's reads a clock before its start.
+        assert_eq!(clock.armed_at(0, START - 3), START - 3);
+        assert_eq!(clock.armed_at(5, START - 3), START + 5);
+        for wake in WAKES
+        {
+            clock.set(held, wake);
+            passes(&clock, wake);
+            passes(&clock, wake + 7 * PERIOD);
         }
     }
 

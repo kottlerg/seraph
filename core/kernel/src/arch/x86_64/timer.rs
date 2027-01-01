@@ -66,7 +66,8 @@
 //! CPU's first deadline read the TSC itself.
 //!
 //! # Modification notes
-//! - To change the tick period: pass a different `period_us` to `init()`.
+//! - To change the tick period: change `sched::TICK_PERIOD_US`, which [`init`],
+//!   [`init_ap`] and [`restart_tick`] all take.
 //! - To get higher resolution (periodic mode): reduce divide ratio and
 //!   recalculate.
 
@@ -603,23 +604,27 @@ unsafe fn start_periodic(tps: u64, period_us: u64)
     unsafe { apic_write(APIC_TIMER_INITIAL, count as u32) };
 }
 
-/// Initialise the preemption timer on an AP, mirroring the BSP's mode.
+/// Start this CPU's preemption timer in the mode [`init`] chose: an AP's at its start,
+/// and that of a CPU whose timer [`stop_this_cpu`] stopped, the boot CPU after a sleep
+/// or a refused one included.
 ///
-/// The BSP must have called [`init`] first: it decides the mode and
+/// The boot CPU must have called [`init`] first: it decides the mode and
 /// populates the calibration statics. In TSC-deadline mode the deadline is
-/// armed from this AP's own TSC (the deadline MSR is per-core); in periodic
-/// mode this AP's local APIC timer is programmed with the BSP's calibrated
-/// rate. Enables interrupts (`sti`) after programming the timer.
+/// armed from this CPU's own TSC (the deadline MSR is per-core); in periodic
+/// mode this CPU's local APIC timer is programmed with the calibrated rate.
+/// Enables interrupts (`sti`) after programming the timer.
 ///
 /// # Safety
-/// Ring 0. LAPIC must be software-enabled ([`interrupts::init_ap`]) before calling.
+/// Ring 0, where interrupts may be enabled: the IDT is loaded and the caller holds no
+/// lock. The local APIC must have been software-enabled (`interrupts::init` or
+/// [`interrupts::init_ap`]) since this CPU last started.
 #[cfg(not(test))]
 pub unsafe fn init_ap(period_us: u64)
 {
     if TSC_DEADLINE_MODE.load(Ordering::Relaxed)
     {
         let period_tsc = PERIOD_TSC_TICKS.load(Ordering::Relaxed);
-        // SAFETY: this AP's APIC registers are valid (LAPIC software-enabled,
+        // SAFETY: this CPU's APIC registers are valid (LAPIC software-enabled,
         // caller's contract).
         unsafe {
             apic_write(APIC_LVT_TIMER, LVT_TIMER_TSC_DEADLINE | TIMER_VECTOR as u32);
@@ -661,11 +666,14 @@ pub unsafe fn init_ap(period_us: u64)
 #[cfg(test)]
 pub unsafe fn init_ap(_period_us: u64) {}
 
-/// Stop this CPU's preemption timer, whichever mode it runs in: mask its
-/// vector, then disarm the deadline or the count. [`init_ap`] starts it again.
+/// Stop this CPU's preemption timer, running or stopped, whichever mode it runs in:
+/// mask its vector, then disarm the deadline or the count. [`init_ap`] starts it
+/// again. It raises no new tick. One the local APIC accepted before is still taken
+/// where interrupts are enabled, and its handler arms the timer again.
 ///
 /// # Safety
-/// Ring 0 on an AP that [`init_ap`] ran on, with interrupts disabled.
+/// Ring 0 on a CPU whose timer [`init`] or [`init_ap`] started, with interrupts
+/// disabled.
 #[cfg(not(test))]
 pub unsafe fn stop_this_cpu()
 {
@@ -701,9 +709,10 @@ pub unsafe fn stop_tick(due: u64)
 {
     if TSC_DEADLINE_MODE.load(Ordering::Relaxed)
     {
+        let deadline = CLOCK.armed_at(due, read_tsc());
         // SAFETY: ring 0; the mode was established by init()/init_ap() on this
         // core, and an unchanged LVT needs no fence.
-        unsafe { cpu::write_msr(IA32_TSC_DEADLINE, CLOCK.counter_at(due)) };
+        unsafe { cpu::write_msr(IA32_TSC_DEADLINE, deadline) };
         return;
     }
     let count = timer_rate::one_shot_count(

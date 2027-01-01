@@ -509,32 +509,41 @@ pub enum WarmLargeLeaf
 /// A 2 MiB-aligned window whose 512 leaves are one translation may be held as
 /// one level 1 leaf: a cache of those leaves, which every function here reads
 /// and changes as the leaves it stands for
-/// (core/kernel/docs/memory-internals.md § Large Leaves).
+///
+/// Invariant: for `'a` the root is a live user root whose tables `S` reaches, and
+/// the lock every edit of the tree is made under is held, or no other CPU can
+/// reach the tree. Where `S` is a [`TableFrames`], `frames` is the source of every
+/// user table under the root. The walks need only a [`Reach`], so that a reader
+/// with no such source has no function that takes or frees a frame.
 pub struct UserTables<'a, S>
 {
     root: Root<'a>,
     frames: &'a S,
 }
 
-impl<'a, S: TableFrames> UserTables<'a, S>
+impl UserTables<'_, DirectMapped>
 {
-    /// The tables under the root at the virtual address `root_virt`, whose
-    /// frames come from `frames`.
+    /// The tables under the root at the virtual address `root_virt`, reached
+    /// through the direct map, for walks that change none of them: an [`Edit`]
+    /// builds its own, with the source of their frames.
     ///
     /// # Safety
-    /// `root_virt` is a live user root and `frames` the source of every user
-    /// table under it. For `'a` the caller holds the lock every edit of the
-    /// tree is made under, or no other CPU can reach the tree.
+    /// `root_virt` is a live user root, and every table under it is in the direct
+    /// map. For the lifetime of the result the caller holds the lock every edit
+    /// of the tree is made under, or no other CPU can reach the tree.
     #[inline]
-    pub unsafe fn new(root_virt: u64, frames: &'a S) -> Self
+    pub unsafe fn new(root_virt: u64) -> Self
     {
         Self {
             // SAFETY: the caller's contract.
             root: unsafe { Root::at(root_virt) },
-            frames,
+            frames: &DirectMapped,
         }
     }
+}
 
+impl<'a, S: Reach> UserTables<'a, S>
+{
     /// The table at the physical address `phys`, which an entry of this tree
     /// names.
     #[inline]
@@ -551,11 +560,14 @@ impl<'a, S: TableFrames> UserTables<'a, S>
     #[inline]
     fn find(&self, va: u64, stop: usize) -> Option<&'a Table>
     {
-        // SAFETY: the tree's tables are live while its lock is held (`new`'s
-        // contract). Relaxed: every table was linked under that lock.
+        // SAFETY: the tree's tables are live while its lock is held (the type's
+        // invariant). Relaxed: every table was linked under that lock.
         unsafe { find_table(self.root, va, stop, Ordering::Relaxed, S::virt) }
     }
+}
 
+impl<'a, S: TableFrames> UserTables<'a, S>
+{
     /// The level 0 table on the path of `va`, building each missing table and
     /// demoting a large leaf that maps `va`.
     #[expect(
@@ -582,7 +594,7 @@ impl<'a, S: TableFrames> UserTables<'a, S>
                 Directory::Table(phys) => phys,
                 Directory::Absent =>
                 {
-                    // SAFETY: the tree's lock is held (`new`'s contract).
+                    // SAFETY: the tree's lock is held (the type's invariant).
                     let frame = unsafe { self.frames.alloc() }.ok_or(PagingError::OutOfFrames)?;
                     // Release: a CPU that walks through the entry finds the
                     // table zeroed.
@@ -872,7 +884,7 @@ impl<'a, S: TableFrames> UserTables<'a, S>
         {
             on_leaf(Entries::large_leaf_frame(leaf, page));
         }
-        // SAFETY: the tree's lock is held (`new`'s contract).
+        // SAFETY: the tree's lock is held (the type's invariant).
         let kept = unsafe { self.frames.take_kept() };
         debug_assert!(kept.is_some(), "a large leaf without its demotion frame");
         if let Some(frame) = kept
@@ -906,7 +918,7 @@ impl<'a, S: TableFrames> UserTables<'a, S>
         {
             return None;
         }
-        // SAFETY: the tree's lock is held (`new`'s contract).
+        // SAFETY: the tree's lock is held (the type's invariant).
         let kept = unsafe { self.frames.take_kept() };
         debug_assert!(kept.is_some(), "a large leaf without its demotion frame");
         // SAFETY: as above.
@@ -991,7 +1003,10 @@ impl<'a, S: TableFrames> UserTables<'a, S>
         // names it, and no CPU walks it (caller's contract).
         unsafe { self.frames.keep_for_demotion(old_table) };
     }
+}
 
+impl<S: Reach> UserTables<'_, S>
+{
     /// Pass the VA of each of the `pages` pages from `base` that is mapped and
     /// reads accessed to `on_accessed`, in VA order. A page of a group reads
     /// accessed when any member does, and a page of a large leaf when the leaf
@@ -1023,7 +1038,10 @@ impl<'a, S: TableFrames> UserTables<'a, S>
             ),
         );
     }
+}
 
+impl<S: TableFrames> UserTables<'_, S>
+{
     /// Clear the accessed bit of each of the `pages` pages from `base` that is
     /// mapped and that `reported` names (the pages a [`Self::read_accessed`] found
     /// accessed). Returns whether a large leaf was split.
@@ -1115,7 +1133,10 @@ impl<'a, S: TableFrames> UserTables<'a, S>
         self.for_each_leaf_slot(base, pages, &mut (), &mut visit);
         demoted
     }
+}
 
+impl<S: Reach> UserTables<'_, S>
+{
     /// Pass each place of the `pages` pages from `base` a harvest visits to
     /// `visit`, with `state`, in VA order, as [`Self::visit_leaf_slots`] does.
     fn for_each_leaf_slot<T>(
@@ -1189,8 +1210,8 @@ impl<'a, S: TableFrames> UserTables<'a, S>
     #[inline]
     pub fn translate(&self, va: u64) -> Option<(u64, u64)>
     {
-        // SAFETY: the tree's tables are live while its lock is held (`new`'s
-        // contract), and Relaxed serves as in `find`.
+        // SAFETY: the tree's tables are live while its lock is held (the type's
+        // invariant), and Relaxed serves as in `find`.
         unsafe { translate(self.root, va, Ordering::Relaxed, S::virt) }
     }
 

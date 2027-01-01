@@ -164,17 +164,19 @@ pub unsafe fn init(period_us: u64)
     }
 }
 
-/// Initialise the supervisor timer on an AP hart using the BSP's stored tick rate.
+/// Start this hart's supervisor timer with the tick rate [`init`] stored: an AP's at
+/// its start, and that of a hart whose timer [`stop_this_cpu`] stopped, the boot hart
+/// after a sleep or a refused one included.
 ///
-/// The BSP must have called [`init`] first: it populates the timebase and
+/// The boot hart must have called [`init`] first: it populates the timebase and
 /// period and gates Sstc for every hart (the bootloader confirms the
 /// capability across all enabled harts, so no per-AP probe is needed).
 /// Arms the first `stimecmp` deadline and enables supervisor interrupts.
 ///
 /// # Safety
-/// Must execute in supervisor mode on the AP being initialised.
-/// [`interrupts::init_ap`] must have been called first to configure `stvec`
-/// and `sie` before enabling interrupts here.
+/// S-mode, where interrupts may be enabled: the caller holds no lock.
+/// `interrupts::init` or [`interrupts::init_ap`] must have configured `stvec` and
+/// `sie` on this hart since it last started.
 #[cfg(not(test))]
 pub unsafe fn init_ap(period_us: u64)
 {
@@ -192,7 +194,7 @@ pub unsafe fn init_ap(period_us: u64)
     }
     write_stimecmp(read_time().wrapping_add(period_ticks));
     // Enable supervisor interrupts — the timer will now fire.
-    // SAFETY: stvec is installed (interrupts::init_ap called first).
+    // SAFETY: stvec is installed, and interrupts may be enabled (contract).
     unsafe {
         interrupts::enable();
     }
@@ -202,11 +204,15 @@ pub unsafe fn init_ap(period_us: u64)
 #[cfg(test)]
 pub unsafe fn init_ap(_period_us: u64) {}
 
-/// Stop this hart's preemption timer: a deadline `time` never reaches, which
-/// clears a pending tick too. [`init_ap`] starts it again.
+/// Stop this hart's preemption timer, running or stopped: a deadline `time` never
+/// reaches. [`init_ap`] starts it again. It raises no new tick. One raised before can
+/// still be taken where interrupts are enabled, since the privileged specification
+/// lets `sip.STIP` follow `stimecmp` only eventually, and its handler arms the timer
+/// again.
 ///
 /// # Safety
-/// S-mode on a hart that [`init_ap`] ran on, with interrupts disabled.
+/// S-mode on a hart whose timer [`init`] or [`init_ap`] started, with interrupts
+/// disabled.
 #[cfg(not(test))]
 pub unsafe fn stop_this_cpu()
 {
@@ -222,7 +228,7 @@ pub unsafe fn stop_this_cpu()
 #[cfg(not(test))]
 pub unsafe fn stop_tick(due: u64)
 {
-    write_stimecmp(CLOCK.counter_at(due));
+    write_stimecmp(CLOCK.armed_at(due, read_time()));
 }
 
 /// Start this hart's tick again after [`stop_tick`], a period from now, and return

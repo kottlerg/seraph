@@ -570,8 +570,8 @@ pub unsafe fn activate_tagged(root_phys: u64, tag: u16)
 /// pool; on every CPU it sets `CR4.PCIDE`, required before any tagged CR3 load.
 ///
 /// # Safety
-/// Must execute at ring 0 with the kernel root in CR3 (low 12 bits zero), at
-/// most once per CPU, before any tagged CR3 load.
+/// Must execute at ring 0 with the kernel root in CR3 (low 12 bits zero), once in
+/// each start of the CPU, before its first tagged CR3 load.
 #[cfg(not(test))]
 pub unsafe fn enable_tagged_tlb() -> usize
 {

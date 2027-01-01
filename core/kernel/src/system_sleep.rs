@@ -18,8 +18,8 @@
 //! operation is done ([`sleep`]): it stays runnable, so it is stopped with its CPU
 //! and can be killed like any other thread. The boot CPU then makes the attempt
 //! ([`attempt`]): it stops each AP, silences its own timer and detector, takes what is
-//! pending, makes the last check of the lines, and enters the sleep through the
-//! architecture. Whatever refuses, it undoes what it did and gives the error.
+//! pending, silences itself again, makes the last check of the lines, and enters the sleep
+//! through the architecture. Whatever refuses, it undoes what it did and gives the error.
 //!
 //! An AP that does not start again is fatal, after a sleep and after a refused one
 //! (`cpu_stop`).
@@ -157,8 +157,12 @@ trait Machine
     fn online(&self, cpu: usize) -> bool;
     /// Start AP `cpu`, which [`stop`](Self::stop) stopped.
     fn restart(&self, cpu: usize);
-    /// Stop the boot CPU's timer and detector and take what is pending.
+    /// Stop the boot CPU's timer and detector, running or stopped.
     fn silence(&self);
+    /// Take the interrupts pending at the boot CPU. A tick among them, accepted
+    /// before [`silence`](Self::silence), arms the timer again and gives the CPU a
+    /// heartbeat and a tick due.
+    fn take_pending(&self);
     /// Start the boot CPU's timer and detector again.
     fn unsilence(&self);
     /// The last check of the lines (`irq::lines_admit_sleep`).
@@ -187,6 +191,9 @@ fn restart_below(machine: &impl Machine, end: usize)
 /// AP not yet stopped, can start one that is. With every AP offline after the last stop
 /// no thread is left to make it, so none comes online before the entry.
 ///
+/// The boot CPU is silenced twice: a tick accepted before the first time is taken after
+/// it and arms the timer again, and no tick is taken after the second.
+///
 /// The check of the lines comes after the last interrupt taken, and nothing after it
 /// is taken before the entry, so an interrupt either is seen by the check or is still
 /// pending at the CPU (docs/power-management.md § An event that arrives before the
@@ -207,6 +214,8 @@ fn attempt(machine: &impl Machine) -> SyscallError
         restart_below(machine, count);
         return SyscallError::Interrupted;
     }
+    machine.silence();
+    machine.take_pending();
     machine.silence();
     let error = match machine.last_check()
     {
@@ -319,6 +328,10 @@ mod live
             // SAFETY: the boot CPU's idle thread, interrupts disabled
             // (sleep_requested), after Phase 5 started its timer and detector.
             unsafe { cpu_stop::silence(BOOT_CPU) };
+        }
+
+        fn take_pending(&self)
+        {
             crate::cap::object::interrupt_window();
         }
 
@@ -463,7 +476,7 @@ mod live
 #[cfg(test)]
 mod tests
 {
-    use core::cell::RefCell;
+    use core::cell::{Cell, RefCell};
 
     use super::*;
 
@@ -534,6 +547,7 @@ mod tests
         Stop(usize),
         Restart(usize),
         Silence,
+        TakePending,
         Unsilence,
         LastCheck,
         Enter,
@@ -548,6 +562,10 @@ mod tests
         /// The AP that another CPU starts again after its stop.
         started: Option<usize>,
         block: Option<SleepBlock>,
+        /// Whether the timer accepted a tick that the boot CPU has not taken.
+        accepted: Cell<bool>,
+        /// Whether the boot CPU's timer is armed.
+        armed: Cell<bool>,
         steps: RefCell<Vec<Step>>,
     }
 
@@ -560,6 +578,8 @@ mod tests
                 runs_on: None,
                 started: None,
                 block: None,
+                accepted: Cell::new(true),
+                armed: Cell::new(true),
                 steps: RefCell::default(),
             }
         }
@@ -603,28 +623,43 @@ mod tests
         fn silence(&self)
         {
             self.note(Step::Silence);
+            self.armed.set(false);
+        }
+
+        fn take_pending(&self)
+        {
+            self.note(Step::TakePending);
+            // A tick's handler arms the next.
+            if self.accepted.take()
+            {
+                self.armed.set(true);
+            }
         }
 
         fn unsilence(&self)
         {
             self.note(Step::Unsilence);
+            self.armed.set(true);
         }
 
         fn last_check(&self) -> Result<(), SleepBlock>
         {
             self.note(Step::LastCheck);
+            assert!(!self.armed.get(), "a timer runs at the last check");
             self.block.map_or(Ok(()), Err)
         }
 
         fn enter(&self) -> SyscallError
         {
             self.note(Step::Enter);
+            assert!(!self.armed.get(), "a timer runs at the entry");
             SyscallError::NotSupported
         }
     }
 
     // Defect guarded: an entry with a CPU running, a line checked before the last
-    // interrupt was taken, or a refused entry that leaves a CPU stopped or the boot
+    // interrupt was taken, a timer that a tick accepted before its stop arms again
+    // over the sleep, or a refused entry that leaves a CPU stopped or the boot
     // CPU without its timer.
     #[test]
     fn an_entry_that_returns_undoes_every_step_before_it()
@@ -636,6 +671,8 @@ mod tests
             [
                 Step::Stop(1),
                 Step::Stop(2),
+                Step::Silence,
+                Step::TakePending,
                 Step::Silence,
                 Step::LastCheck,
                 Step::Enter,
@@ -653,7 +690,14 @@ mod tests
         assert_eq!(attempt(&machine), SyscallError::NotSupported);
         assert_eq!(
             *machine.steps.borrow(),
-            [Step::Silence, Step::LastCheck, Step::Enter, Step::Unsilence]
+            [
+                Step::Silence,
+                Step::TakePending,
+                Step::Silence,
+                Step::LastCheck,
+                Step::Enter,
+                Step::Unsilence,
+            ]
         );
     }
 
@@ -720,6 +764,8 @@ mod tests
                 *machine.steps.borrow(),
                 [
                     Step::Stop(1),
+                    Step::Silence,
+                    Step::TakePending,
                     Step::Silence,
                     Step::LastCheck,
                     Step::Unsilence,

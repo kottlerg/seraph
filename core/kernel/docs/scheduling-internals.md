@@ -1852,10 +1852,10 @@ Protocol.
 Consumer side (`idle_thread_entry`, `core/kernel/src/sched/mod.rs`):
 
 ```
-0. interrupt_signals::finish()                     // interrupts enabled
-   sole_reference::drain()
+0. sole_reference::drain()                         // interrupts enabled
    while sole_reference::work_pending()
          && !has_runnable() { sole_reference::drain() }  // unmasked; a hint only
+   interrupt_signals::finish()
 1. Mask interrupts;
    duties_done = !dispatches_thread();             // a stop request (cpu-stop.md) is no thread
    if duties_done { idle_duties() }                // scheduler.md § Idle Thread

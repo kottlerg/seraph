@@ -2882,24 +2882,25 @@ oversubscription, runs for about half an hour (Known boundaries below). Each bud
 the larger of three times the measured run on the reference host and that run plus 100 s, rounded up
 to a minute, the rule the disk variations' budget follows; a change to these boots' times re-derives
 them. The measured runs of svctest, at b43c89747 with no other QEMU on the host, are 910 s at
-riscv64 16 harts, 428 s at x86_64 16 vCPUs, and 439 s at x86_64 128 vCPUs; those of usertest are
-20 s at riscv64 16 harts, at f74636161, and, at 595875201, 4.5 s at x86_64 16 vCPUs and 6.9 s at
-x86_64 128 vCPUs. The first measured ubench run re-derives that boot's provisional budget. The
-svctest times and the x86_64 usertest times were taken on a host keeping time on the acpi_pm
-clocksource.
+riscv64 16 harts, 428 s at x86_64 16 vCPUs, and 439 s at x86_64 128 vCPUs; they made no system
+sleep, so each budget counts on top of its run the up to 27 s that svctest's `system_sleep` phase
+adds. Those of usertest are 20 s at riscv64 16 harts, at f74636161, and, at 595875201, 4.5 s at
+x86_64 16 vCPUs and 6.9 s at x86_64 128 vCPUs. The first measured ubench run re-derives that boot's
+provisional budget. The svctest times and the x86_64 usertest times were taken on a host keeping
+time on the acpi_pm clocksource.
 
 ```sh
 # Userspace boundary boots, svctest (clean between architectures):
 cargo xtask build --arch riscv64
 cargo xtask mkdisk --arch riscv64 --repack-only --svctest ci
-cargo xtask run --arch riscv64 --cpus 16 --runs 1 --timeout 2760 --test-devices --suspend \
+cargo xtask run --arch riscv64 --cpus 16 --runs 1 --timeout 2820 --test-devices --suspend \
     --crash-reports reports
 cargo xtask clean
 cargo xtask build
 cargo xtask mkdisk --repack-only --svctest ci
-cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 1320 --test-devices --suspend \
+cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 1380 --test-devices --suspend \
     --crash-reports reports
-cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 1320 --test-devices --suspend \
+cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 1440 --test-devices --suspend \
     --crash-reports reports
 
 # Userspace boundary boots, usertest (for a line under apps/; per architecture, at the
@@ -2915,7 +2916,7 @@ cargo xtask run --arch <arch> --cpus <n> --runs 1 --timeout 900 --display frameb
 # the framebuffer driver: the framebuffer cell's boot (Framebuffer cell below)
 cargo xtask mkdisk --arch <arch> --harness init
 cargo xtask mkdisk --arch <arch> --repack-only --svctest ci
-cargo xtask run --arch <arch> --cpus <n> --runs 1 --timeout 2520 \
+cargo xtask run --arch <arch> --cpus <n> --runs 1 --timeout 2640 \
     --display framebuffer --test-devices --suspend --fail-also 'framebuffer case skipped'
 # the virtio-console driver and the GDB stub: the debug-port cell
 cargo xtask mkdisk --arch <arch> --harness init
@@ -3153,9 +3154,9 @@ disk at 8192-byte blocks (`--second-disk-block-size 8192`), above virtio-blk's `
 exercises ([storage.md](storage.md) § GPT Role-GUID Discovery,
 [device-management.md](device-management.md) § Relationship to Other Services and § Interrupt
 Delivery), and [xtask/README.md](../xtask/README.md#cargo-xtask-run) gives the options. svctest is
-staged as the canonical cells stage it, and its pass marker passes each boot. Each budget, 3060 s,
+staged as the canonical cells stage it, and its pass marker passes each boot. Each budget, 3360 s,
 is the larger of three times the slowest of these boots on the reference host (the riscv64
-oversize-block boot, 1007 s at b09ed6da1, where the five riscv64 boots took 772 s to 1007 s, the
+4096-byte-block boot, 1119 s at 58f027c58, where the five riscv64 boots took 777 s to 1119 s, the
 host keeping time on the acpi_pm clocksource) and that boot plus 100 s, rounded up to a minute, the
 rule the boundary budgets above follow; a change to these boots' times re-derives it. The boots make
 the four storage cells (Device surfaces above): in the commands below, 4kn is the first `run --runs`
@@ -3174,23 +3175,23 @@ PR that changes memmgr.
 # Disk variations, per architecture (clean between architectures):
 cargo xtask build --arch <arch>
 cargo xtask mkdisk --arch <arch> --repack-only --svctest ci --block-size 4096
-cargo xtask run --arch <arch> --runs 1 --timeout 3060 \
+cargo xtask run --arch <arch> --runs 1 --timeout 3360 \
     --test-devices --suspend
 cargo xtask mkdisk --arch <arch> --repack-only --split-data
-cargo xtask run --arch <arch> --runs 1 --timeout 3060 \
+cargo xtask run --arch <arch> --runs 1 --timeout 3360 \
     --second-disk disk-data.img --test-devices --suspend
-cargo xtask run --arch <arch> --runs 1 --timeout 3060 \
+cargo xtask run --arch <arch> --runs 1 --timeout 3360 \
     --second-disk disk-data.img --second-disk-shared-line --test-devices --suspend \
     --require '\[virtio-blk\] interrupt: first delivery on the wired line'
 # riscv64 only: the shared-line boot at two NUMA nodes, which also runs svctest's
 # memmgr_numa_refill phase
-cargo xtask run --arch riscv64 --runs 1 --timeout 3060 --cpus 4 --numa-nodes 2 --mem 1024 \
+cargo xtask run --arch riscv64 --runs 1 --timeout 3360 --cpus 4 --numa-nodes 2 --mem 1024 \
     --second-disk disk-data.img --second-disk-shared-line --test-devices --suspend \
     --require '\[virtio-blk\] interrupt: first delivery on the wired line' \
     --require '\[svctest\] numa refill nodes=2 local'
 cargo xtask mkdisk --arch <arch> --repack-only
 cp disk.img target/xtask/second-disk.img
-cargo xtask run --arch <arch> --runs 1 --timeout 3060 \
+cargo xtask run --arch <arch> --runs 1 --timeout 3360 \
     --second-disk target/xtask/second-disk.img --second-disk-block-size 8192 \
     --test-devices --suspend
 ```
@@ -3209,8 +3210,8 @@ same pattern beside their own (`build-test.yml`, [build-system.md](build-system.
 Integration), on every change that owes them. The framebuffer cell is still owed beside them, by a
 non-inert change to the framebuffer device surface (Device surfaces above) and at every release host
 run: it boots the debug profile, whose debug assertions and overflow checks the release boots
-compile out. Its budget, 2520 s, is the larger of three times the slower of the two boots on the
-reference host (the riscv64 boot, 835 s at b09ed6da1, the host keeping time on the acpi_pm
+compile out. Its budget, 2640 s, is the larger of three times the slower of the two boots on the
+reference host (the riscv64 boot, 878 s at 58f027c58, the host keeping time on the acpi_pm
 clocksource) and that boot plus 100 s, rounded up to a minute, the rule the disk variations' budget
 follows; a change to these boots' times re-derives it. The boot is the framebuffer device cell
 (Device surfaces above).
@@ -3219,7 +3220,7 @@ follows; a change to these boots' times re-derives it. The boot is the framebuff
 # Framebuffer cell, per architecture (clean between architectures):
 cargo xtask build --arch <arch>
 cargo xtask mkdisk --arch <arch> --repack-only --svctest ci
-cargo xtask run --arch <arch> --runs 1 --timeout 2520 \
+cargo xtask run --arch <arch> --runs 1 --timeout 2640 \
     --display framebuffer --test-devices --suspend --fail-also 'framebuffer case skipped'
 ```
 
@@ -3305,15 +3306,15 @@ disk variations, the no-IOMMU variant, the framebuffer cell, the debug-port cell
 the CET cell, and the TPM cell). The no-IOMMU variant, the
 no-iommu device cell, boots svctest once on each architecture with the machine's IOMMU detached, so
 devmgr's unconfined path still serves every driver (svctest staged as `build-test.yml` stages it, on
-a debug-profile sysroot). Its budget, 2520 s, is the larger of three times its riscv64 boot on the
-reference host (829 s at b09ed6da1, the host's clock source at `acpi_pm`) and that boot plus 100 s,
+a debug-profile sysroot). Its budget, 2940 s, is the larger of three times its riscv64 boot on the
+reference host (963 s at 58f027c58, the host's clock source at `acpi_pm`) and that boot plus 100 s,
 rounded up to a minute, the rule the disk variations' budget follows; a change to that boot's time
 re-derives it. A run whose outcome is not a pass, as When the runs are owed classifies outcomes,
 blocks the release until its cause is fixed and that run alone has passed again.
 
 ```sh
 # No-IOMMU variant, each architecture (svctest staged, debug profile):
-cargo xtask run --arch <arch> --iommu absent --runs 1 --timeout 2520 \
+cargo xtask run --arch <arch> --iommu absent --runs 1 --timeout 2940 \
     --test-devices --suspend
 ```
 
@@ -3327,17 +3328,18 @@ size, and only a boot above that size finds the defect; the memory variation's 1
 below that size. No changed line identifies a sizing of that kind, so no surface could owe the cell
 to a pull request without a judgement call; the release host runs boot it whatever the release's
 pull requests touched, as they boot the boundary set. At 8192 MiB every byte count sized by RAM is
-past 2^32 as well, and real hardware has that much RAM. Its budget, 3120 s, is the larger of three
+past 2^32 as well, and real hardware has that much RAM. Its budget, 3240 s, is the larger of three
 times its riscv64 boot on the reference host (1034 s at b43c89747, with no other QEMU on the host,
-which kept time on the acpi_pm clocksource) and that boot plus 100 s, rounded up to a minute, the
-rule the disk variations' budget follows; a change to that boot's time re-derives it. The x86_64
-boot, under KVM, takes 434 s there.
+which kept time on the acpi_pm clocksource, and the up to 27 s of the system sleep that boot did not
+make) and that time plus 100 s, rounded up to a minute, the rule the disk variations' budget
+follows; a change to that boot's time re-derives it. The x86_64 boot, under KVM, takes 434 s there
+without the sleep.
 
 ```sh
 # Large-memory cell, per architecture (clean between architectures):
 cargo xtask build --arch <arch>
 cargo xtask mkdisk --arch <arch> --repack-only --svctest ci
-cargo xtask run --arch <arch> --cpus 4 --mem 8192 --runs 1 --timeout 3120 \
+cargo xtask run --arch <arch> --cpus 4 --mem 8192 --runs 1 --timeout 3240 \
     --test-devices --suspend
 ```
 

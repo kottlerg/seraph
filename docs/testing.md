@@ -2804,14 +2804,14 @@ report below (`--save-logs`).
 
 ```sh
 # Boundary CPU counts, riscv64 (TCG on the 16-core reference host: the 16-hart
-# run, at 1x, takes ~130 s; the 128-hart run ~733 s at 8x hart
+# run, at 1x, takes ~89 s; the 128-hart run ~125 s at 8x hart
 # oversubscription; each budget is for HANG classification, see below):
 T=target/xtask/ktest-timing
 cargo xtask build --arch riscv64
 cargo xtask mkdisk --harness ktest --arch riscv64
-cargo xtask run --arch riscv64 --cpus 16 --suspend --runs 1 --timeout 420 \
+cargo xtask run --arch riscv64 --cpus 16 --suspend --runs 1 --timeout 300 \
     --save-logs $T
-cargo xtask run --arch riscv64 --cpus 128 --suspend --runs 1 --timeout 2220 \
+cargo xtask run --arch riscv64 --cpus 128 --suspend --runs 1 --timeout 660 \
     --save-logs $T
 
 # Release-profile boundary boots, riscv64 (release host runs only, once each;
@@ -2821,26 +2821,26 @@ cargo xtask run --arch riscv64 --cpus 128 --suspend --runs 1 --timeout 2220 \
 # follows a debug-profile build, never the release boots above it):
 cargo xtask build --arch riscv64 --release
 cargo xtask mkdisk --harness ktest --arch riscv64
-cargo xtask run --arch riscv64 --cpus 16 --suspend --runs 1 --timeout 420
-cargo xtask run --arch riscv64 --cpus 128 --suspend --runs 1 --timeout 2220
+cargo xtask run --arch riscv64 --cpus 16 --suspend --runs 1 --timeout 300
+cargo xtask run --arch riscv64 --cpus 128 --suspend --runs 1 --timeout 660
 
 # Boundary CPU counts, x86_64 (KVM on the 16-core reference host: the 16-vCPU
-# run, at 1x, takes ~90 s; the 128-vCPU run, at 8x vCPU oversubscription,
-# ~169 s, since idle vCPUs halt; each budget is for HANG classification, see
+# run, at 1x, takes ~79 s; the 128-vCPU run, at 8x vCPU oversubscription,
+# ~117 s, since idle vCPUs halt; each budget is for HANG classification, see
 # below):
 cargo xtask clean
 cargo xtask build
 cargo xtask mkdisk --harness ktest
-cargo xtask run --arch x86_64 --cpus 16 --suspend --runs 1 --timeout 300 \
+cargo xtask run --arch x86_64 --cpus 16 --suspend --runs 1 --timeout 240 \
     --save-logs $T
-cargo xtask run --arch x86_64 --cpus 128 --suspend --runs 1 --timeout 660 \
+cargo xtask run --arch x86_64 --cpus 128 --suspend --runs 1 --timeout 600 \
     --save-logs $T
 
 # Release-profile boundary boots, x86_64 (release host runs only, as above):
 cargo xtask build --release
 cargo xtask mkdisk --harness ktest
-cargo xtask run --arch x86_64 --cpus 16 --suspend --runs 1 --timeout 300
-cargo xtask run --arch x86_64 --cpus 128 --suspend --runs 1 --timeout 660
+cargo xtask run --arch x86_64 --cpus 16 --suspend --runs 1 --timeout 240
+cargo xtask run --arch x86_64 --cpus 128 --suspend --runs 1 --timeout 600
 
 # Timing report (report only; see below):
 B=xtask/baselines/ktest-timing

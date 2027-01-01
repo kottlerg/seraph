@@ -2055,8 +2055,8 @@ the time of day the RTC driver reads must have moved on by at least 3 s more tha
 clock, which stands in a sleep. logd's history must hold the RTC driver's lines, the alarm set and
 then the driver back, and acpid's, the events held and then handled again, each in that order; the
 order between the two is not checked, since the driver's log sender does not keep it. No line of a
-power button press may be among them. Every driver devmgr withdrew must be served again and none may have
-crashed, the block and RTC capabilities from before must still reach drivers that serve, and a
+power button press may be among them. Every driver devmgr withdrew must be served again and none may
+have crashed, the block and RTC capabilities from before must still reach drivers that serve, and a
 thread that writes, syncs and reads files as in `devmgr_sleep` must lose no byte. The wall clock
 must be read again ([`wall_clock.rs`](src/phases/wall_clock.rs)): `SystemTime::now()` must lie
 within 2 s of two reads of the RTC around it, and logd's history must hold a notice of the wall

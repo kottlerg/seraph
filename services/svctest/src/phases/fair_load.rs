@@ -62,6 +62,23 @@
 //! past [`TIMED_BOUND`] is logged with the witness's figures, the host time
 //! inside it, and its cause (`svctest_fair_judge`).
 //!
+//! The bound has a term for the strict-priority work on the probe's CPU, which
+//! no thread of the fair class runs ahead of, and the phase allows nothing for
+//! it. Under the CPU-bound load the phase causes little: the record readers
+//! below, and the output of the probe's own log lines, by the serial driver and
+//! by logdisk's writes through the filesystem driver and virtio-blk. The start
+//! of a boot server is not little, and the phase keeps it out. An earlier phase
+//! that held memory critical had oomd stop the boot servers, and sessiond
+//! starts each again 10 s later. The start makes two processes, the session's
+//! view service and its leader, in procmgr and the services its load reads
+//! through, all at strict-priority levels: on a riscv64 debug boot at one CPU,
+//! over 100 ms at a time in which no fair thread runs, which the phase would
+//! report as guest stalls of calls the kernel served as it should. So the phase
+//! first waits until the servers run again
+//! ([`ServersUp::await_all`](super::session_servers::ServersUp::await_all)).
+//! Any other strict-priority work that delays a timed call is judged as the
+//! guest's.
+//!
 //! The host holds come from the kernel's late-tick record
 //! (core/kernel/docs/scheduler.md § Late Ticks). Each run of a load starts a
 //! reader at [`RECORD_LEVEL`] on every CPU, pinned there, which reads its CPU's
@@ -187,6 +204,7 @@ use svctest_fair_judge::{
 use syscall_abi::{LATE_TICKS_LOST, LATE_TICKS_NEXT, LATE_TICKS_SPAN, SyscallError};
 
 use crate::bootstrap::Caps;
+use crate::phases::session_servers::ServersUp;
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -296,10 +314,11 @@ const REPLY_WAIT_MS: u64 = QUEUE_TURN_MS;
 /// not excuse: the two waits ([`LOGD_AWAY_MS`], [`REPLY_WAIT_MS`], 316 ms),
 /// and a quarter more for the terms the bound adds that this layout does not
 /// count in turns: the work of the queued requests, the switches, the RT work
-/// on the two CPUs (the record readers' wakes), and the host time the late-tick
-/// record does not show, a period at most of each hold. A hold that ends while
-/// its CPU runs in the kernel is counted in no term: a call it delays past the
-/// bound fails the phase as a timing failure (the module documentation).
+/// on the two CPUs (the record readers' wakes, and the drivers that write
+/// logd's output, the filesystem driver among them), and the host time the
+/// late-tick record does not show, a period at most of each hold. A hold that
+/// ends while its CPU runs in the kernel is counted in no term: a call it
+/// delays past the bound fails the phase as a timing failure (the module documentation).
 const LOGD_CALL_BOUND: Duration =
     Duration::from_millis((LOGD_AWAY_MS + REPLY_WAIT_MS) + (LOGD_AWAY_MS + REPLY_WAIT_MS) / 4);
 
@@ -390,8 +409,11 @@ struct Record
     lost: u64,
 }
 
-fn fair_load_phase(_: &Caps)
+fn fair_load_phase(caps: &Caps)
 {
+    // No restart of a boot server may run in a window the phase measures (the
+    // module documentation).
+    ServersUp::await_all(caps, "fair_load").spend();
     let cpus = syscall::system_info(syscall_abi::SystemInfoType::CpuCount as u64)
         .expect("fair_load: the CPU count");
     let probe_cpu = u32::try_from(cpus.saturating_sub(1)).expect("fair_load: a CPU index");

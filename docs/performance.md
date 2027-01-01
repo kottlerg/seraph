@@ -146,6 +146,7 @@ The Issues that state a performance claim, and the lines each states it on:
 | #321, #1483 | Throughput of the ring and render paths | `ubench.shmem_ring`, `ubench.console_write` | icount and host |
 | #87 | The file write path's inline-versus-frame crossover | `fsbench.write`, `fsbench.read` per `path=` | host for `fsbench.write`, which icount reports only |
 | #32, #824, #1514 | Wakes across CPUs | `ktest.notification_cross_cpu`, `ktest.ipc_round_trip words=0 placement=apart` | host, at 4 CPUs with the target CPU idle |
+| #2866 | The cost of a file write, which a call's wake of a server at its wait set is part of | `fsbench.write`, each `size=` | host; icount only reports it |
 | #1508 | Extended state restored on switch-in | `ktest.ipc_round_trip words=0 fpu=both` against `words=0` | icount and host |
 | #1512 | No I/O bitmap for a thread without port bindings | `ktest.context_switch_pair iopb=none|bound`, `ktest.ipc_round_trip words=0 iopb=none` | icount and host |
 | #1531 | The instructions of the syscall, IPC and switch paths | Every gated icount row, through the hot-path accounts | icount, with the host-mode figure beside each cut |

@@ -176,7 +176,20 @@ impl Taking<'_>
         {
             return Ok(true);
         }
+        if member == On::Endpoint && !self.waits_for_server()
+        {
+            return Ok(true);
+        }
         self.go_past(Queue::WaitSet, seen, |rest| Do::PastInSet(member, rest))
+    }
+
+    /// Whether this caller, which is queued, still waits for a server that can come.
+    fn waits_for_server(&mut self) -> bool
+    {
+        let receivers = self.s.receivers;
+        let me = self.me();
+        let th = self.th(me);
+        receivers && th.phase == Phase::Waiting && th.linked == Some(Queue::Send)
     }
 
     /// One hold of the way past the threads of `queue` and `seen`, and the step
@@ -206,7 +219,14 @@ impl Taking<'_>
                 let before = self.s;
                 self.s.objects[on as usize].level = left;
                 self.release(at, told)?;
-                self.then(&[Do::Wake(at, Place::Any)]);
+                if let Do::PastInSet(member, _) = on_with(0)
+                {
+                    self.owe_at_set(member, at)?;
+                }
+                else
+                {
+                    self.then(&[Do::Wake(at, Place::Any)]);
+                }
                 self.done();
                 self.s = before;
                 given = true;
@@ -624,7 +644,15 @@ impl Taking<'_>
         match step
         {
             Do::Past(queue, seen) => return self.past(queue, seen),
-            Do::PastInSet(member, seen) => return self.past_in_set(member, seen),
+            Do::PastInSet(member, seen) =>
+            {
+                let over = self.past_in_set(member, seen)?;
+                if over && member == On::Endpoint
+                {
+                    self.commit_queued(self.me(), None)?;
+                }
+                return Ok(over);
+            }
             Do::PostLate(entry, seen) => return self.post_late(entry, seen),
             Do::PostFull(entry, seen) => return self.post_full(entry, seen),
             Do::Unlist => self.s.listed_late = false,

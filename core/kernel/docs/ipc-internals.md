@@ -107,7 +107,8 @@ receiver published in a CPU's table, scanning the CPUs in index order; on a mach
 NUMA node the CPUs of the caller's node are scanned first, in index order, then every other CPU, so
 a call goes to a receiver on its own node whenever one is published there
 (`RecvQueue::claim_parked_near`). Each CPU is scanned once either way, and on one node the locked
-path adds only the test of the node count. A call that finds no receiver queues as a sender, and the
+path adds only the test of the node count. A call that finds no receiver queues as a sender, waking
+a thread that waits at the endpoint's wait set, if there is one (§ Readiness Notification), and the
 receiver that binds it is whichever comes to the endpoint first, of any node. A CPU's table holds at
 most one receiver of an endpoint, the first to park on it from that CPU; a later receiver of the
 endpoint parking from the same CPU joins the queue. The occupancy condition is the one under which
@@ -427,11 +428,12 @@ freed after it: the endpoint's dealloc waits for them.
       between two holds: a receiver found there takes the call as at 4b
       (wait-protocol.md § Waits That Are Over). Then commit_wait(current_tcb,
       BlockedOnSend, ep), which an exit or a pending upcall ends there
-   e. Release endpoint lock
-   f. Call the scheduler whether the thread blocked or runs on (one that
-      runs on is requeued), then return through the wait's end
-      (finish_wait), which first takes it off the queue when an event from
-      outside ended the wait
+      e. Release endpoint lock
+   f. Wake the thread whose wait at the wait set step d ended, if any, as 4g
+      wakes recv_tcb
+   g. Release the endpoint pin and call the scheduler as in 4h, then return
+      through the wait's end (finish_wait), which first takes the thread off
+      the queue when an event from outside ended the wait
 ```
 
 **Message copy:** The label, counts, and badge travel in saved register state
@@ -705,38 +707,33 @@ Invariants](scheduling-internals.md#atomic-ordering-invariants)).
 
 ### Waking the Recipient
 
-Every call rendezvous and every reply wakes the recipient through
-`enqueue_and_wake_at` on the CPU `select_wake_target` chooses
-(`select_reply_target` for a reply), after the
-bind, outside any endpoint lock (call), or after the caller's wait is ended (reply, which takes no
-endpoint lock); the run queue decides when it runs. A call rendezvous whose caller's wait committed,
-and a `SYS_IPC_REPLY_RECV` whose receive parked,
-wake a pass through `wake_passing` instead, which reserves a pass on the waker's CPU
-for the waker's `schedule_passing`: that switches to the recipient directly
-when a pass linked there would be dispatched next, and links it otherwise
-([scheduling-internals.md](scheduling-internals.md) § Wake Protocol Invariants,
-"The direct switch"). A call rendezvous whose caller's wait committed
-(`CallRendezvous::Bound` with `hint: WakeHint::Sync`) asks for the caller's
-CPU, which the placement grants a fair receiver the caller does not
-outrank whatever that CPU queues (the pass), and an RT receiver when that
-CPU queues no thread but its idle thread and the receiver does not outrank
-the caller, or outranks it but last
-received through `SYS_IPC_REPLY_RECV` and the caller has no hard affinity
-([scheduling-internals.md](scheduling-internals.md) § Target CPU selection); one
-whose caller runs on passes `WakeHint::None`. A `SYS_IPC_REPLY` wakes its caller with
+Every call rendezvous and every reply wakes the recipient through `enqueue_and_wake_at` on the CPU
+`select_wake_target` chooses (`select_reply_target` for a reply), after the bind, outside any
+endpoint lock (call), or after the caller's wait is ended (reply, which takes no endpoint lock); the
+run queue decides when it runs. A call rendezvous whose caller's wait committed, and a
+`SYS_IPC_REPLY_RECV` whose receive parked, wake a pass through `wake_passing` instead, which
+reserves a pass on the waker's CPU for the waker's `schedule_passing`: that switches to the
+recipient directly when a pass linked there would be dispatched next, and links it otherwise
+([scheduling-internals.md](scheduling-internals.md) § Wake Protocol Invariants, "The direct
+switch"). A call whose caller's wait committed (the `CallWake` its `CallRendezvous` carries has
+`hint: WakeHint::Sync`) asks for the caller's CPU, for the receiver it bound or, queued, for the
+thread whose wait at the endpoint's wait set it ended (§ Readiness Notification). The placement
+grants it to a fair thread the caller does not outrank whatever that CPU queues (the pass), and an
+RT receiver when that CPU queues no thread but its idle thread and the receiver does not outrank the
+caller, or outranks it but last received through `SYS_IPC_REPLY_RECV` and the caller has no hard
+affinity ([scheduling-internals.md](scheduling-internals.md) § Target CPU selection). A call whose
+caller runs on passes `WakeHint::None`. A `SYS_IPC_REPLY` wakes its caller with
 `WakeHint::WakerRuns`, and a `SYS_IPC_REPLY_RECV` wakes its replied caller after its receive, with
 `WakeHint::Sync` when the receive parked and `WakeHint::WakerRuns` otherwise (§ Reply-and-Receive
-Path); a reply whose caller's turn ran out during the request passes `WakeHint::None`. The
-placement is `select_wake_target`'s, which returns a CPU and the end of its queue to link at. A
-fault delivery to a parked
-handler wakes it the same way. A receive first wakes any caller it releases from an
-earlier unreplied binding (its call returns `Interrupted`, a faulter is
-killed, or, on its restartable syscall's user copy, has that syscall fail with
-`InvalidAddress`, and a caller blocked in an upcall delivery has the upcall
-dropped and resumes; § Receive Path step 2). Beyond that, a receive that finds a waiting
-sender wakes no thread: the server continues and the sender stays parked
-awaiting the reply (`BlockedOnReply`, or `BlockedOnFault` for a fault sender). The call path then
-parks the caller through `schedule`; the reply path returns to the server.
+Path); a reply whose caller's turn ran out during the request passes `WakeHint::None`. The placement
+is `select_wake_target`'s, which returns a CPU and the end of its queue to link at. A fault delivery
+wakes its handler, parked or at a wait set, the same way. A receive first wakes any caller it
+releases from an earlier unreplied binding (its call returns `Interrupted`, a faulter is killed, or,
+on its restartable syscall's user copy, has that syscall fail with `InvalidAddress`, and a caller
+blocked in an upcall delivery has the upcall dropped and resumes; § Receive Path step 2). Beyond
+that, a receive that finds a waiting sender wakes no thread: the server continues and the sender
+stays parked awaiting the reply (`BlockedOnReply`, or `BlockedOnFault` for a fault sender). The call
+path then parks the caller through `schedule`; the reply path returns to the server.
 
 ---
 
@@ -1165,13 +1162,18 @@ waitset_notify(wait_set, member_idx):
         members[member_idx].queued = true
     tcb = the first waiter whose wait is live, its wait ended and
           itself dequeued (end_next_wait)
-    if there is one:
+        if there is one:
         tcb.wakeup_value = members[member_idx].badge
-        Release lock
-        enqueue_and_wake(tcb)
-    else:
-        Release lock
+    Release lock
+    return tcb, or none
 ```
+
+The arrival owes the thread it is returned the wake. A send, a post and an add of a ready source
+make it at once, with the source's lock held, on the CPU `select_target_cpu` chooses
+(`SetPass::hold`): their waker runs on, or is no thread. A queued call and a queued fault delivery
+make it after the commit of the caller's wait and the release of the endpoint's lock
+(`SetPass::hold_unwoken`), placed as the wake of a receiver they bind (§ Waking the Recipient),
+since the thread that waits at the set is the one that goes on to receive the call.
 
 A member holds at most one ring entry, however many arrivals it takes, so the ring never
 holds more entries than the set has members and never fills, and a member that keeps
@@ -1222,19 +1224,17 @@ ready when the wait returned (step 2), or when its readiness woke the waiter. Th
 still lapse before the caller's own receive on the source, for the same reasons,
 so that receive can find nothing to take.
 
-**Several waiters.** Any number of threads may wait on one set, queued in arrival
-order on `waiters`. Each `waitset_notify` wakes the head and leaves the rest
-parked, and the set's destruction wakes them all. A thread parks only after step 2
-emptied the ring under the lock, so no member's readiness is stranded while a thread
-waits: a readiness that had no entry then has its `waitset_notify` still to come.
-The badge a wake deposits reserves nothing. A member handed to one thread, by a wake or
-by a wait's return, stays queued while its source is ready, so any thread that enters
-the wait before the first one receives can be returned the same member by step 2 and
-take what made it ready; the first thread's receive then finds nothing. A thread that
-shares a set with others therefore receives with the source's try-once mode
-(`WAIT_TRY_ONCE` on `SYS_IPC_RECV`, `SYS_NOTIFICATION_WAIT`, or `SYS_EVENT_RECV`) and
-returns to the set on `WouldBlock`, or accepts that its blocking receive waits for the
-source's next arrival.
+**Several waiters.** Any number of threads may wait on one set, queued in arrival order on
+`waiters`. Each `waitset_notify` ends the head's wait and leaves the rest parked, and the set's
+destruction wakes them all. A thread parks only after step 2 emptied the ring under the lock, so no
+member's readiness is stranded while a thread waits: a readiness that had no entry then has its
+`waitset_notify` still to come. The badge a wake deposits reserves nothing. A member handed to one
+thread, by a wake or by a wait's return, stays queued while its source is ready, so any thread that
+enters the wait before the first one receives can be returned the same member by step 2 and take
+what made it ready; the first thread's receive then finds nothing. A thread that shares a set with
+others therefore receives with the source's try-once mode (`WAIT_TRY_ONCE` on `SYS_IPC_RECV`,
+`SYS_NOTIFICATION_WAIT`, or `SYS_EVENT_RECV`) and returns to the set on `WouldBlock`, or accepts
+that its blocking receive waits for the source's next arrival.
 
 A wake hands one arrival to one thread, and the set does not wake another for it. If the
 woken thread does not take the work (it is stopped or destroyed after the wake, or it
@@ -1244,19 +1244,17 @@ whose every other thread is parked therefore leaves that work untaken until a th
 enters the wait or another arrival wakes one; § Wait Set Readiness Model states this as
 property P1.
 
-**No search for a ready member precedes a park.** The ring alone says which members are
-ready. Every arrival of work on a member queues it (§ Readiness Notification), a member
-leaves the ring only when a wait finds it drained at the head (step 2b), and a member
-ready when it is added is queued at the add (§ Wait Set Add/Remove), so a ready member
-without an entry is one whose arrival has raised the level and not yet called
-`waitset_notify` (invariant I2 of § Wait Set Readiness Model). That call takes
-`ws.lock`, so it comes after the park and wakes the thread. A walk over the members
-before the park would find that member a moment earlier and no other, at a cost that
-grows with the set's capacity, under the lock with interrupts off, on every park. A
-server sizes its set for the most members it may ever have and parks once per request.
-Nothing therefore stands behind the ring: a path that raises a level and does not tell
-the set loses a wake. The host tests named in § Wait Set Readiness Model check that none
-does.
+**No search for a ready member precedes a park.** The ring alone says which members are ready. Every
+arrival of work on a member queues it (§ Readiness Notification), a member leaves the ring only when
+a wait finds it drained at the head (step 2b), and a member ready when it is added is queued at the
+add (§ Wait Set Add/Remove), so a ready member without an entry is one whose arrival has raised the
+level and not yet called `waitset_notify` (invariant I2 of § Wait Set Readiness Model). That call
+takes `ws.lock`, so it comes after the park and ends the thread's wait. A walk over the members
+before the park would find that member a moment earlier and no other, at a cost that grows with the
+set's capacity, under the lock with interrupts off, on every park. A server sizes its set for the
+most members it may ever have and parks once per request. Nothing therefore stands behind the ring:
+a path that raises a level and does not tell the set loses a wake. The host tests named in § Wait
+Set Readiness Model check that none does.
 
 Step 2b reads source readiness **without taking the source lock**: taking
 it here would acquire `source.lock` while holding `ws.lock`, inverting the
@@ -1498,14 +1496,15 @@ lock and the hold sections queued before it (scheduling-internals.md § Lock Hie
 The wake protocol — producer-side enqueue, IPI delivery, consumer-side atomic check-and-halt — is
 specified in [scheduling-internals.md § Wake Protocol
 Invariants](scheduling-internals.md#wake-protocol-invariants). The wake-one primitives invoke
-`enqueue_and_wake` after releasing their source IPC lock; `waitset_notify` and `waitset_add`'s
-ready-at-add wake release `ws.lock` but wake while the notifying or registering source's lock is
-still held. The multi-waiter drains — the endpoint drains (`release_waiters` and `wake_ended`) and
-the Notification, EventQueue, and WaitSet destroy wakes (`interrupt_waiters_batch`) — hold the
-source lock for one batch of `DRAIN_BATCH_WAITERS` (16) waiters at a time, and the CPU takes its
-pending interrupts between batches: in an interrupt window within an endpoint drain, and between two
-steps of a teardown. All are per rule 5 of [scheduling-internals.md § Lock
-Hierarchy](scheduling-internals.md#lock-hierarchy).
+`enqueue_and_wake` after releasing their source IPC lock; An arrival at a wait set and
+`waitset_add`'s ready-at-add wake release `ws.lock` but wake while the notifying or registering
+source's lock is still held, but for a queued call and a queued fault delivery, which wake after the
+endpoint's lock (§ Readiness Notification). The multi-waiter drains — the endpoint drains
+(`release_waiters` and `wake_ended`) and the Notification, EventQueue, and WaitSet destroy wakes
+(`interrupt_waiters_batch`) — hold the source lock for one batch of `DRAIN_BATCH_WAITERS` (16)
+waiters at a time, and the CPU takes its pending interrupts between batches: in an interrupt window
+within an endpoint drain, and between two steps of a teardown. All are per rule 5 of
+[scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy).
 
 ### Lock-Free Notification Fast Path
 

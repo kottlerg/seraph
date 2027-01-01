@@ -285,7 +285,7 @@ impl Taking<'_>
     }
 
     /// What was sent is there to take: tell the wait set of the object.
-    /// True when the state goes on as it is.
+    /// True when the state goes on as it is: no thread there takes it.
     pub fn ring(&mut self, on: On) -> Result<bool, Broken>
     {
         let badge = (0..)
@@ -303,9 +303,30 @@ impl Taking<'_>
             {
                 return self.past_in_set(on, ALL);
             }
-            return Ok(!self.release_one(Queue::WaitSet, Told::Badge(badge), &[])?);
+            let waiters = self.waiting(Queue::WaitSet);
+            for &at in &waiters
+            {
+                let before = self.s;
+                self.release(at, Told::Badge(badge))?;
+                self.owe_at_set(on, at)?;
+                self.done();
+                self.s = before;
+            }
+            return Ok(waiters.is_empty());
         }
         Ok(true)
+    }
+
+    /// An arrival at `on` has ended the wait of `at` at the wait set, and owes it
+    /// the wake: at once, but for a call, which commits its caller's wait first.
+    pub fn owe_at_set(&mut self, on: On, at: T) -> Step
+    {
+        if on == On::Endpoint
+        {
+            return self.commit_queued(self.me(), Some(at));
+        }
+        self.then(&[Do::Wake(at, Place::Any)]);
+        Ok(())
     }
 
     /// A wait of `at` begins, in no queue yet, with its deadline `for_ticks`
@@ -942,7 +963,7 @@ impl Taking<'_>
                     }
                 }
             },
-            Do::CommitQueued => self.commit_queued(me)?,
+            Do::CommitQueued => self.commit_queued(me, None)?,
             Do::Copy(server) =>
             {
                 let label = self.label(me);
@@ -1022,34 +1043,37 @@ impl Taking<'_>
     }
 
     /// The caller `me` found no server: it tells the endpoint's wait set, and
-    /// then commits its wait, in the same hold unless the way past the set's
-    /// waits that are over takes several.
+    /// commits its wait in the hold that finds a thread there, or none.
     pub fn stay_queued(&mut self, me: T) -> Result<bool, Broken>
     {
-        let ep = On::Endpoint;
-        let member = self.s.objects[ep as usize].member;
-        if member && !self.over(Queue::WaitSet, ALL).is_empty()
+        let nobody = self.ring(On::Endpoint)?;
+        if nobody
         {
-            self.then(&[Do::CommitQueued]);
+            self.commit_queued(me, None)?;
         }
-        else
-        {
-            self.commit_queued(me)?;
-        }
-        self.ring(ep)
+        Ok(nobody)
     }
 
     /// Commit the wait of the caller `me`, for a server or already for the reply
-    /// of one that took it since.
-    pub fn commit_queued(&mut self, me: T) -> Step
+    /// of one that took it since. Then wake the thread whose wait at the wait set
+    /// the call ended, if any, as a server that a call has bound.
+    pub fn commit_queued(&mut self, me: T, told: Option<T>) -> Step
     {
-        self.then(&[
-            Do::Unpin(On::Endpoint),
-            Do::Schedule(Switch::Park, None),
-            Do::Take,
-        ]);
+        self.then(&[Do::Take]);
         let wait = self.th(me).wait;
-        if let Err(woken) = self.commit(me, wait)
+        let commit = self.commit(me, wait);
+        if let Some(at) = told
+            && commit.is_ok()
+        {
+            self.then(&[Do::HandOver(at)]);
+            return Ok(());
+        }
+        self.then(&[Do::Unpin(On::Endpoint), Do::Schedule(Switch::Park, None)]);
+        if let Some(at) = told
+        {
+            self.then(&[Do::Wake(at, Place::Any)]);
+        }
+        if let Err(woken) = commit
         {
             self.th(me).saved = true;
             if !woken

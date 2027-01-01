@@ -101,7 +101,13 @@ fn events(m: &Model, levels: &[u8]) -> Vec<Event>
             Event::Reply(cpu),
             Event::ReplyReceive(cpu),
         ]);
-        all.extend((0..threads).flat_map(|t| [Event::Call(cpu, t), Event::CallUnsaved(cpu, t)]));
+        all.extend((0..threads).flat_map(|t| {
+            [
+                Event::Call(cpu, t),
+                Event::CallUnsaved(cpu, t),
+                Event::CallAtSet(cpu, t),
+            ]
+        }));
         all.extend((0..cpus).map(|to| Event::Pull(cpu, to)));
         all.extend((0..cpus).map(|on| Event::Deferred(cpu, Meanwhile::Reply(on))));
         all.extend(
@@ -160,6 +166,7 @@ fn weight(e: Event) -> usize
         | Event::TryReceive(_)
         | Event::KernelTick(_)
         | Event::Return(_)
+        | Event::CallAtSet(..)
         | Event::Pull(..) => 6,
         Event::Cancel(..)
         | Event::Yield(_)
@@ -194,7 +201,9 @@ fn draw(m: &Model, draws: &mut Draws, services: usize) -> Option<Event>
     let serves = |cpu: usize| m.cpus[cpu].runs.is_some_and(|t| t < services);
     let mut all = events(m, &[1, 4, RT]);
     all.retain(|e| {
-        if let Event::Call(cpu, server) | Event::CallUnsaved(cpu, server) = *e
+        if let Event::Call(cpu, server)
+        | Event::CallUnsaved(cpu, server)
+        | Event::CallAtSet(cpu, server) = *e
         {
             return server < services && (services == m.threads.len() || !serves(cpu));
         }
@@ -256,7 +265,7 @@ fn random_runs(cpus: usize, threads: Threads, services: usize, runs: u64) -> u64
     // Every kind of event is drawn, a pull only where a second CPU is.
     assert_eq!(
         seen.len(),
-        if cpus > 1 { 18 } else { 17 },
+        if cpus > 1 { 19 } else { 18 },
         "event kinds drawn"
     );
     due_turns

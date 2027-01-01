@@ -99,10 +99,12 @@ of the word, from waiting to ended. The one that makes it leaves the result and 
 
 - **An event at the object** makes the exchange under the object's lock, and takes the thread off
   the queue in the same hold. A server that receives a queued caller binds it in the hold that takes
-  it off the queue. A call that takes a receiver from its CPU's slot holds no lock: it first marks
-  the record in the slot as in its hand, and the record leaves the slot after the exchange. When a
-  receiver is itself about to leave the slot, the record goes back into it, and the receiver takes
-  it out: the end of the endpoint finds it there and waits for it.
+  it off the queue. A call makes the wake it owes, of the server it bound or of the thread whose
+  wait at its endpoint's wait set it ended, once its own wait is committed and the object's lock let
+  go. A call that takes a receiver from its CPU's slot holds no lock: it first marks the record in
+  the slot as in its hand, and the record leaves the slot after the exchange. When a receiver is
+  itself about to leave the slot, the record goes back into it, and the receiver takes it out: the
+  end of the endpoint finds it there and waits for it.
 - **An event from outside** (the deadline, an upcall, a change of fault handler, the thread's death)
   makes the exchange with no lock of the object. The timer makes it under its sleep list's lock, in
   the hold that takes the deadline off the list, and clears the thread's deadline after it, as its

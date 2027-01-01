@@ -8,17 +8,20 @@
 //! queues (the pass); when it is an RT thread, the CPU queues no other thread
 //! and it does not outrank the caller, or outranks it but last received
 //! through `SYS_IPC_REPLY_RECV` and the caller has no hard affinity; and
-//! leaves it to the other placement rules otherwise
-//! (core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants,
-//! "Target CPU selection").
+//! leaves it to the other placement rules otherwise. So it does for a receiver
+//! parked in its receive and for one parked at a wait set that holds the
+//! endpoint (core/kernel/docs/scheduling-internals.md § Wake Protocol
+//! Invariants, "Target CPU selection").
 //!
 //! ## The hazard
 //!
 //! Without the synchronous wake rule, a server parked on one CPU is woken on
 //! that CPU by every call from another, so a pair that starts apart stays
-//! apart and each round trip pays a wake IPI to a halted CPU. Without the
-//! pass, a fair server woken on a CPU that queues fair threads waits a slice
-//! of each before it serves the call. With the rule too wide, an RT server
+//! apart and each round trip pays a wake IPI to a halted CPU. When the rule
+//! reaches only a server parked in its receive, a pair whose server waits at a
+//! wait set stays apart in the same way. Without the pass, a fair server woken
+//! on a CPU that queues fair threads waits a slice of each before it serves the
+//! call. With the rule too wide, an RT server
 //! runs ahead of a thread queued on the caller's CPU while its own CPU idles;
 //! joins an RT caller it outranks and answers with a plain reply only to
 //! split from it at each reply, whose wake leaves the server's CPU, so each
@@ -35,7 +38,8 @@
 //! pins itself to CPU 0. For each [`Case`], a caller is pinned to K (CPU 2),
 //! with a fair spinner pinned beside it when the case asks, and an unpinned
 //! server runs on its home CPU, P (CPU 1) or, in one case, K, clears its
-//! affinity there, and parks in its receive. The caller waits for the park, lets the server's switch-out
+//! affinity there, and parks in its receive, or at a wait set that holds the
+//! endpoint. The caller waits for the park, lets the server's switch-out
 //! finish, and calls; in a case whose caller is unpinned, it clears its
 //! affinity on K right before the call and pins itself to K again before the
 //! next round's wait. Around each receive the server reads its own placement
@@ -45,7 +49,9 @@
 //! case. A server that replies with `SYS_IPC_REPLY_RECV` takes its first call
 //! with a plain receive (no reply is owed yet), and holds each later reply
 //! while it returns to its home CPU, then replies and parks in one
-//! `SYS_IPC_REPLY_RECV`; its first round is judged as a plain receive's.
+//! `SYS_IPC_REPLY_RECV`; its first round is judged as a plain receive's. When it
+//! parks at a wait set, that `SYS_IPC_REPLY_RECV` tries once, and a plain
+//! receive takes the call once the set's wait ends.
 //!
 //! ## Pass criterion
 //!
@@ -68,7 +74,7 @@ use ipc::IpcMessage;
 use syscall::{
     cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, notification_send,
     notification_wait_timeout, system_info, thread_exit, thread_set_affinity, thread_sleep,
-    thread_yield,
+    thread_yield, wait_set_add, wait_set_create, wait_set_wait,
 };
 use syscall_abi::SystemInfoType;
 
@@ -107,10 +113,10 @@ const SETTLE_MS: u64 = 2;
 
 /// One case: the levels of the server and the caller, whether a fair spinner
 /// is queued on K, whether the server replies with `SYS_IPC_REPLY_RECV`,
-/// whether the caller stays pinned to K for its call (or clears its affinity
-/// once on K), the CPU the server parks on each round (P, or K, where a
-/// server that served an unpinned caller last ran), and whether the rule
-/// runs the server on K (in a
+/// whether it parks at a wait set that holds the endpoint, whether the caller
+/// stays pinned to K for its call (or clears its affinity once on K), the CPU
+/// the server parks on each round (P, or K, where a server that served an
+/// unpinned caller last ran), and whether the rule runs the server on K (in a
 /// `SYS_IPC_REPLY_RECV` case, from its second round, the first receive being
 /// a plain one).
 #[derive(Clone, Copy)]
@@ -125,18 +131,20 @@ struct Case
     caller: u8,
     spinner: bool,
     reply_recv: bool,
+    at_set: bool,
     caller_pinned: bool,
     server_home: u32,
     on_k: bool,
 }
 
-const CASES: [Case; 8] = [
+const CASES: [Case; 11] = [
     Case {
         name: "fair",
         server: FAIR,
         caller: FAIR,
         spinner: false,
         reply_recv: false,
+        at_set: false,
         caller_pinned: true,
         server_home: P,
         on_k: true,
@@ -147,6 +155,7 @@ const CASES: [Case; 8] = [
         caller: FAIR,
         spinner: true,
         reply_recv: false,
+        at_set: false,
         caller_pinned: true,
         server_home: P,
         on_k: true,
@@ -157,6 +166,7 @@ const CASES: [Case; 8] = [
         caller: RT,
         spinner: false,
         reply_recv: false,
+        at_set: false,
         caller_pinned: true,
         server_home: P,
         on_k: true,
@@ -167,6 +177,7 @@ const CASES: [Case; 8] = [
         caller: RT,
         spinner: true,
         reply_recv: false,
+        at_set: false,
         caller_pinned: true,
         server_home: P,
         on_k: false,
@@ -177,6 +188,7 @@ const CASES: [Case; 8] = [
         caller: FAIR,
         spinner: false,
         reply_recv: false,
+        at_set: false,
         caller_pinned: true,
         server_home: P,
         on_k: false,
@@ -187,6 +199,7 @@ const CASES: [Case; 8] = [
         caller: FAIR,
         spinner: false,
         reply_recv: true,
+        at_set: false,
         caller_pinned: false,
         server_home: P,
         on_k: true,
@@ -197,6 +210,7 @@ const CASES: [Case; 8] = [
         caller: FAIR,
         spinner: false,
         reply_recv: true,
+        at_set: false,
         caller_pinned: true,
         server_home: P,
         on_k: false,
@@ -207,9 +221,43 @@ const CASES: [Case; 8] = [
         caller: FAIR,
         spinner: false,
         reply_recv: true,
+        at_set: false,
         caller_pinned: true,
         server_home: K,
         on_k: false,
+    },
+    Case {
+        name: "fair server at a wait set",
+        server: FAIR,
+        caller: FAIR,
+        spinner: false,
+        reply_recv: false,
+        at_set: true,
+        caller_pinned: true,
+        server_home: P,
+        on_k: true,
+    },
+    Case {
+        name: "RT server at a wait set, fair caller",
+        server: RT,
+        caller: FAIR,
+        spinner: false,
+        reply_recv: false,
+        at_set: true,
+        caller_pinned: true,
+        server_home: P,
+        on_k: false,
+    },
+    Case {
+        name: "RT server at a wait set replying with reply_recv, unpinned fair caller",
+        server: RT,
+        caller: FAIR,
+        spinner: false,
+        reply_recv: true,
+        at_set: true,
+        caller_pinned: false,
+        server_home: P,
+        on_k: true,
     },
 ];
 
@@ -257,6 +305,9 @@ struct ChildArgs
     /// The caller's copy of its own Thread cap when it clears its affinity
     /// for each call, 0 otherwise (and for the server).
     own: u64,
+    /// The server's copy of the wait set it parks at, 0 when it parks in its
+    /// receive (and for the caller).
+    set: u64,
 }
 
 static CHILD_ARGS: spawn::ArgBlock<ChildArgs, 2> = spawn::ArgBlock::new(ChildArgs {
@@ -264,6 +315,7 @@ static CHILD_ARGS: spawn::ArgBlock<ChildArgs, 2> = spawn::ArgBlock::new(ChildArg
     ep: 0,
     slot: 0,
     own: 0,
+    set: 0,
 });
 
 /// Stacks: the server on 0, the caller on 1, the spinner on 2.
@@ -343,7 +395,8 @@ fn start(
         .map_err(|_| "sync_ipc_placement: start child failed")
 }
 
-/// Run one case with its own endpoint, children and `done` notification.
+/// Run one case with its own endpoint, wait set, children and `done`
+/// notification.
 fn run_case(ctx: &TestContext, case: Case) -> TestResult
 {
     let ep = cap_create_endpoint(ctx.memory_base)
@@ -354,27 +407,36 @@ fn run_case(ctx: &TestContext, case: Case) -> TestResult
         let _ = cap_delete(ep);
         return Err("sync_ipc_placement: cap_create_notification failed");
     };
+    let Ok(set) = wait_set_create(ctx.memory_base, 1)
+    else
+    {
+        let _ = cap_delete(done);
+        let _ = cap_delete(ep);
+        return Err("sync_ipc_placement: wait_set_create failed");
+    };
     let mut children = [const { spawn::SpawnedChild::EMPTY }; 3];
-    let result = rounds(ctx, case, ep, done, &mut children);
+    let result = rounds(ctx, case, [ep, set, done], &mut children);
     for child in &mut children
     {
         let _ = child.delete_thread();
         let _ = child.delete_cspace();
     }
+    let deleted_set = cap_delete(set);
     let deleted_done = cap_delete(done);
     let deleted_ep = cap_delete(ep);
     result?;
+    deleted_set.map_err(|_| "sync_ipc_placement: cap_delete wait set failed")?;
     deleted_done.map_err(|_| "sync_ipc_placement: cap_delete done failed")?;
     deleted_ep.map_err(|_| "sync_ipc_placement: cap_delete endpoint failed")
 }
 
 /// Start the case's threads, wait for the caller's rounds, and check where
-/// the server ran.
+/// the server ran. The objects are the case's endpoint, wait set and `done`
+/// notification.
 fn rounds(
     ctx: &TestContext,
     case: Case,
-    ep: u64,
-    done: u64,
+    [ep, set, done]: [u64; 3],
     children: &mut [spawn::SpawnedChild; 3],
 ) -> TestResult
 {
@@ -399,6 +461,16 @@ fn rounds(
         .map_err(|_| "sync_ipc_placement: cap_copy thread failed")?;
     let server_ep = cap_copy(ep, server.cs, syscall_abi::RIGHTS_EP_RECEIVE)
         .map_err(|_| "sync_ipc_placement: cap_copy endpoint failed")?;
+    let server_set = if case.at_set
+    {
+        wait_set_add(set, ep, 0).map_err(|_| "sync_ipc_placement: wait_set_add failed")?;
+        cap_copy(set, server.cs, syscall_abi::RIGHTS_WS_WAIT)
+            .map_err(|_| "sync_ipc_placement: cap_copy wait set failed")?
+    }
+    else
+    {
+        0
+    };
     // SAFETY: entry 0 is the server's alone; it has not started, and the
     // previous case's server has been deleted.
     let arg = unsafe {
@@ -409,6 +481,7 @@ fn rounds(
                 ep: server_ep,
                 slot: 0,
                 own: 0,
+                set: server_set,
             },
         )
     };
@@ -447,6 +520,7 @@ fn rounds(
                 ep: caller_ep,
                 slot: 1,
                 own,
+                set: 0,
             },
         )
     };
@@ -568,16 +642,20 @@ fn ipc_buffer(slot: usize) -> Option<*mut u64>
 }
 
 /// Each round: pin to its home CPU ([`SERVER_HOME`]) and run there, clear the
-/// affinity (the server stays there until it parks), read its placement counts, publish the round, receive,
-/// record the counts' differences across the receive, and reply with the CPU
-/// the receive returned on: at once with `SYS_IPC_REPLY`, or, in a
-/// `SYS_IPC_REPLY_RECV` case, in the next round's receive. Runs until a
-/// receive fails; its case deletes it, parked.
+/// affinity (the server stays there until it parks), read its placement
+/// counts, publish the round, receive, record the counts' differences across
+/// the receive, and reply with the CPU the receive returned on: at once with
+/// `SYS_IPC_REPLY`, or, in a `SYS_IPC_REPLY_RECV` case, in the next round's
+/// receive. Runs until a receive fails; its case deletes it, parked.
 extern "C" fn server_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `rounds` published for the server.
     let ChildArgs {
-        cap: me, ep, slot, ..
+        cap: me,
+        ep,
+        slot,
+        set,
+        ..
     } = unsafe { spawn::child_args(arg) };
     let fail = || {
         CHILD_ERRORS.fetch_add(1, Ordering::AcqRel);
@@ -606,13 +684,7 @@ extern "C" fn server_entry(arg: u64) -> !
         }
         let before = counts(me);
         PARKING.store(round, Ordering::Release);
-        let received = match owed.take()
-        {
-            Some(label) => reply_and_receive(ep, label, buf),
-            // SAFETY: buf is this thread's IPC buffer.
-            None => unsafe { ipc::ipc_recv(ep, buf) }.is_ok(),
-        };
-        if !received
+        if !next_call(ep, set, owed.take(), buf)
         {
             break;
         }
@@ -640,16 +712,40 @@ extern "C" fn server_entry(arg: u64) -> !
     thread_exit()
 }
 
+/// Receive the next call on `ep` through the IPC buffer `buf`, after the reply
+/// `owed` to the pending caller, if any; whether it succeeded. With a wait set
+/// `set` (not 0) that holds `ep`, the server parks there instead of in the
+/// receive: the receive of its reply tries once.
+fn next_call(ep: u64, set: u64, owed: Option<u64>, buf: *mut u64) -> bool
+{
+    let timeout_ms = if set == 0 { 0 } else { syscall::WAIT_TRY_ONCE };
+    if let Some(label) = owed
+    {
+        let received = reply_and_receive(ep, label, buf, timeout_ms);
+        if received || set == 0
+        {
+            return received;
+        }
+    }
+    if set != 0 && wait_set_wait(set).is_err()
+    {
+        return false;
+    }
+    // SAFETY: buf is the calling thread's IPC buffer (the server's `ipc_buffer`).
+    unsafe { ipc::ipc_recv(ep, buf) }.is_ok()
+}
+
 /// Reply `label` to the pending caller and receive the next call on `ep` in
-/// one `SYS_IPC_REPLY_RECV`, through the IPC buffer `buf`; whether it
-/// succeeded. Out of line, so the server's frame holds neither message.
+/// one `SYS_IPC_REPLY_RECV` with `timeout_ms`, through the IPC buffer `buf`;
+/// whether it received one. Out of line, so the server's frame holds neither
+/// message.
 #[inline(never)]
-fn reply_and_receive(ep: u64, label: u64, buf: *mut u64) -> bool
+fn reply_and_receive(ep: u64, label: u64, buf: *mut u64, timeout_ms: u64) -> bool
 {
     let reply = IpcMessage::new(label);
     // SAFETY: buf is the calling thread's IPC buffer (the server's
     // `ipc_buffer`).
-    unsafe { ipc::ipc_reply_recv(ep, &reply, buf, 0) }.is_ok()
+    unsafe { ipc::ipc_reply_recv(ep, &reply, buf, timeout_ms) }.is_ok()
 }
 
 /// Record round `round`'s count differences, `before` and `after` its
@@ -685,6 +781,7 @@ extern "C" fn caller_entry(arg: u64) -> !
         ep,
         slot,
         own,
+        ..
     } = unsafe { spawn::child_args(arg) };
     let fail = || {
         CHILD_ERRORS.fetch_add(1, Ordering::AcqRel);

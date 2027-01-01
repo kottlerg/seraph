@@ -946,43 +946,48 @@ unsafe fn deliver_once(
         crate::ipc::endpoint::endpoint_call(ep_state, tcb, IpcThreadState::BlockedOnFault, 0)
     };
 
-    if let crate::ipc::endpoint::CallRendezvous::NoReceiver = result
+    let owed = match result
     {
-        // No thread can receive on the endpoint again, and the thread did not
-        // park: the fault is unhandled, unless a binding change cancelled the
-        // delivery first. The pin goes as below.
-        // SAFETY: as for the release below; the thread has not parked.
-        unsafe { crate::cap::object::release_ref(ep_obj.cast::<KernelObjectHeader>()) };
-        // SAFETY: tcb is the running thread, with no lock held.
-        return if unsafe { close_unparked_delivery(tcb) }
+        crate::ipc::endpoint::CallRendezvous::NoReceiver =>
         {
-            FAULT_OUTCOME_REDELIVER
+            // No thread can receive on the endpoint again, and the thread did not
+            // park: the fault is unhandled, unless a binding change cancelled the
+            // delivery first. The pin goes as below.
+            // SAFETY: as for the release below; the thread has not parked.
+            unsafe { crate::cap::object::release_ref(ep_obj.cast::<KernelObjectHeader>()) };
+            // SAFETY: tcb is the running thread, with no lock held.
+            return if unsafe { close_unparked_delivery(tcb) }
+            {
+                FAULT_OUTCOME_REDELIVER
+            }
+            else
+            {
+                FAULT_OUTCOME_NO_RECEIVER
+            };
         }
-        else
-        {
-            FAULT_OUTCOME_NO_RECEIVER
-        };
-    }
-    if let crate::ipc::endpoint::CallRendezvous::Bound {
-        server: woken_handler,
+        crate::ipc::endpoint::CallRendezvous::Bound(wake) => Some(wake),
+        // No handler waiting: this thread is queued on the endpoint's send queue as
+        // BlockedOnSend + in_fault_delivery, to be picked up by a later receive, by
+        // the thread the delivery found at the endpoint's wait set when there is one.
+        crate::ipc::endpoint::CallRendezvous::Queued(wake) => wake,
+    };
+    if let Some(crate::ipc::endpoint::CallWake {
+        thread: handler,
         hint,
-    } = result
+    }) = owed
     {
-        // A handler was waiting; enqueue it so it can service the fault.
-        // SAFETY: woken_handler returned by endpoint_call; valid TCB.
-        let magic = unsafe { (*woken_handler).magic };
+        // SAFETY: handler is a valid TCB, kept so by the wake that this delivery
+        // owes it.
+        let magic = unsafe { (*handler).magic };
         debug_assert_eq!(magic, crate::sched::thread::TCB_MAGIC);
         // A blocked caller makes the hint Sync: this thread's schedule() below
         // follows before any return to user mode, so the handler may run here.
-        // SAFETY: woken_handler is a valid TCB, kept so by the wake that this
-        // call owes it; a Sync hint's caller is this running thread, blocked.
-        let target = unsafe { crate::sched::select_wake_target(woken_handler, None, hint) };
-        // SAFETY: woken_handler is valid, its wait ended by the call; target came
+        // SAFETY: as above; a Sync hint's caller is this running thread, blocked.
+        let target = unsafe { crate::sched::select_wake_target(handler, None, hint) };
+        // SAFETY: handler is valid, its wait ended by the delivery; target came
         // from select_wake_target, and no scheduler lock is held.
-        unsafe { crate::sched::enqueue_and_wake_at(woken_handler, target) };
+        unsafe { crate::sched::enqueue_and_wake_at(handler, target) };
     }
-    // else: no handler waiting; we are queued on the endpoint's send queue as
-    // BlockedOnSend + in_fault_delivery, to be picked up by a later recv.
 
     // Drop the delivery's pin before parking (rule 10): the park's binding now
     // keeps this thread reachable, and a release that frees the endpoint runs

@@ -28,9 +28,11 @@ use crate::sched::thread::{
 };
 use crate::sched::turn::Returned;
 use crate::sched::wait_word::{Ender, Mark, Named};
-use crate::sched::{self, IDLE_PRIORITY, PassedThread, Requeue, WakeHint, WakeLink};
+use crate::sched::{self, IDLE_PRIORITY, PassedThread, Requeue, WakeHint};
 use crate::sync::atomic::AtomicU32;
-use crate::syscall::ipc::{CallFinish, finish_call, wake_replied, wake_replied_passing};
+use crate::syscall::ipc::{
+    CallFinish, finish_call, wake_called_passing, wake_replied, wake_replied_passing,
+};
 use core::mem::MaybeUninit;
 use core::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -1199,33 +1201,19 @@ impl Stand
                 deadline,
             )
         };
-        let mut passed = None;
-        match got
+        let owed = match got
         {
-            CallRendezvous::Bound { server, hint } =>
-            {
-                // SAFETY: the wake it is owed pins the server.
-                let target = unsafe { sched::select_wake_target(server, None, hint) };
-                if hint == WakeHint::Sync && target.link == WakeLink::Front
-                {
-                    // SAFETY: as above; the caller is blocked, and the reservation
-                    // goes to finish_call below.
-                    passed = unsafe { sched::wake_passing(server, target) };
-                }
-                else
-                {
-                    // SAFETY: as above; no lock is held.
-                    unsafe { sched::enqueue_and_wake_at(server, target) };
-                }
-            }
-            CallRendezvous::Queued =>
-            {}
+            CallRendezvous::Bound(wake) => Some(wake),
+            CallRendezvous::Queued(wake) => wake,
             CallRendezvous::NoReceiver =>
             {
                 self.release(On::Endpoint, 1);
                 return Told::NoReceiver;
             }
-        }
+        };
+        // SAFETY: the call returned the wake, no lock is held, and a reservation goes
+        // to finish_call below.
+        let passed = owed.and_then(|wake| unsafe { wake_called_passing(wake) });
         // SAFETY: the running thread, holding no lock; the reservation is this
         // call's.
         unsafe { finish_call(&mut Pin(self), passed) };

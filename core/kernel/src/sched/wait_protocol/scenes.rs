@@ -8,7 +8,7 @@
 //! are explored whole; of the others a fixed number of orders is drawn.
 
 use super::conform::Kinds;
-use super::model::Model;
+use super::model::{Do, Model};
 use super::stand::{Act, Does, On, Scene, Told, run};
 use crate::host::Runs;
 use Told::{Badge, Bits, Call, Done, Empty, Entry, Gone, Interrupted, NoReceiver, Reply, TimedOut};
@@ -183,6 +183,31 @@ const WAIT_SET: &[Case] = &[
             runs: DRAWN,
         },
         reached: &[],
+    },
+    Case {
+        // The caller's CPU switches straight to the thread its call woke at the set.
+        name: "set_call_same_cpu",
+        scene: Scene {
+            cpus: 1,
+            ticks: &[],
+            members: &[On::Endpoint],
+            threads: &[on(0, &[ANY, Act::TryReceive, Act::Reply]), on(0, &[CALL])],
+            runs: WHOLE,
+        },
+        reached: &[&[&[Badge(0), Call(512), Done], &[Reply(512)]]],
+    },
+    Case {
+        // The thread at the set is killed while the call owes it the wake, which the
+        // call makes only once its own wait is committed.
+        name: "set_call_kill",
+        scene: Scene {
+            cpus: 2,
+            ticks: &[],
+            members: &[On::Endpoint],
+            threads: &[on(0, &[ANY]), on(0, &[CALL]), on(1, &[Act::Kill(0)])],
+            runs: DRAWN,
+        },
+        reached: &[&[&[], &[], &[Done]], &[&[Badge(0)], &[], &[Done]]],
     },
     Case {
         // The wait at the set is over while the call has the CPU of its thread,
@@ -699,6 +724,24 @@ pub const TABLES: [&[Case]; 9] = [
     THREAD_DEATHS,
     OBJECT_DEATHS,
 ];
+
+/// A call that finds no receiver parked, and ends the wait of a thread at the
+/// endpoint's wait set, switches its CPU to that thread, as a call to a parked
+/// receiver does.
+#[test]
+fn a_call_hands_its_cpu_to_the_thread_at_the_set()
+{
+    let case = WAIT_SET
+        .iter()
+        .find(|case| case.name == "set_call_same_cpu")
+        .expect("the scene is in the table");
+    let (taken, _) = run(case.scene);
+    assert!(
+        taken.contains_key(&Do::Finish(0).kind()),
+        "no run took the switch, but only {:?}",
+        taken.values()
+    );
+}
 
 #[test]
 fn the_kernel_follows_the_model()

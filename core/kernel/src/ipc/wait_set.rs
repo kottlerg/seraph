@@ -521,8 +521,9 @@ impl SetPass
     }
 
     /// One hold of the arrival at a source that is still ready and whose link is
-    /// `link`: tell the set ([`waitset_notify`]). Returns whether the arrival has to
-    /// go on in another hold of the source's lock.
+    /// `link`: tell the set ([`waitset_notify`]), and wake the thread whose wait
+    /// that ended. Returns whether the arrival has to go on in another hold of the
+    /// source's lock.
     ///
     /// The arrival is over when the source has left the set that the first hold
     /// told, also if it is in another one now: that one was told when the source
@@ -540,6 +541,24 @@ impl SetPass
             return false;
         };
         // SAFETY: the contract is this callee's.
+        unsafe { self.tell_and_wake(set, member) }
+    }
+
+    /// [`Self::hold`], but that the wake of the thread it finds
+    /// ([`Past::Ended`]) is left to the caller: a call, which makes it once its
+    /// own wait is committed and the source's lock let go.
+    ///
+    /// # Safety
+    /// As for [`Self::hold`].
+    #[inline]
+    pub(super) unsafe fn hold_unwoken(&mut self, link: Option<(*mut WaitSetState, u16)>) -> Past
+    {
+        let Some((set, member)) = link
+        else
+        {
+            return Past::Nobody;
+        };
+        // SAFETY: the contract is this callee's.
         unsafe { self.tell(set, member) }
     }
 
@@ -548,11 +567,24 @@ impl SetPass
     /// # Safety
     /// As for [`Self::hold`].
     #[inline(never)]
-    unsafe fn tell(&mut self, set: *mut WaitSetState, member: u16) -> bool
+    unsafe fn tell_and_wake(&mut self, set: *mut WaitSetState, member: u16) -> bool
+    {
+        // SAFETY: the contract is this callee's.
+        let found = unsafe { self.tell(set, member) };
+        // SAFETY: found is what this hold's arrival found, with the set's lock let go.
+        unsafe { wake_found(found) }
+    }
+
+    /// [`Self::hold_unwoken`] at a source that is member `member` of `set`.
+    ///
+    /// # Safety
+    /// As for [`Self::hold`].
+    #[inline(never)]
+    unsafe fn tell(&mut self, set: *mut WaitSetState, member: u16) -> Past
     {
         if *self.set.get_or_insert((set, member)) != (set, member)
         {
-            return false;
+            return Past::Nobody;
         }
         // SAFETY: a link read under the source's held lock names a live set.
         unsafe { waitset_notify(set, member, &mut self.pass) }
@@ -566,17 +598,18 @@ impl SetPass
 /// `notification_send` on every send that finds no blocked waiter.
 ///
 /// The member is queued on the ready ring unless it is already queued, and, if
-/// threads are blocked in `waitset_wait`, the longest-waiting one is woken
-/// with the member's badge and the others stay parked (transition 2 of
-/// core/kernel/docs/ipc-internals.md § Wait Set Readiness Model). Returns whether
-/// the arrival, whose way past those threads `pass` holds, has to go on.
+/// threads are blocked in `waitset_wait`, the wait of the longest-waiting one
+/// ends with the member's badge and the others stay parked (transition 2 of
+/// core/kernel/docs/ipc-internals.md § Wait Set Readiness Model). Returns what the
+/// arrival, whose way past those threads `pass` holds, found; the caller owes a
+/// thread found its wake.
 ///
 /// # Safety
 /// `ws` must be a live wait set.
 /// Acquires the wait set's internal `Spinlock` for the duration; the
 /// source's lock is expected to already be held by the caller (see the
 /// lock-ordering note on [`WaitSetState::header`]).
-unsafe fn waitset_notify(ws: *mut WaitSetState, member_idx: u16, pass: &mut Pass) -> bool
+unsafe fn waitset_notify(ws: *mut WaitSetState, member_idx: u16, pass: &mut Pass) -> Past
 {
     // SAFETY: ws is live (contract).
     let ws = unsafe { &mut *ws };
@@ -590,20 +623,20 @@ unsafe fn waitset_notify(ws: *mut WaitSetState, member_idx: u16, pass: &mut Pass
     {
         // SAFETY: paired with lock_raw above.
         unsafe { ws.header.lock.unlock_raw(saved) };
-        return false;
+        return Past::Nobody;
     };
     // SAFETY: ws.lock is held with flags `saved`, and no lock ordered after it.
-    unsafe { wake_next(ws, saved, badge, pass) }
+    unsafe { end_next(ws, saved, badge, pass) }
 }
 
 /// Let go of `ws.lock`, held with the flags `saved`, after ending the wait of the
-/// next thread that waits on `ws`, if any, with `badge`; then wake it
-/// (core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5). Returns
-/// whether `pass` has to go on in another hold.
+/// next thread that waits on `ws`, if any, with `badge`. The caller makes the wake
+/// that it is owed, which no hold of `ws.lock` covers
+/// (core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5).
 ///
 /// # Safety
 /// `ws.lock` is held with the flags `saved`, and no lock ordered after it.
-unsafe fn wake_next(ws: &mut WaitSetState, saved: u64, badge: u64, pass: &mut Pass) -> bool
+unsafe fn end_next(ws: &mut WaitSetState, saved: u64, badge: u64, pass: &mut Pass) -> Past
 {
     // SAFETY: ws.lock is held, and no sleep-list lock (contract).
     let found = unsafe { ws.header.waiters.end_next_wait(pass, &mut ws.round) };
@@ -615,11 +648,24 @@ unsafe fn wake_next(ws: &mut WaitSetState, saved: u64, badge: u64, pass: &mut Pa
     }
     // SAFETY: the lock is held with these flags (contract).
     unsafe { ws.header.lock.unlock_raw(saved) };
+    found
+}
+
+/// Wake the thread of `found`, if it is one, on the CPU that its own placement
+/// chooses: the waker runs on, or is no thread. Returns whether the arrival has to
+/// go on in another hold.
+///
+/// # Safety
+/// `found` is what an arrival of the caller found at its set ([`end_next`]), whose
+/// thread has not been woken. No scheduler lock is held, nor the set's.
+#[inline]
+unsafe fn wake_found(found: Past) -> bool
+{
     if let Past::Ended(waiter) = found
     {
-        // SAFETY: waiter is a valid TCB, as above.
+        // SAFETY: waiter is a valid TCB, which the wake it is owed keeps (contract).
         let target_cpu = unsafe { crate::sched::select_target_cpu(waiter) };
-        // SAFETY: this ended the wait of waiter, which it wakes on the CPU it chose.
+        // SAFETY: the arrival ended the wait of waiter; no scheduler lock is held.
         unsafe { crate::sched::enqueue_and_wake(waiter, target_cpu) };
     }
     found == Past::More
@@ -847,9 +893,9 @@ unsafe fn install_member(
         return Ok((idx, false));
     };
     // SAFETY: ws.lock is held with flags `saved`, and no lock ordered after it.
-    Ok((idx, unsafe {
-        wake_next(ws, saved, badge, &mut arrival.pass)
-    }))
+    let found = unsafe { end_next(ws, saved, badge, &mut arrival.pass) };
+    // SAFETY: found is what this arrival found, with the set's lock let go.
+    Ok((idx, unsafe { wake_found(found) }))
 }
 
 /// Remove `source` from the wait set: vacate its member, drop the member's

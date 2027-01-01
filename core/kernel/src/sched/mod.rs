@@ -8417,7 +8417,8 @@ pub enum WakeHint
     None,
     /// The waker is the thread running on this CPU, its park committed in the
     /// same syscall, and its `schedule()` follows before any return to user
-    /// mode: the call rendezvous, the fault delivery, and the reply of a
+    /// mode: a call and a fault delivery, of the receiver they bind or of the
+    /// thread at the wait set of the endpoint they queue on, and the reply of a
     /// `SYS_IPC_REPLY_RECV` whose receive parked. A fair woken thread that
     /// does not outrank the waker is passed: it takes the waker's place in the
     /// front segment of this CPU's fair queue. Any other woken thread runs on

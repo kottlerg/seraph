@@ -839,18 +839,18 @@ of them in a larger boot (§ Load Balancing, "Scan windows"). The placement is r
 they do not pass it (below).
 
 The fair rule is work-conserving, as the RT rule below is: a fair thread whose wake does not pass (a
-notification's, an interrupt's, a timer's, a wait set's, or its start) is not left queued behind a
-running thread while a CPU of its window idles. A producer that wakes its consumer and runs on so
-runs beside it, rather than holding it off until the producer blocks or its CPU's idle push moves it
-a tick or two later (§ Load Balancing), and `ubench.pipeline` measures such a pair
-([services/ubench/README.md](../../../services/ubench/README.md)). The rule reads nothing the
-least-load scan does not already read: the loads of the window, of which an idle CPU's is 0. Its
-costs are three. The thread gives up the warmth of its preferred CPU's caches when that CPU runs
-another thread at the wake. A handoff that finds its consumer parked wakes a thread parked on an
-idle CPU: the wake IPI or the clear of the CPU's idle wake flag, and the CPU's exit from its halt or
-wait. That wake is a loss wherever the work behind it is shorter than the wake itself, and the rule
-pays it in three places. An unpinned notification ping-pong, whose signaller blocks in a second
-syscall the wake cannot see, runs apart and pays it on each half of every round trip
+notification's, an event queue's, an interrupt's or a timer's, through a wait set too, or its start)
+is not left queued behind a running thread while a CPU of its window idles. A producer that wakes
+its consumer and runs on so runs beside it, rather than holding it off until the producer blocks or
+its CPU's idle push moves it a tick or two later (§ Load Balancing), and `ubench.pipeline` measures
+such a pair ([services/ubench/README.md](../../../services/ubench/README.md)). The rule reads
+nothing the least-load scan does not already read: the loads of the window, of which an idle CPU's
+is 0. Its costs are three. The thread gives up the warmth of its preferred CPU's caches when that
+CPU runs another thread at the wake. A handoff that finds its consumer parked wakes a thread parked
+on an idle CPU: the wake IPI or the clear of the CPU's idle wake flag, and the CPU's exit from its
+halt or wait. That wake is a loss wherever the work behind it is shorter than the wake itself, and
+the rule pays it in three places. An unpinned notification ping-pong, whose signaller blocks in a
+second syscall the wake cannot see, runs apart and pays it on each half of every round trip
 (`ktest.notification_cross_cpu`'s cost); a synchronous pair stays on one CPU through IPC, whose call
 and reply carry the hint a notification cannot (below). A pipeline whose work per handoff is below
 the wake's cost pays it each time the consumer parks between handoffs: on the reference host under
@@ -885,20 +885,21 @@ does not outrank, whence the RT push of that CPU's tick moves it (§ Load Balanc
 Wake Preemption, "Latency bound"), as it does a thread a narrowed window placed behind such a thread
 while a CPU outside the window ran a lower level.
 
-A wake from a running waker passes its thread when it is a fair thread that does not outrank
-the waker: a call that finds a receiver parked, a fault delivery that finds a handler parked, and
-a reply. The thread is linked on the waker's CPU, into the front segment of its fair queue
-(§ Run Queue Structure), ahead of every fair thread that CPU queues, whatever its load, its
-preferred CPU or the save-window pin; a hard affinity that names another CPU, or a rule that
-leaves the waker's CPU out (below), sends it to the other rules and the tail instead, but for the
-home pass of a reply (below). A waker that
-blocks in the same syscall (`WakeHint::Sync`) leaves the thread to run at once; one that runs on
-(`WakeHint::WakerRuns`) leaves it to run when the waker blocks, yields or its slice ends. The
-thread runs on the turn its caller lent (§ Time Slice Policy), and the pass is what bounds the
-wait of a fair thread's call to a fair service (§ Service Call Latency)
-([scheduling-internals.md](scheduling-internals.md) § Target CPU selection, "The pass").
+A wake from a running waker passes its thread when it is a fair thread that does not outrank the
+waker: a call or a fault delivery that finds a thread waiting for it, parked in a receive on the
+endpoint or at the wait set the endpoint is in (below), and a reply. The thread is linked on the
+waker's CPU, into the front segment of its fair queue (§ Run Queue Structure), ahead of every fair
+thread that CPU queues, whatever its load, its preferred CPU or the save-window pin; a hard affinity
+that names another CPU, or a rule that leaves the waker's CPU out (below), sends it to the other
+rules and the tail instead, but for the home pass of a reply (below). A waker that blocks in the
+same syscall (`WakeHint::Sync`) leaves the thread to run at once; one that runs on
+(`WakeHint::WakerRuns`) leaves it to run when the waker blocks, yields or its slice ends. The thread
+runs on the turn its caller lent (§ Time Slice Policy), one woken at a wait set on its own until its
+receive takes the call, and the pass is what bounds the wait of a fair thread's call to a fair
+service (§ Service Call Latency) ([scheduling-internals.md](scheduling-internals.md) § Target CPU
+selection, "The pass").
 
-A pass whose waker blocks in the same syscall, as a call that finds a receiver parked and a
+A pass whose waker blocks in the same syscall, as a call that finds a thread waiting for it and a
 `SYS_IPC_REPLY_RECV` whose receive parks make it, is the direct switch: the waker's `schedule()`
 switches straight to the passed thread, with no link into the front segment and no selection, when
 the thread linked there would be the next one dispatched: no RT thread is queued on the CPU, no
@@ -915,13 +916,13 @@ A reply to a fair caller whose hard affinity names a CPU other than the server's
 home, while its turn lasts (a hint other than `WakeHint::None`): the caller is linked into the front
 segment of the fair queue of the CPU its affinity names (`WakeLink::Home`,
 `sched::select_reply_target`), ahead of every fair thread queued there, and that CPU displaces the
-fair thread it runs at its next return to user mode (§ Wake Preemption). The reply to a fault
-is such a reply. The caller runs on the turn the reply gave back, as a passed
-thread does. A call, a fault delivery and every other wake of a thread pinned elsewhere link it at
-the tail there: a server woken by a call runs on its caller's turn, which began on the caller's CPU,
-and a home pass of it would bring every caller's turn to the server's CPU, so callers on several
-CPUs feeding a server pinned to one CPU would starve that CPU's own fair threads; a reply returns
-the caller's turn to the CPU where that turn began, and brings none
+fair thread it runs at its next return to user mode (§ Wake Preemption). The reply to a fault is
+such a reply. The caller runs on the turn the reply gave back, as a passed thread does. A call, a
+fault delivery and every other wake of a thread pinned elsewhere link it at the tail there: a server
+woken by a call runs on its caller's turn, at once or from its receive on, which began on the
+caller's CPU, and a home pass of it would bring every caller's turn to the server's CPU, so callers
+on several CPUs feeding a server pinned to one CPU would starve that CPU's own fair threads; a reply
+returns the caller's turn to the CPU where that turn began, and brings none
 ([scheduling-internals.md](scheduling-internals.md) § Wake Protocol Invariants, "The home pass").
 
 A synchronous wake that does not pass places its thread by its waker too. A call that finds a
@@ -952,6 +953,19 @@ must return to that CPU whatever the server does. Its receivers go by the other 
 left out, even when it is the receiver's preferred CPU, so such a pair stays apart, each call and
 each reply waking another CPU. At the call the kernel cannot tell how the receiver will reply; it
 takes the syscall of the receiver's latest receive as the prediction.
+
+**A thread at a wait set.** A call that finds no receiver parked queues on the endpoint, and, when
+the endpoint is in a wait set where a thread waits, ends that wait. It wakes the thread as it wakes
+a parked receiver, after its own wait has committed and with `WakeHint::Sync`, so the pass, the
+direct switch and the guard above hold for it, and a fault delivery does the same. The thread runs
+on its own turn until its receive binds the call and takes the caller's. Every other arrival at a
+wait set wakes its thread with `WakeHint::None`, since its waker runs on or is no thread. A server
+that waits at a set replies before its wait there, in a syscall of its own, so each reply is that of
+a server that runs on (below): an RT server that outranks an RT caller, and replies through a
+`SYS_IPC_REPLY_RECV` that tries once, comes to the caller's CPU at a call and is left there by the
+caller at the reply, and moves again at the next call when the caller runs on another CPU by then
+([virtio-blk § Service order](../../../services/drivers/virtio/blk/README.md#service-order) states
+the cost for such a pair).
 
 A reply's wake is placed by what its server does next, and gives the caller back what is left of its
 turn (§ Time Slice Policy). A `SYS_IPC_REPLY_RECV` wakes its caller after its receive, and a thread
@@ -1907,22 +1921,25 @@ List Invariants). The wake a tick makes preempts wherever it is placed, as any o
 A fair thread's call to a fair service is not delayed by the fair threads queued on its CPU, by
 the rule of § Thread Assignment and the turn of § Time Slice Policy:
 
-- **The rule.** The call, the reply and a fault delivery pass the woken thread: it is linked on
-  its waker's CPU ahead of every fair thread queued there, or, when the waker blocks and nothing
-  queued there runs first, switched to directly (§ Thread Assignment). The thread runs on its
-  caller's turn, which the call moved to it, and the reply moves what is left back. A reply to a
-  caller pinned to another CPU passes it home there instead, displacing the fair thread that CPU
-  runs (§ Wake Preemption).
+- **The rule.** The call, the reply and a fault delivery pass the woken thread: it is linked on its
+  waker's CPU ahead of every fair thread queued there, or, when the waker blocks and nothing queued
+  there runs first, switched to directly (§ Thread Assignment). A server that the call bound runs on
+  its caller's turn, which the call moved to it, one woken at a wait set on its own until its
+  receive binds the call, and the reply moves what is left back. A reply to a caller pinned to
+  another CPU passes it home there instead, displacing the fair thread that CPU runs (§ Wake
+  Preemption).
 - **The bound.** For a fair thread T that calls a fair server S, while T's turn lasts, the call
   completes within the time S's request path takes, two switches, the RT work on the CPUs that run S
   and T meanwhile, and two waits. A call with a receive thread of S parked and no backlog, as a
   probe of a service that answers one caller at a time makes, has neither.
-  - *For S to take the request*, when no receive thread is parked at the call: the requests queued
-    on S ahead of T's, and the time S is off its CPU meanwhile. S leaves it for the passed threads
-    there, the callers it answered among them, at most once for each quantum of S's level that it
-    runs, and for the due threads at the tail at most once for each due turn. Each time it is back
-    within one turn of its CPU's queue as it stood when S left, or two when it left on a turn of its
-    own (§ Run Queue Structure, "The bound").
+  - *For S to take the request*, when no receive thread is parked at the call: for one that waits at
+    the endpoint's wait set, its way to the receive, on its own turn, a tail's wait more when that
+    turn runs out on the way, and the sources its loop serves first; else the requests queued on S
+    ahead of T's, and the time S is off its CPU meanwhile. S leaves it for the passed threads there,
+    the callers it answered among them, at most once for each quantum of S's level that it runs, and
+    for the due threads at the tail at most once for each due turn. Each time it is back within one
+    turn of its CPU's queue as it stood when S left, or two when it left on a turn of its own (§ Run
+    Queue Structure, "The bound").
   - *For the CPU after the reply*, when S finds a backlog and runs on while T waits in the front
     segment of S's CPU. With w the work of one request:
 
@@ -2067,7 +2084,7 @@ threads take part in the model only as what runs ahead of the class. The kernel 
 | Event | What it does to the class | Stated in |
 |---|---|---|
 | A wake with no hint, a yield, a slice expiry | Links the thread at the tail, due one turn of the queue on; a wake and an expiry start a fresh turn | § Run Queue Structure, § Time Slice Policy |
-| A call | Moves the caller's turn to the server, or into the caller's own word while it queues; passes a parked server | § Time Slice Policy, § Thread Assignment |
+| A call | Moves the caller's turn to the server, or into the caller's own word while it queues; passes a parked server, or the thread at the wait set of the endpoint it queues on | § Time Slice Policy, § Thread Assignment |
 | A receive | Ends a call still unanswered, a try-once receive only as it binds another, handing its turn back and waking its caller; moves the rest of the thread's own turn back into its slice; binds the first queued caller, whose turn moves to the server | § Time Slice Policy |
 | A reply | Moves the turn back and passes the caller, home when its hard affinity names another CPU; a caller whose turn ran out goes to the tail | § Time Slice Policy, § Thread Assignment |
 | A call ended from the caller's side | Hands the turn back, then claims the reply binding | § Time Slice Policy |

@@ -117,6 +117,20 @@ ready behind the others
   has one waiting, and for those ahead of it on its own endpoint. A holder that keeps many
   requests queued delays itself.
 
+The order costs each transfer of a filesystem driver that keeps one in flight, as fatfs does, one
+wake of an idle CPU. The driver replies with a receive that tries once, and waits at the wait set in
+a second syscall, so the kernel sees it run on past the reply; and since the driver outranks its
+client, an RT thread too, the reply's wake leaves the driver's CPU
+([scheduler.md](../../../../core/kernel/docs/scheduler.md#thread-assignment) § Thread Assignment). A
+driver that blocked in one receive would wake the client on its own CPU as it parks. The call after
+it finds the driver at the set and brings it to the client's CPU, with no such wake, so the driver
+follows its client and changes CPU 1.2 to 2.0 times a transfer. How much time that is has not been
+isolated. On the reference host (KVM, 4 CPUs, idle vCPUs halting; 10 ubench boots each, in one
+window), the median p50 of `fsbench.write size=65536` was 3.43 million cycles at ff0d83c6e, whose
+driver blocked in one receive on one endpoint, and 3.93 million at 8bef9ece4 with the call's
+placement above; the code between the two holds other changes too. What the order buys is the two
+bounds above: no holder's backlog delays another holder's request or the service endpoint's.
+
 No request the driver serves waits for devmgr. An IOMMU driver that hangs or restarts holds a
 `DMA_MAP` or a `DMA_UNMAP` for as long as that takes
 ([docs/device-management.md](../../../../docs/device-management.md#iommu-driver-restart) § IOMMU

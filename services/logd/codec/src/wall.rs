@@ -256,6 +256,36 @@ impl WallClock
     }
 }
 
+/// How often timed was asked again for the stretch since one wake, after it
+/// answered that it has no wall time. Each sleep starts the count again: what
+/// timed had before it says nothing of what it has since.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WallAsks
+{
+    woke: u64,
+    again: u32,
+}
+
+impl WallAsks
+{
+    /// Take timed's answer that it has no wall time, to a question asked when the
+    /// last wake was at the uptime `woke`, 0 for none. The number of the retry to
+    /// make, from 1, or `None` once `limit` were made since that wake.
+    pub fn refused(&mut self, woke: u64, limit: u32) -> Option<u32>
+    {
+        if woke != self.woke
+        {
+            *self = Self { woke, again: 0 };
+        }
+        if self.again >= limit
+        {
+            return None;
+        }
+        self.again = self.again.saturating_add(1);
+        Some(self.again)
+    }
+}
+
 impl Default for WallClock
 {
     fn default() -> Self
@@ -334,6 +364,21 @@ mod tests
         assert!(clock.learn(1, 100, 1, 0));
         assert!(clock.learn(2, 202, 2, 0));
         assert_eq!(clock.wall_of(3), Some(203));
+    }
+
+    // Defect caught: retries made before a sleep counted against the stretch after
+    // it, which then shows no wall time though timed has one a minute later.
+    #[test]
+    fn a_sleep_starts_the_retries_again()
+    {
+        let mut asks = WallAsks::default();
+        assert_eq!(asks.refused(0, 2), Some(1));
+        assert_eq!(asks.refused(0, 2), Some(2));
+        assert_eq!(asks.refused(0, 2), None);
+        assert_eq!(asks.refused(0, 2), None);
+        assert_eq!(asks.refused(70, 2), Some(1));
+        assert_eq!(asks.refused(70, 2), Some(2));
+        assert_eq!(asks.refused(70, 2), None);
     }
 
     fn rfc3339(wall_us: u64, precision: Precision) -> Option<String>

@@ -682,9 +682,9 @@ format with that field ([logdisk](../../logdisk/README.md) § Configuration).
   from memory once it serves, which it does within about a minute of its start, and answers
   `WALL_CLOCK_UNAVAILABLE` while devmgr has not served the RTC's driver
   ([services/timed/README.md](../../timed/README.md)). So logd asks again after that answer, a
-  minute later and at most 10 times (`WALL_CLOCK_RETRIES`). timed's own log calls are served by
-  logd's owner thread, which waits on no call of logd's, so the call cannot deadlock. Neither the
-  owner thread nor the main thread calls timed.
+  minute later and at most 10 times (`WALL_CLOCK_RETRIES`), counted anew after each sleep. timed's
+  own log calls are served by logd's owner thread, which waits on no call of logd's, so the call
+  cannot deadlock. Neither the owner thread nor the main thread calls timed.
 - On the answer, logd logs one notice line giving the wall time and the uptime it corresponds to,
   so every uptime in a capture converts, up to the next sleep, after which another gives the new
   pair:

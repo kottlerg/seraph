@@ -73,7 +73,7 @@ use logd_codec::settings::{
     SinkKind, SinkSettings,
 };
 use logd_codec::sink::SINK_STALL_MS;
-use logd_codec::wall::WallClock;
+use logd_codec::wall::{WallAsks, WallClock};
 use std::os::seraph::startup_info;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -3147,14 +3147,15 @@ const WALL_CLOCK_RETRY_PAUSE: Duration = Duration::from_secs(60);
 /// with no bound), store the wall offset, and retain the notice that
 /// names the wall time and its uptime; `WALL_CLOCK_UNAVAILABLE` leaves the
 /// offset unknown, is retained at notice the first time, and is asked again
-/// at most [`WALL_CLOCK_RETRIES`] times. Returns the last wake the answer
+/// at most [`WALL_CLOCK_RETRIES`] times; a sleep meanwhile starts both again,
+/// and ends the pause before the next ask once it is noted. Returns the last wake the answer
 /// counts, an uptime, 0 for none.
 fn read_wall_clock(timed: u64) -> u64
 {
     let ipc_buf = emit_ipc_buf();
     let msg = IpcMessage::new(ipc::timed_labels::GET_WALL_TIME);
     let mut buf = SerialFmt::new();
-    let mut retries = 0;
+    let mut asks = WallAsks::default();
     loop
     {
         let woke = woke_at_us();
@@ -3182,16 +3183,22 @@ fn read_wall_clock(timed: u64) -> u64
             }
             Ok(reply) if reply.label == ipc::timed_errors::WALL_CLOCK_UNAVAILABLE =>
             {
-                if retries == 0
+                let Some(retry) = asks.refused(woke, WALL_CLOCK_RETRIES)
+                else
+                {
+                    return woke;
+                };
+                if retry == 1
                 {
                     retain_own(LEVEL_NOTICE, b"wall clock unavailable");
                 }
-                if retries == WALL_CLOCK_RETRIES
-                {
-                    return woke;
-                }
-                retries = retries.saturating_add(1);
-                std::thread::sleep(WALL_CLOCK_RETRY_PAUSE);
+                let clock = WALL_CLOCK.lock().unwrap_or_else(PoisonError::into_inner);
+                drop(
+                    WOKE.wait_timeout_while(clock, WALL_CLOCK_RETRY_PAUSE, |clock| {
+                        clock.woke() <= woke
+                    })
+                    .unwrap_or_else(PoisonError::into_inner),
+                );
             }
             Ok(reply) =>
             {

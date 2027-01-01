@@ -62,6 +62,7 @@ mod timed_wait_source_delete;
 mod timed_waiter_thread_delete;
 mod upcall_park_race;
 mod wait_set_member_teardown;
+mod wait_set_park_race;
 mod waiter_claimed_delete;
 mod waiter_source_delete;
 
@@ -268,6 +269,7 @@ pub fn run_all(ctx: &TestContext)
         "stress::wait_set_member_teardown",
         wait_set_member_teardown::run(ctx)
     );
+    run_integration_test!("stress::wait_set_park_race", wait_set_park_race::run(ctx));
     run_integration_test!("stress::timed_wait_reuse", timed_wait_reuse::run(ctx));
     run_integration_test!(
         "stress::timed_expiry_contended",

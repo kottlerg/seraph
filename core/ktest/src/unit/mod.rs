@@ -46,6 +46,7 @@ pub mod system_sleep;
 pub mod teardown_windows;
 pub mod thread;
 pub mod wait_set;
+pub mod wait_set_capacity;
 
 use crate::TestContext;
 use crate::run_test;
@@ -847,6 +848,7 @@ pub fn run_all(ctx: &TestContext)
         wait_set::woken_member_stays_queued(ctx)
     );
     run_test!("wait_set::blocking_wait", wait_set::blocking_wait(ctx));
+    run_test!("wait_set::ready_at_add", wait_set::ready_at_add(ctx));
     run_test!(
         "wait_set::shared_set_waiters",
         wait_set::shared_set_waiters(ctx)
@@ -903,6 +905,10 @@ pub fn run_all(ctx: &TestContext)
     run_test!(
         "wait_set::set_and_member_in_one_cascade",
         wait_set::set_and_member_in_one_cascade(ctx)
+    );
+    run_test!(
+        "wait_set_capacity::rounds",
+        wait_set_capacity::rounds(ctx, 1).map(drop)
     );
 
     // ── IPC syscalls ──────────────────────────────────────────────────────────

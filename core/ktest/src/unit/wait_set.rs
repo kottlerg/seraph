@@ -10,8 +10,9 @@
 //!
 //! Tests cover immediate return (source signalled before the wait),
 //! cross-thread return (a child thread signals the source; the parent blocks
-//! unless the unpinned child signals first), two threads waiting on one set
-//! at once, each arrival waking one, a member that takes several arrivals
+//! unless the unpinned child signals first), a source that is ready when it is
+//! added found by the next wait or by a parked thread, two threads waiting on
+//! one set at once, each arrival waking one, a member that takes several arrivals
 //! holding one ready-ring entry, ready members returned in turn, and work a
 //! woken waiter leaves returned by a later wait. The remove test verifies
 //! that only the remaining member can wake the wait set after removal, and
@@ -42,8 +43,8 @@ const RIGHTS_NOTIFY: u64 = syscall_abi::RIGHTS_NTF_NOTIFY;
 // Child stack for the blocking_wait test.
 static mut CHILD_STACK: ChildStack = ChildStack::ZERO;
 
-// Child stacks for the waiters of shared_set_waiters (two) and
-// woken_member_stays_queued (one, on the first). Each test deletes its
+// Child stacks for the waiters of shared_set_waiters (two),
+// woken_member_stays_queued and ready_at_add (one each, on the first). Each test deletes its
 // children on every path, so a failed run leaves no thread on either stack.
 static mut SHARED_STACKS: [ChildStack; 2] = [ChildStack::ZERO; 2];
 
@@ -68,6 +69,9 @@ const SETTLE_SLEEP_MS: u64 = 20;
 /// stretches it past [`crate::UNSCALED_CPUS`] CPUs, where a waiter's CPU
 /// waits for a host core.
 const REPORT_MS: u64 = 1000;
+/// Bound on the wait for a waiter to park, in 1 ms polls, through
+/// [`crate::scaled_polls`].
+const PARK_POLLS: u32 = 1000;
 
 /// Waiter `k`'s verdict bits.
 const fn waiter_bits(k: u32, bits: u64) -> u64
@@ -274,10 +278,10 @@ fn busy_run(ws: u64, eq: u64, sig: u64) -> TestResult
 /// arrivals: in a two-member set of event queues, three posts to the second
 /// and one to the first, then four rounds of wait, receive one entry from the
 /// queue returned, and post one more entry to the first queue, return the two
-/// members in turn. Fails if a returned member lost its ring entry, which left
-/// the second queue's backlog to the level walk, which runs only when the ring
-/// holds no ready entry: the first queue, queued again by every round's post,
-/// was then returned every round after the first.
+/// members in turn. Fails if a returned member lost its ring entry: no wait
+/// would return the rest of the second queue's backlog, and the first queue,
+/// queued again by every round's post, would be returned every round after the
+/// first.
 pub fn backlog_served_beside_arrivals(ctx: &TestContext) -> TestResult
 {
     let ws = wait_set_create(ctx.memory_base, 2)
@@ -343,9 +347,8 @@ struct Woken
 /// wakes it, and it exits without receiving; the parent then posts a backlog
 /// to the lower-indexed queue, reposting after each entry it takes, and
 /// requires the left entry's member within two waits. Fails if the waking
-/// arrival queued no entry, which left that member to the level walk, which
-/// runs only when the ring holds no ready member (ipc-internals.md § Wait Set
-/// Readiness Model, I2).
+/// arrival queued no entry, so that no wait returns that member
+/// (ipc-internals.md § Wait Set Readiness Model, I2).
 pub fn woken_member_stays_queued(ctx: &TestContext) -> TestResult
 {
     let mut w = Woken::default();
@@ -690,6 +693,31 @@ struct Shared
     callers: [Option<crate::spawn::SpawnedChild>; 2],
 }
 
+impl Shared
+{
+    /// Delete every child, then every cap. Returns whether each delete
+    /// succeeded. Deleting a thread tears the child down wherever it is, so
+    /// the stacks are free even when the phase failed with a child parked.
+    fn delete(mut self) -> bool
+    {
+        let mut ok = true;
+        for child in self
+            .waiters
+            .iter_mut()
+            .chain(self.callers.iter_mut())
+            .flatten()
+        {
+            ok &= child.delete_thread().is_ok();
+            ok &= child.delete_cspace().is_ok();
+        }
+        for cap in [self.ws, self.member, self.done].into_iter().flatten()
+        {
+            ok &= cap_delete(cap).is_ok();
+        }
+        ok
+    }
+}
+
 // Child stacks and IPC pages for the endpoint phase's two callers, which the
 // phase deletes on every path.
 static mut SHARED_CALLER_STACKS: [ChildStack; 2] = [ChildStack::ZERO; 2];
@@ -713,18 +741,7 @@ pub fn shared_set_waiters(ctx: &TestContext) -> TestResult
     {
         let mut sh = Shared::default();
         let result = shared_run(ctx, member, &mut sh);
-        // Deleting a thread tears the child down wherever it is, so the
-        // stacks are free even when the phase failed with a child parked.
-        let mut ok = true;
-        for child in sh.waiters.iter_mut().chain(sh.callers.iter_mut()).flatten()
-        {
-            ok &= child.delete_thread().is_ok();
-            ok &= child.delete_cspace().is_ok();
-        }
-        for cap in [sh.ws, sh.member, sh.done].into_iter().flatten()
-        {
-            ok &= cap_delete(cap).is_ok();
-        }
+        let ok = sh.delete();
         result?;
         if !ok
         {
@@ -743,13 +760,8 @@ fn shared_run(ctx: &TestContext, member: SharedMember, sh: &mut Shared) -> TestR
             .map_err(|_| "wait_set::shared_set_waiters: wait_set_create failed")?,
     );
     let source = *sh.member.insert(
-        match member
-        {
-            SharedMember::Notification => cap_create_notification(ctx.memory_base),
-            SharedMember::EventQueue => event_queue_create(ctx.memory_base, 4),
-            SharedMember::Endpoint => cap_create_endpoint(ctx.memory_base),
-        }
-        .map_err(|_| "wait_set::shared_set_waiters: creating the member failed")?,
+        create_member(ctx, member)
+            .map_err(|_| "wait_set::shared_set_waiters: creating the member failed")?,
     );
     let done = *sh.done.insert(
         cap_create_notification(ctx.memory_base)
@@ -808,6 +820,97 @@ fn shared_run(ctx: &TestContext, member: SharedMember, sh: &mut Shared) -> TestR
     Ok(())
 }
 
+/// A source of kind `member`, with nothing pending.
+fn create_member(ctx: &TestContext, member: SharedMember) -> Result<u64, i64>
+{
+    match member
+    {
+        SharedMember::Notification => cap_create_notification(ctx.memory_base),
+        SharedMember::EventQueue => event_queue_create(ctx.memory_base, 4),
+        SharedMember::Endpoint => cap_create_endpoint(ctx.memory_base),
+    }
+}
+
+/// A source that is ready when it is added is found by the set it joins: with no
+/// thread waiting, the next wait returns its badge, and with a thread parked on
+/// the set, the add wakes that thread with it. One phase per member kind: a
+/// notification with bits pending, an event queue with an entry, and an
+/// endpoint with a caller queued. Fails if an add queues no ready-ring entry for
+/// a ready source, which no later arrival then makes up for, or wakes no thread
+/// (core/kernel/docs/ipc-internals.md § Wait Set Add/Remove).
+pub fn ready_at_add(ctx: &TestContext) -> TestResult
+{
+    for member in [
+        SharedMember::Notification,
+        SharedMember::EventQueue,
+        SharedMember::Endpoint,
+    ]
+    {
+        let mut sh = Shared::default();
+        let result = ready_at_add_run(ctx, member, &mut sh);
+        let ok = sh.delete();
+        result?;
+        if !ok
+        {
+            return Err("wait_set::ready_at_add: cap_delete in cleanup failed");
+        }
+    }
+    Ok(())
+}
+
+/// Make a source of kind `member` ready, add it to a set no thread waits on, and
+/// then to the same set with a thread parked on it.
+fn ready_at_add_run(ctx: &TestContext, member: SharedMember, sh: &mut Shared) -> TestResult
+{
+    let err = "wait_set::ready_at_add: setup failed";
+    let ws = *sh
+        .ws
+        .insert(wait_set_create(ctx.memory_base, 1).map_err(|_| err)?);
+    let source = *sh
+        .member
+        .insert(create_member(ctx, member).map_err(|_| err)?);
+    let done = *sh
+        .done
+        .insert(cap_create_notification(ctx.memory_base).map_err(|_| err)?);
+
+    // Another set says when the source is ready: a caller queues on an endpoint
+    // in its own time.
+    let other = Owned(wait_set_create(ctx.memory_base, 1).map_err(|_| err)?);
+    wait_set_add(other.0, source, SHARED_BADGE).map_err(|_| err)?;
+    arrive(ctx, member, source, 0, sh)?;
+    wait_set_wait_timeout(other.0, crate::scaled_bound(REPORT_MS))
+        .map_err(|_| "wait_set::ready_at_add: the source never became ready")?;
+    wait_set_remove(other.0, source).map_err(|_| err)?;
+
+    wait_set_add(ws, source, SHARED_BADGE).map_err(|_| err)?;
+    if wait_set_try_wait(ws) != Ok(SHARED_BADGE)
+    {
+        return Err("wait_set::ready_at_add: a wait after the add did not return the member");
+    }
+    wait_set_remove(ws, source).map_err(|_| err)?;
+
+    let child = sh
+        .waiters
+        .first_mut()
+        .ok_or(err)?
+        .insert(crate::spawn::new_child(ctx).map_err(|_| err)?);
+    start_shared_child(child, 0, shared_waiter_0, ws, done)?;
+    crate::spawn::wait_until_in_syscall(
+        child.th,
+        syscall_abi::SYS_WAIT_SET_WAIT,
+        crate::scaled_polls(PARK_POLLS),
+    )
+    .map_err(|_| "wait_set::ready_at_add: the waiter never parked")?;
+    wait_set_add(ws, source, SHARED_BADGE).map_err(|_| err)?;
+    let acc = collect(done, 0, waiter_bits(0, BIT_OK | BIT_BAD))
+        .map_err(|_| "wait_set::ready_at_add: the add woke no parked thread")?;
+    if acc & waiter_bits(0, BIT_BAD) != 0
+    {
+        return Err("wait_set::ready_at_add: the waiter got another badge");
+    }
+    Ok(())
+}
+
 /// Make arrival `n` (0 or 1) of work on `source`, a `member` kind of source.
 /// An endpoint's arrival is caller `n`'s call, the caller kept in `sh`.
 fn arrive(
@@ -818,7 +921,7 @@ fn arrive(
     sh: &mut Shared,
 ) -> TestResult
 {
-    let err = "wait_set::shared_set_waiters: an arrival on the member failed";
+    let err = "wait_set: an arrival on the member failed";
     match member
     {
         SharedMember::Notification => notification_send(source, 0x1).map_err(|_| err),

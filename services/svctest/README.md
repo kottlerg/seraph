@@ -729,11 +729,11 @@ The `logd_handover` phase ([`logd_handover.rs`](src/phases/logd_handover.rs)) ru
 phases after the fixture check, while logd's history still holds the boot's start, and skips when
 the staged fixture set does not declare [initflood](../fixtures/service-modes/README.md#initflood),
 which floods init-logd until logd answers. Through `caps[6]` it requires the fixture's line, with
-messages taken and no more lines of control characters among them than init-logd's console budget
-lets one sender write in the flood's time (`console::most_taken_in`), so the flood ran until
-init-logd stopped serving and init-logd held it to that budget, and logd's `handover complete` line
-with at least 32 history entries (`ENTRIES_MIN`). logd pulls each entry in a call of its own, so a
-handover whose calls waited behind the flood ends with fewer ([logd handover
+a line of control characters taken and no more of them than init-logd's console budget lets one
+sender write by the time init-logd had taken the flood's last message (`console::most_taken_in`), so
+the flood ran until init-logd stopped serving and init-logd held it to that budget, and logd's
+`handover complete` line with at least 32 history entries (`ENTRIES_MIN`). logd pulls each entry in
+a call of its own, so a handover whose calls waited behind the flood ends with fewer ([logd handover
 protocol](../logd/docs/handover-protocol.md#waiting-for-real-logd)).
 
 The `logd_sinks` phase's framebuffer-restarted case queries the framebuffer class's ordinal 1

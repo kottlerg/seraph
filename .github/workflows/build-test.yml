@@ -752,11 +752,16 @@ jobs:
 
       - name: Run svctest at one CPU
         # The launch of the One-CPU cell's commands (docs/testing.md
-        # § Coverage tiers). The budget is a bound until CI's passes give a
-        # worst pass to derive it from. A pass over half of it is flagged as
-        # the validate job flags one.
+        # § Coverage tiers). The budget is derived from the worst pass beside
+        # it, as the validate job's are; the passes are those of the run of
+        # 2027-01-01 03:30 UTC, head cd34ebbe8. A pass over half of it is
+        # flagged as the validate job flags one.
         run: |
-          budget=2400
+          case "${{ matrix.arch }}" in
+            riscv64) budget=2820 ;;  # worst pass 928.0 s
+            x86_64)  budget=2040 ;;  # worst pass 673.1 s
+            *) echo "no budget for this cell" >&2; exit 1 ;;
+          esac
           started=$SECONDS
           xtask run --arch ${{ matrix.arch }} --cpus 1 \
             --runs 1 --timeout "$budget" \

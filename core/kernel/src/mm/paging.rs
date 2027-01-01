@@ -341,8 +341,8 @@ pub enum MapOutcome
     /// *widens* permissions (new rights ⊇ prior).
     ///
     /// No remote shootdown is required (core/kernel/docs/memory-internals.md
-    /// § SMP TLB Shootdown); the local flush still runs, for a piece once at its
-    /// end, which spares the initiating CPU the fault.
+    /// § SMP TLB Shootdown); the local flush still runs, for a piece when its edit
+    /// settles, which spares the initiating CPU the fault.
     Widen,
     /// A prior mapping existed and the rewrite can leave a *dangerous* stale
     /// entry on a remote CPU — a different frame (use-after-free / stale data)

@@ -543,11 +543,11 @@ unsafe fn map_piece(
 /// mapped in one step, already coalesced; every other page, and a group that
 /// step declines, page by page (core/kernel/docs/memory-internals.md § NAPOT
 /// Contiguity (RISC-V)), in one [`Edit`], so that the leaves the piece
-/// replaces cost one invalidation. Either way a call leaves what
-/// mapping page by page leaves: the pages before the first that fails stay
-/// mapped, and that one fails with `OutOfMemory`. The caller promotes the
-/// windows the piece completed (core/kernel/docs/memory-internals.md § Large
-/// Leaves).
+/// replaces cost one invalidation, plus one each time its batch of old
+/// frames fills. Either way a call leaves what mapping page by page leaves:
+/// the pages before the first that fails stay mapped, and that one fails
+/// with `OutOfMemory`. The caller promotes the windows the piece completed
+/// (core/kernel/docs/memory-internals.md § Large Leaves).
 ///
 /// [`Edit`]: crate::mm::page_table::Edit
 ///

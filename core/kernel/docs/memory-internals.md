@@ -514,13 +514,13 @@ held from one piece to the next.
 
 - **Leaf pieces.** `SYS_MEM_MAP`, `SYS_MMIO_MAP` and `SYS_MEM_PROTECT` write a piece's leaves page
   by page in one `Edit` (§ Edits of an Address Space): each page's leaf is written under its own
-  `pt_lock` hold, and the invalidation that replaced, narrowed and widened leaves owe is made once
-  for the piece at its end. `SYS_MEM_MAP`'s mapping loop (`syscall::mem::map_range`) maps a whole
-  16-page group in one step where it can (§ NAPOT Contiguity (RISC-V)). A call of one page is an
-  edit of that page: `SYS_MEM_MAP` makes it with `Edit::map_page`, `SYS_MEM_PROTECT` with
-  `Edit::protect_page`, and `SYS_MEM_UNMAP` without `MEM_UNMAP_RECLAIM_PTS` with `Edit::unmap_page`.
-  A call whose span lies in one piece (`mm::address_space::in_one_piece`) makes that piece with no
-  piece walk.
+  `pt_lock` hold, and the invalidation that replaced, narrowed and widened leaves owe is made for
+  the piece at its end, and once more each time its release batch fills. `SYS_MEM_MAP`'s mapping
+  loop (`syscall::mem::map_range`) maps a whole 16-page group in one step where it can (§ NAPOT
+  Contiguity (RISC-V)). A call of one page is an edit of that page: `SYS_MEM_MAP` makes it with
+  `Edit::map_page`, `SYS_MEM_PROTECT` with `Edit::protect_page`, and `SYS_MEM_UNMAP` without
+  `MEM_UNMAP_RECLAIM_PTS` with `Edit::unmap_page`. A call whose span lies in one piece
+  (`mm::address_space::in_one_piece`) makes that piece with no piece walk.
 - **`SYS_MEM_MAP`'s Memory read lock.** The Memory object's read lock orders each piece against a
   split (`SYS_MEMORY_SPLIT` shrinks the object under the write lock). Under one hold a piece's
   frames are pinned and its bound, base and retype-cursor checks made final (§ Frame Map Table,

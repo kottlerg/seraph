@@ -20,7 +20,7 @@ use syscall::SyscallError;
 /// `SchedStages`, below it, is answered only by a kernel built with the
 /// `sched-stages` feature, and `CpuStop` only by one built with debug
 /// assertions.
-const SYSTEM_INFO_BOUND: u64 = syscall::SystemInfoType::CpuStop as u64 + 1;
+const SYSTEM_INFO_BOUND: u64 = syscall::SystemInfoType::WokeAtUs as u64 + 1;
 
 /// `SYS_SYSTEM_INFO` (43): query kernel/system information.
 ///
@@ -148,19 +148,8 @@ pub fn sys_system_info(tf: UserFrame) -> Result<u64, SyscallError>
         // SmtSibling — the next CPU of arg1's core, a fact of the machine's
         // topology, the same for every caller
         // (core/kernel/docs/cross-boundary-disclosure.md).
-        // The index is read clamped as data past the bound check, so a
-        // mispredicted refusal reads CPU 0's ring entry, never past the slab.
         {
-            let count =
-                u64::from(crate::sched::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed));
-            let cpu = tf.arg(1);
-            if cpu >= count
-            {
-                return Err(SyscallError::InvalidArgument);
-            }
-            let cpu = usize::try_from(crate::arch::nospec::mask_index_u64(cpu, count))
-                .map_err(|_| SyscallError::InvalidArgument)?;
-            Ok(crate::topology::sibling_after(cpu) as u64)
+            smt_sibling(tf.arg(1))
         }
         15 =>
         // IdleHalts — the halts of the idle thread of the CPU this syscall
@@ -219,8 +208,35 @@ pub fn sys_system_info(tf: UserFrame) -> Result<u64, SyscallError>
         // `cpu_stop` (`cpu_stop_query`).
         #[cfg(debug_assertions)]
         23 => cpu_stop_query(tf.arg(1), tf.arg(2), tf.arg(3)),
+        24 =>
+        // WokeAtUs — where the monotonic clock went on after the last system
+        // sleep, the same for every caller
+        // (core/kernel/docs/cross-boundary-disclosure.md).
+        {
+            Ok(crate::arch::current::timer::woke_at_us())
+        }
         _ => Err(SyscallError::InvalidArgument),
     }
+}
+
+/// The `SmtSibling` arm of [`sys_system_info`]: the next CPU of the core of `cpu`.
+///
+/// The index is read clamped as data past the bound check, so a mispredicted
+/// refusal reads CPU 0's ring entry, never past the slab.
+///
+/// # Errors
+/// `InvalidArgument`: a CPU at or past the CPU count.
+#[cfg(not(test))]
+fn smt_sibling(cpu: u64) -> Result<u64, SyscallError>
+{
+    let count = u64::from(crate::sched::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed));
+    if cpu >= count
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let cpu = usize::try_from(crate::arch::nospec::mask_index_u64(cpu, count))
+        .map_err(|_| SyscallError::InvalidArgument)?;
+    Ok(crate::topology::sibling_after(cpu) as u64)
 }
 
 /// The `CpuStop` arm of [`sys_system_info`]: `word` (`syscall::CPU_STOP_*`) on the
@@ -351,6 +367,7 @@ mod tests
             SystemInfoType::FairTicks,
             SystemInfoType::LateTicks,
             SystemInfoType::CpuStop,
+            SystemInfoType::WokeAtUs,
         ];
         if cfg!(feature = "sched-stages")
         {

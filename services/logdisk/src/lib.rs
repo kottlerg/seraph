@@ -20,6 +20,7 @@ use log_follow::{Page, Slot};
 use logd_codec::console::{self, Entry};
 use logd_codec::origin::OwnerKey;
 use logd_codec::settings::{Format, HostName, Origin, SettingsError, SinkKind, SinkSettings};
+use logd_codec::wall::WallClock;
 
 /// The sink's name, which its settings entry and its drop lines carry
 /// (services/logd/docs/sinks.md § Settings, § Drops).
@@ -445,16 +446,16 @@ fn len_u64(bytes: &[u8]) -> u64
     u64::try_from(bytes.len()).unwrap_or(u64::MAX)
 }
 
-/// How the sink renders a line: its settings, the boot wall offset, and the
-/// host name.
+/// How the sink renders a line: its settings, the wall clock, and the host
+/// name.
 #[derive(Clone, Copy)]
 pub struct Render
 {
     pub settings: SinkSettings,
-    /// The wall time less the uptime of one instant, microseconds; `None`
-    /// while unknown, when a line shows the uptime (console) or `-`
-    /// (rfc5424) for its time (services/logd/docs/sinks.md § Wall time).
-    pub wall_offset: Option<u64>,
+    /// What the sink knows of the wall clock. A line whose wall time it does
+    /// not know shows the uptime (console) or `-` (rfc5424) for its time
+    /// (services/logd/docs/sinks.md § Wall time).
+    pub wall: WallClock,
     /// The host name, `LOGD_HOSTNAME` as logd reads it.
     pub host: Option<HostName>,
 }
@@ -475,7 +476,7 @@ impl Render
             }
             else
             {
-                self.wall(entry.us)
+                self.wall.wall_of(entry.us)
             },
             level: u64::from(entry.level),
             badge: slot.map(|s| s.badge),
@@ -505,7 +506,7 @@ impl Render
     {
         let line = Entry {
             us,
-            wall: self.wall(us),
+            wall: self.wall.wall_of(us),
             level: LEVEL_NOTICE,
             badge: None,
             name: OWN_NAME,
@@ -515,11 +516,6 @@ impl Render
             origin: Some(OwnerKey::SYSTEM),
         };
         self.line(&line, out, |w| text.iter().for_each(|&b| w(b)));
-    }
-
-    fn wall(&self, us: u64) -> Option<u64>
-    {
-        self.wall_offset.map(|offset| offset.saturating_add(us))
     }
 
     fn line(&self, line: &Entry<'_>, out: &mut Vec<u8>, msg: impl FnOnce(&mut dyn FnMut(u8)))
@@ -549,6 +545,10 @@ impl Render
 pub struct Sink<O>
 {
     pub render: Render,
+    /// The uptime at which the machine last woke, 0 for never
+    /// (`SystemInfoType::WokeAtUs`): read at each line, since a sleep can come
+    /// while a page is rendered.
+    woke_at: fn() -> u64,
     out: O,
     /// The lines of the page being read.
     page: Vec<u8>,
@@ -568,11 +568,13 @@ pub struct Sink<O>
 
 impl<O: Output> Sink<O>
 {
-    /// A sink writing to `out` in `render`'s format.
-    pub const fn new(render: Render, out: O) -> Self
+    /// A sink writing to `out` in `render`'s format, on a machine that last
+    /// woke at `woke_at`.
+    pub const fn new(render: Render, woke_at: fn() -> u64, out: O) -> Self
     {
         Self {
             render,
+            woke_at,
             out,
             page: Vec::new(),
             page_lines: 0,
@@ -588,6 +590,7 @@ impl<O: Output> Sink<O>
     pub fn note(&mut self, us: u64, text: &[u8])
     {
         self.clear();
+        self.render.wall.note_wake((self.woke_at)());
         self.drop_line(us);
         self.render.own(us, text, &mut self.page);
         self.page_lines = self.page_lines.saturating_add(1);
@@ -648,6 +651,7 @@ impl<O: Output> Page for Sink<O>
         {
             return;
         }
+        self.render.wall.note_wake((self.woke_at)());
         if origin != Origin::Previous
         {
             self.drop_line(entry.us);
@@ -1061,11 +1065,27 @@ mod tests
         }
     }
 
+    fn never_slept() -> u64
+    {
+        0
+    }
+
+    /// The clock whose wall offset is `offset`.
+    fn wall(offset: Option<u64>) -> WallClock
+    {
+        let mut clock = WallClock::new();
+        if let Some(offset) = offset
+        {
+            assert!(clock.learn(0, offset, 0, 0));
+        }
+        clock
+    }
+
     fn render(text: &str) -> Render
     {
         Render {
             settings: settings(Some(text)).unwrap(),
-            wall_offset: None,
+            wall: WallClock::new(),
             host: None,
         }
     }
@@ -1075,7 +1095,7 @@ mod tests
     {
         Render {
             settings: default_settings(),
-            wall_offset,
+            wall: wall(wall_offset),
             host: None,
         }
     }
@@ -1126,7 +1146,11 @@ mod tests
         let mut logd = Logd::new(table(), kept_at(held.iter().copied()));
         let mut call = |m: &ipc::IpcMessage| Ok(logd.reply(m));
         let mut slots = Slots::read(&mut call).unwrap();
-        let mut sink = Sink::new(render("level=debug,time=uptime"), Kept::default());
+        let mut sink = Sink::new(
+            render("level=debug,time=uptime"),
+            never_slept,
+            Kept::default(),
+        );
         let mut cursor = 0;
         read_up(
             &mut cursor,
@@ -1146,7 +1170,11 @@ mod tests
         // At warn, the gap before an entry the sink does not show is
         // reported before the next one it does.
         logd.entries = kept_at([67, 68, 69]);
-        let mut sink = Sink::new(render("level=warn,time=uptime"), Kept::default());
+        let mut sink = Sink::new(
+            render("level=warn,time=uptime"),
+            never_slept,
+            Kept::default(),
+        );
         let mut call = |m: &ipc::IpcMessage| Ok(logd.reply(m));
         read_up(
             &mut cursor,
@@ -1177,7 +1205,11 @@ mod tests
             origin: ORIGIN_LIVE,
             bytes: b"x",
         };
-        let mut sink = Sink::new(render("level=info,fields=msg"), Kept::default());
+        let mut sink = Sink::new(
+            render("level=info,fields=msg"),
+            never_slept,
+            Kept::default(),
+        );
         sink.clear();
         sink.add(&entry(3), None, 3);
         sink.clear();
@@ -1224,7 +1256,11 @@ mod tests
         };
         for (setting, want) in [("relayed=yes", "early\n"), ("relayed=no", "")]
         {
-            let mut sink = Sink::new(render(&format!("fields=msg,{setting}")), Kept::default());
+            let mut sink = Sink::new(
+                render(&format!("fields=msg,{setting}")),
+                never_slept,
+                Kept::default(),
+            );
             sink.add(&relayed, None, 0);
             sink.write();
             assert_eq!(text_of(&sink), want, "{setting}");
@@ -1252,7 +1288,11 @@ mod tests
             (",previous=no", ""),
         ]
         {
-            let mut sink = Sink::new(render(&format!("fields=msg{setting}")), Kept::default());
+            let mut sink = Sink::new(
+                render(&format!("fields=msg{setting}")),
+                never_slept,
+                Kept::default(),
+            );
             sink.add(&previous, None, 0);
             sink.write();
             assert_eq!(text_of(&sink), want, "{setting}");
@@ -1278,7 +1318,7 @@ mod tests
         let lines = |wall_offset, origin| {
             let mut out = Vec::new();
             let render = Render {
-                wall_offset,
+                wall: wall(wall_offset),
                 ..render("level=debug")
             };
             render.entry(&entry(origin, 5_000_000), None, &mut out);
@@ -1296,7 +1336,11 @@ mod tests
             "a live entry took no wall time"
         );
 
-        let mut sink = Sink::new(render("level=debug,time=uptime"), Kept::default());
+        let mut sink = Sink::new(
+            render("level=debug,time=uptime"),
+            never_slept,
+            Kept::default(),
+        );
         sink.add(&entry(ORIGIN_PREVIOUS, 9_000_000), None, 2);
         sink.write();
         assert!(
@@ -1332,7 +1376,7 @@ mod tests
         // 2025-11-25T09:01:11.500000Z at uptime 40.250000.
         let (wall, uptime) = (1_764_061_271_500_000, 40_250_000);
         let text = logd_codec::wall::wall_clock_text(wall, uptime);
-        let mut sink = Sink::new(default_render(None), Kept::default());
+        let mut sink = Sink::new(default_render(None), never_slept, Kept::default());
         sink.add(&entry(0, 10_250_000, LEVEL_INFO, b"early"), None, 0);
         sink.add(
             &entry(1, uptime, LEVEL_NOTICE, text.as_str().as_bytes()),
@@ -1358,6 +1402,42 @@ mod tests
             String::from_utf8(dated)
                 .unwrap()
                 .starts_with("[2025-11-25T09:00:41.500000Z]")
+        );
+    }
+
+    // Defect caught: a line from after a sleep, rendered before timed was asked
+    // again, dated by the offset from before it.
+    #[test]
+    fn a_line_from_after_a_sleep_takes_no_time_from_before_it()
+    {
+        let entry = |us| HistoryEntryView {
+            seq: 0,
+            us,
+            serial: 1,
+            generation: 0,
+            level: u8::try_from(LEVEL_INFO).unwrap(),
+            kind: ENTRY_TEXT,
+            origin: ORIGIN_LIVE,
+            bytes: b"line",
+        };
+        let known = default_render(Some(1_764_061_271_000_000));
+        let mut sink = Sink::new(known, || 8_000_000, Kept::default());
+        sink.add(&entry(7_000_000), None, 0);
+        sink.add(&entry(8_000_000), None, 0);
+        sink.write();
+        sink.note(9_000_000, b"own");
+        let file = text_of(&sink);
+        let starts: Vec<&str> = file
+            .lines()
+            .map(|line| line.split_once(']').unwrap().0)
+            .collect();
+        assert_eq!(
+            starts,
+            [
+                "[2025-11-25T09:01:18.000000Z",
+                "[    8.000000",
+                "[    9.000000"
+            ]
         );
     }
 
@@ -1398,7 +1478,7 @@ mod tests
             "[    6.308457] - WARN   [vfsd#2] 2a sys mount failed\n"
         );
         // 2025-11-25T09:01:11.000042Z less the entry's uptime.
-        r.wall_offset = Some(1_764_061_271_000_042 - 6_308_457);
+        r.wall = wall(Some(1_764_061_271_000_042 - 6_308_457));
         r.host = HostName::parse("node-1");
         assert_eq!(
             line(&r, None),

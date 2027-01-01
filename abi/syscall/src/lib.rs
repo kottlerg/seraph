@@ -2637,6 +2637,12 @@ pub enum SystemInfoType
     /// pinned to it, or whose deadline is on its sleep list wait until it starts
     /// again (core/kernel/docs/syscalls.md § `SYS_SYSTEM_INFO`).
     CpuStop = 23,
+    /// The `ElapsedUs` value at which the monotonic clock went on after the last
+    /// system sleep; 0 when the machine has not slept since boot. The clock stands
+    /// during a sleep, so what a holder worked out at an earlier uptime from it and
+    /// a clock that runs on, a wall-time offset, no longer holds when this is at or
+    /// past that uptime.
+    WokeAtUs = 24,
 }
 
 /// `SystemInfoType::CpuStop` word: stop the CPU.

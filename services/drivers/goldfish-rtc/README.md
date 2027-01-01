@@ -22,8 +22,8 @@ carries a declaration in the ELF note section `.note.seraph.driver` (platform ke
 [devmgr](../../devmgr/docs/responsibilities.md#responsibilities) owns the
 driver's service endpoint and mints client SEND caps on
 `devmgr_labels::QUERY_DEVICE` on the `rtc` class SEND, each badged with
-`rtc_labels::READ_AUTHORITY`. The [`timed`](../../timed/README.md) service resolves the SEND
-once at startup to seed its wall-clock offset.
+`rtc_labels::READ_AUTHORITY`. The [`timed`](../../timed/README.md) service resolves a SEND at
+startup and after each system sleep to read its wall-clock offset.
 
 ---
 

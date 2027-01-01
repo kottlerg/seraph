@@ -870,6 +870,15 @@ pub fn continue_clock(held: u64)
     CLOCK.set(held, read_tsc());
 }
 
+/// Microseconds on the clock of [`elapsed_us`] at which it went on after the last
+/// system sleep ([`continue_clock`]), 0 while there has been none:
+/// `SYS_SYSTEM_INFO(WokeAtUs)`.
+#[cfg(not(test))]
+pub fn woke_at_us() -> u64
+{
+    us_at(CLOCK.went_on_at()).unwrap_or(0)
+}
+
 /// Test stub — host tests have no TSC.
 #[cfg(test)]
 pub fn clock_now() -> u64

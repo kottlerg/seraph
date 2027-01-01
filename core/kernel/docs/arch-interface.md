@@ -748,6 +748,9 @@ pub fn clock_at_us(us: u64) -> u64;
 /// On the wake from a system sleep, before anything reads the clock: make it
 /// continue from `held`, which `clock_now` returned just before the sleep.
 pub fn continue_clock(held: u64);
+/// Microseconds from timer init at which the clock last went on so, 0 while the
+/// machine has not slept.
+pub fn woke_at_us() -> u64;
 
 /// Microseconds elapsed since timer init, if available; busy-wait helper.
 pub fn elapsed_us() -> Option<u64>;

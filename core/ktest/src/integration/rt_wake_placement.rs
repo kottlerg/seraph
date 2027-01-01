@@ -34,9 +34,10 @@
 //! before it pins the worker back: with no pull between the reads, the CPU is
 //! the wake's. Two moves are kept out of the round:
 //!
-//! - The worker is unpinned only while it is parked. Unpinned before its park,
-//!   it stands beside a spinner of its own level, from where CPU 1's RT push
-//!   can take it to CPU 0 while the harness blocks.
+//! - The worker stays pinned until it is parked, and the harness pins it back
+//!   once it has read where the wake linked it. Unpinned before its park, it
+//!   stands beside a spinner of its own level, from where CPU 1's RT push can
+//!   take it to CPU 0 while the harness blocks.
 //! - The harness waits until the worker reads as blocked in its wait
 //!   ([`spawn::wait_until_in_syscall`]), its switch off CPU 1 done. The send
 //!   then always finds it parked, and the save-window pin never keeps it on

@@ -145,7 +145,9 @@ pub fn sys_kernel_log_read(tf: UserFrame) -> Result<u64, RestartableError>
 /// Returns 0. The binding replaces any earlier one, whoever made it, and
 /// holds no reference on the notification: when the notification is freed,
 /// the binding goes with it. The kernel signals the bound notification from
-/// the first timer tick after an append.
+/// the first timer tick of a CPU that runs a thread after an append, or from an idle
+/// CPU's loop before it waits, whichever comes first: one signal for all the records
+/// appended since the last (core/kernel/docs/kernel-log.md § Reader notification).
 ///
 /// # Errors
 /// - `InvalidCapability` — the first handle names no `KernelLog` capability,

@@ -1114,13 +1114,16 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
 /// again, and until it has, every derive in the system pays towards the revoke
 /// (`cap::unfinished`), so it ends whatever the holders of the rest do.
 ///
-/// Answers 0 once nothing is left below the target and every reference that
-/// revokes, and the derives that paid towards them, took from below it is
-/// released, whichever CPU released it, and that of every device capability a
-/// delete or a teardown took, so that no mapping or binding made through one of
-/// those is left; and once no call is given to a receive made through what any of
-/// them, a delete or a move took. An object that a syscall on another CPU still uses goes when
-/// that is done with it, which can be just after.
+/// Answers 0 once nothing is left below the target; no mapping or binding made
+/// through a device capability that revokes, the derives that paid towards them, a
+/// delete or a teardown took is left; and no call is given to a receive made through
+/// what any of them, a delete or a move took. The references the revokes took from
+/// below the target are released by then, whichever CPU released them, but for that
+/// on an endpoint whose receives ended with its capability, which goes soon after with
+/// their wakes, on the CPU that took it or by the reaper
+/// (core/kernel/docs/capability-internals.md § What a Leaving Capability Owes). An
+/// object that a syscall on another CPU still uses goes when that is done with it, which
+/// can be just after.
 ///
 /// # Errors
 ///

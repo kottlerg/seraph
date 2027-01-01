@@ -1895,14 +1895,14 @@ pub fn cspace_general_headroom(self_cspace: u64) -> u64 {
 /// `syscall_abi::cspace_topup_pages`, requests Memory from memmgr in runs of
 /// any length ([`donate_pool_pages`]) and donates each to the pool with
 /// `pool_donate`. After a success, `slots` general allocations succeed, and the
-/// body arena can still take one more page: up to 31 further bodies (memory
-/// split children, `Mmio`, `IoPort`, or `Interrupt` derivations, `SchedControl`
-/// derivations of part of a range). No greater `slots` promises it a second
-/// page, since the headroom counts the free slots of pages the `CSpace` already
-/// has, which hold no body: a burst of more such operations calls this before
-/// each 31 of them, or states their number in `bodies`. Call before a known
-/// burst of cap acquisitions, or periodically to keep headroom above a
-/// low-water mark, so a service never meets the hard `OutOfMemory` of an exhausted `CSpace`.
+/// body arena can still take one more page: up to 31 further bodies (the
+/// operations `syscall_abi::CSPACE_BODIES_PER_PAGE` lists). No greater `slots`
+/// promises it a second page, since the headroom counts the free slots of pages
+/// the `CSpace` already has, which hold no body: a burst of more such
+/// operations calls this before each 31 of them, or states their number in
+/// `bodies`. Call before a known burst of cap acquisitions, or periodically to
+/// keep headroom above a low-water mark, so a service never meets the hard
+/// `OutOfMemory` of an exhausted `CSpace`.
 ///
 /// The headroom is shared by every capability allocation of the process, so
 /// the top-up is not reserved for the caller's burst: another thread's

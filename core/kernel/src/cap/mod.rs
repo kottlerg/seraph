@@ -349,7 +349,9 @@ impl CSpaceIdentity
     /// # Safety
     /// `tcb` must be a valid TCB for the duration of the call: the running
     /// thread, or one whose wait the caller has ended and which it has not yet
-    /// woken, or one it has bound as a caller. Both fields are read-only after creation.
+    /// woken, or one linked on a wait queue whose lock the caller holds. A bound
+    /// caller whose wait goes on does not qualify once that lock is dropped.
+    /// Both fields are read-only after creation.
     pub unsafe fn of_thread(tcb: *const crate::sched::thread::ThreadControlBlock) -> Self
     {
         // SAFETY: tcb is valid (caller contract); cspace_id is read-only
@@ -540,14 +542,14 @@ const fn init_info_pages(descriptors: usize, modules: usize) -> usize
         .div_ceil(crate::mm::PAGE_SIZE)
 }
 
-/// Descriptors Phases 7 and 8 write besides one per RAM extent, ACPI
+/// Descriptors Phase 7 writes besides one per RAM extent, ACPI
 /// region, MMIO aperture, boot module and reclaim range: the console UART
 /// `Mmio` cap, the `SchedControl`, root `Interrupt`, `EntropyControl`,
 /// `KernelLog` and `PmuControl` caps, the RSDP, DTB and persistent-store
 /// `Memory` caps, the root `IoPort` or `SbiControl` cap, and two to spare.
 const FIXED_BOOT_DESCRIPTORS: usize = 12;
 
-/// The most descriptors this boot's Phases 7 and 8 can write into the
+/// The most descriptors this boot's Phase 7 can write into the
 /// `InitInfo` block: one per drained RAM extent (at most `ram_extents`), per
 /// `AcpiReclaimable` memory-map entry, per MMIO aperture, per boot module and
 /// per reclaim range, plus [`FIXED_BOOT_DESCRIPTORS`]. Every count is the
@@ -572,7 +574,7 @@ const fn init_info_descriptor_bound(
 }
 
 /// Descriptors the `InitInfo` block Phase 7 reserved holds, set once by
-/// `reserve_init_backing`; Phases 7 and 8 write the boot capability
+/// `reserve_init_backing`; Phase 7 writes the boot capability
 /// descriptors straight into the block (the buddy drain its RAM extents
 /// first, [`drain_and_install_seed`]), so this is the one bound on the
 /// capabilities that carry a descriptor: [`push_descriptor`] halts the boot
@@ -636,7 +638,7 @@ const _: () = assert!(
 
 /// Most boot-minted capability bodies: one per descriptor the reserved
 /// `InitInfo` block can carry ([`descriptor_capacity`]), since every capability
-/// Phases 7 and 8 mint into the root `CSpace` is described to init there, plus
+/// Phase 7 mints into the root `CSpace` is described to init there, plus
 /// the `Memory` bodies Phase 9 mints that init learns of through header fields
 /// instead: one per init segment, `InitInfo` page and init stack page. Valid
 /// once Phase 7 has reserved the block.
@@ -703,7 +705,7 @@ const SEED_ALIGNMENT_SLACK_PAGES: u64 = 4;
 /// bodies a syscall creates are funded by the caller's `CSpace`
 /// (core/kernel/docs/capability-internals.md § Body Arena). A boot whose
 /// capabilities pass the descriptor capacity halts the boot by name in
-/// Phase 7 or 8 (`push_descriptor`) before it could exhaust SEED.
+/// Phase 7 (`push_descriptor`) before it could exhaust SEED.
 ///
 /// The remainder of the largest extent is exposed to userspace as a
 /// regular retype-backed RAM Memory cap (the "seed-tail"), so init and
@@ -932,7 +934,7 @@ pub(crate) struct DescriptorCounts
 impl DescriptorCounts
 {
     /// The counts of `mmap`'s `AcpiReclaimable` entries, `apertures` and
-    /// `info`'s module and reclaim arrays: Phases 7 and 8 mint at most one
+    /// `info`'s module and reclaim arrays: Phase 7 mints at most one
     /// descriptor per entry of each (an ACPI entry whose page-rounded span is
     /// empty, or a zero-length reclaim range, gets none).
     fn of(
@@ -1668,7 +1670,7 @@ pub struct CSpaceLayout
 
 /// Start of the `InitInfo` descriptor array: the reserved `InitInfo` block's
 /// bytes past the header, [`descriptor_capacity`] slots, set by
-/// `reserve_init_backing` at Phase 7. Phases 7 and 8 write every boot
+/// `reserve_init_backing` at Phase 7. Phase 7 writes every boot
 /// capability's descriptor there, the buddy drain's RAM extents first (in the
 /// slots their descriptors take), and Phase 9 writes the header's fields in
 /// front of them, so no copy of the array exists; after hand-off it is init's,
@@ -1853,7 +1855,7 @@ static OWNS_MEMORY_MINTED_BYTES: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
 /// Record `bytes` of a newly-minted `owns_memory` `Memory` cap toward the
-/// minted-to-init ledger. Called at every Phase 7, 8 and 9 mint site.
+/// minted-to-init ledger. Called at every Phase 7 and 9 mint site.
 pub(crate) fn note_owns_memory_minted(bytes: u64)
 {
     OWNS_MEMORY_MINTED_BYTES.fetch_add(bytes, core::sync::atomic::Ordering::Relaxed);
@@ -1868,8 +1870,8 @@ pub(crate) fn owns_memory_minted_bytes() -> u64
 
 /// Write `desc` to slot `*count` of the `InitInfo` descriptor array and bump
 /// the count. Halts the boot, naming the capacity, when the array is full: the
-/// boot describes at most [`descriptor_capacity`] capabilities, in
-/// Phases 7 and 8.
+/// boot describes at most [`descriptor_capacity`] capabilities, all in
+/// Phase 7.
 fn push_descriptor(count: &mut usize, desc: CapDescriptor)
 {
     if *count >= descriptor_capacity()
@@ -2525,8 +2527,9 @@ fn populate_cspace(
     }
 
     // RISC-V: one SbiControl capability — the root authority over forwarded SBI
-    // calls and over the system sleep. It carries every sanctioned SBI right; init attenuates per-consumer copies
-    // (devmgr serves pwrmgr a `SBI_RESET`-only derivative).
+    // calls and over the system sleep. It carries every sanctioned SBI right;
+    // init attenuates per-consumer copies (devmgr serves pwrmgr a derivative with
+    // the Reset and Suspend rights).
     let sbi_control_slot = if crate::arch::current::HAS_SBI
     {
         let ptr = mint_phase7_body(SbiControlObject {

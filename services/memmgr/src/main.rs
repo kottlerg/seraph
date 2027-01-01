@@ -8354,7 +8354,7 @@ fn make_receive_thread(
     // The thread holds its own reference on the run, which leaves the pool.
     l.add_own_pages(u64::from(taken));
     let _ = syscall::cap_delete(outer);
-    // An offline CPU is refused: its thread is never started.
+    // An index past the kernel's CPUs is refused: its thread is never started.
     if syscall::thread_set_affinity(thread, cpu_id).is_err()
     {
         let _ = syscall::cap_delete(thread);

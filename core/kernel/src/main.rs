@@ -1241,11 +1241,10 @@ unsafe fn kernel_entry_post_rebase(
             };
 
             // The descriptors are already in the InitInfo region, written
-            // there in Phases 7 and 8 right after the header and the
+            // there in Phase 7 right after the header and the
             // boot-module name table, within the capacity Phase 7 sized the
             // region for.
-            // SAFETY: single-threaded boot; cspace_layout produced by Phases 7
-            // and 8.
+            // SAFETY: single-threaded boot; cspace_layout produced by Phase 7.
             let desc_slice = unsafe { cap::descriptors(&cspace_layout) };
             let desc_count = desc_slice.len();
 
@@ -1891,7 +1890,7 @@ unsafe fn kernel_entry_post_rebase(
 
         // Zero every bootloader reclaim range before init can run: the last
         // kernel read of the BootInfo page (the framebuffer and the boot device above) and of the
-        // reclaim array is behind this point, and the caps Phase 7 and 8 minted
+        // reclaim array is behind this point, and the caps Phase 7 minted
         // over the ranges reach userspace once init is enqueued
         // (core/kernel/docs/initialization.md § Phase 9).
         // SAFETY: single-threaded Phase 9; nothing reads a recorded range after

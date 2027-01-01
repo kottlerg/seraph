@@ -690,21 +690,25 @@ impl SlotLink
 /// `&CapabilitySlot` and no `&mut` to a published slot exists. A lookup reads
 /// the header, the badge and the object inside the slot's read section,
 /// without a lock; the fields' writers keep that read whole
-/// (core/kernel/docs/capability-internals.md § Lockless Lookup): only a fill
-/// of a Null slot and a free that has closed and drained the slot write the
-/// badge or the object, and the header's tag, rights and generation change
-/// only with them. The derivation links are written under the lock domains
-/// [`SlotLink`] names. The struct alignment is 8; 72 is a multiple of 8, so no
-/// trailing pad is required.
+/// (core/kernel/docs/capability-internals.md § Lockless Lookup). Only a fill of
+/// a Null slot and a free that has closed and drained the slot write the
+/// object, and the header's tag, rights and generation change only with them.
+/// Those two write the badge, and so does a burial ([`bury`](Self::bury)): once
+/// it has closed and drained the slot, it overwrites the badge with its number
+/// and the last-receiver bit, and leaves the slot occupied and closing. The
+/// derivation links are written under the lock domains [`SlotLink`] names. The
+/// struct alignment is 8; 72 is a multiple of 8, so no trailing pad is
+/// required.
 #[repr(C)]
 pub struct CapabilitySlot
 {
     /// Tag, listed bit, read section, rights and generation.
     header: SlotHeader,
     /// Caller-identifying badge, set when the slot is filled (by the
-    /// `SYS_CAP_DERIVE` that attaches it and the derivations that inherit it). Zero means
-    /// unbadged. For endpoint caps, the kernel delivers the badge to the
-    /// receiver on `ipc_recv`. Zero on a freed slot.
+    /// `SYS_CAP_DERIVE` that attaches it and the derivations that inherit it).
+    /// Zero means unbadged. For endpoint caps, the kernel delivers the badge to
+    /// the receiver on `ipc_recv`. Zero on a freed slot; on a buried one, the
+    /// burial's number and its last-receiver bit.
     badge: AtomicU64,
     /// The kernel object; null when the slot is Null.
     object: AtomicPtr<KernelObjectHeader>,
@@ -773,7 +777,9 @@ impl CapabilitySlot
         self.word().rights()
     }
 
-    /// The badge; zero on a freed slot.
+    /// The badge; zero on a freed slot. It labels the capability only while the
+    /// slot is not closing: a buried slot, still occupied, holds the burial's
+    /// number and last-receiver bit here.
     pub fn badge(&self) -> u64
     {
         self.badge.load(Ordering::Relaxed)

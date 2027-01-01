@@ -684,7 +684,8 @@ pub fn sys_thread_set_affinity(tf: UserFrame) -> Result<u64, SyscallError>
         return Err(SyscallError::InvalidCapability);
     }
 
-    // Validate: must be AFFINITY_ANY or a known online CPU.
+    // Validate: must be AFFINITY_ANY or below the CPU count. A stopped CPU is
+    // accepted: the thread waits for its start.
     if cpu_id != AFFINITY_ANY
     {
         let cpu_count = crate::sched::CPU_COUNT.load(Ordering::Relaxed);

@@ -45,10 +45,14 @@
 //! `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` ([`end_sessions`]), so the
 //! lines sessiond logs as it ends them are in the log the flush below writes.
 //!
-//! Before every power-off and reset pwrmgr waits on logd's flush barrier
-//! (`LOG_FLUSH`, through its `logd.flush` seed; [`drain_log`]), so the lines
-//! logged before it, the test harness's pass marker and crash reports among
-//! them, reach the serial console before the machine stops. A `SHUTDOWN`
+//! Before every power-off and reset but one, and before a sleep, pwrmgr waits on
+//! logd's flush barrier (`LOG_FLUSH`, through its `logd.flush` seed;
+//! [`drain_log`]), so the lines logged before it, the test harness's pass marker
+//! and crash reports among them, reach the serial console before the machine
+//! stops. The exception is the power-off after a sleep whose devices did not
+//! come back ([`system_sleep`]): it makes no flush, since the console and the
+//! disk can be among those devices, so the last lines before it can be lost. A
+//! `SHUTDOWN`
 //! without `SHUTDOWN_AFTER_FAILURE`, a `REBOOT` and the power button are an
 //! orderly end, and that wait, and acpid's before its writes, asks for it:
 //! logd then clears its persistent store, so the next boot shows no previous
@@ -167,7 +171,7 @@ fn main() -> !
     // error rather than a hung ipc_call.
     let actuator = arch::current::resolve(&bootstrap, ipc_buf);
     let power_off = arch::current::resolve_power_off(actuator.as_ref(), ipc_buf);
-    let wait = arm_power_off(bootstrap.core_death, power_off.as_ref());
+    let wait = observe(bootstrap.core_death, power_off.as_ref());
     let sleep = power_off
         .as_ref()
         .filter(|_| bootstrap.devmgr_sleep != 0 && bootstrap.acpid_power != 0)
@@ -219,6 +223,9 @@ fn main() -> !
     {
         Some(wait) =>
         {
+            // The last step that can wait on a core member is behind this
+            // thread, so a death from the line on is acted on.
+            log_armed(bootstrap.core_death, power_off.as_ref());
             pool.open();
             stand_by(
                 &wait,
@@ -445,20 +452,20 @@ fn observe(core_death: u64, power_off: Option<&PowerOff>) -> Option<Wait>
     })
 }
 
-/// Arm the core-death power-off `power_off`: observe the core-death queue
-/// ([`observe`]), and log whether it is armed: the queue is observed,
-/// the power-off is held, and pwrmgr has no pager, so it takes no page fault
-/// on memmgr. The `shutdown` case's death boots wait for the armed line before
-/// it kills memmgr or procmgr. When the power-off is held but pwrmgr is
-/// demand-paged it still runs on a core death; when it is not held a core
-/// death takes the ordinary shutdown. Returns what the main thread waits on.
-fn arm_power_off(core_death: u64, power_off: Option<&PowerOff>) -> Option<Wait>
+/// Log whether the core-death power-off `power_off` is armed, the wait set over
+/// `core_death` being made ([`observe`]): the queue is observed, the power-off
+/// is held, and pwrmgr has no pager, so it takes no page fault on memmgr. The
+/// `shutdown` case's death boots wait for the armed line before they kill
+/// memmgr or procmgr, so the main thread logs it only when nothing is left
+/// before [`stand_by`] that waits on either, as the start of a thread does.
+/// When the power-off is held but pwrmgr is demand-paged it still runs on a core
+/// death; when it is not held a core death takes the ordinary shutdown.
+fn log_armed(core_death: u64, power_off: Option<&PowerOff>)
 {
-    let wait = observe(core_death, power_off);
-    if core_death == 0 || wait.is_none()
+    if core_death == 0
     {
         // `observe` logged it.
-        return wait;
+        return;
     }
     let pinned = startup_info().pager_endpoint_cap == 0;
     match (power_off.is_some(), pinned)
@@ -473,7 +480,6 @@ fn arm_power_off(core_death: u64, power_off: Option<&PowerOff>) -> Option<Wait>
             std::os::seraph::log!(error: "core-death power-off not armed: no immediate power-off");
         }
     }
-    wait
 }
 
 /// A core member has died: drain the entries its observers posted to
@@ -543,14 +549,16 @@ fn core_died(
 /// Wait, for at most `bound_ms`, until logd has written the lines it took
 /// before the wait to the sinks that hold the log (its flush barrier,
 /// `ipc::log_labels::LOG_FLUSH`, through [`LOG_FLUSH`]), so a power-off or
-/// reset that follows does not cut them off; `flush` is the request's kind,
-/// the orderly end of a requested power-off or reset or a plain barrier.
+/// reset that follows does not cut them off, nor a sleep hold them back;
+/// `flush` is the request's kind, the orderly end of a requested power-off or
+/// reset or a plain barrier.
 /// Returns at once without the
 /// seed, and as soon as logd answers flushed, refuses, or does not answer;
 /// the steps are `ipc::log_flush::wait`'s. A logd that dies within the wait is
 /// followed by its next instance, which takes the flush, its kind included. How
-/// the wait ended changes nothing: the machine stops either way, and a line
-/// about it would need a flush of its own. Logs, allocates and frees nothing,
+/// the wait ended changes nothing: the machine stops or sleeps either way, and
+/// before a power-off or reset a line about it would need a flush of its own.
+/// Logs, allocates and frees nothing,
 /// since the core-death power-off runs it with [`ALLOCATOR`] armed: the
 /// request and reply are on the stack, and the clock and the sleep are
 /// system calls.

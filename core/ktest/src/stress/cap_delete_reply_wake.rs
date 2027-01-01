@@ -17,7 +17,7 @@
 //! [thread-lifecycle-and-sleep.md](../../../kernel/docs/thread-lifecycle-and-sleep.md)
 //! § `dealloc_object(Thread)` Drain Protocol (step 11) and
 //! § `BlockedOnReply` Edge — Symmetry Rules (actor 6; implemented in
-//! `core/kernel/src/cap/object/mod.rs`, `stop_thread`'s `server_reply_wake`).
+//! `core/kernel/src/cap/object/mod.rs`, `release_bound_client`).
 //! The server's own `thread_exit` does **not** wake the client — only the
 //! dealloc does.
 //!
@@ -44,14 +44,19 @@
 //! The cell drives **only** the server dealloc against the parked client, so
 //! the kernel contract guarantees the client wakes with `Interrupted`, and the
 //! controller **requires** `BIT_CLIENT_WOKE` every cycle. A lost wake never
-//! arrives: the controller's `notification_wait` blocks and every CPU goes
-//! idle, which the kernel's softlockup watchdog does not report (an idle
-//! system is not a stall, and a `BlockedOnReply` client matches no owed-wake
-//! rule), so the boot hangs until the harness's timeout fails it
-//! (`run --runs` classifies it HANG). The failure is the hang, not a test
-//! assertion — `BIT_SERVER_ARMED` proves the race armed, and a wake on every
-//! cycle proves the liveness path actually ran on every cycle rather than
-//! passing vacuously.
+//! arrives, and the controller's `notification_wait` blocks. The teardown ends
+//! the client's wait before it makes the wake, so a wake lost after that leaves
+//! the client blocked on a wait that is over, which the kernel's softlockup
+//! watchdog reports once it has lasted past the grace window
+//! ([scheduling-internals.md](../../../kernel/docs/scheduling-internals.md)
+//! § Softlockup Watchdog, the owed-wake detector): a `=== WATCHDOG` dump, which
+//! fails the boot. A teardown that never ends the wait leaves the client in a
+//! live reply wait, which matches no rule of the watchdog, as an idle system is
+//! no stall to it, so the boot hangs until the harness's timeout fails it
+//! (`run --runs` classifies it HANG). The failure is the dump or the hang, not
+//! a test assertion — `BIT_SERVER_ARMED` proves the race armed, and a wake on
+//! every cycle proves the liveness path actually ran on every cycle rather
+//! than passing vacuously.
 //!
 //! ## Pass criterion
 //!
@@ -272,9 +277,10 @@ pub fn run(ctx: &TestContext) -> TestResult
             .map_err(|_| "stress::cap_delete_reply_wake: cap_delete server th failed")?;
 
         // LIVENESS GATE: the client MUST wake. A lost reply-wake never sends
-        // BIT_CLIENT_WOKE, so this `notification_wait` blocks and the boot
-        // hangs until the harness's timeout — the FAIL signal, not a test
-        // assertion. DISPOSITION GATE: a wake that surfaces anything but
+        // BIT_CLIENT_WOKE, so this `notification_wait` blocks, and the FAIL
+        // signal is the watchdog's owed-wake dump, or the harness's timeout when
+        // the client's wait never ended (module doc), not a test assertion.
+        // DISPOSITION GATE: a wake that surfaces anything but
         // `Interrupted` raises BIT_CLIENT_BAD instead — fail fast with a named
         // error.
         while acc & (BIT_CLIENT_WOKE | BIT_CLIENT_BAD) == 0

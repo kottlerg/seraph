@@ -1176,7 +1176,9 @@ fn is_markdown(path: &str) -> bool
 /// it under: `--no-ext-diff` and `--no-textconv` keep a configured diff tool
 /// from replacing the patch text; `--no-renames` makes a rename show its
 /// lines; `--full-index` puts each blob's full hash on the `index` line,
-/// which tells two binary changes apart.
+/// which tells two binary changes apart; the `a/` and `b/` prefixes are those
+/// the paths are read behind, whatever the host's `diff.noprefix` or
+/// `diff.mnemonicPrefix`.
 fn diff_u0(root: &Path, from: &str, to: &str, paths: &[&str]) -> Result<String>
 {
     let mut args = vec![
@@ -1187,6 +1189,8 @@ fn diff_u0(root: &Path, from: &str, to: &str, paths: &[&str]) -> Result<String>
         "--no-textconv",
         "--no-renames",
         "--full-index",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         from,
         to,
         "--",
@@ -1195,17 +1199,28 @@ fn diff_u0(root: &Path, from: &str, to: &str, paths: &[&str]) -> Result<String>
     git(root, &args)
 }
 
-/// Add to `delta` what changed between the trees `from` and `to`: the
-/// non-comment changes, Markdown aside, and the files a build embeds.
+/// Add to `delta` what changed between the trees `from` and `to` outside the
+/// files `except`: the non-comment changes, Markdown aside, and the files a
+/// build embeds.
 fn add_changes(
     root: &Path,
     (from, to): (&str, &str),
+    except: &[String],
     embedded: &[String],
     delta: &mut Delta,
 ) -> Result<()>
 {
-    let diff = diff_u0(root, from, to, &[".", NOT_MARKDOWN])?;
-    let names = git(root, &["diff", "--name-only", "--no-renames", from, to])?;
+    let except: Vec<String> = except
+        .iter()
+        .map(|path| format!(":(exclude,literal){path}"))
+        .collect();
+    let mut paths = vec!["."];
+    paths.extend(except.iter().map(String::as_str));
+    let mut args = vec!["diff", "--name-only", "--no-renames", from, to, "--"];
+    args.extend_from_slice(&paths);
+    let names = git(root, &args)?;
+    paths.push(NOT_MARKDOWN);
+    let diff = diff_u0(root, from, to, &paths)?;
     delta.changes.extend(non_comment_changes(&diff));
     let code = diff_changes(&diff).into_iter().filter(|c| c.code);
     delta.files.extend(code.map(|change| change.path));
@@ -1216,10 +1231,10 @@ fn add_changes(
 }
 
 /// Add to `delta` what the sync `merge`, of `theirs` into `ours`, did beyond
-/// git's own merge of the two: the conflicts it resolved in code, or else the
-/// changes made in the merge commit itself, which are the PR's own. A conflict
-/// is in code when it is in any file but Markdown that no build embeds; the
-/// resolution of one in such Markdown is the sync's.
+/// git's own merge of the two: the conflicts it resolved in code, and the
+/// changes the merge commit itself makes to other files, which are the PR's
+/// own. A conflict is in code when it is in any file but Markdown that no build
+/// embeds; the resolution of one in such Markdown is the sync's.
 fn add_sync(
     root: &Path,
     (ours, theirs, merge): (&str, &str, &str),
@@ -1241,14 +1256,14 @@ fn add_sync(
         .into_iter()
         .filter(|path| !is_markdown(path) || embedded.contains(path))
         .collect();
-    if in_code.is_empty()
+    add_changes(root, (&trial.tree, merge), &in_code, embedded, delta)?;
+    if !in_code.is_empty()
     {
-        return add_changes(root, (&trial.tree, merge), embedded, delta);
+        delta
+            .conflicts
+            .push(format!("{} ({})", short(merge), named_files(&in_code)));
+        delta.files.extend(in_code);
     }
-    delta
-        .conflicts
-        .push(format!("{} ({})", short(merge), named_files(&in_code)));
-    delta.files.extend(in_code);
     Ok(())
 }
 
@@ -1301,7 +1316,7 @@ fn read_own_line(root: &Path, base: &str, from: &str, head: &str) -> Result<Opti
             if start != first
             {
                 delta.moved = true;
-                add_changes(root, (&start, first), &embedded, &mut delta)?;
+                add_changes(root, (&start, first), &[], &embedded, &mut delta)?;
             }
             add_sync(root, (first, theirs, commit), &embedded, &mut delta)?;
             commit.clone_into(&mut start);
@@ -1315,7 +1330,7 @@ fn read_own_line(root: &Path, base: &str, from: &str, head: &str) -> Result<Opti
     if start != last
     {
         delta.moved = true;
-        add_changes(root, (&start, &last), &embedded, &mut delta)?;
+        add_changes(root, (&start, &last), &[], &embedded, &mut delta)?;
     }
     Ok(Some(delta))
 }
@@ -1615,7 +1630,7 @@ fn fuzz_diags(
 {
     let mut change = Delta::default();
     let embedded = embedded_at(root, head)?;
-    add_changes(root, (merge_base, head), &embedded, &mut change)?;
+    add_changes(root, (merge_base, head), &[], &embedded, &mut change)?;
     if change.files.is_empty()
     {
         return Ok(Vec::new());
@@ -4591,6 +4606,55 @@ mod tests
         );
     }
 
+    // Defect caught: a code line edited in the merge commit beside a resolved
+    // conflict left out of what the PR changed, so that a run made before the
+    // sync still covers it.
+    #[test]
+    fn a_change_beside_a_resolved_conflict_is_the_prs_own()
+    {
+        let repo = Repo::new("sync-conflict-evil");
+        let validated = repo.commit("a.rs", "fn a() {}\nlet x = 2;\n");
+        repo.on_master("a.rs", "fn a() {}\nlet x = 3;\n");
+        assert!(!git_ok(
+            &repo.root,
+            &["merge", "-q", "--no-commit", "master"]
+        ));
+        std::fs::write(repo.root.join("a.rs"), "fn a() {}\nlet x = 5;\n").unwrap();
+        repo.git(&["add", "a.rs"]);
+        repo.commit("b.rs", "fn b() {}\nlet y = 9;\n");
+        let line = read_own_line(&repo.root, "master", &validated, &repo.head())
+            .unwrap()
+            .expect("on the line");
+        assert_eq!(Vec::from_iter(&line.files), ["a.rs", "b.rs"]);
+        assert_eq!(line.conflicts.len(), 1);
+        assert!(
+            line.changes.iter().all(|c| c.starts_with("b.rs: ")),
+            "{line:?}"
+        );
+        assert!(
+            line.changes.iter().any(|c| c.contains("let y = 9;")),
+            "{line:?}"
+        );
+    }
+
+    // Defect caught: every path read empty on a host whose git prints no
+    // prefixes, so that the PR's change owes nothing.
+    #[test]
+    fn a_hosts_diff_prefixes_change_no_path()
+    {
+        for (key, value) in [("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true")]
+        {
+            let repo = Repo::new(key);
+            repo.git(&["config", key, value]);
+            let from = repo.commit("a.rs", "fn a() {}\nlet x = 2;\n");
+            repo.commit("a.rs", "fn a() {}\nlet x = 3;\n");
+            let line = read_own_line(&repo.root, "master", &from, &repo.head())
+                .unwrap()
+                .expect("on the line");
+            assert_eq!(Vec::from_iter(line.files), ["a.rs"], "{key}");
+        }
+    }
+
     #[test]
     fn a_changed_file_a_build_embeds_is_build_input()
     {
@@ -5515,6 +5579,33 @@ mod tests
         assert_eq!(check(&[failed, old], &[]), [""; 0]);
     }
 
+    // Defect caught: a harness of the kernel's RISC-V encodings owed by a path
+    // that is not the end of the one Kani's run of it is recorded under.
+    #[test]
+    fn a_recorded_run_of_a_harness_in_a_path_source_is_its_own()
+    {
+        const EMPTY: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let owed: Vec<proof_runs::Owed> = proof_runs::owed(root, EMPTY, Tree::Work)
+            .unwrap()
+            .into_iter()
+            .filter(|o| o.why.ends_with("arch/riscv64/encoding.rs"))
+            .collect();
+        assert_ne!(owed.len(), 0);
+        let runs: Vec<Record> = owed
+            .iter()
+            .zip(1..)
+            .map(|(o, at)| {
+                let kani = format!("{} arch::riscv64_encoding::proofs::{}", o.package, o.name);
+                local_run(at, Kind::Proof, "new", &kani)
+            })
+            .collect();
+        assert_eq!(
+            check_proof_runs(&owed, &runs, |_| Ok(Vec::new())).unwrap(),
+            Vec::new()
+        );
+    }
+
     // Defect caught: one run taken for two harnesses the selection cannot tell
     // apart.
     #[test]
@@ -5577,6 +5668,8 @@ mod tests
         assert_eq!(check(&failed, excuse), [Level::Warning]);
         let elsewhere = "## Summary\n\n`gpt` #12\n\n## Validation\n\nx\n";
         assert_eq!(check(&failed, elsewhere), [Level::Error]);
+        let another = "## Validation\n\n`gpt-app` fails on #12, as on master.\n";
+        assert_eq!(check(&failed, another), [Level::Error]);
     }
 
     // Defect caught: a report edited by hand, or not refreshed after a run,

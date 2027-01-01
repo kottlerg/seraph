@@ -17,6 +17,8 @@
 //! posts the session to the end queue ([`Vfsd::close`]), and the end thread
 //! alone tells vfsd ([`Vfsd::serve_ends`]).
 
+use std::time::Duration;
+
 use ipc::vfsd_labels::{
     self as vl, MinterRequest, OwnersNotice, OwnersState, RootPath, SessionId, minter_message,
 };
@@ -26,6 +28,7 @@ use syscall::EventEntry;
 use syscall_abi::SyscallError;
 
 use sessiond_table::OwnersMount;
+use sessiond_table::waits::until_admitted;
 
 use crate::calls::call;
 use crate::ends::Ends;
@@ -36,6 +39,11 @@ use crate::ends::Ends;
 /// is never full.
 const END_ENTRIES: u32 = 1024;
 const _: () = assert!(END_ENTRIES as usize == vl::MAX_SESSIONS);
+
+/// How long a root vfsd refuses `BUSY` is asked for again before the refusal
+/// stands, in milliseconds, a device phase not counted (docs/limits.md): as
+/// long as sessiond waits on procmgr's `BUSY`. vfsd gives it only for a sleep.
+const ROOT_BUSY_WAIT_MS: u64 = 30_000;
 
 /// The path of the root every leader receives by name.
 const ROOT_PATH: &[u8] = b"/";
@@ -301,39 +309,39 @@ impl Vfsd
     /// The root a `PATH_ROOT` or `OWNER_ROOT` request mints, or the code
     /// vfsd refused it with (0 when the call failed or the reply carried no
     /// root). Sent again after a `BUSY`, which vfsd gives while a sleep holds
-    /// the disks to keep a thread free, and not once the phase is over, so this
-    /// ends (services/vfsd/docs/namespace-composition.md § A held disk).
+    /// the disks to keep a thread free (services/vfsd/docs/namespace-composition.md
+    /// § A held disk). Only devmgr's word that a sleep is under way extends that
+    /// past [`ROOT_BUSY_WAIT_MS`]: a `BUSY` that goes on without one is the
+    /// refusal then.
     fn root_of(&self, request: &MinterRequest) -> Result<u64, u64>
     {
         let message = minter_message(request);
-        let reply = loop
-        {
-            let reply = call(self.minter, &message).map_err(|_| 0u64)?;
-            if reply.label != vfsd_errors::BUSY
-            {
-                break reply;
-            }
-            delete_caps(&reply);
-            held_disk::pause();
-        };
-        match (reply.label, reply.caps())
-        {
-            (vfsd_errors::SUCCESS, &[root]) => Ok(root),
-            (code, _) =>
-            {
-                delete_caps(&reply);
-                Err(
-                    if code == vfsd_errors::SUCCESS
+        until_admitted(
+            crate::sleeps::clock(),
+            Duration::from_millis(ROOT_BUSY_WAIT_MS),
+            || {
+                let reply = call(self.minter, &message).map_err(|_| 0u64)?;
+                match (reply.label, reply.caps())
+                {
+                    (vfsd_errors::SUCCESS, &[root]) => Ok(root),
+                    (code, _) =>
                     {
-                        0
+                        delete_caps(&reply);
+                        Err(
+                            if code == vfsd_errors::SUCCESS
+                            {
+                                0
+                            }
+                            else
+                            {
+                                code
+                            },
+                        )
                     }
-                    else
-                    {
-                        code
-                    },
-                )
-            }
-        }
+                }
+            },
+            |root| *root == Err(vfsd_errors::BUSY),
+        )
     }
 
     /// Close the session `opened` names, whose roots sessiond holds in

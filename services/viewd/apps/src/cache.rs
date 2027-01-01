@@ -124,9 +124,9 @@ impl<F> FileCache<F>
 
     /// Open the file served at `node` with `open`, which is given the
     /// memory its check keeps nodes in, and hold it, in place of the one held
-    /// for the node: the file whose place it takes, for the caller to drop
-    /// once it is done with the request, since a drop calls the store's
-    /// server.
+    /// for the node. The file whose place it takes is dropped once the new one
+    /// is held, and before this returns: a drop calls the file's store's
+    /// server, so it belongs within the bound the caller makes this call under.
     ///
     /// # Errors
     ///
@@ -135,12 +135,13 @@ impl<F> FileCache<F>
         &mut self,
         node: AppNode,
         open: impl FnOnce(&mut HeapCache) -> Result<F, E>,
-    ) -> Result<Option<Box<F>>, E>
+    ) -> Result<(), E>
     {
         let slot = self.place_for(node);
-        let replaced = slot.file.take().map(|(_, file)| file);
+        let replaced = slot.file.take();
         slot.file = Some((node, Box::new(open(&mut slot.nodes)?)));
-        Ok(replaced)
+        drop(replaced);
+        Ok(())
     }
 
     /// Run `read` on the file served at `node`: the one held, or, when none
@@ -470,19 +471,47 @@ mod tests
         );
     }
 
+    /// A file that counts its drops.
+    struct Counted<'c>(&'c Cell<usize>);
+
+    impl Drop for Counted<'_>
+    {
+        fn drop(&mut self)
+        {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    // Defect caught: a file an opening puts out handed to the caller, whose drop
+    // then calls a store's server outside the request's bound, or dropped before
+    // the opening.
+    #[test]
+    fn a_file_an_opening_puts_out_is_dropped_within_it()
+    {
+        let dropped = Cell::new(0);
+        let mut cache = FileCache::default();
+        for file in 0..=FILES_HELD
+        {
+            let opened = cache.open(node(file), |_| {
+                assert_eq!(dropped.get(), 0);
+                Ok::<_, ()>(Counted(&dropped))
+            });
+            assert_eq!(opened, Ok(()));
+        }
+        assert_eq!(dropped.get(), 1);
+        // The node's own file, replaced by one opened afresh.
+        assert_eq!(
+            cache.open(node(FILES_HELD), |_| Ok::<_, ()>(Counted(&dropped))),
+            Ok(())
+        );
+        assert_eq!(dropped.get(), 2);
+    }
+
     // Defect caught: a file dropped, which calls its store's server, before
     // the read that evicted it is done.
     #[test]
     fn an_evicted_file_is_dropped_after_the_read()
     {
-        struct Counted<'c>(&'c Cell<usize>);
-        impl Drop for Counted<'_>
-        {
-            fn drop(&mut self)
-            {
-                self.0.set(self.0.get() + 1);
-            }
-        }
         let dropped = Cell::new(0);
         let mut cache = FileCache::default();
         for file in 0..=FILES_HELD

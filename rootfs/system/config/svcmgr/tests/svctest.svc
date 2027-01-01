@@ -119,8 +119,8 @@
 # devmgr.sleep is the SEND on devmgr's registry with the right to a system
 # sleep's device phase alone, through which the devmgr_sleep, vfsd_held_disk
 # and swap_sleep phases take one from its first step to its last. It rides
-# after sessiond.shutdown, and device-sleep.svc alone seeds it beside this
-# recipe.
+# after sessiond.shutdown. pwrmgr's recipes, for its own sleeps, and
+# device-sleep.svc seed it too.
 # devmgr.phase is the SEND on that registry with the right to ask whether such a
 # phase is open alone: the vfsd_held_disk and system_sleep phases ask through
 # it, and the devmgr deny phase that it reaches nothing else. It rides after devmgr.sleep.

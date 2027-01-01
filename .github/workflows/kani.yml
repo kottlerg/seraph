@@ -104,10 +104,11 @@ jobs:
     # 600 s limit, so 40 minutes is a backstop (docs/testing.md § Bounded
     # verification). Run only when the plan owes a job, since a job of an
     # empty matrix fails. Reading the stored parts, artifacts of other runs,
-    # needs `actions: read`. At most four run side by side: a build-test run
-    # takes about 15 of the account's 20 concurrent hosted jobs, so four is
-    # the largest bound that never starves a gating run, and nothing waits
-    # on a full proof run. docs/testing.md § Bounded verification (Measured
+    # needs `actions: read`. At most two run side by side: a build-test run
+    # takes up to 17 of the account's 20 concurrent hosted jobs (12 validate
+    # cells, 2 one-CPU cells, 2 bench cells and host-tests) and the fuzz job
+    # of kani-fuzz.yml one, so two is the largest bound that never starves a
+    # gating run, and nothing waits on a full proof run. docs/testing.md § Bounded verification (Measured
     # time) gives the jobs of a run that proves every one and its time at
     # this bound; a push run proves only the jobs whose keys its change
     # moved.
@@ -121,7 +122,7 @@ jobs:
       actions: read
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 2
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v6

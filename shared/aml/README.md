@@ -229,20 +229,22 @@ version, the firmware image and the QEMU arguments, with host paths replaced by 
 
 | Configuration | Machine |
 |---|---|
-| `x86-default` | q35 as the tree boots it |
+| `x86-default` | q35 as `cargo xtask run --suspend` boots it |
 | `x86-rootport` | q35 with an empty PCI Express root port |
 | `x86-rootport-native` | `x86-rootport` with ACPI PCI hotplug off (`-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off`) |
 | `riscv64-rootport` | riscv64 `virt` with an empty PCI Express root port |
 | `riscv64-numa2` | riscv64 `virt` with two NUMA nodes, so two APLIC domains |
 
 Each is the tree's launch of its architecture with the test devices attached, 4 vCPUs and
-512 MiB, but `riscv64-numa2`, at 1024 MiB. `cargo xtask capture-acpi --config <configuration>`
-([xtask/README.md](../../xtask/README.md) § `cargo xtask capture-acpi`) writes a configuration's
-tables again, for a new QEMU version. The host tests load every table of every configuration and
-parse every method with no fault, and run every prefix of each table through the loader. They
-also run every method of every configuration on a simulated machine (`src/tests/sim.rs`) that
-models the registers the methods reach as QEMU's devices implement them: ACPI PCI hotplug, CPU
-hotplug, the HPET, the LPC bridge's PIRQ routing and the root port's configuration header.
+512 MiB, but `riscv64-numa2`, at 1024 MiB. The x86_64 ones are captured with S3 offered, as
+`run --suspend` boots them; the DSDT of an ordinary launch holds no `\_S3_`.
+`cargo xtask capture-acpi --config <configuration>` ([xtask/README.md](../../xtask/README.md)
+§ `cargo xtask capture-acpi`) writes a configuration's tables again, for a new QEMU version. The
+host tests load every table of every configuration and parse every method with no fault, and run
+every prefix of each table through the loader. They also run every method of every configuration on
+a simulated machine (`src/tests/sim.rs`) that models the registers the methods reach as QEMU's
+devices implement them: ACPI PCI hotplug, CPU hotplug, the HPET, the LPC bridge's PIRQ routing and
+the root port's configuration header.
 
 Firmware tables captured from real hardware are not tracked
 ([docs/testing.md](../../docs/testing.md)).

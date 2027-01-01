@@ -270,8 +270,9 @@ tree creator when it has one (§ The machine scope), from the profile, with no s
 the session's log source:
 
 - **The view service.** One per session, created before the leader on the four endpoints sessiond
-  makes for it (§ Per-session endpoints), which it takes by name in one named round with the SEND
-  it asks devmgr for a sleep's device phase on, and initialised by sessiond's `INIT`
+  makes for it (§ Per-session endpoints), which it takes by name in named rounds of at most
+  `MSG_CAP_SLOTS_MAX` (4) capabilities each, with the SEND it asks devmgr for a sleep's device phase
+  on when sessiond holds one, and initialised by sessiond's `INIT`
   ([services/viewd/README.md](../services/viewd/README.md)). It holds the session's in-memory
   trees, `/temp`, `/runtime`, the leader's `/scratch` and each job's, and the owner storage of a
   `persist = none` profile, which `INIT` asks for with `VIEW_OWNER_IN_MEMORY`; each is charged to a

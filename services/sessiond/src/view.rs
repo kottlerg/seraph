@@ -11,9 +11,11 @@
 //! charged to the session's services node, from [`VIEWD_PATH`]; makes its four endpoints
 //! and keeps their originals, so the session's end ends every capability
 //! made from them; gives it the RECV of the request endpoint, the namespace
-//! endpoint, the tmpfs endpoint and the apps endpoint in the one named
-//! bootstrap round it serves it; installs the session's vfsd root as its root and starts it; makes the
-//! session-scratch node (`crate::scratch`); hands it a copy of each of the
+//! endpoint, the tmpfs endpoint and the apps endpoint, and, when sessiond holds
+//! one, its SEND to ask devmgr for device phases, in named bootstrap rounds of
+//! at most `MSG_CAP_SLOTS_MAX` capabilities each, the last marked done
+//! ([`ViewRounds`]); installs the session's vfsd root as its root and starts it;
+//! makes the session-scratch node (`crate::scratch`); hands it a copy of each of the
 //! floor's capabilities sessiond holds, `timed`'s endpoint, which every
 //! install it makes carries, and of each test seed the profile's `seeds`
 //! names, which a launch grants an entry its image grant grants it to,

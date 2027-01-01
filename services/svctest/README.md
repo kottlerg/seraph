@@ -727,15 +727,17 @@ ordinal on `caps[19]`, before the next phase kills it, since devmgr restarts no 
 that dies before its batch settles and serves it, and that driver a new process; and devmgr's line
 for a retry of its create ([devmgr
 responsibilities](../devmgr/docs/responsibilities.md#create-retry)). The `timed_rtc_answer` phase
-uses no seed: it starts four instances of timed's binary of its own, serves each its bootstrap
-round, a service endpoint and an `rtc` class SEND of the phase's, and answers its
-`QUERY_DEVICE` with a SEND on an endpoint the phase serves as the RTC driver. The first driver never
-receives timed's `RTC_GET_EPOCH_TIME`: timed must then answer `GET_WALL_TIME`
-`WALL_CLOCK_UNAVAILABLE`, once its wait for the clock (60 s) has passed. The others run one after
-another beside that wait. One answers with a capability beside the time, which timed must take as no
-answer; one with the time alone, which timed must serve; and one holds the read for 6 s, as a kept
-driver does through a device phase, and answers each read after it at once: timed must read the
-clock again and serve its time. The `timed_rtc_restart` phase kills the RTC driver (`cmos-rtc` on
+uses no seed: it starts three instances of timed's binary of its own, one after another, serves each
+its bootstrap round, a service endpoint and an `rtc` class SEND of the phase's, and answers its
+`QUERY_DEVICE` with a SEND on an endpoint the phase serves as the RTC driver. One driver answers
+timed's `RTC_GET_EPOCH_TIME` with a capability beside the time, which timed must take as no answer;
+one with the time alone, which timed must serve; and one holds the read for 6 s, as a kept driver
+does through a device phase, and answers each read after it at once: timed must read the clock again
+and serve its time. The `timed_rtc_silent_start` phase starts a fourth in the same way, whose driver
+never receives the read, and the `timed_rtc_silent` phase asks it for the time: timed must answer
+`GET_WALL_TIME` `WALL_CLOCK_UNAVAILABLE`, once its wait for the clock (60 s) has passed. The
+`vfsd_held_disk` phase, which holds the disks for 65 s, runs between the two, so that wait adds
+nothing to the boot. The `timed_rtc_restart` phase kills the RTC driver (`cmos-rtc` on
 x86-64, `goldfish-rtc` on riscv64) through `caps[37]` and waits for devmgr's restart of it, then
 kills timed (its recipe's `argv = timed` names it), and requires `SystemTime::now()` to give a time
 between 2024 and 2100 again: the restarted timed resolves the RTC past the withdrawn ordinal
@@ -1737,11 +1739,12 @@ device the phase is skipped. The DMA mapping bound phase (`devmgr_dma_mapping_bo
 sends `DMA_MAP` of one page through the copy of the fixture's DMA endpoint the DMA gate phase uses
 until devmgr refuses `TOO_MANY_MAPPINGS`, at the bound for one device (`MAX_MAPPINGS_PER_DEVICE`) on
 top of the fixture's own, and withdraws each mapping. The no-answer phase
-(`devmgr_iommu_no_answer`), after it, attaches to the IOMMU driver and suspends its threads, so it
-answers nothing and does not die, and asks for the DMA probe: devmgr must destroy the driver at its
-answer bound (`iommu_labels::IOMMU_ANSWER_TIMEOUT_MS`, 30 s), restart it, and serve the probe's
-mapping on the new instance, under another badge, with the MSI still delivered. Without an IOMMU
-confining the device both are skipped. The MSI release phase takes a copy of the fixture's
+(`devmgr_iommu_no_answer`), after it, attaches to the IOMMU driver, whose threads must be its
+receive loop, its log sender and its fault poll, and suspends them, so it answers nothing and does
+not die, and asks for the DMA probe: devmgr must destroy the driver at its answer bound
+(`iommu_labels::IOMMU_ANSWER_TIMEOUT_MS`, 30 s), restart it, and serve the probe's mapping on the
+new instance, under another badge, with the MSI still delivered. Without an IOMMU confining the
+device both are skipped. The MSI release phase takes a copy of the fixture's
 `Interrupt` cap (`INTERRUPT_COPY`) and of its registers' `Mmio` cap (`REGISTERS_COPY`), derives over
 600 more from each, more than two calls of `SYS_CAP_REVOKE` end, and sends `FIXTURE_EXIT`, after
 which the fixture leaves its interrupt raised and exits; the phase polls `caps[9]` until devmgr
@@ -1975,7 +1978,7 @@ its retirement succeed, and a read through a region, with the region's state, is
 written to the disk before it. The serial driver is away meanwhile, so the phase asserts nothing
 before its end, and what it logs reaches the console once that driver is back.
 
-The phase after it (`vfsd_held_disk`) opens one more device phase, keeps it at its last step before
+The `vfsd_held_disk` phase opens one more device phase after it, keeps it at its last step before
 the sleep for 65 s, longer than each bound a client puts on its files, and aborts it. Meanwhile it
 sends devmgr a step out of order every 30 s or sooner, which devmgr refuses and counts as the owner
 heard. A thread for the root filesystem and one for the data partition each write and sync a file

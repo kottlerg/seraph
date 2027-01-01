@@ -919,11 +919,12 @@ would serialize every concurrent map/unmap on the address space behind cross-CPU
 unmap that freed a table, and a promotion, hold it across the shootdown (§ Edits of an Address
 Space, which states why, what each edit owes and when it settles). A piece that writes its leaves
 one by one (§ Interrupt Windows of the Mapping Syscalls) makes the remote shootdowns its Replace
-rewrites owe as one, at the piece's end. The withdrawal of an `SYS_MMIO_MAP` mapping when its Mmio
-object is freed (`unmap_region_if_phys`) clears each 2 MiB piece's leaves under one `pt_lock` hold,
-skipping a page remapped to other memory, and invalidates the piece after releasing it, when it
-cleared no leaf only while an edit whose span meets it has its invalidation still to come; it frees
-no page table and the device frames are never reallocated, so no reuse waits on it (see
+rewrites owe as one, at the piece's end, and once more each time its release batch fills. The
+withdrawal of an `SYS_MMIO_MAP` mapping when its Mmio object is freed (`unmap_region_if_phys`)
+clears each 2 MiB piece's leaves under one `pt_lock` hold, skipping a page remapped to other
+memory, and invalidates the piece after releasing it, when it cleared no leaf only while an edit
+whose span meets it has its invalidation still to come; it frees no page table and the device frames
+are never reallocated, so no reuse waits on it (see
 [capability-internals.md](capability-internals.md) § Mmio Mappings).
 
 The shootdown itself is lock-free — there is no global shootdown lock and no IPI

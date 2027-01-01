@@ -150,16 +150,16 @@ jobs:
         # times what one boot takes. The estimates are beside the values.
         run: |
           case "${{ matrix.arch }}-${{ matrix.profile }}-${{ matrix.tester }}" in
-            riscv64-debug-svctest)    budget=3060 ;;  # worst pass 1008.0 s (est.)
+            riscv64-debug-svctest)    budget=2880 ;;  # worst pass 955.0 s (est.)
             riscv64-debug-usertest)   budget=360 ;;   # worst pass 104.7 s (est.)
             riscv64-debug-ktest)      budget=540 ;;   # worst pass 165.2 s (est.)
-            riscv64-release-svctest)  budget=2220 ;;  # worst pass 738.7 s (est.)
+            riscv64-release-svctest)  budget=2100 ;;  # worst pass 685.7 s (est.)
             riscv64-release-usertest) budget=180 ;;   # worst pass 59.6 s (est.)
             riscv64-release-ktest)    budget=420 ;;   # worst pass 130.6 s (est.)
-            x86_64-debug-svctest)     budget=2700 ;;  # worst pass 882.1 s (est.)
+            x86_64-debug-svctest)     budget=2520 ;;  # worst pass 820.1 s (est.)
             x86_64-debug-usertest)    budget=240 ;;   # worst pass 69.4 s (est.)
             x86_64-debug-ktest)       budget=540 ;;   # worst pass 167.0 s (est.)
-            x86_64-release-svctest)   budget=1920 ;;  # worst pass 638.1 s (est.)
+            x86_64-release-svctest)   budget=1800 ;;  # worst pass 585.1 s (est.)
             x86_64-release-usertest)  budget=180 ;;   # worst pass 43.3 s (est.)
             x86_64-release-ktest)     budget=480 ;;   # worst pass 141.0 s (est.)
             *) echo "no budget for this cell" >&2; exit 1 ;;

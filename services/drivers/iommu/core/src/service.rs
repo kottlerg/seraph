@@ -37,16 +37,18 @@
 //! [`serve`] receives on the service endpoint for the rest of the driver's
 //! life and [`poll_faults`] polls the units' fault records on a thread of the
 //! driver's own; both reach the one [`Service`] through a [`Lock`] the
-//! driver supplies, held for one request or one poll. Four kinds of IPC
-//! can be made under it: a request that needs table pages the backend's
-//! store lacks takes them from memmgr; a `MAP` that finds the driver's
-//! `CSpace` short of slots tops it up from memmgr ([`CapOps::room`]); any
-//! heap allocation under it (a domain, range, or chunk record, or the run
-//! table of the VA arena a new chunk is reserved from) may grow the heap,
-//! which calls memmgr too; and a
-//! backend failure path may log (a call to the log service). The one other
+//! driver supplies, held for one request or one poll. Three kinds of IPC
+//! can be made under it, all to memmgr: a request that needs table pages the
+//! backend's store lacks takes them from it; a `MAP` that finds the driver's
+//! `CSpace` short of slots tops it up ([`CapOps::room`]); and any heap
+//! allocation under it (a domain, range, or chunk record, or the run table of
+//! the VA arena a new chunk is reserved from) may grow the heap. The one other
 //! thread the lock serializes against is the fault poll, which then waits
-//! those calls out; no call into devmgr is ever made under it.
+//! those calls out; no call into devmgr is ever made under it. A line the
+//! backend or its store logs comes under the lock and before the reply, so the
+//! driver starts its log sender before it serves
+//! (`std::os::seraph::log::send_from_thread`): the line is queued, and no
+//! request waits on the log service.
 
 use alloc::vec::Vec;
 

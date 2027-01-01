@@ -763,8 +763,8 @@ and on a manual dispatch, and gate no merge, so the length of a proof or a fuzz 
 One run of a push runs at a time and none that started is cancelled, so each ends with a verdict:
 the run of a newer push waits for it, and a still newer push replaces the waiting run, which ends as
 cancelled, without a verdict. The run that starts next is thus of the newest tip, and proves and
-fuzzes every merge below it; a dispatched run neither waits nor is replaced. Its jobs run at most
-four side by side, so a run leaves the repository's other runners to the `build-test` runs that
+fuzzes every merge below it; a dispatched run neither waits nor is replaced. Its proof jobs run at
+most two side by side, so a run leaves the repository's other runners to the `build-test` runs that
 gate. No check of it enters a pull request's check rollup, and the merge gate admits a merge by
 `build-test`'s run of `master`'s tip alone (`cargo xtask pr-check --gate`), so a `kani-fuzz` run
 that is pending or failed at the tip holds no merge. The gate prints the newest `kani-fuzz` run of

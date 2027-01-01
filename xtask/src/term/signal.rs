@@ -28,7 +28,10 @@
 //! tty's SIGINT does not reach
 //! (`crate::commands::fuzz`), poll [`interrupted`] between their sleeps
 //! and fail when it is set, the fuzz run killing its group first, so the
-//! handler never visibly blocks the user from terminating.
+//! handler never visibly blocks the user from terminating. So does the
+//! classified boot (`crate::commands::run::classified`) before each wave of
+//! QEMUs: a QEMU the signal ended is a run with an outcome, not an error that
+//! would end the command.
 //!
 //! Portability, through the bindings of `crate::sys`:
 //!

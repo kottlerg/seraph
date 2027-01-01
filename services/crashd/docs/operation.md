@@ -519,15 +519,16 @@ holds a fault of memmgr's and memmgr waits on no thread it serves. The calls of 
 
 - the lines about its holds, to logd: 2 s for the turn's;
 - one fault's report, to procmgr and logd: 2 s for the report, with the wait for the log, 1
-  s for the teardown wait, 5 s to finish the block, or 10 s when it is sent again, and 2 s for the
-  count of what is left, as below;
+  s for the teardown wait, 5 s to finish the block, or 10 s when no answer shows that the logd
+  instance that took its first lines serves, and 2 s for the count of what is left, as below;
 - the dump's part of that report, when `CORE_DUMP` names processes: 2 s to read the process's name
   from procmgr (`FAULT_BOUND`; no core is written while a fault is held, [Hold](#hold), so none of a
   dump's other calls is made), and 2 s for the dump's line;
 - one live-core request, refused with no call made ([Live Core](#live-core)).
 
-A hold's deadline is therefore passed by at most 16 s, or 21 s when a logd instance ends with the
-report's lines. A fault that memmgr redirects while crashd writes a core or a live core waits on the
+A hold's deadline is therefore passed by at most 16 s while that logd instance answers, or 21 s when
+no answer shows that it serves: it ended with the report's lines, gave no mark before them, or does
+not answer. A fault that memmgr redirects while crashd writes a core or a live core waits on the
 hold endpoint until that ends, at most the dump's bound, 60 s, from the end of the last device phase
 that overlapped it, and for a live core the release's 10 s, before its hold begins, since the choice
 to write was made with nothing held.
@@ -550,7 +551,8 @@ fault. The block then reads incomplete, unless logd still writes the `<m>` lines
 
 So one fault, without a core, holds crashd from the next for at most 10 s of calls: 2 s for its
 report, 1 s for the teardown wait, 5 s to finish the block, and 2 s for the count of what is left;
-and for at most 15 s when a logd instance ended with the report's lines. The next faults wait on
+and for at most 15 s when no answer shows that the logd instance that took the report's first lines
+serves, one that does not answer among them. The next faults wait on
 crashd's endpoints meanwhile, each with its thread held at it, and none is lost.
 
 A dump runs under a call deadline of its own, 60 s (`DUMP_BOUND`), after the report's and outside

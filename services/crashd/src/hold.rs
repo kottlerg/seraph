@@ -311,7 +311,9 @@ impl Hold
     /// a signal from memmgr, or the next end. A report delays the holds' ends
     /// and the faults that arrive meanwhile by at most its bounds, and a core,
     /// which none is written of while a fault is held, delays the faults that
-    /// arrive meanwhile by at most the dump's, and a live one by the bound of
+    /// arrive meanwhile until at most the dump's ([`crate::dump::DUMP_BOUND`])
+    /// after the end of the last device phase of a system sleep that overlapped
+    /// the core, or after its start when none did, and a live one by the bound of
     /// its snapshot's release more ([`crate::live::RELEASE_BOUND`]). Each reply
     /// goes through one slot that sends alone ([`Reply::in_wait_set`]), and a
     /// turn's last reply is sent at the loop's top, before the holds' ends

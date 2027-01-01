@@ -73,11 +73,17 @@ impl MonotonicClock
     }
 
     /// The counter's value when the clock reads `clock`: what a timer that
-    /// compares the counter is armed with for a deadline on the clock.
+    /// compares the counter is armed with for a deadline on the clock. For a
+    /// deadline from before the wake from the last sleep it is the counter's value
+    /// at the wake, which the counter has reached: one that restarted there never
+    /// read the value the deadline fell due at, and the difference wraps to one it
+    /// does not reach.
     #[inline]
     pub fn counter_at(&self, clock: u64) -> u64
     {
-        clock.wrapping_sub(self.offset.load(Ordering::Relaxed))
+        clock
+            .max(self.went_on.load(Ordering::Relaxed))
+            .wrapping_sub(self.offset.load(Ordering::Relaxed))
     }
 }
 
@@ -241,6 +247,27 @@ mod tests
             assert_eq!(clock.counter_at(deadline), BEFORE + 5 * PERIOD);
             clock.set(held, wake);
             assert_eq!(clock.counter_at(deadline), wake + 5 * PERIOD, "wake {wake}");
+        }
+    }
+
+    // Defect guarded: a deadline from before the sleep armed at a wrapped counter
+    // value, which a counter that restarted at the wake does not reach, so its
+    // interrupt never comes.
+    #[test]
+    fn a_deadline_from_before_the_wake_is_armed_at_a_counter_value_reached()
+    {
+        for wake in WAKES
+        {
+            let (clock, held) = slept();
+            clock.set(held, wake);
+            for deadline in [0, 1, held - 1, held]
+            {
+                assert!(
+                    clock.counter_at(deadline) <= wake,
+                    "deadline {deadline}, wake {wake}"
+                );
+            }
+            assert_eq!(clock.counter_at(held + 1), wake + 1, "wake {wake}");
         }
     }
 

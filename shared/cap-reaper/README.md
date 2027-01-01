@@ -83,9 +83,12 @@ finish, and under load the server's threads can wait for it.
 
 **What a thread below the server waits for.** One of the strict-priority class waits for the call
 the reaper is in, one `SYS_CAP_REVOKE` of at most 256 capabilities, and then goes first. One of the
-fair class shares the CPU with the reaper by their levels, so it waits for the rest of the reaper's
-slice, at most 20 timer ticks. The few instructions at the server's level between two turns can take
-the tick that ends a slice, which then starts another.
+fair class shares the CPU with the reaper, so it waits for the rest of the reaper's slice. That is
+at most 20 timer ticks, the quantum of `RELEASE_PRIORITY`, and mostly at most 10: the raise that
+ends each turn cuts what is left of the slice to the quantum of a strict-priority level
+([syscalls.md](../../core/kernel/docs/syscalls.md) § `SYS_THREAD_SET_PRIORITY`). The few
+instructions at the server's level between two turns can take the tick that ends a slice, which then
+starts another.
 
 **What a client's end waits for.** One thread serves the queue, and each end ahead has one turn
 before the next, so an end behind `k` others makes its first call after `k` turns, and each later
@@ -93,9 +96,9 @@ one after a turn of every other end then queued. A turn has one call that is cut
 before it at most two calls for each capability of the end. How large a tree is does not count, only
 how many ends its owner has queued, which the server bounds by what it promises one client. The
 reaper's CPU time for those calls is its share of the fair class: against threads that never block,
-of levels that sum to `L` on its CPU, 20 parts in `20 + L`, once the strict-priority class leaves
-the CPU. While services keep every CPU, no end is finished, and what the client had stays charged to
-it.
+of levels that sum to `L` on its CPU, about 10 parts in `10 + L`, its slice cut as above, once the
+strict-priority class leaves the CPU. While services keep every CPU, no end is finished, and what
+the client had stays charged to it.
 
 ---
 

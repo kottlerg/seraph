@@ -193,6 +193,46 @@ fn rounds(ctx: &TestContext, done: u64, derivers: usize) -> TestResult
     Ok(())
 }
 
+/// The capabilities of one round when its derivers are released.
+struct Listed
+{
+    /// The copies of the root.
+    ballast: Children,
+    /// Where the derivers' copies go.
+    derived: Children,
+    /// Capabilities the revoke's first call left below the root.
+    left: u32,
+}
+
+/// Derive a source for each deriver from `root`, copy `root` [`BALLAST`] times,
+/// and make the first call of its revoke. A failure can leave sources below
+/// `root`.
+fn list_revoke(ctx: &TestContext, root: u64, derivers: usize) -> Result<Listed, &'static str>
+{
+    for source in SOURCES.iter().take(derivers)
+    {
+        let cap = cap_derive(root, RIGHTS_ALL)
+            .map_err(|_| "stress::revoke_against_derivers: derive a source failed")?;
+        source.store(cap, Ordering::Release);
+    }
+    let ballast = Children::of(ctx, root, BALLAST)?;
+    // The first call frees a whole batch of copies, the newest children first.
+    if cap_revoke(root) != Err(SyscallError::Interrupted as i64)
+    {
+        return Err("stress::revoke_against_derivers: the first call did not leave the revoke");
+    }
+    let sources = u32::try_from(derivers).unwrap_or(u32::MAX);
+    let left = BALLAST.saturating_add(sources).saturating_sub(BATCH);
+    // Room for more derives than the kernel may allow, so that one too many
+    // succeeds and is counted.
+    let derived = Children::with_room(ctx, u64::from(left.saturating_add(BATCH)))?;
+    Ok(Listed {
+        ballast,
+        derived,
+        left,
+    })
+}
+
 /// One round.
 fn round(
     ctx: &TestContext,
@@ -204,23 +244,17 @@ fn round(
     let root = cap_create_notification(ctx.memory_base)
         .map(Owned)
         .map_err(|_| "stress::revoke_against_derivers: create the root failed")?;
-    for source in SOURCES.iter().take(derivers)
+    let listed = list_revoke(ctx, root.0, derivers);
+    if listed.is_err()
     {
-        let cap = cap_derive(root.0, RIGHTS_ALL)
-            .map_err(|_| "stress::revoke_against_derivers: derive a source failed")?;
-        source.store(cap, Ordering::Release);
+        // The sources have no other owner, and no deriver runs yet.
+        syscall::cap_revoke_all(root.0).ok();
     }
-    let ballast = Children::of(ctx, root.0, BALLAST)?;
-    // The first call frees a whole batch of copies, the newest children first.
-    if cap_revoke(root.0) != Err(SyscallError::Interrupted as i64)
-    {
-        return Err("stress::revoke_against_derivers: the first call did not leave the revoke");
-    }
-    let sources = u32::try_from(derivers).unwrap_or(u32::MAX);
-    let left = BALLAST.saturating_add(sources).saturating_sub(BATCH);
-    // Room for more derives than the kernel may allow, so that one too many
-    // succeeds and is counted.
-    let derived = Children::with_room(ctx, u64::from(left.saturating_add(BATCH)))?;
+    let Listed {
+        ballast,
+        derived,
+        left,
+    } = listed?;
     DERIVED_TO.store(derived.cspace(), Ordering::Release);
     DERIVED.store(0, Ordering::Release);
     ROUND.fetch_add(1, Ordering::AcqRel);

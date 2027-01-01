@@ -700,8 +700,9 @@ keep every value in one domain:
 - A stamp that is kept, compared with another CPU's, or converted is a clock value (`clock_now`),
   never a counter value. `current_tick`, `elapsed_us`, the sleep deadlines, the heartbeats and the
   late-tick record all derive from it.
-- A deadline is a clock value. It becomes a counter value where it is written to the timer
-  (`MonotonicClock::counter_at`), and nowhere else.
+- A deadline is a clock value. It becomes a counter value where it is written to the timer, and
+  nowhere else: `MonotonicClock::counter_at` for one still to come, and
+  `MonotonicClock::armed_at` for one that can have passed, whose interrupt then comes at once.
 - A wait that begins and ends with no sleep between (`delay_us`, a rate probe, the first deadline a
   CPU arms) may read the counter itself.
 
@@ -713,12 +714,15 @@ discovered timebase, per
 [platform-requirements.md](../../../docs/platform-requirements.md)).
 
 ```rust
-/// Initialise the per-CPU preemption timer with a `period_us` microsecond
-/// period (BSP), or the per-AP equivalent. Call after `interrupts::init`.
+/// Initialise the preemption timer with a `period_us` microsecond period on the
+/// boot CPU, or start it on any other CPU and after `stop_this_cpu`. Call after this
+/// CPU's `interrupts::init` or `init_ap`.
 pub unsafe fn init(period_us: u64);
 pub unsafe fn init_ap(period_us: u64);
-/// Stop this CPU's timer, a pending tick included, until `init_ap` starts it
-/// again (cpu-stop.md § The stop). Call with interrupts disabled.
+/// Stop this CPU's timer, running or stopped, until `init_ap` starts it again
+/// (cpu-stop.md § The stop). Call with interrupts disabled. It raises no new tick;
+/// one raised before may still be taken where interrupts are enabled, and its handler
+/// arms the timer again.
 pub unsafe fn stop_this_cpu();
 
 /// Make this CPU's next timer interrupt come at clock `due` instead of at the next
@@ -818,6 +822,11 @@ pub unsafe fn establish_memory_types(cpu: u32);
 /// x86-64: the IA32_PAT value every CPU is held to, the power-on layout
 /// (WB, WT, UC-, UC in entries 0 to 3 and again in 4 to 7).
 pub const PAT_LAYOUT: u64 = 0x0007_0406_0007_0406;
+
+/// Write this CPU's dirty cache lines back to memory: an AP before it halts, and the
+/// boot CPU before the machine sleeps. x86-64 runs `wbinvd`; RISC-V does nothing, since
+/// the firmware that stops a hart or suspends the machine keeps memory whole.
+pub fn write_back_caches();
 
 /// The core key of logical CPU `cpu`, called on that CPU: equal for exactly the logical CPUs
 /// that share one core. x86-64 shifts the x2APIC ID right by the SMT level's shift from CPUID

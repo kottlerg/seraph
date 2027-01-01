@@ -2804,14 +2804,14 @@ report below (`--save-logs`).
 
 ```sh
 # Boundary CPU counts, riscv64 (TCG on the 16-core reference host: the 16-hart
-# run, at 1x, takes ~130 s; the 128-hart run ~733 s at 8x hart
+# run, at 1x, takes ~89 s; the 128-hart run ~125 s at 8x hart
 # oversubscription; each budget is for HANG classification, see below):
 T=target/xtask/ktest-timing
 cargo xtask build --arch riscv64
 cargo xtask mkdisk --harness ktest --arch riscv64
-cargo xtask run --arch riscv64 --cpus 16 --suspend --runs 1 --timeout 420 \
+cargo xtask run --arch riscv64 --cpus 16 --suspend --runs 1 --timeout 300 \
     --save-logs $T
-cargo xtask run --arch riscv64 --cpus 128 --suspend --runs 1 --timeout 2220 \
+cargo xtask run --arch riscv64 --cpus 128 --suspend --runs 1 --timeout 660 \
     --save-logs $T
 
 # Release-profile boundary boots, riscv64 (release host runs only, once each;
@@ -2821,26 +2821,26 @@ cargo xtask run --arch riscv64 --cpus 128 --suspend --runs 1 --timeout 2220 \
 # follows a debug-profile build, never the release boots above it):
 cargo xtask build --arch riscv64 --release
 cargo xtask mkdisk --harness ktest --arch riscv64
-cargo xtask run --arch riscv64 --cpus 16 --suspend --runs 1 --timeout 420
-cargo xtask run --arch riscv64 --cpus 128 --suspend --runs 1 --timeout 2220
+cargo xtask run --arch riscv64 --cpus 16 --suspend --runs 1 --timeout 300
+cargo xtask run --arch riscv64 --cpus 128 --suspend --runs 1 --timeout 660
 
 # Boundary CPU counts, x86_64 (KVM on the 16-core reference host: the 16-vCPU
-# run, at 1x, takes ~90 s; the 128-vCPU run, at 8x vCPU oversubscription,
-# ~169 s, since idle vCPUs halt; each budget is for HANG classification, see
+# run, at 1x, takes ~79 s; the 128-vCPU run, at 8x vCPU oversubscription,
+# ~117 s, since idle vCPUs halt; each budget is for HANG classification, see
 # below):
 cargo xtask clean
 cargo xtask build
 cargo xtask mkdisk --harness ktest
-cargo xtask run --arch x86_64 --cpus 16 --suspend --runs 1 --timeout 300 \
+cargo xtask run --arch x86_64 --cpus 16 --suspend --runs 1 --timeout 240 \
     --save-logs $T
-cargo xtask run --arch x86_64 --cpus 128 --suspend --runs 1 --timeout 660 \
+cargo xtask run --arch x86_64 --cpus 128 --suspend --runs 1 --timeout 600 \
     --save-logs $T
 
 # Release-profile boundary boots, x86_64 (release host runs only, as above):
 cargo xtask build --release
 cargo xtask mkdisk --harness ktest
-cargo xtask run --arch x86_64 --cpus 16 --suspend --runs 1 --timeout 300
-cargo xtask run --arch x86_64 --cpus 128 --suspend --runs 1 --timeout 660
+cargo xtask run --arch x86_64 --cpus 16 --suspend --runs 1 --timeout 240
+cargo xtask run --arch x86_64 --cpus 128 --suspend --runs 1 --timeout 600
 
 # Timing report (report only; see below):
 B=xtask/baselines/ktest-timing
@@ -2884,8 +2884,8 @@ per tier and per cell, the wall time between the stamps ktest prints (a cell's s
 the run below them. Across widths it reports, per architecture, the 16- and 128-CPU times, their
 ratio `R`, and `R/F`, the ratio over the width factor `F` (8). Within a width it compares each log
 with the baseline of its architecture and width under `xtask/baselines/ktest-timing/`, whose header
-records the commit and the reference host's CPU, kernel, QEMU, and accelerator settings (KVM's
-module parameters on x86_64), and warns when the host running the comparison differs. A row is
+records the commit and the reference host's CPU, kernel, QEMU, accelerator settings (KVM's module
+parameters on x86_64), and clocksource, and warns when one differs in the comparison. A row is
 flagged when `R/F`, or its ratio to the baseline, exceeds 1.5 and its time exceeds the expected one
 (`F` times the base, or the baseline's) by at least 1 s; the cells are listed by that ratio, highest
 first. Every cell makes the same attempts at both widths, so `R` is the growth of the cell's whole

@@ -120,6 +120,8 @@ pub struct Timing
     pub marker: Option<String>,
     /// The accelerator the trailer names (`kvm`, `tcg`).
     pub accel: Option<String>,
+    /// The clocksource the host kernel kept time on, from the trailer.
+    pub clocksource: Option<String>,
     /// Kernel timer start to ktest's `starting` line.
     pub boot_secs: Option<f64>,
     /// ktest's `starting` line to the log's last stamp.
@@ -405,6 +407,7 @@ impl Scan
             self.timing.cpus = self.trailer.get("cpus").and_then(|v| v.parse().ok());
         }
         self.timing.accel = self.trailer.get("accel").cloned();
+        self.timing.clocksource = self.trailer.get("clocksource").cloned();
         self.timing.wall_secs = self.trailer.get("wall_s").and_then(|v| v.parse().ok());
         self.timing
     }
@@ -890,9 +893,10 @@ impl Baseline
     }
 }
 
-/// Header keys that describe the host and are compared with the current
-/// host's before a baseline comparison.
-pub const HOST_KEYS: [&str; 4] = ["host-cpu", "host-kernel", "qemu", "accel"];
+/// Header keys that describe the host and are compared before a baseline
+/// comparison with the current host's, or, for what the log's trailer records
+/// (the accelerator's name and the clocksource), with the log's.
+pub const HOST_KEYS: [&str; 5] = ["host-cpu", "host-kernel", "qemu", "accel", "clocksource"];
 
 /// Header keys `write_baseline` derives from the timing itself; any others
 /// are passed in `headers`.
@@ -1035,8 +1039,8 @@ pub fn parse_baseline(text: &str) -> Result<Baseline>
     Ok(Baseline { headers, timing })
 }
 
-/// One warning per host key whose value in the baseline differs from the
-/// current host's (`current` holds the same keys).
+/// One warning per host key whose value in the baseline differs from its value
+/// in `current`, the keys of the log compared with it.
 pub fn host_differences(baseline: &Baseline, current: &[(String, String)]) -> Vec<String>
 {
     let mut warnings = Vec::new();
@@ -1049,8 +1053,16 @@ pub fn host_differences(baseline: &Baseline, current: &[(String, String)]) -> Ve
         let then = baseline.header(key);
         if now != then
         {
+            let side = if key == "clocksource"
+            {
+                "the log"
+            }
+            else
+            {
+                "this host"
+            };
             warnings.push(format!(
-                "{key} differs: baseline `{}`, this host `{}`; the comparison is not like for like",
+                "{key} differs: baseline `{}`, {side} `{}`; the comparison is not like for like",
                 then.unwrap_or("-"),
                 now.unwrap_or("-")
             ));
@@ -1313,11 +1325,13 @@ mod tests
     fn the_trailer_supplies_wall_time_and_fills_a_missing_width()
     {
         let text = "[    1.000000] INFO   [ktest] starting\n\
-                    [run] arch=riscv64 cpus=65 accel=tcg run=1 outcome=PASS wall_s=71.250\n";
+                    [run] arch=riscv64 cpus=65 accel=tcg run=1 outcome=PASS wall_s=71.250 \
+                    clocksource=acpi_pm\n";
         let t = parse_log(text).unwrap();
         assert_eq!(t.arch.as_deref(), Some("riscv64"));
         assert_eq!(t.cpus, Some(65));
         assert_eq!(t.accel.as_deref(), Some("tcg"));
+        assert_eq!(t.clocksource.as_deref(), Some("acpi_pm"));
         assert!(close(t.wall_secs.unwrap(), 71.25));
     }
 
@@ -1467,6 +1481,7 @@ mod tests
                 ("host-kernel".to_string(), "Linux 7.3".to_string()),
                 ("host-cpu".to_string(), "cpu".to_string()),
                 ("accel".to_string(), "kvm".to_string()),
+                ("clocksource".to_string(), "tsc".to_string()),
             ],
             timing: Timing::default(),
         };
@@ -1475,6 +1490,11 @@ mod tests
         let warnings = host_differences(&baseline, &now);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].starts_with("qemu differs"));
+        now[0].1 = "11.1.3".to_string();
+        now[4].1 = "acpi_pm".to_string();
+        let warnings = host_differences(&baseline, &now);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("clocksource differs: baseline `tsc`, the log `acpi_pm`"));
         assert_eq!(
             host_differences(&baseline, &baseline.headers),
             [] as [String; 0]

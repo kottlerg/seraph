@@ -797,7 +797,7 @@ Options:
       --base <BASE>            The narrower-width log of a cross-width comparison (requires `--wide`)
       --wide <WIDE>            The wider-width log of a cross-width comparison (requires `--base`)
       --baseline <FILE>        Compare the one LOG against this baseline file (same arch and width)
-      --write-baseline <FILE>  Write the one LOG's timing to this baseline file, with the commit and the host's CPU, kernel, QEMU, and accelerator settings in its header
+      --write-baseline <FILE>  Write the one LOG's timing to this baseline file, with the commit and the host's CPU, kernel, QEMU, accelerator settings, and clocksource in its header
       --commit <COMMIT>        The commit the LOG ran at, recorded by `--write-baseline` [default: HEAD]
       --threshold <THRESHOLD>  Flag a row whose normalised ratio exceeds this (R/F across widths, the plain ratio against a baseline) [default: 1.5]
       --min-secs <MIN_SECS>    Flag a row only when its time exceeds the expected time (F times the base, or the baseline's) by at least this many seconds [default: 1.0]
@@ -814,7 +814,7 @@ Options:
       --base <BASE>            The narrower-width log of a cross-width comparison (requires `--wide`)
       --wide <WIDE>            The wider-width log of a cross-width comparison (requires `--base`)
       --baseline <FILE>        Compare the one LOG against this baseline file (same arch and width)
-      --write-baseline <FILE>  Write the one LOG's timing to this baseline file, with the commit and the host's CPU, kernel, QEMU, and accelerator settings in its header
+      --write-baseline <FILE>  Write the one LOG's timing to this baseline file, with the commit and the host's CPU, kernel, QEMU, accelerator settings, and clocksource in its header
       --commit <COMMIT>        The commit the LOG ran at, recorded by `--write-baseline` [default: HEAD]
       --threshold <THRESHOLD>  Flag a row whose normalised ratio exceeds this (R/F across widths, the plain ratio against a baseline) [default: 1.5]
       --min-secs <MIN_SECS>    Flag a row only when its time exceeds the expected time (F times the base, or the baseline's) by at least this many seconds [default: 1.0]

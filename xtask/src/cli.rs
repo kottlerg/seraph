@@ -1820,7 +1820,8 @@ args! {
         pub baseline: Option<PathBuf>,
 
         /// Write the one LOG's timing to this baseline file, with the commit and
-        /// the host's CPU, kernel, QEMU, and accelerator settings in its header.
+        /// the host's CPU, kernel, QEMU, accelerator settings, and clocksource in
+        /// its header.
         #[arg(long, value_name = "FILE")]
         pub write_baseline: Option<PathBuf>,
 

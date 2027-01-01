@@ -7,10 +7,10 @@
 //! and IMSIC bounds the specification sets, the admission of an APLIC domain
 //! and the location of an interrupt id among the admitted ones, the APLIC
 //! source modes and MSI targets, the IMSIC register count and EID rows, the IPI
-//! message and the claimed identity, and the routed-source word (`aia` drives the controllers with them).
+//! message and the claimed identity, and the routed-source word (`aia` drives the controllers with them);
+//! and the bring-up of a domain over the access to its registers it is given ([`DomainRegisters`]).
 //!
-//! Pure functions of their arguments with no dependency on the rest of the
-//! arch module.
+//! No dependency on the rest of the arch module.
 
 /// Largest APLIC interrupt source the RISC-V Advanced Interrupt Architecture
 /// allows (sources 1..=1023; source 0 is reserved).
@@ -19,6 +19,24 @@ pub(super) const APLIC_MAX_SOURCES: u32 = 1023;
 /// Smallest APLIC domain register window: the 16 KiB of its registers, which
 /// Phase 3 maps. A reported window below it is refused.
 pub(super) const APLIC_MIN_WINDOW: u64 = boot_protocol::layout::APLIC_REGISTERS_SIZE;
+
+/// Domain configuration register.
+const APLIC_DOMAINCFG: u64 = 0x0000;
+
+/// `domaincfg` Interrupt Enable bit.
+const DOMAINCFG_IE: u32 = 1 << 8;
+
+/// `domaincfg` Delivery Mode bit: 1 selects MSI delivery.
+const DOMAINCFG_DM: u32 = 1 << 2;
+
+/// Writing a source number here clears its enable bit.
+pub(super) const APLIC_CLRIENUM: u64 = 0x1FDC;
+
+/// Offset of source `source`'s `sourcecfg` register (sources from 1).
+pub(super) const fn sourcecfg_offset(source: u32) -> u64
+{
+    source as u64 * 4
+}
 
 /// Fewest interrupt identities an IMSIC interrupt file implements (AIA
 /// specification: identities `1..=ids`, `ids` from 63 to 2047).
@@ -92,16 +110,18 @@ pub(super) enum DomainCheck
 
 impl DomainCheck
 {
-    /// Whether the kernel disables a domain this check refuses, by writing 0
-    /// to its `domaincfg`: one refused after its window passed and before
-    /// `bring_up` configured it (`Sources`, `IdSpace`, `Overlap`), which
-    /// the firmware may have left enabled and forwarding into identities the
-    /// kernel hands out. Not one whose window is unchecked (`Window`), nor
-    /// one `bring_up` left disabled (`MsiMode`) or configured with every
-    /// source inactive (`Probe`).
+    /// Whether the kernel disables a domain this check refuses ([`disable`]): one
+    /// whose window passed and that is or can be enabled, by the firmware
+    /// (`Sources`, `IdSpace`, `Overlap`), which may have left it forwarding into
+    /// identities the kernel hands out, or by [`bring_up`] (`Probe`). Not one
+    /// whose window is unchecked (`Window`), nor one [`bring_up`] left disabled
+    /// (`MsiMode`).
     pub(super) const fn disables(self) -> bool
     {
-        matches!(self, Self::Sources | Self::IdSpace | Self::Overlap)
+        matches!(
+            self,
+            Self::Sources | Self::IdSpace | Self::Overlap | Self::Probe
+        )
     }
 
     /// The check's name, as a refusal's log line gives it.
@@ -159,6 +179,82 @@ pub(super) fn admit_domain(
         return Err(DomainCheck::Overlap);
     }
     Ok(domain)
+}
+
+/// The access to the registers of one APLIC domain.
+pub(super) trait DomainRegisters
+{
+    /// Read the register at `offset`.
+    ///
+    /// # Safety
+    /// `offset` names a register of the domain.
+    unsafe fn read(&self, offset: u64) -> u32;
+
+    /// Write `value` to the register at `offset`.
+    ///
+    /// # Safety
+    /// As for [`read`](Self::read).
+    unsafe fn write(&self, offset: u64, value: u32);
+}
+
+/// Put a domain of `sources` sources in MSI delivery mode with every source
+/// disabled and inactive, then enable it; false, with the domain left
+/// disabled, when it does not read back MSI delivery mode.
+///
+/// # Safety
+/// `registers` is a domain with at least `sources` sources, and interrupts are
+/// disabled.
+pub(super) unsafe fn bring_up(registers: &impl DomainRegisters, sources: u32) -> bool
+{
+    // SAFETY: every domain has a `domaincfg`.
+    unsafe { registers.write(APLIC_DOMAINCFG, DOMAINCFG_DM) };
+    for source in 1..=sources
+    {
+        // SAFETY: every domain has a `clrienum`.
+        unsafe { registers.write(APLIC_CLRIENUM, source) };
+        // SAFETY: `source` is one of the domain's (contract).
+        unsafe { registers.write(sourcecfg_offset(source), 0) };
+    }
+    // SAFETY: as for the first `domaincfg` write.
+    unsafe { registers.write(APLIC_DOMAINCFG, DOMAINCFG_IE | DOMAINCFG_DM) };
+    // SAFETY: as for the writes.
+    if unsafe { registers.read(APLIC_DOMAINCFG) } & DOMAINCFG_DM == 0
+    {
+        // SAFETY: as for the writes.
+        unsafe { disable(registers) };
+        return false;
+    }
+    true
+}
+
+/// Disable a domain, whatever state it is in: it then forwards nothing.
+///
+/// # Safety
+/// `registers` is a domain's.
+pub(super) unsafe fn disable(registers: &impl DomainRegisters)
+{
+    // SAFETY: every domain has a `domaincfg`.
+    unsafe { registers.write(APLIC_DOMAINCFG, 0) };
+}
+
+/// Give a domain that kept its place at boot the state it had there, on the wake from
+/// a sleep that may have lost it or left anything in its registers: brought up
+/// ([`bring_up`]) with `sources` sources, or disabled where the boot probe refused
+/// it, which `sources` 0 says. False when a usable one does not take MSI delivery
+/// mode.
+///
+/// # Safety
+/// As for [`bring_up`].
+pub(super) unsafe fn bring_back(registers: &impl DomainRegisters, sources: u32) -> bool
+{
+    if sources == 0
+    {
+        // SAFETY: the caller's contract is the callee's.
+        unsafe { disable(registers) };
+        return true;
+    }
+    // SAFETY: the caller's contract is the callee's.
+    unsafe { bring_up(registers, sources) }
 }
 
 /// The number of the `count` domains `domain(0..count)`, sorted by `gsi_base`,
@@ -370,6 +466,8 @@ impl SourceRoute
 #[cfg(test)]
 mod tests
 {
+    use core::cell::{Cell, RefCell};
+
     use super::*;
 
     // Defect caught: a trigger or polarity bit read wrongly, so a level line
@@ -423,8 +521,8 @@ mod tests
     }
 
     // Defect caught: a domain refused after its window check was left as the
-    // firmware left it, possibly enabled and forwarding into identities the
-    // kernel hands out to other lines.
+    // firmware left it, or, by the probe, as the bring-up did, enabled and able to
+    // forward into identities the kernel hands out to other lines.
     #[test]
     fn a_domain_refused_past_its_window_is_disabled()
     {
@@ -437,7 +535,83 @@ mod tests
             DomainCheck::Probe,
         ]
         .map(DomainCheck::disables);
-        assert_eq!(disabled, [false, true, true, true, false, false]);
+        assert_eq!(disabled, [false, true, true, true, false, true]);
+    }
+
+    /// A domain of `SOURCES` sources as a sleep can leave it: every source active and
+    /// enabled, the domain enabled.
+    struct Registers
+    {
+        /// `domaincfg`, and the bits of it a write sets.
+        config: Cell<u32>,
+        writable: u32,
+        /// `sourcecfg` and the enable bit of each source, from source 1.
+        sources: RefCell<[(u32, bool); SOURCES as usize]>,
+    }
+
+    const SOURCES: u32 = 7;
+
+    impl Registers
+    {
+        fn left_over(writable: u32) -> Self
+        {
+            Self {
+                config: Cell::new(DOMAINCFG_IE),
+                writable,
+                sources: RefCell::new([(6, true); SOURCES as usize]),
+            }
+        }
+    }
+
+    impl DomainRegisters for Registers
+    {
+        unsafe fn read(&self, offset: u64) -> u32
+        {
+            assert_eq!(offset, APLIC_DOMAINCFG);
+            self.config.get()
+        }
+
+        unsafe fn write(&self, offset: u64, value: u32)
+        {
+            let mut sources = self.sources.borrow_mut();
+            match offset
+            {
+                APLIC_DOMAINCFG => self.config.set(value & self.writable),
+                APLIC_CLRIENUM => sources[value as usize - 1].1 = false,
+                _ => sources[usize::try_from(offset / 4).unwrap() - 1].0 = value,
+            }
+            // A source active and enabled in an enabled domain of MSI delivery forwards
+            // to whatever its `target` was left at.
+            let forwards = self.config.get() == DOMAINCFG_IE | DOMAINCFG_DM
+                && sources.iter().any(|&(mode, enabled)| mode != 0 && enabled);
+            assert!(
+                !forwards,
+                "a source forwards after the write at {offset:#x}"
+            );
+        }
+    }
+
+    // Defect caught: a domain the boot probe refused enabled again at a wake with the
+    // sources the sleep left in it, which then forward into identities the kernel gave
+    // to other lines, or a wake ended because such a domain does not take MSI delivery.
+    #[test]
+    fn a_wake_disables_a_refused_domain_and_brings_a_usable_one_up_quiet()
+    {
+        // A domain that takes MSI delivery, and one whose Delivery Mode bit reads 0.
+        for (writable, comes_up) in [(DOMAINCFG_IE | DOMAINCFG_DM, true), (DOMAINCFG_IE, false)]
+        {
+            let refused = Registers::left_over(writable);
+            // SAFETY: a fake domain, with no source named.
+            assert!(unsafe { bring_back(&refused, 0) }, "writable={writable:#x}");
+            assert_eq!(refused.config.get(), 0, "writable={writable:#x}");
+
+            let usable = Registers::left_over(writable);
+            // SAFETY: a fake domain of SOURCES sources.
+            assert_eq!(unsafe { bring_back(&usable, SOURCES) }, comes_up);
+            let config = if comes_up { writable } else { 0 };
+            assert_eq!(usable.config.get(), config, "writable={writable:#x}");
+            assert_eq!(*usable.sources.borrow(), [(0, false); SOURCES as usize]);
+        }
     }
 
     // Defect caught: an APLIC domain admitted with a source count outside the

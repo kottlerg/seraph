@@ -2734,7 +2734,10 @@ bound. What each detector depends on:
   (`watched_ticks`, host-tested): one tick when the BSP ticks each period, and the length of the
   interval when it did not. How late the host delivered the interrupt is not counted, so the counter
   runs slow when the host starves the BSP, and the all-idle threshold and the scans' cadence stretch
-  with it.
+  with it. A dispatch can also restart the stopped tick with its deadline past already and its
+  interrupt not taken ([scheduler.md](scheduler.md) § Late Ticks). The restart then moves the entry
+  the next advance counts from on by the time past that deadline (`idle_tick::restart`), so the
+  counter leaves that time out too.
 - *The scans' cadence* (2 and 3) is a due time in that counter (`scan_due`), since a counter that
   moves by more than one can pass any single value.
 - *A pass or a sweep under way* (1 above 128 CPUs, and 2) moves on one step per timer interrupt of

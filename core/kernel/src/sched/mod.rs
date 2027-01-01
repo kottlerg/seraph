@@ -463,14 +463,17 @@ fn last_non_idle_tick(cpu: usize) -> Option<&'static core::sync::atomic::AtomicU
 /// host starves the guest.
 static WATCHDOG_TICK_COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// The clock (`timer::clock_now`) when the BSP's previous timer interrupt entered,
-/// 0 before the first one that ran the watchdog. Written and read only by the
-/// BSP's `watchdog_tick_and_check`: Relaxed.
+/// The clock (`timer::clock_now`) from which the BSP's next timer interrupt measures
+/// the counter's advance: when the previous one entered, moved on by the time a
+/// restart of a stopped tick came past its deadline ([`watchdog_skip`]); 0 before
+/// the first one that ran the watchdog. Written and read only by the BSP with
+/// interrupts disabled, in `watchdog_tick_and_check` and `watchdog_skip`: Relaxed.
 #[cfg(not(test))]
 static WATCHDOG_LAST_ENTRY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The value of [`WATCHDOG_TICK_COUNTER`] from which the next owed-wake pass and
-/// AP-silence scan are due ([`scan_due`]). Accessed as [`WATCHDOG_LAST_ENTRY`] is.
+/// AP-silence scan are due ([`scan_due`]). Written and read only by the BSP's
+/// `watchdog_tick_and_check`: Relaxed.
 #[cfg(not(test))]
 static DETECTOR_SCAN_DUE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -505,6 +508,36 @@ fn periods_armed(last: u64, times: late_tick::TickTimes) -> u64
         .checked_div(times.period)
         .unwrap_or(1)
         .max(1)
+}
+
+/// Where the watchdog measures its counter's next advance from, `last` before, when a
+/// restart of the tick came `past` the deadline of the stopped one: that much later,
+/// so the next interrupt adds the time both deadlines were armed for and not the time
+/// between them, in which the host held the first interrupt back. 0, which is no
+/// time to measure from, stays.
+#[inline]
+const fn measured_from(last: u64, past: u64) -> u64
+{
+    if last == 0
+    {
+        return 0;
+    }
+    last.saturating_add(past)
+}
+
+/// Keep `past`, the clock units by which the restart of this CPU's stopped tick came
+/// past its deadline, out of the watchdog's counter, if this CPU is the BSP. Called
+/// with interrupts disabled ([`idle_tick::restart`]).
+#[cfg(not(test))]
+#[cold]
+fn watchdog_skip(past: u64)
+{
+    use core::sync::atomic::Ordering::Relaxed;
+    if crate::arch::current::cpu::current_cpu() == 0
+    {
+        let last = WATCHDOG_LAST_ENTRY.load(Relaxed);
+        WATCHDOG_LAST_ENTRY.store(measured_from(last, past), Relaxed);
+    }
 }
 
 /// Whether a scan due from `due` is to run at `now`, both values of
@@ -12246,7 +12279,7 @@ mod watchdog_time_tests
     use super::{
         ALL_IDLE_STALL_MS, AllIdleSweep, DETECTOR_SCAN_INTERVAL_MS, LONGEST_IDLE_MS,
         WATCHDOG_THRESHOLD_SECONDS, WEDGE_GRACE_SECONDS, all_idle_tick, hardlockup,
-        heartbeat_stalled, late_tick::TickTimes, scan_due, watched_ticks,
+        heartbeat_stalled, late_tick::TickTimes, measured_from, scan_due, watched_ticks,
     };
 
     /// The heartbeat checks' grace in ticks of the 1 ms period, on a boot of fewer
@@ -12294,6 +12327,31 @@ mod watchdog_time_tests
         // was stopped, however long ago the one before it was.
         assert_eq!(step(0, 4_000_000, 4_000_010), 1);
         assert_eq!(step(LAST, 0, 90_000_000), 1);
+    }
+
+    // The defect caught: an overdue tick that another interrupt came before. The
+    // dispatch of the thread it brought restarts the tick, and the next tick then
+    // counted the time the host held the first one back.
+    #[test]
+    fn a_restart_past_its_deadline_adds_no_time_the_host_held_back()
+    {
+        const PERIOD: u64 = 1_000;
+        const LAST: u64 = 100_300;
+        // A longest idle interval, and the restart `late` past its end.
+        let counted = |last, late| {
+            let now = LAST + 500 * PERIOD + late;
+            let times = TickTimes {
+                entry: now + PERIOD + 20,
+                due: now + PERIOD,
+                period: PERIOD,
+            };
+            watched_ticks(measured_from(last, late), times)
+        };
+        assert_eq!(counted(LAST, 0), 501);
+        assert_eq!(counted(LAST, 400), 501);
+        assert_eq!(counted(LAST, 90_000 * PERIOD), 501);
+        // Before the first interrupt there is nothing to measure.
+        assert_eq!(counted(0, 90_000 * PERIOD), 1);
     }
 
     /// The counter values at which the scans run, over `steps` of the counter.

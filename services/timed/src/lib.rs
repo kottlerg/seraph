@@ -48,9 +48,15 @@ impl Reading
     /// the time asleep.
     fn is_void(self, uptime: &impl Uptime) -> bool
     {
-        let woke = uptime.woke_at();
-        woke != 0 && woke >= self.since
+        slept_since(self.since, uptime)
     }
+}
+
+/// Whether the machine has slept since the uptime `since`.
+fn slept_since(since: u64, uptime: &impl Uptime) -> bool
+{
+    let woke = uptime.woke_at();
+    woke != 0 && woke >= since
 }
 
 /// Read the clock with `read`, which gives its time in microseconds since the
@@ -101,7 +107,7 @@ pub type Outcome = Result<Reading, u64>;
 
 /// What timed knows of the wall clock. The thread that reads the RTC takes an
 /// order for each read, so that however long devmgr or the RTC's driver keeps
-/// it, timed serves.
+/// it, timed waits no longer than it chose to.
 pub struct Clock
 {
     orders: Sender<()>,
@@ -178,13 +184,19 @@ impl Clock
     /// timed has none: never one worked out before the last sleep.
     ///
     /// The first call after a sleep orders a read and waits at most `bound` for
-    /// it. The call after that does not wait, and neither does one that finds
-    /// the last order failed: it orders another once [`RETRY_US`] have passed.
+    /// it, whether the last order gave a reading or failed. The call after that
+    /// does not wait, and neither does one that finds the last order failed since
+    /// the sleep: it orders another once [`RETRY_US`] have passed.
     pub fn wall_time(&mut self, uptime: &impl Uptime, bound: Duration) -> Option<u64>
     {
         self.wait(Duration::ZERO);
-        if let State::Known(reading) = self.state
-            && reading.is_void(uptime)
+        let void = match self.state
+        {
+            State::Known(reading) => reading.is_void(uptime),
+            State::Failed(at) => slept_since(at, uptime),
+            State::Ordered | State::Gone => false,
+        };
+        if void
         {
             self.order();
             self.wait(bound);
@@ -460,6 +472,26 @@ mod tests
             clock.wall_time(&machine, Duration::ZERO),
             Some(machine.wall())
         );
+    }
+
+    // Defect caught: a failure from before a sleep held against the clock after it,
+    // whose first request is then refused without a read.
+    #[test]
+    fn a_sleep_has_a_failed_clock_read_again_at_once()
+    {
+        let machine = Machine::at(100);
+        let (mut clock, taken, give) = clock();
+        give.send(Err(machine.now())).unwrap();
+        assert_eq!(clock.wall_time(&machine, Duration::ZERO), None);
+        assert!(taken.try_recv().is_err(), "before the pause has passed");
+        machine.run(10);
+        machine.sleep(30_000_000);
+        give.send(Ok(read(&machine))).unwrap();
+        assert_eq!(
+            clock.wall_time(&machine, Duration::MAX),
+            Some(machine.wall())
+        );
+        taken.try_recv().expect("a read is ordered");
     }
 
     // Defect caught: a wait for a thread that could not be had.

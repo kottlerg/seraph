@@ -418,12 +418,12 @@ bound of that `RESUME` is treated as in § Failure after the wake.
   until the driver serves again, whether the machine slept or the phase was aborted. swapd is one,
   so from the `SUSPEND` of the swap disk's driver to its `RESUME` no page is written to disk, and a
   process that touches a page on disk waits until the page is read after that `RESUME`. timed is
-  another, of the `rtc` driver: it reads the clock on a thread of its own, so it serves meanwhile,
-  and reads it again when the driver held the read, since the time then says nothing of when it was
-  read. vfsd bounds its own calls to a `block` driver (`BLK_ANSWER_TIMEOUT_MS`, 60 s), and
-  `virtio-blk` answers them throughout the phase, so the bound tells a failed driver from a held
-  one: a partition is registered and retired as ever, and a read of a partition table is answered
-  that the disk serves no transfer yet.
+  another, of the `rtc` driver: it reads the clock on a thread of its own, so a held read holds
+  timed's own clients for a minute at most (`CLOCK_WAIT`), and it reads the clock again after one,
+  since the time then says nothing of when it was read. vfsd bounds its own calls to a `block`
+  driver (`BLK_ANSWER_TIMEOUT_MS`, 60 s), and `virtio-blk` answers them throughout the phase, so the
+  bound tells a failed driver from a held one: a partition is registered and retired as ever, and a
+  read of a partition table is answered that the disk serves no transfer yet.
 - **entropyd** bounds each read of an `hwrng` driver (`READ_TIMEOUT_MS`, 2 s), so that one that
   never answers keeps it from no other. A read that the `tpm` driver holds ends at that bound and
   gives nothing, as one of a failed driver does, and the next pass asks again

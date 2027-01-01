@@ -113,7 +113,7 @@ monotonic time since.
 
 The kernel's monotonic clock stands while the machine sleeps, so an offset from before a sleep lacks
 the time asleep ([docs/power-management.md](../../docs/power-management.md) § The Monotonic Clock).
-Before each answer timed compares the uptime at which its clock was read with
+Before each answer timed compares the uptime at which its clock was read, or the read failed, with
 `system_info(WokeAtUs)`, the uptime of the last wake. When the machine has slept since, it has steps
 2 to 5 of § Startup Sequence taken again, and the request waits for them at most `CLOCK_WAIT`, as
 the requests behind it do. Past that bound they are answered `WALL_CLOCK_UNAVAILABLE` until the

@@ -954,9 +954,15 @@ service executes as built, since procmgr verified it.
   level](../shared/cap-reaper/README.md#the-level)). In procmgr threads of its own do so, at the
   same level: below the capability of an exited thread a debugger attached to, one call in each
   process's turn, and below those of a crash service that is gone, to their end, for which a new
-  registration of a crash service waits at most 1 s. A process that declares itself undebuggable
-  while a debugger holds its threads' capabilities takes one of procmgr's four workers for 16 calls
-  a request, and itself waits for as many requests as the debugger's copies make. A program that
+  registration of a crash service waits at most 1 s. Below the grants an ended process took through
+  a charge-only node handle memmgr makes the calls, at its own level, a bounded number for each
+  request of procmgr's. Between two requests, for these as for the rest of that process's memory,
+  procmgr's thread goes down to the same level, and yields there after each 20 ms, a fair thread's
+  slice. So a service below waits for one request at a time, and a fair thread for a slice
+  ([procmgr's README](../services/procmgr/README.md#process-ends) § Process Ends). A process that
+  declares itself undebuggable while a debugger holds its threads' capabilities takes one of
+  procmgr's four workers for 16 calls a request, and itself waits for as many requests as the
+  debugger's copies make. A program that
   wrote a file makes one call when it closes it, for the page it lent the filesystem driver. Where
   the driver kept more than that call ends, or a mapping, the page stays charged to the program
   until the driver has dropped it ([ruststd README](../runtime/ruststd/README.md#file-write-frames)

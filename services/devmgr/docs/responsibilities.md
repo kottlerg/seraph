@@ -947,8 +947,8 @@ declares no reset and no DMA, so neither a reset nor a DMA release runs there. E
 phase has the `test-dma` fixture, bound to QEMU's `edu` device and declaring no reset, exit
 (`ipc::test_dma_labels::FIXTURE_EXIT`), and devmgr withdraws it on its death, so step 2 and the hold
 of step 7 run. svctest holds copies of the fixture's register and interrupt caps from which it
-derived 600 more of each, so their ends outlast devmgr's first call and the withdrawal is under way
-until the reaper has done the rest: behind an IOMMU the block lets `RELEASE_HOLD` return the
+derived 16384 more of each, so their ends outlast devmgr's first call and the withdrawal is under
+way until the reaper has done the rest: behind an IOMMU the block lets `RELEASE_HOLD` return the
 fixture's memory, and without one its reset is never confirmed, so the memory stays quarantined.
 Every svctest boot runs it on live drivers too: its `devmgr_sleep` phase has devmgr withdraw the
 serial, virtio-input and virtio-rng drivers for a sleep, the last two DMA-capable, and the

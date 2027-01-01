@@ -553,9 +553,13 @@ of the process whose zero was running when it died holds the entry until that
 zero ends and the grant's runs are back in the
 pool, at most about a second (`GRANT_REPLY_PAGES`, § Label 1), with
 `TEARDOWN_WAIT` the reply meanwhile. procmgr repeats the call, and an
-interrupted one, until `data[0]` is `0`, at once after `TEARDOWN_MORE` and
-after a pause of `TEARDOWN_WAIT_PAUSE_MS` (1 ms) after `TEARDOWN_WAIT`, so
-its reply still means the memory is back.
+interrupted one, until `data[0]` is `0`. After `TEARDOWN_MORE` it first gives
+way in the fair class ([procmgr's README](../../procmgr/README.md#process-ends)
+§ Process Ends, memmgr's part), so a process however large keeps a service of a
+lower level from a CPU for one call at a time, and a fair thread for a slice. It
+calls after a pause of
+`TEARDOWN_WAIT_PAUSE_MS` (1 ms) after `TEARDOWN_WAIT`, so its reply still
+means the memory is back.
 
 **When procmgr sends it.** procmgr sends `PROCESS_DIED` after its teardown of
 the process, except for a started process created with

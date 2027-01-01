@@ -110,9 +110,15 @@ pages of [`iommu-store`](../store/README.md). The split, and devmgr's side of it
 
 The receive loop and the poll loop reach the one service through a lock the driver supplies, held
 for one request or one poll. Under it a request that needs table pages the store lacks takes them
-from memmgr, a heap allocation may grow the heap (a memmgr call too), and a failure path may log;
-the poll waits those calls out, and no call into devmgr is made under the lock. Everything but the
-two loops is host-tested over a fake backend.
+from memmgr, and a heap allocation may grow the heap (a memmgr call too); the poll waits those calls
+out, and no call into devmgr is made under the lock. A line the backend or its store logs comes
+under the lock and before the reply, so each driver starts its log sender at its start
+(`std::os::seraph::log::send_from_thread`,
+[runtime/ruststd/README.md](../../../../runtime/ruststd/README.md#log-sender) § Log sender): the
+line is queued, and no reply waits on logd. A driver whose sender cannot be started sends its lines
+as it logs them, warned once. A setup failure ends the driver through `std::process::exit`, which
+drains the sender first ([docs/supervision.md](../../../../docs/supervision.md#setup-failure)
+§ Setup Failure). Everything but the two loops is host-tested over a fake backend.
 
 ---
 

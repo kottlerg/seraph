@@ -312,28 +312,34 @@ below it runs again, logd included. virtio-rng and virtio-input, and a VirtIO dr
 buffer cannot be mapped for its device (`virtio_core::dma::map_or_exit`), log the reason and end the
 whole process with the voluntary exit code `EXIT_SETUP_FAILED` (`0x0F11`) through
 `ipc::setup_failure::exit`, which is `SYS_ASPACE_EXIT` from whichever thread fails, so a thread
-already started ends with the rest. devmgr, vfsd, sessiond, fatfs and virtio-blk, whose lines a log
-sender thread sends, log the reason and end with the same code through `std::process::exit`, which
-drains the sender first. The line comes first, at the level [logd IPC interface §
-Levels](../services/logd/docs/ipc-interface.md#levels) gives a fatal line, since the exit cannot
-log. A process that ends is one its supervisor can act on, and its end releases its endpoints' last
-Receive right, so a call to it fails `NoReceiver` instead of waiting unreceived (§ Core Set and
-System Death). init's own setup failures end in its logged halt, and svcmgr's by a fault (a
-privileged halt instruction from user mode, `halt_loop` in `services/svcmgr/src/main.rs`), which
-comes before it starts its log sender, so the line is sent first.
+already started ends with the rest. devmgr, vfsd, sessiond, fatfs, virtio-blk and the IOMMU drivers,
+whose lines a log sender thread sends, log the reason and end with the same code through
+`std::process::exit`, which drains the sender first. The line comes first, at the level [logd IPC
+interface § Levels](../services/logd/docs/ipc-interface.md#levels) gives a fatal line, since the
+exit cannot log. A process that ends is one its supervisor can act on, and its end releases its
+endpoints' last Receive right, so a call to it fails `NoReceiver` instead of waiting unreceived (§
+Core Set and System Death). init's own setup failures end in its logged halt, and svcmgr's by a
+fault (a privileged halt instruction from user mode, `halt_loop` in `services/svcmgr/src/main.rs`),
+which comes before it starts its log sender, so the line is sent first.
 
 The code is voluntary, so a supervisor restarts the process for it only where its policy restarts
 a clean exit: devmgr restarts no driver that exited ([devmgr § Driver
-Restart](../services/devmgr/docs/responsibilities.md#driver-restart)), and svcmgr restarts no
-voluntary exit of a `restart = never` or `restart = on_failure` service, but restarts a
-`restart = always` one, into the same failure, until its restart budget is spent, and then routes
-it as a permanent death ([Restart Protocol § Decision
+Restart](../services/devmgr/docs/responsibilities.md#driver-restart)), apart from an IOMMU driver
+that fails its setup in a restart or after a sleep (below), and svcmgr restarts no voluntary exit
+of a `restart = never` or `restart = on_failure` service, but restarts a `restart = always` one,
+into the same failure, until its restart budget is spent, and then routes it as a permanent death
+([Restart Protocol § Decision
 tree](../services/svcmgr/docs/restart-protocol.md#decision-tree)). What follows the exit depends on
 who observes the process:
 
 - **A driver**: devmgr takes the death from its death queues, withdraws the device and leaves it
   without a driver, logged, as it does any driver that dies before its batch settles, and does not
   restart it.
+- **An IOMMU driver**: devmgr sees that the instance did not report ready, and does not read its
+  exit code. At boot it starts no other and withdraws no device: DMA runs unconfined, or, where the
+  boot-time policy requires confinement, every DMA-capable device is refused. In a restart, or
+  after a sleep, the next attempt follows within the restart budget
+  ([device-management.md](device-management.md#iommu-driver-restart) § IOMMU Driver Restart).
 - **devmgr**: every setup failure of devmgr comes before its registry serves, so before the
   handover, and no supervisor reads it. A failure before its bootstrap rounds end is a death init
   sees, which init logs as `FATAL: devmgr died in bootstrap, exit reason 0xf11` before its logged

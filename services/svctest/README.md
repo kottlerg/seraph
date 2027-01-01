@@ -1737,11 +1737,12 @@ device the phase is skipped. The DMA mapping bound phase (`devmgr_dma_mapping_bo
 sends `DMA_MAP` of one page through the copy of the fixture's DMA endpoint the DMA gate phase uses
 until devmgr refuses `TOO_MANY_MAPPINGS`, at the bound for one device (`MAX_MAPPINGS_PER_DEVICE`) on
 top of the fixture's own, and withdraws each mapping. The no-answer phase
-(`devmgr_iommu_no_answer`), after it, attaches to the IOMMU driver and suspends its threads, so it
-answers nothing and does not die, and asks for the DMA probe: devmgr must destroy the driver at its
-answer bound (`iommu_labels::IOMMU_ANSWER_TIMEOUT_MS`, 30 s), restart it, and serve the probe's
-mapping on the new instance, under another badge, with the MSI still delivered. Without an IOMMU
-confining the device both are skipped. The MSI release phase takes a copy of the fixture's
+(`devmgr_iommu_no_answer`), after it, attaches to the IOMMU driver, whose threads must be its
+receive loop, its log sender and its fault poll, and suspends them, so it answers nothing and does
+not die, and asks for the DMA probe: devmgr must destroy the driver at its answer bound
+(`iommu_labels::IOMMU_ANSWER_TIMEOUT_MS`, 30 s), restart it, and serve the probe's mapping on the
+new instance, under another badge, with the MSI still delivered. Without an IOMMU confining the
+device both are skipped. The MSI release phase takes a copy of the fixture's
 `Interrupt` cap (`INTERRUPT_COPY`) and of its registers' `Mmio` cap (`REGISTERS_COPY`), derives over
 600 more from each, more than two calls of `SYS_CAP_REVOKE` end, and sends `FIXTURE_EXIT`, after
 which the fixture leaves its interrupt raised and exits; the phase polls `caps[9]` until devmgr

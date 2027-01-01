@@ -122,9 +122,11 @@ pub const MAP_MSI: u64 = 8;
 /// remapping table devmgr allocates and keeps for the boot and every unit
 /// shares: with it on, an interrupt message reaches a CPU only through a
 /// table entry [`REMAP_SET`] made, and one in the compatibility format is
-/// blocked. devmgr sends it once, before any interrupt source exists, and
-/// turns remapping off again with it when the kernel does not take the
-/// remappable formats. A restarted driver finds remapping on from the
+/// blocked. devmgr sends it before any interrupt source exists, turns
+/// remapping off again with it when the kernel does not take the
+/// remappable formats, and sends it again, with the table it keeps, in its
+/// replay to a driver it restarted or whose units a system sleep reset. A
+/// restarted driver that adopted its units finds remapping on from the
 /// table and adopts it as it stands, interrupts still delivered through
 /// its entries, for a request made before its [`COMMIT`]; one made after,
 /// the boot's first when the earlier instance died before it, sets a new
@@ -132,14 +134,22 @@ pub const MAP_MSI: u64 = 8;
 /// devmgr then sets no table up again, and the restarted driver's
 /// [`COMMIT`] turns remapping off.
 ///
+/// A driver that sets its units up from nothing after a sleep
+/// (`driver_binding::resources::FLAG_REBUILD`) adopts no table: no unit
+/// remaps, and the table still holds the entries of before the sleep. It
+/// empties the table, points every unit at it and turns remapping on, as
+/// for the boot's request, and devmgr's replay then makes each live
+/// source's entry again.
+///
 /// Request: `data[0]` = the table's entries, a power of two from 2 to
 /// [`MAX_REMAP_ENTRIES`], or 0 to turn remapping off; `data[1]` = 1 to
 /// ask for 32-bit destinations, 0 for 8-bit ones; `caps[0]` = a Memory
 /// cap on the table, physically contiguous, zeroed when devmgr allocated
-/// it, and of at least 16 bytes an entry, which the driver keeps; none
-/// when turning remapping off, which covers a restarted driver's units
-/// too. Reply: label `SUCCESS` with `data[0]` = 1 when the destinations
-/// are 32-bit, 0 when they are 8-bit; or an error code.
+/// it (so for the boot's request alone), and of at least 16 bytes an entry,
+/// which the driver keeps; none when turning remapping off, which covers a
+/// restarted driver's units too. Reply: label `SUCCESS` with `data[0]` = 1
+/// when the destinations are 32-bit, 0 when they are 8-bit; or an error
+/// code.
 /// `HARDWARE_TIMEOUT`: a unit did not complete a command, one that
 /// turns remapping off included, now or in an earlier remapping
 /// request; any unit may still remap from the table, and block every
@@ -149,8 +159,8 @@ pub const MAP_MSI: u64 = 8;
 /// short table cap, a table already set up, units that translate more
 /// than one PCI segment (an entry names its requester by a source ID
 /// with no segment), an IOMMU family or unit that does not remap
-/// interrupts, or a restarted driver, before its [`COMMIT`], whose units
-/// do not remap from the table given.
+/// interrupts, or a restarted driver that adopted its units, before its
+/// [`COMMIT`], whose units do not remap from the table given.
 pub const REMAP_SETUP: u64 = 9;
 /// Make one entry of the remapping table deliver to a CPU's vector for
 /// one requester, replacing what it held; the reply follows the

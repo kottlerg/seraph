@@ -232,8 +232,9 @@ serves one at a time, and gives one up only after 50 s.
   their queues, and goes on answering its service endpoint, on which vfsd bounds its wait ([its
   README](../services/drivers/virtio/blk/README.md) § System Sleep).
 - **`RESUME`** sets the device up from nothing and serves again. After a `SUSPEND` that was refused
-  it only serves, and without a `SUSPEND` before it, it does nothing and succeeds, so devmgr can
-  send it whatever became of the `SUSPEND`.
+  it only serves, unless the refused request left the device down, which it then sets up too, and
+  without a `SUSPEND` before it, it does nothing and succeeds, so devmgr can send it whatever became
+  of the `SUSPEND`.
 
 ### Before the sleep
 

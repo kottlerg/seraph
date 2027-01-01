@@ -473,7 +473,8 @@ impl Explorer
     }
 
     /// Ask for another order wherever `cpu`'s pending step races one already
-    /// taken.
+    /// taken: for `cpu` before that step, or, where `cpu` cannot run there or
+    /// another run has every order in which it goes first, for every CPU that can.
     fn ask_for_other_orders(&mut self, cpu: usize)
     {
         let Some(op) = self.pending[cpu]
@@ -492,14 +493,20 @@ impl Explorer
             return;
         };
         if let Node::Step {
-            enabled, wanted, ..
+            enabled,
+            wanted,
+            asleep,
+            ..
         } = &mut self.nodes[race.node]
         {
-            *wanted |= if *enabled & bit(cpu) != 0
+            let can = *enabled & bit(cpu) != 0;
+            // One that is asleep only since it was tried here is wanted already.
+            let slept = *wanted & bit(cpu) == 0 && asleep.iter().any(|(c, _)| *c == cpu);
+            *wanted |= if can && !slept
             {
                 bit(cpu)
             }
-            else if op.kind == Kind::Await
+            else if !can && op.kind == Kind::Await
             {
                 // The hold made what the step waits for.
                 0
@@ -837,5 +844,90 @@ pub fn explore(world: &'static World, runs: Runs, mut run: impl FnMut()) -> usiz
             return runs;
         }
         assert!(runs < most, "more than {most} runs");
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::{CPUS, Explorer, Kind, Runs, World, explore, idle, touch};
+    use crate::host::Actor;
+    use crate::sync::Spinlock;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    /// The objects each CPU writes, in its order.
+    type Writes = [Vec<usize>; CPUS];
+    /// The CPUs that wrote each of the two objects, in the order they did.
+    type Order = [Vec<usize>; 2];
+
+    /// Every order of the writes of `left`, after those in `order`.
+    fn orders_of(left: &Writes, order: &Order, all: &mut HashSet<Order>)
+    {
+        if left.iter().all(Vec::is_empty)
+        {
+            all.insert(order.clone());
+        }
+        for cpu in 0..CPUS
+        {
+            let (mut left, mut order) = (left.clone(), order.clone());
+            if !left[cpu].is_empty()
+            {
+                let object = left[cpu].remove(0);
+                order[object].push(cpu);
+                orders_of(&left, &order, all);
+            }
+        }
+    }
+
+    // Defect guarded: a race asked for an order that the sleep set of its node
+    // already held, and for no other, so the orders that needed another CPU's step
+    // first were run in no run of an exploration that says it runs every order.
+    #[test]
+    fn every_order_of_the_conflicting_steps_is_run()
+    {
+        static IDLE: [Spinlock; CPUS] = [const { Spinlock::new() }; CPUS];
+        let world = World::enter(CPUS);
+        let most_two: Vec<Vec<usize>> = [&[][..], &[0], &[1], &[0, 0], &[0, 1], &[1, 0], &[1, 1]]
+            .iter()
+            .map(|writes| writes.to_vec())
+            .collect();
+        for of_first in &most_two
+        {
+            for of_second in &most_two
+            {
+                for of_third in &most_two
+                {
+                    let writes = [of_first.clone(), of_second.clone(), of_third.clone()];
+                    let mut all = HashSet::new();
+                    orders_of(&writes, &Order::default(), &mut all);
+                    let mut met = HashSet::new();
+                    *world.explorer() = Explorer::default();
+                    explore(world, Runs::Every(1000), || {
+                        world.begin(&[]);
+                        let order = Arc::new(Mutex::new(Order::default()));
+                        let actors = (0..CPUS).map(|cpu| {
+                            let (own, order) = (writes[cpu].clone(), Arc::clone(&order));
+                            Actor {
+                                tcb: core::ptr::null_mut(),
+                                on: Some(cpu),
+                                program: Box::new(move || {
+                                    for object in own
+                                    {
+                                        touch(object + 1, Kind::Store);
+                                        order.lock().expect("no CPU panics")[object].push(cpu);
+                                    }
+                                    idle(cpu, &IDLE[cpu]);
+                                }),
+                            }
+                        });
+                        world.run(actors.collect(), || {
+                            met.insert(order.lock().expect("no CPU panics").clone());
+                        });
+                    });
+                    assert_eq!(met, all, "the CPUs write {writes:?}");
+                }
+            }
+        }
     }
 }

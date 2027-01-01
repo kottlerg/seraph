@@ -18,9 +18,10 @@
 //! It then checks the two deaths with a child each: a `charge-holder`
 //! ([`charge_holder_main`]) that takes a grant charged to the phase's node,
 //! lends the phase a copy of it, from which the phase derives many more, and
-//! exits holding it, whose death ends every copy and returns the charge; and a
-//! child created
-//! with `CREATE_NODE_HANDLE`, never started, whose own node the phase charges
+//! exits holding it, whose death ends every copy and returns the charge, and
+//! leaves the only CPU of a one-CPU machine to a fair thread between two of
+//! procmgr's calls to memmgr for it; and a child created with
+//! `CREATE_NODE_HANDLE`, never started, whose own node the phase charges
 //! a grant to, whose destroy signals the phase and leaves the charge on the
 //! node until the phase releases it.
 
@@ -36,7 +37,9 @@ use crate::phases::node_handle::{
     call, expect, handle_copy, handle_of, node_usage, notification, release_refused,
 };
 use crate::phases::progress::Progress;
-use crate::phases::unmount::{assert_copies_end, derive_many};
+use crate::phases::unmount::{
+    TREE, assert_copies_end, assert_end_shared_the_cpu, derive_many, fund_copies, left_at_first_end,
+};
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -68,14 +71,12 @@ const DONATED_MAX: u64 = 16;
 const FIRST_PAGES: u32 = 4;
 /// Pages of each other charged grant.
 const GRANT_PAGES: u32 = 2;
-/// Copies the phase derives from the one the holder lends it: memmgr's revoke
-/// of them takes at least 16 calls, of at most 256 capabilities each
-/// (core/kernel/docs/syscalls.md § `SYS_CAP_REVOKE`), and a `PROCESS_DIED`
-/// call makes one that does not end the revoke, so the teardown goes on with it
-/// over as many.
-const LENT_COPIES: usize = 4096;
-/// Capability slots svctest funds past the copies, for its own allocations.
-const CSPACE_MARGIN: u64 = 64;
+/// Copies between two that the phase reads of the [`TREE`] it derives from the
+/// one the holder lends it: the most one `SYS_CAP_REVOKE` ends
+/// (core/kernel/docs/syscalls.md § `SYS_CAP_REVOKE`). A `PROCESS_DIED` call
+/// makes one that does not end memmgr's revoke, so the teardown goes on with it
+/// over as many calls as the phase reads copies.
+const LENT_STEP: usize = 256;
 /// The bits the phase registers for the donation-end event.
 const DONATION_END_BIT: u64 = 1 << 6;
 /// How long the phase waits for an event or for the holder's call. A test
@@ -411,8 +412,14 @@ fn released_keeps_the_charge(top: u64, sig: u64)
 /// A `charge-holder` child takes a grant charged to a sub-node of `top`
 /// through the charge-only handle the phase hands it, reports it with a copy
 /// lent to the phase, and exits holding it: the charge is on the node while the
-/// child lives, and the child's death ends every one of the [`LENT_COPIES`]
-/// the phase derived from its copy and returns the charge.
+/// child lives, and the child's death ends every one of the [`TREE`] the phase
+/// derived from its copy and returns the charge.
+///
+/// A thread at svctest's own level, in the fair class as the child is, reads the
+/// copies from before the child exits. On one CPU it runs once the exit has begun
+/// only when procmgr and memmgr let a fair thread, so a teardown whose calls
+/// follow each other at their levels has ended every copy before the thread sees
+/// the first gone ([`assert_end_shared_the_cpu`]).
 fn holder_death(top: u64, query: u64)
 {
     let what = "the charge-holder child";
@@ -459,15 +466,12 @@ fn holder_death(top: u64, query: u64)
         (u64::from(GRANT_PAGES), DONATED_MAX, u64::from(GRANT_PAGES)),
         "the holder's grant is not charged to the phase's node"
     );
-    assert!(
-        std::os::seraph::fund_cspace_slot_budget(
-            startup_info().self_cspace,
-            CSPACE_MARGIN.saturating_add(LENT_COPIES as u64)
-        ),
-        "funding svctest's CSpace for the copies of {what}'s grant"
-    );
-    let mut copies = derive_many(lent, syscall::RIGHTS_MEM_MAP, LENT_COPIES, what);
+    fund_copies(TREE, what);
+    let mut copies = derive_many(lent, syscall::RIGHTS_MEM_MAP, TREE, what);
+    let sample: Vec<u64> = copies.iter().copied().step_by(LENT_STEP).collect();
+    let read = sample.len();
     copies.push(lent);
+    let reader = std::thread::spawn(move || left_at_first_end(&sample, what));
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
     unsafe { ipc::ipc_reply(&IpcMessage::new(memmgr_errors::SUCCESS), ipc_buf) }
         .expect("answering the holder's report");
@@ -480,6 +484,10 @@ fn holder_death(top: u64, query: u64)
          {HOLDER_NO_HANDLE}=no handle in the reply, {HOLDER_REFUSED}=the charged grant refused, \
          {HOLDER_REPORT_FAILED}=the copy or the report failed, a fault reason=the child was killed"
     );
+    let left = reader
+        .join()
+        .unwrap_or_else(|_| panic!("{what}: the reading thread panicked"));
+    assert_end_shared_the_cpu(left, read, "procmgr", what);
     assert_copies_end(&copies, what);
     await_charge(
         query,

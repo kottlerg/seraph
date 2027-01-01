@@ -354,6 +354,52 @@ pub(super) fn assert_copies_end_apart<T: 'static>(
     );
 }
 
+/// How long [`left_at_first_end`] waits for a first copy to end: a test wait
+/// bound.
+const FIRST_END_WAIT: Duration = Duration::from_secs(60);
+
+/// Read `copies` without a pause until one has ended, and return how many
+/// stand then. The calling thread never blocks, so on a machine of one CPU it
+/// reads the first end as soon as whatever ends them lets a thread of its level
+/// run.
+pub(super) fn left_at_first_end(copies: &[u64], phase: &str) -> usize
+{
+    let left = || copies.iter().filter(|&&copy| is_live(copy)).count();
+    let begun = Instant::now();
+    loop
+    {
+        if left() < copies.len()
+        {
+            // The pass that saw it can have begun before the end did, and read
+            // the copies before that.
+            return left();
+        }
+        assert!(
+            begun.elapsed() < FIRST_END_WAIT,
+            "{phase}: no copy ended in {FIRST_END_WAIT:?}"
+        );
+    }
+}
+
+/// Assert that the thread that counted `left` of `read` copies with
+/// [`left_at_first_end`] had the only CPU of a one-CPU machine while `server`,
+/// at a level above it, still had most of them to end. On more CPUs the two run
+/// side by side, the host decides what the thread sees, and the count is only
+/// logged.
+pub(super) fn assert_end_shared_the_cpu(left: usize, read: usize, server: &str, phase: &str)
+{
+    let cpus = syscall::system_info(syscall_abi::SystemInfoType::CpuCount as u64)
+        .unwrap_or_else(|e| panic!("{phase}: the CPU count ({e})"));
+    std::os::seraph::log!(
+        "{phase}: {left} of the {read} copies read left when the first was seen gone, {cpus} CPUs"
+    );
+    assert!(
+        cpus > 1 || left > read / 2,
+        "{phase}: {left} of {read} copies read were left when a thread below {server} first ran \
+         after their end began: it waited for their end"
+    );
+}
+
 /// Whether `copy`, a cap of svctest's, still names what it was derived from.
 pub(super) fn is_live(copy: u64) -> bool
 {

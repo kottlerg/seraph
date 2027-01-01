@@ -2502,7 +2502,14 @@ mod tests
         }
         let asked = after_sleep(SlotState::Removing { asked: false }, Behind::Replaced);
         assert_eq!(asked, SlotState::Removing { asked: true });
-        assert_eq!(completed(asked, SLOTSTA_PRESENT), SlotState::Empty);
+        // The poller takes the word of the sleep before the completion, both sent on
+        // the one channel: the other way round the card is off, and stays so.
+        let after = completed(asked, SLOTSTA_PRESENT);
+        assert_eq!(after, SlotState::Empty);
+        assert_eq!(
+            next(after, SLOTSTA_PRESENT, false),
+            (SlotState::Empty, Action::PowerUp)
+        );
         assert_eq!(completed(asked, 0), SlotState::Empty);
         for (state, behind) in [
             (SlotState::Occupied, Behind::Recorded),

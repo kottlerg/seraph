@@ -131,8 +131,9 @@ answers there (`firmware::hotplug::same_function`) and tells the poller each slo
 another one, or behind which the wake did not take a function back (`firmware::hotplug::Behind`),
 which it then holds as replaced (`firmware::hotplug::after_sleep`): its removal job runs, and the
 card present is then powered up and added anew. A slot already removing stays so, and a card that
-took the place of the one being removed is powered up after the completion. A card that left or
-arrived it finds by the slot's status.
+took the place of the one being removed is powered up after the completion, which the control thread
+tells the poller over the same channel, so after the word of the sleep. A card that left or arrived
+it finds by the slot's status.
 
 Every `HOTPLUG_POLL_MS` (1000) it reads each slot's Slot Status, clears the event latches it
 holds (Attention Button Pressed, Power Fault Detected, MRL Sensor Changed, Presence Detect

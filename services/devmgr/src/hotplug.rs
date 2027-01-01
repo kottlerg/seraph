@@ -159,7 +159,9 @@ struct Polled
     state: SlotState,
 }
 
-/// What the control thread tells the poller of a slot.
+/// What the control thread tells the poller of a slot, each on the one channel,
+/// so the poller learns of a card a sleep changed before the completion of the
+/// removal that ran across the sleep.
 enum Handed
 {
     /// A slot to manage, taken over ([`take_over`]).
@@ -168,10 +170,13 @@ enum Handed
     /// recorded function no longer reads as its record or the wake did not take
     /// one back.
     Slept(usize, hp::Behind),
+    /// The removal job of the slot of this index completed, so the poller powers
+    /// it off.
+    Removed(usize),
 }
 
-/// devmgr's hotplug slots and the channels between the control thread and
-/// the poller.
+/// devmgr's hotplug slots, the channel of the jobs, and the control thread's
+/// ends of what it shares with the poller.
 pub struct Hotplug
 {
     candidates: Vec<Candidate>,
@@ -194,18 +199,16 @@ pub struct Hotplug
     jobs: mpsc::Receiver<Job>,
 }
 
-/// The control thread's ends of the poller's channels.
+/// The control thread's ends of what it shares with the poller.
 struct Poller
 {
-    /// The slots to manage, and those a sleep changed.
+    /// The slots to manage, those a sleep changed, and those whose removal job
+    /// completed, in the order the poller is to take them.
     slots: mpsc::Sender<Handed>,
     /// Whether the poller leaves the slots alone, for a system sleep. The
     /// poller holds it for each pass over the slots, and the control thread
     /// only to change it, holding no other lock.
     paused: Arc<Mutex<bool>>,
-    /// The index of each slot whose removal job completed, which the poller
-    /// then powers off.
-    removed: mpsc::Sender<usize>,
 }
 
 impl Hotplug
@@ -820,7 +823,8 @@ impl Hotplug
                 {
                     // The slot is powered off whatever the job found, so the
                     // poller never holds it removing.
-                    let sent = self.poller.as_ref().map(|p| p.removed.send(index));
+                    let completed = Handed::Removed(index);
+                    let sent = self.poller.as_ref().map(|p| p.slots.send(completed));
                     if !matches!(sent, Some(Ok(())))
                     {
                         std::os::seraph::log!(
@@ -1081,18 +1085,17 @@ fn firmware(slot: Slot, osc: Osc, records: &bind::Records, caps: &mut caps::Devm
     Grant::Firmware
 }
 
-/// Start the poller thread, which owns the managed slots it is sent; its
-/// channels, or `None`, logged, when the thread cannot be started.
+/// Start the poller thread, which owns the managed slots it is sent; the
+/// control thread's ends, or `None`, logged, when the thread cannot be started.
 fn start_poller(posted: mpsc::Sender<Job>, job_note: u64, aspace: u64) -> Option<Poller>
 {
     let (sender, slots) = mpsc::channel::<Handed>();
-    let (removed, completions) = mpsc::channel::<usize>();
     let paused = Arc::new(Mutex::new(false));
     let pause = Arc::clone(&paused);
     let started = std::thread::Builder::new()
         .name("hotplug".into())
         .spawn_at_priority(ipc::sched_policy::DEVMGR_PRIORITY, move || {
-            poll_loop(&slots, &completions, &pause, &posted, job_note, aspace);
+            poll_loop(&slots, &pause, &posted, job_note, aspace);
         });
     if started.is_err()
     {
@@ -1102,18 +1105,15 @@ fn start_poller(posted: mpsc::Sender<Job>, job_note: u64, aspace: u64) -> Option
     Some(Poller {
         slots: sender,
         paused,
-        removed,
     })
 }
 
-/// The poller: add each slot as it arrives, taken over already
-/// ([`take_over`]), power off each slot whose removal job completed
-/// ([`power_off`]), then every [`hp::HOTPLUG_POLL_MS`] read and act on each
-/// managed slot's Slot Status, unless it is `paused`. With no slot yet it
+/// The poller: every [`hp::HOTPLUG_POLL_MS`], unless it is `paused`, take what
+/// the control thread handed over, in the order it was sent ([`take_handed`]),
+/// then read and act on each managed slot's Slot Status. With no slot yet it
 /// waits for the first.
 fn poll_loop(
     slots: &mpsc::Receiver<Handed>,
-    completions: &mpsc::Receiver<usize>,
     paused: &Mutex<bool>,
     posted: &mpsc::Sender<Job>,
     job_note: u64,
@@ -1129,21 +1129,14 @@ fn poll_loop(
         if managed.is_empty()
             && let Ok(handed) = slots.recv()
         {
-            take_handed(&mut managed, handed);
+            take_handed(&mut managed, handed, aspace);
         }
         let paused = paused.lock().unwrap_or_else(PoisonError::into_inner);
         if !*paused
         {
-            while let Ok(index) = completions.try_recv()
-            {
-                if let Some(slot) = managed.iter_mut().find(|s| s.index == index)
-                {
-                    power_off(slot, aspace);
-                }
-            }
             while let Ok(handed) = slots.try_recv()
             {
-                take_handed(&mut managed, handed);
+                take_handed(&mut managed, handed, aspace);
             }
             for slot in &mut managed
             {
@@ -1155,10 +1148,11 @@ fn poll_loop(
     }
 }
 
-/// Take what the control thread handed over: a slot to poll, or word that a
-/// sleep changed the card in one, or that the wake did not take it back, whose
-/// next poll then removes it.
-fn take_handed(managed: &mut Vec<Polled>, handed: Handed)
+/// Take what the control thread handed over: a slot to poll, taken over already
+/// ([`take_over`]); word that a sleep changed the card in one, or that the wake
+/// did not take it back, whose next poll then removes it; or a slot whose
+/// removal job completed, powered off ([`power_off`]).
+fn take_handed(managed: &mut Vec<Polled>, handed: Handed, aspace: u64)
 {
     match handed
     {
@@ -1168,6 +1162,13 @@ fn take_handed(managed: &mut Vec<Polled>, handed: Handed)
             if let Some(slot) = managed.iter_mut().find(|s| s.index == index)
             {
                 slot.state = hp::after_sleep(slot.state, behind);
+            }
+        }
+        Handed::Removed(index) =>
+        {
+            if let Some(slot) = managed.iter_mut().find(|s| s.index == index)
+            {
+                power_off(slot, aspace);
             }
         }
     }

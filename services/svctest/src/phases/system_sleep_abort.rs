@@ -22,8 +22,8 @@
 //! * every driver devmgr withdrew is served again and left no crash report, the
 //!   kept ones answer on the capabilities from before, and a thread that writes
 //!   and reads files throughout loses no byte;
-//! * the IOMMU driver is the one from before, and logged nothing of its units:
-//!   the way back touches neither.
+//! * the IOMMU driver is the one from before, and no unit was set up anew: the
+//!   way back touches neither.
 //!
 //! Nothing is asserted before pwrmgr's answer: the serial driver is withdrawn
 //! until then, so a failure's message would reach no console.
@@ -137,7 +137,7 @@ fn abort_phase(caps: &Caps)
         iommu,
         "{PHASE}: the IOMMU driver after the sleep asked for, and before it"
     );
-    assert_iommu(caps, since, &[], PHASE);
+    assert_iommu(caps, since, false, PHASE);
     let rounds = load.stop();
     assert_serves(
         block,

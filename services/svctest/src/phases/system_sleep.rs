@@ -17,9 +17,9 @@
 //! * the RTC driver set its alarm before acpid held the events, and acpid
 //!   handled them again only after that driver, a device of the phase, was back;
 //! * pwrmgr took no wake for a press of the power button;
-//! * the IOMMU's driver set its units up anew where the sleep resets them, the
-//!   interrupt remapping table of a VT-d unit included, and adopted them where
-//!   it does not, and no interrupt was refused for want of a remapping entry;
+//! * the next IOMMU driver set its units up anew, the interrupt remapping table
+//!   of a VT-d unit included, and no interrupt was refused for want of a
+//!   remapping entry;
 //! * pages of a process that were on the swap disk before the sleep are there
 //!   after the wake, and each then reads back from it as it was written;
 //! * every driver devmgr withdrew is served again and left no crash report, the
@@ -159,18 +159,18 @@ pub(super) fn assert_sleep_lines(query: u64, since: u64, expected: [&str; 4], ph
     );
 }
 
-/// Assert, from logd's history after `since`, that the IOMMU driver logged
-/// `expected` of its units, in order and no more, and that no interrupt was
-/// refused for want of a remapping entry. Nothing on a machine that runs no such
-/// driver.
-pub(super) fn assert_iommu(caps: &Caps, since: u64, expected: &[&str], phase: &str)
+/// Assert, from logd's history after `since`, that an IOMMU driver set its units
+/// up once if `anew` and never otherwise, and that no interrupt was refused for
+/// want of a remapping entry. Nothing on a machine that runs no such driver.
+pub(super) fn assert_iommu(caps: &Caps, since: u64, anew: bool, phase: &str)
 {
     if super::crash::badge_named(caps.debug_authority, IOMMU_NAME.as_bytes()).is_none()
     {
         std::os::seraph::log!("{phase}: IOMMU case skipped: no IOMMU driver");
         return;
     }
-    let told = [arch::current::IOMMU_ANEW, arch::current::IOMMU_ADOPTED].concat();
+    let told = arch::current::IOMMU_ANEW;
+    let expected = if anew { told } else { &[] };
     let mut lines: Vec<String> = logd_history_with(caps.logd_query, None, |entry| {
         let line = String::from_utf8_lossy(entry.bytes);
         let of_units = told.iter().any(|what| line.contains(what));
@@ -324,15 +324,7 @@ fn sleep_phase(caps: &Caps)
         ],
         PHASE,
     );
-    let units = if arch::current::SLEEP_RESETS_IOMMU
-    {
-        arch::current::IOMMU_ANEW
-    }
-    else
-    {
-        arch::current::IOMMU_ADOPTED
-    };
-    assert_iommu(caps, since, units, PHASE);
+    assert_iommu(caps, since, true, PHASE);
     let rounds = load.stop();
     let pages = on_disk.read_back(caps.debug_authority);
     assert_serves(

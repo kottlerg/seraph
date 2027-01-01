@@ -2020,8 +2020,8 @@ that the alarm is set, the phase lets acpid go on: the alarm has passed by then,
 acknowledgement, and the kernel refuses the call. pwrmgr must answer `INTERRUPTED`, with no more
 time gone by the clock than by the monotonic clock. acpid's line must say that it had prepared the
 sleep, and the RTC driver's that it found the alarm passed and its line signalled. The drivers, the
-capabilities from before and the files are checked as in `system_sleep`, and the IOMMU driver
-must be the one from before and have logged nothing of its units.
+capabilities from before and the files are checked as in `system_sleep`, and the IOMMU driver must
+be the one from before and have set no unit up anew.
 
 The machine's sleep phase (`system_sleep`), which runs last of these, puts the machine to sleep
 through pwrmgr's `SUSPEND` and has the clock's alarm wake it 20 s later
@@ -2033,16 +2033,15 @@ clock, which stands in a sleep. acpid's and the RTC driver's lines in logd's his
 one order, the alarm set, the events held, the driver back, the events handled again, and no line of
 a power button press may be among them. Every driver devmgr withdrew must be served again and none
 may have crashed, the block and RTC capabilities from before must still reach drivers that serve,
-and a thread that writes, syncs and reads files as in `devmgr_sleep` must lose no byte. Where the
-sleep resets the IOMMU, on x86_64, its next driver must log that it set its units and their
-interrupt remapping table up anew, and no interrupt may be refused for want of a remapping entry; on
-riscv64 it must log that it adopted them. A machine without an IOMMU skips that check in both
-phases. Before the sleep the phase has swapd write chunks of the `swap-fixture` child's region to
-disk, as `swap_sleep` does: the bytes on disk and the free slots must be the same after the wake,
-and the child then reads each page back with its pattern, after which none is on disk. On a machine
-without a power button, QEMU's riscv64 `virt`, the phase first asks for a sleep without a delay,
-which nothing would end: it must be refused `NO_WAKE_SOURCE` with the devices brought back. A
-machine with a button would sleep then, which the `shutdown` case tests
+and a thread that writes, syncs and reads files as in `devmgr_sleep` must lose no byte. The next
+IOMMU driver must log that it set its units up anew, and on x86_64 their interrupt remapping table
+too, and no interrupt may be refused for want of a remapping entry. A machine without an IOMMU skips
+that check in both phases. Before the sleep the phase has swapd write chunks of the `swap-fixture`
+child's region to disk, as `swap_sleep` does: the bytes on disk and the free slots must be the same
+after the wake, and the child then reads each page back with its pattern, after which none is on
+disk. On a machine without a power button, QEMU's riscv64 `virt`, the phase first asks for a sleep
+without a delay, which nothing would end: it must be refused `NO_WAKE_SOURCE` with the devices
+brought back. A machine with a button would sleep then, which the `shutdown` case tests
 ([docs/testing.md](../../docs/testing.md#power-button-shutdown-case) § Power button).
 
 ---

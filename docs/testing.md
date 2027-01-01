@@ -1457,7 +1457,9 @@ OVMF on x86_64. What a pass proves differs
   up anew, and no interrupt refused for want of a remapping entry.
 - **riscv64.** The pass proves the kernel's path, the wake by the clock's interrupt and the order of
   the device phase alone: OpenSBI's test device powers nothing down, so no device had lost its
-  state. The phase requires the IOMMU driver's line that it found its units as they were.
+  state. The phase requires the IOMMU driver's line that it set its units up anew, as that driver
+  does after every sleep, so the line shows the path taken and not that the units had lost
+  anything.
 
 The phase cannot be run by itself: `cargo xtask test` has no case for it, and its failure ends the
 svctest boot it is in.

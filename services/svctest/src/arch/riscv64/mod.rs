@@ -60,17 +60,10 @@ pub const RTC_DRIVER_NAME: &[u8] = b"/system/services/drivers/goldfish-rtc";
 /// a delay: QEMU's `virt` has none.
 pub const HAS_POWER_BUTTON: bool = false;
 
-/// Whether a sleep resets the IOMMU, so that its driver must set it up anew
-/// after the wake: `OpenSBI`'s test device, which QEMU's `virt` sleeps by,
-/// powers nothing down.
-pub const SLEEP_RESETS_IOMMU: bool = false;
-
 /// What the IOMMU driver logs when it sets the units up anew
-/// (`services/drivers/iommu/riscv`). The units remap no interrupt.
+/// (`services/drivers/iommu/riscv`), as it does after every sleep: it has no
+/// check for units that kept their registers. They remap no interrupt.
 pub const IOMMU_ANEW: &[&str] = &["IOMMUs translating"];
-
-/// What it logs when it finds them as the instance before it left them.
-pub const IOMMU_ADOPTED: &[&str] = &["IOMMUs adopted"];
 
 /// Execute `unimp`, which raises an illegal-instruction exception; the thread never returns from it.
 pub fn illegal_instruction() -> !

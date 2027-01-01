@@ -560,11 +560,13 @@ async fn donations<S: Steps>(s: &mut S, pace: &mut Pace, owner: Object)
             return;
         }
         let mut at = 0;
+        // Over the sorts of the group: many short ones pause as one long one does.
+        let mut steps = 0;
         while let Some(kept) = s.kept_pages(at)
         {
             if let Some(kept) = kept
             {
-                let sorted = Apart(pin!(sort(s, pace, kept))).await;
+                let sorted = Apart(pin!(sort(s, pace, &mut steps, kept))).await;
                 s.set_kept_pages(at, Some(sorted));
             }
             at = at.saturating_add(1);
@@ -577,11 +579,11 @@ async fn donations<S: Steps>(s: &mut S, pace: &mut Pace, owner: Object)
 }
 
 /// Sort the list that starts at `first` by address, ascending, and return its
-/// new first page: a merge of ever longer sorted runs, in place.
-async fn sort<S: Steps>(s: &mut S, pace: &mut Pace, first: Page) -> Page
+/// new first page: a merge of ever longer sorted runs, in place. `steps` counts
+/// the steps since the last pause.
+async fn sort<S: Steps>(s: &mut S, pace: &mut Pace, steps: &mut u32, first: Page) -> Page
 {
     let mut first = first;
-    let mut steps = 0u32;
     let mut run = 1usize;
     loop
     {
@@ -599,7 +601,7 @@ async fn sort<S: Steps>(s: &mut S, pace: &mut Pace, first: Page) -> Page
             while left_pages < run
                 && let Some(page) = right
             {
-                steps = paced(pace, steps).await;
+                paced(pace, steps).await;
                 right = s.page_after(page);
                 left_pages = left_pages.saturating_add(1);
             }
@@ -615,7 +617,7 @@ async fn sort<S: Steps>(s: &mut S, pace: &mut Pace, first: Page) -> Page
                     (Some(l), _) => l,
                     (None, Some(r)) => r,
                 };
-                steps = paced(pace, steps).await;
+                paced(pace, steps).await;
                 if from_left == Some(lower)
                 {
                     left = s.page_after(lower);
@@ -647,12 +649,12 @@ async fn sort<S: Steps>(s: &mut S, pace: &mut Pace, first: Page) -> Page
 }
 
 /// Count a step of the sort, after a pause when a batch is full.
-async fn paced(pace: &mut Pace, steps: u32) -> u32
+async fn paced(pace: &mut Pace, steps: &mut u32)
 {
-    if steps < SORT_BATCH
+    if *steps == SORT_BATCH
     {
-        return steps.saturating_add(1);
+        pace.next().await;
+        *steps = 0;
     }
-    pace.next().await;
-    1
+    *steps = steps.saturating_add(1);
 }

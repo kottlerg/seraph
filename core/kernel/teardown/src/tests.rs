@@ -10,8 +10,10 @@ use core::future::Future;
 use core::num::NonZeroUsize;
 use core::pin::{Pin, pin};
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use super::{
     Kind, Object, Objects, Page, Place, Released, SORT_BATCH, Step, Steps, Stopped, teardown,
@@ -98,7 +100,8 @@ struct Fake
     /// Endpoints whose last receiver goes with a space's slot.
     received: Vec<usize>,
     links: BTreeMap<usize, usize>,
-    link_reads: core::cell::Cell<usize>,
+    /// Counted for the test that holds the other reference too.
+    link_reads: Arc<AtomicUsize>,
     running: Option<usize>,
     made: Vec<Made>,
 }
@@ -122,7 +125,7 @@ impl Fake
             slot: 0,
             received: Vec::new(),
             links: BTreeMap::new(),
-            link_reads: core::cell::Cell::new(0),
+            link_reads: Arc::default(),
             running: None,
             made: Vec::new(),
         }
@@ -454,7 +457,7 @@ impl Steps for Fake
 
     fn page_after(&self, page: Page) -> Option<Page>
     {
-        self.link_reads.set(self.link_reads.get() + 1);
+        self.link_reads.fetch_add(1, Ordering::Relaxed);
         self.links
             .get(&page.0.addr().get())
             .map(|&next| super::Page(address(next)))
@@ -806,7 +809,7 @@ fn kept_pages_are_sorted_in_bounded_steps()
             "{count} pages are out of order"
         );
         // Each pass over n pages takes 2n steps, and there are about log2 n.
-        let reads = done.link_reads.get();
+        let reads = done.link_reads.load(Ordering::Relaxed);
         let log2 = count.checked_ilog2().unwrap_or(0) as usize;
         assert!(
             reads <= 2 * (count + 1) * (log2 + 2),
@@ -817,6 +820,37 @@ fn kept_pages_are_sorted_in_bounded_steps()
             "{count} pages: {pauses} pauses for {reads} steps"
         );
     }
+}
+
+// Guards: a count of the sort's steps that starts again with each donation, so
+// that a group of many donations, each with few kept pages, is sorted in one poll.
+#[test]
+fn the_sorts_of_a_group_share_one_bound_a_poll()
+{
+    const DONATIONS: usize = 126;
+    const KEPT: usize = 20;
+    let mut owner = model(Kind::ReleasedCSpace, 0, &[]);
+    let kept = |donation: usize| (1..=KEPT).rev().map(move |i| (donation * 64 + i) * 4096);
+    owner.donations = vec![(0..DONATIONS).map(|d| kept(d).collect()).collect()];
+    let fake = Fake::new(&[(1, owner)], 1);
+    let reads = Arc::clone(&fake.link_reads);
+    let mut future = pin!(teardown(fake, Object(address(1))));
+    let mut polls = Vec::new();
+    while future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending()
+    {
+        polls.push(reads.swap(0, Ordering::Relaxed));
+    }
+    let most = polls.iter().copied().max().unwrap();
+    assert!(
+        most <= SORT_BATCH as usize,
+        "{most} steps of the sort in one poll"
+    );
+    // The sort of one donation's pages ends well within one poll's bound.
+    let all: usize = polls.iter().sum();
+    assert!(all / DONATIONS < SORT_BATCH as usize && all > 8 * SORT_BATCH as usize);
 }
 
 /// Poll the future of the type `f` returns at `at`.

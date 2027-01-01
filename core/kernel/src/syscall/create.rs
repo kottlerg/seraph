@@ -340,8 +340,9 @@ impl NewObject
     }
 
     /// Construct the object in the carved bytes, complete and with a
-    /// reference count of 1, the creator's: `cap::object::undo_create` drops that
-    /// reference and tears the object down, which undoes it.
+    /// reference count of 1, the creator's. To undo it, the creator drops that
+    /// reference and then calls `cap::object::undo_create`, which tears the object
+    /// down.
     ///
     /// # Errors
     /// `OutOfMemory` when a kernel table the object needs is full; nothing is

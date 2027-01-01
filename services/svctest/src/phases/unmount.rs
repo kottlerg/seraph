@@ -305,9 +305,10 @@ const ENDED_SHARE: usize = 4;
 /// most of the [`TREE`] copies the client derived from it still stand, and that
 /// every one ends after it. `request` derives the copies of its round, makes the
 /// request and returns them once it is answered, with how long the answer took
-/// and what `settle` takes when they have ended. Both run at [`MEASURE_LEVEL`], the lowest strict-priority
-/// level: on a machine of one CPU a server that ends the copies on any thread
-/// above it, whichever answered, has ended all of them when `request` returns.
+/// and what `settle` takes when they have ended. Both run at [`MEASURE_LEVEL`],
+/// the lowest strict-priority level: on a machine of one CPU a server that ends
+/// the copies on any thread above it, whichever answered, has ended all of them
+/// when `request` returns.
 pub(super) fn assert_copies_end_apart<T: 'static>(
     phase: &'static str,
     mut request: impl FnMut(u64) -> (Vec<u64>, Duration, T) + Send + 'static,

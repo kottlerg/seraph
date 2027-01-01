@@ -1888,18 +1888,19 @@ const WITHDRAWN_STEP: usize = 64;
 /// How long the withdrawal may take to end a first copy: a test wait bound.
 const WITHDRAWN_WAIT: Duration = Duration::from_secs(30);
 
-/// Assert that devmgr's withdrawal of the fixture, which is about to exit, leaves
-/// the only CPU of a one-CPU machine to a thread below devmgr's level while its
-/// reaper still has most of the copies to end. `copies` are some of those of each
-/// capability of the fixture's.
+/// Have `fixture`, a SEND on the test-dma fixture, exit, and assert that
+/// devmgr's withdrawal of it leaves the only CPU of a one-CPU machine to a thread
+/// below devmgr's level while its reaper still has most of the copies to end.
+/// `copies` are some of those of each capability of the fixture's.
 ///
-/// A thread at [`MEASURE_LEVEL`] reads the copies without a pause until one has
-/// ended, and counts what is left then. On one CPU it runs only when no thread
-/// of a higher level does, so a reaper at devmgr's level has ended every copy
-/// before the thread sees the first gone, whatever the host does. On more CPUs
-/// the two run side by side, the host decides what the thread sees, and the count
-/// is only logged: the fixture exits once a boot, so there is no second round.
-fn assert_withdrawal_shares_the_cpu(copies: [Vec<u64>; 2])
+/// A thread at [`MEASURE_LEVEL`] sends the exit, so that it runs when the
+/// withdrawal begins, reads the copies without a pause until one has ended, and
+/// counts what is left then. On one CPU it runs only when no thread of a higher
+/// level does, so a reaper at devmgr's level has ended every copy before the
+/// thread sees the first gone, whatever the host does. On more CPUs the two run
+/// side by side, the host decides what the thread sees, and the count is only
+/// logged: the fixture exits once a boot, so there is no second round.
+fn assert_withdrawal_shares_the_cpu(fixture: u64, copies: [Vec<u64>; 2])
 {
     let read = copies.iter().map(Vec::len).sum::<usize>();
     let left = std::thread::Builder::new()
@@ -1911,6 +1912,13 @@ fn assert_withdrawal_shares_the_cpu(copies: [Vec<u64>; 2])
                     .filter(|&&copy| is_live(copy))
                     .count()
             };
+            let exit = call_fixture(fixture, ipc::test_dma_labels::FIXTURE_EXIT)
+                .unwrap_or_else(|e| panic!("devmgr_msi_release: the FIXTURE_EXIT call: {e}"));
+            assert_eq!(
+                exit.label,
+                ipc::devmgr_errors::SUCCESS,
+                "devmgr_msi_release: FIXTURE_EXIT status"
+            );
             let begun = Instant::now();
             loop
             {
@@ -1946,9 +1954,9 @@ fn assert_withdrawal_shares_the_cpu(copies: [Vec<u64>; 2])
 /// copy of its `Interrupt` cap and of its registers' `Mmio` cap that svctest
 /// took or derived before is revoked, more of each than one kernel call ends,
 /// which devmgr's reaper thread carries on in the fair class, below a service of
-/// a lower level than devmgr ([`assert_withdrawal_shares_the_cpu`]). devmgr then settles the fixture's
-/// memory, which its log line tells ([`WITHDRAWN_LINES`]), and
-/// `system_ram == kernel_reserved + pool_total` holds. devmgr's control
+/// a lower level than devmgr ([`assert_withdrawal_shares_the_cpu`]). devmgr then
+/// settles the fixture's memory, which its log line tells ([`WITHDRAWN_LINES`]),
+/// and `system_ram == kernel_reserved + pool_total` holds. devmgr's control
 /// thread releases the device, which frees the message-signaled target devmgr
 /// minted for it, once the last copy's end is taken, and no request svctest can
 /// make observes that release's end, so the assertion here may precede the free;
@@ -1967,23 +1975,18 @@ fn msi_release_phase(caps: &Caps)
         "devmgr_msi_release: a copy is no live cap"
     );
     let released = newest_withdrawn(&mut Progress::new(caps.logd_query));
-    let exit = call_test_dma(
-        caps,
-        ipc::test_dma_labels::FIXTURE_EXIT,
-        "devmgr_msi_release",
+    let fixture = served_test_dma(caps, "devmgr_msi_release");
+    assert_withdrawal_shares_the_cpu(
+        fixture,
+        [&interrupts, &registers].map(|copies| {
+            copies
+                .iter()
+                .copied()
+                .step_by(WITHDRAWN_STEP)
+                .collect::<Vec<_>>()
+        }),
     );
-    assert_eq!(
-        exit.label,
-        ipc::devmgr_errors::SUCCESS,
-        "devmgr_msi_release: FIXTURE_EXIT status"
-    );
-    assert_withdrawal_shares_the_cpu([&interrupts, &registers].map(|copies| {
-        copies
-            .iter()
-            .copied()
-            .step_by(WITHDRAWN_STEP)
-            .collect::<Vec<_>>()
-    }));
+    let _ = syscall::cap_delete(fixture);
     let mut query = Ok(0);
     let withdrawn = Progress::new(caps.logd_query).until(WITHDRAW_POLL, |_| {
         query = query_class(caps.test_dma_class, 0, "test-dma");

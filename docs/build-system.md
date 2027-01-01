@@ -960,7 +960,7 @@ request, a tag, or a manual dispatch, so a test runs where a change requires it.
 | `qemu-debs.yml` | `workflow_call` from `build-test.yml` and `burnin.yml` | One `qemu-debs` job seeds the cache entries of the QEMU and firmware packages the caller's booting cells install from (below). |
 | `release.yml` | tag push (`v*.*.*`), manual dispatch against a `v*.*.*` tag ref (jobs refuse branch refs) | A `preflight` job verifies the workspace version matches the tag and `docs/releases/<tag>.md` exists and follows the template (per [docs/releases/README.md](releases/README.md#source-of-truth)); then builds release-profile disk images per architecture, installing zstd and the dosfstools whose `fsck.fat` the build's pack runs, compresses each and the archive of its build's symbols store (§ Symbols Store) with zstd, generates `SHA256SUMS`, creates a draft GitHub Release whose body is `docs/releases/<tag>.md`. |
 
-The jobs that boot under QEMU (`validate` and `bench` in `build-test.yml`
+The jobs that boot under QEMU (`validate`, `one-cpu` and `bench` in `build-test.yml`
 and `burnin` in `burnin.yml`), and `build-test.yml`'s `build` job, which boots nothing but packs
 and so needs the image check's dosfstools, install it and run on the `ubuntu-26.04` runner label.
 Their QEMU is not Ubuntu's 10.2, which is below the project's minimum

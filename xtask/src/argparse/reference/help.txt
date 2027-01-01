@@ -32,6 +32,7 @@ Commands:
   lint-docs       Check the mechanical documentation and source-header rules: Markdown column limit, file-header layout, `## Summarized By` shape, forward links, order, and labels, and document reachability from the root README. Runs in CI's host-tests job; see xtask/README.md for the rule list and levels
   commit-check    Check the commits of a range against the commit-message rules of docs/conventions.md: subject form and width, Issue references and planning labels in the subject, closing keywords, attribution, and signatures. Runs in CI's host-tests job on a pull request; see xtask/README.md for the rule list and levels
   pr-check        Check a pull request against the rules of docs/conventions.md a script can decide: its commits, its body's boxes and validated head, its milestone, and the Issues it closes or references; with `--gate`, the merge gate too. Reads GitHub through `gh` (see xtask/README.md)
+  runs-report     Print the report of the local runs recorded on the branch, as the block the pull request's body carries in its `## Validation` section, or put it there in a file of the body. `pr-check` renders it again and refuses a body whose block differs (see xtask/README.md)
   compare-images  Build two commits (by default the merge base with `origin/master` and `HEAD`) for each architecture and profile in one scratch worktree, and compare every installed image in the parts a loader reads; print each image and part that differs and a verdict line, and fail when one differs (see xtask/README.md)
   review-ledger   Validate the saved run records of a pull request's pre-merge review (`target/xtask/review/pr<N>/`) against the record shape and build `ledger.json` from them, or print a release review's ledger for the files named: the findings a later run must not re-raise (see xtask/README.md)
   release-scope   Write the scope of a release review, with its digests, as a workflow data script and print its path: the range's files, its first-parent units and their files, and the open Issues (see xtask/README.md)
@@ -72,6 +73,7 @@ Commands:
   lint-docs       Check the mechanical documentation and source-header rules: Markdown column limit, file-header layout, `## Summarized By` shape, forward links, order, and labels, and document reachability from the root README. Runs in CI's host-tests job; see xtask/README.md for the rule list and levels
   commit-check    Check the commits of a range against the commit-message rules of docs/conventions.md: subject form and width, Issue references and planning labels in the subject, closing keywords, attribution, and signatures. Runs in CI's host-tests job on a pull request; see xtask/README.md for the rule list and levels
   pr-check        Check a pull request against the rules of docs/conventions.md a script can decide: its commits, its body's boxes and validated head, its milestone, and the Issues it closes or references; with `--gate`, the merge gate too. Reads GitHub through `gh` (see xtask/README.md)
+  runs-report     Print the report of the local runs recorded on the branch, as the block the pull request's body carries in its `## Validation` section, or put it there in a file of the body. `pr-check` renders it again and refuses a body whose block differs (see xtask/README.md)
   compare-images  Build two commits (by default the merge base with `origin/master` and `HEAD`) for each architecture and profile in one scratch worktree, and compare every installed image in the parts a loader reads; print each image and part that differs and a verdict line, and fail when one differs (see xtask/README.md)
   review-ledger   Validate the saved run records of a pull request's pre-merge review (`target/xtask/review/pr<N>/`) against the record shape and build `ledger.json` from them, or print a release review's ledger for the files named: the findings a later run must not re-raise (see xtask/README.md)
   release-scope   Write the scope of a release review, with its digests, as a workflow data script and print its path: the range's files, its first-parent units and their files, and the open Issues (see xtask/README.md)
@@ -1318,6 +1320,24 @@ Options:
       --gate    Also check the merge gate: every check green, a clean merge state, the base branch included, and a passing last review record for the head
       --strict  Fail on warnings too
   -h, --help    Print help
+=== xtask runs-report -h
+Print the report of the local runs recorded on the branch, as the block the pull request's body carries in its `## Validation` section, or put it there in a file of the body. `pr-check` renders it again and refuses a body whose block differs (see xtask/README.md)
+
+Usage: xtask runs-report [OPTIONS]
+
+Options:
+      --head <REV>        The branch's head, whose own commits' runs the report holds [default: HEAD]
+      --body-file <FILE>  A file of the pull request's body: write the block into its `## Validation` section, in place of the one there, instead of printing it
+  -h, --help              Print help
+=== xtask runs-report --help
+Print the report of the local runs recorded on the branch, as the block the pull request's body carries in its `## Validation` section, or put it there in a file of the body. `pr-check` renders it again and refuses a body whose block differs (see xtask/README.md)
+
+Usage: xtask runs-report [OPTIONS]
+
+Options:
+      --head <REV>        The branch's head, whose own commits' runs the report holds [default: HEAD]
+      --body-file <FILE>  A file of the pull request's body: write the block into its `## Validation` section, in place of the one there, instead of printing it
+  -h, --help              Print help
 === xtask compare-images -h
 Build two commits (by default the merge base with `origin/master` and `HEAD`) for each architecture and profile in one scratch worktree, and compare every installed image in the parts a loader reads; print each image and part that differs and a verdict line, and fail when one differs (see xtask/README.md)
 
@@ -2080,6 +2100,7 @@ Commands:
   lint-docs       Check the mechanical documentation and source-header rules: Markdown column limit, file-header layout, `## Summarized By` shape, forward links, order, and labels, and document reachability from the root README. Runs in CI's host-tests job; see xtask/README.md for the rule list and levels
   commit-check    Check the commits of a range against the commit-message rules of docs/conventions.md: subject form and width, Issue references and planning labels in the subject, closing keywords, attribution, and signatures. Runs in CI's host-tests job on a pull request; see xtask/README.md for the rule list and levels
   pr-check        Check a pull request against the rules of docs/conventions.md a script can decide: its commits, its body's boxes and validated head, its milestone, and the Issues it closes or references; with `--gate`, the merge gate too. Reads GitHub through `gh` (see xtask/README.md)
+  runs-report     Print the report of the local runs recorded on the branch, as the block the pull request's body carries in its `## Validation` section, or put it there in a file of the body. `pr-check` renders it again and refuses a body whose block differs (see xtask/README.md)
   compare-images  Build two commits (by default the merge base with `origin/master` and `HEAD`) for each architecture and profile in one scratch worktree, and compare every installed image in the parts a loader reads; print each image and part that differs and a verdict line, and fail when one differs (see xtask/README.md)
   review-ledger   Validate the saved run records of a pull request's pre-merge review (`target/xtask/review/pr<N>/`) against the record shape and build `ledger.json` from them, or print a release review's ledger for the files named: the findings a later run must not re-raise (see xtask/README.md)
   release-scope   Write the scope of a release review, with its digests, as a workflow data script and print its path: the range's files, its first-parent units and their files, and the open Issues (see xtask/README.md)

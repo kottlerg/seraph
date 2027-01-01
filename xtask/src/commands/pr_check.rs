@@ -13,8 +13,8 @@
 //! rule of § Style stays with the reader: it needs no precise definition to
 //! be followed, and a script would need one.
 //! `pr-check` adds the pull request: § PR-body checklist discipline (unticked
-//! boxes, the validated head and its delta, the local proof runs the change
-//! owes), § Milestones, tool output in the
+//! boxes, the validated head and its delta, the report of the recorded local
+//! runs, and the local proof and fuzz runs the change owes), § Milestones, tool output in the
 //! body (§ Style), the Issues the body closes or references, and, with
 //! `--gate`, the merge gate (check rollup, merge state, `master` included or
 //! its change disjoint from the PR's files, a tip whose batch admits the
@@ -25,20 +25,25 @@
 //! claims match the diff, whether an acceptance item is delivered, and which
 //! local host runs a change owes.
 
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::{Context, Result, bail};
 use json::Value;
 
+use crate::affected::embedded_at;
 use crate::cli::{CommitCheckArgs, PrCheckArgs};
-use crate::commands::review;
+use crate::commands::cells::FuzzSelector;
+use crate::commands::runs_report::{self, Report};
+use crate::commands::{fuzz, review};
 use crate::context::Context as BuildContext;
 use crate::diag::{Diag, Strictness, report};
 use crate::gh;
 use crate::markdown::marked_lines;
 use crate::proof_runs::{self, Tree};
 use crate::regex::Regex;
+use crate::run_record::{Kind, PASS, Record};
 use crate::tasklist::{TaskItem, task_item};
 use crate::util::{run_cmd_capture, step};
 
@@ -651,10 +656,12 @@ pub fn section<'a>(body: &'a str, heading: &str) -> Option<Vec<&'a str>>
 /// a count can be one too, so the caller takes the first that names a commit.
 /// The words of a quoted `compare-images` verdict line or report path are
 /// not offered: they name the base commit before the head the command ran
-/// at, and the body states the validated head on its own.
+/// at, and the body states the validated head on its own. Nor are those of the
+/// runs report (`runs_report`), which names the commit of each run.
 pub fn validated_head_candidates(pat: &Patterns, body: &str) -> Vec<String>
 {
-    let text = section(body, "## Validation")
+    let body = runs_report::without_block(body);
+    let text = section(&body, "## Validation")
         .unwrap_or_default()
         .join("\n");
     let text = pat.compare_images.replace_all(&text, " ");
@@ -994,47 +1001,6 @@ pub fn embedded_paths(names: &str, embedded: &[String]) -> Vec<String>
         .collect()
 }
 
-/// The files the tracked Rust sources at `head` embed, each a repository
-/// path, read from each source that names an embedding macro. `git grep`
-/// exits 1 when nothing matches, which is an empty result, not a failure.
-pub fn embedded_at(root: &Path, head: &str) -> Result<Vec<String>>
-{
-    let output = Command::new("git")
-        .args([
-            "grep",
-            "-l",
-            "-E",
-            "include_(str|bytes)",
-            head,
-            "--",
-            "*.rs",
-        ])
-        .current_dir(root)
-        .output()
-        .context("failed to launch git grep")?;
-    let sources = match output.status.code()
-    {
-        Some(0) => String::from_utf8_lossy(&output.stdout).into_owned(),
-        Some(1) => String::new(),
-        _ => bail!(
-            "git grep failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ),
-    };
-    let mut embedded = Vec::new();
-    for line in sources.lines()
-    {
-        // `git grep` over a tree names each file `<tree>:<path>`.
-        let path = line
-            .strip_prefix(head)
-            .and_then(|l| l.strip_prefix(':'))
-            .unwrap_or(line);
-        let text = git(root, &["show", &format!("{head}:{path}")])?;
-        embedded.extend(crate::embeds::embedded_by(path, &text));
-    }
-    Ok(embedded)
-}
-
 /// Where the validated head a body states stands relative to the PR head.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ValidatedHead
@@ -1095,6 +1061,8 @@ pub struct Delta
     pub changes: Vec<String>,
     /// The changed files a build embeds.
     pub embedded: Vec<String>,
+    /// The files of `changes`, `embedded` and `conflicts`.
+    pub files: BTreeSet<String>,
     /// The PR's own commits lie between the two heads, comments and Markdown
     /// included, so the body must say the delta is documentation or comments
     /// only.
@@ -1124,10 +1092,12 @@ impl Delta
 /// after a `not` within three words, and outside a template placeholder
 /// (`<…>`). A sentence that names those words without `only`, such as the
 /// statement that the PR's changes outside Markdown are inert, is not one.
-/// Whether the statement is about the delta stays with the auditor.
+/// Whether the statement is about the delta stays with the auditor. The runs
+/// report's text is none of the body's statements.
 pub fn states_documentation_only(pat: &Patterns, body: &str) -> bool
 {
-    let Some(lines) = section(body, "## Validation")
+    let body = runs_report::without_block(body);
+    let Some(lines) = section(&body, "## Validation")
     else
     {
         return false;
@@ -1237,7 +1207,11 @@ fn add_changes(
     let diff = diff_u0(root, from, to, &[".", NOT_MARKDOWN])?;
     let names = git(root, &["diff", "--name-only", "--no-renames", from, to])?;
     delta.changes.extend(non_comment_changes(&diff));
-    delta.embedded.extend(embedded_paths(&names, embedded));
+    let code = diff_changes(&diff).into_iter().filter(|c| c.code);
+    delta.files.extend(code.map(|change| change.path));
+    let embedded = embedded_paths(&names, embedded);
+    delta.files.extend(embedded.iter().cloned());
+    delta.embedded.extend(embedded);
     Ok(())
 }
 
@@ -1274,6 +1248,7 @@ fn add_sync(
     delta
         .conflicts
         .push(format!("{} ({})", short(merge), named_files(&in_code)));
+    delta.files.extend(in_code);
     Ok(())
 }
 
@@ -1402,31 +1377,271 @@ fn check_validated_head(
     )
 }
 
-// ── Local proof runs ──────────────────────────────────────────────────────────
+// ── Local runs ────────────────────────────────────────────────────────────────
 
-/// Each harness of `owed`, the local proof runs the change owes, that the body's
-/// `## Validation` section does not name (docs/conventions.md § PR-body
-/// checklist discipline). Whether the report of one it names is complete
-/// stays with the audit.
-fn check_proof_runs(owed: &[proof_runs::Owed], body: &str) -> Vec<Diag>
+/// Check that the body carries the runs report as the records give it now
+/// (docs/conventions.md § PR-body checklist discipline), and name each listed
+/// run that did not pass.
+fn check_runs_report(report: &Report, body: &str) -> Vec<Diag>
 {
-    let section = section(body, "## Validation").unwrap_or_default();
-    proof_runs::unreported(owed, &section)
+    let refresh = "fetch the body into a file, run `cargo xtask runs-report --head <PR head> \
+                   --body-file <file>`, and write it back with `gh pr edit`";
+    let mut out = Vec::new();
+    match runs_report::block_of(body)
+    {
+        None => out.push(Diag::error(
+            "pr-runs-report",
+            "body",
+            format!("the body holds no one block of the recorded local runs; {refresh}"),
+        )),
+        Some(block) if block != report.block() => out.push(Diag::error(
+            "pr-runs-report",
+            "body",
+            format!(
+                "the runs report is not what the records give now: it was edited, or a run was \
+                 recorded since; {refresh}"
+            ),
+        )),
+        Some(_) =>
+        {}
+    }
+    out.extend(report.standing_failures().into_iter().map(|record| {
+        Diag::warning(
+            "pr-runs-failed",
+            record.command.as_str(),
+            format!(
+                "its run at {} ended {}, and no other run's outcome stands for it; confirm it \
+                 blocks nothing the change owes",
+                short(record.at.commit().unwrap_or_default()),
+                record.outcome
+            ),
+        )
+    }));
+    out
+}
+
+/// The commits `runs` of `kind` count at, each once, the newest first.
+fn commits_of(runs: &[Record], kind: Kind) -> Vec<&str>
+{
+    let mut commits: Vec<&str> = runs
+        .iter()
+        .filter(|record| record.kind == kind)
+        .filter_map(|record| record.at.commit())
+        .collect();
+    commits.dedup();
+    commits
+}
+
+/// Each harness of `owed`, the local proof runs the change owes, with no
+/// passing run of `runs` that proved the harness as the head has it
+/// (docs/conventions.md § PR-body checklist discipline). `changed_since`
+/// gives the harnesses that differ between a commit and the head.
+///
+/// # Errors
+/// As `changed_since`.
+fn check_proof_runs(
+    owed: &[proof_runs::Owed],
+    runs: &[Record],
+    changed_since: impl Fn(&str) -> Result<Vec<proof_runs::Owed>>,
+) -> Result<Vec<Diag>>
+{
+    let same =
+        |a: &proof_runs::Owed, b: &proof_runs::Owed| (&a.package, &a.path) == (&b.package, &b.path);
+    let mut left: Vec<&proof_runs::Owed> = owed.iter().collect();
+    for commit in commits_of(runs, Kind::Proof)
+    {
+        if left.is_empty()
+        {
+            break;
+        }
+        let changed = changed_since(commit)?;
+        left.retain(|proof| {
+            // Kani names a harness by its path in the crate; the selection
+            // knows it from its source's module on. Harnesses that share the
+            // selection's path are told apart by how many were proved.
+            let proved: BTreeSet<&str> = runs
+                .iter()
+                .filter(|record| record.kind == Kind::Proof && record.at.commit() == Some(commit))
+                .flat_map(|record| &record.parts)
+                .filter(|part| part.outcome == PASS)
+                .filter_map(|part| part.name.split_once(' '))
+                .filter(|(package, _)| *package == proof.package)
+                .map(|(_, path)| path)
+                .filter(|path| {
+                    path.strip_suffix(proof.path.as_str())
+                        .is_some_and(|before| before.is_empty() || before.ends_with("::"))
+                })
+                .collect();
+            proved.len() < proof.sharing || changed.iter().any(|other| same(other, proof))
+        });
+    }
+    Ok(left
         .into_iter()
         .map(|proof| {
             Diag::error(
                 "pr-proof-runs",
                 format!("{} {}", proof.package, proof.path),
                 format!(
-                    "the change owes a local run of this harness ({}), and the `## Validation` \
-                     section names none; run `{}` and report its verification time, the \
-                     run's peak resident memory, its unwind bounds and the head it ran at",
+                    "the change owes a local run of this harness ({}), and no recorded run at a \
+                     commit of the branch that holds it as the head does passed it; run `{}` and \
+                     refresh the runs report",
                     proof.why,
                     proof.command()
                 ),
             )
         })
-        .collect()
+        .collect())
+}
+
+/// Each target of `owed`, the fuzz targets the change owes a local run of with
+/// why, that no run of `runs` at the default count passed at a commit after
+/// which the branch's own change reaches it no more (docs/testing.md
+/// § Coverage tiers). `reached_since` gives the targets that change from a
+/// commit to the head reaches. A target whose run failed is a warning once the
+/// body's prose names an Issue beside it: the failure can be one the change
+/// did not make, which the audit confirms.
+///
+/// # Errors
+/// As `reached_since`.
+fn check_fuzz_runs(
+    pat: &Patterns,
+    owed: &[(String, String)],
+    runs: &[Record],
+    body: &str,
+    reached_since: impl Fn(&str) -> Result<Vec<String>>,
+) -> Result<Vec<Diag>>
+{
+    let commits = commits_of(runs, Kind::Fuzz);
+    let mut reached: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    if !owed.is_empty()
+    {
+        for commit in commits
+        {
+            reached.insert(commit, reached_since(commit)?);
+        }
+    }
+    let prose = runs_report::without_block(body);
+    let prose = section(&prose, "## Validation").unwrap_or_default();
+    let mut out = Vec::new();
+    for (target, why) in owed
+    {
+        // The target's runs at a count the rule accepts, where it is as the
+        // head has it.
+        let outcomes: Vec<&str> = runs
+            .iter()
+            .filter(|record| record.kind == Kind::Fuzz)
+            .filter(|record| {
+                record
+                    .at
+                    .commit()
+                    .and_then(|commit| reached.get(commit))
+                    .is_some_and(|reached| !reached.contains(target))
+            })
+            .flat_map(|record| &record.parts)
+            .filter(|part| part.name == *target)
+            .filter(|part| part.count.is_some_and(|count| count >= fuzz::DEFAULT_RUNS))
+            .map(|part| part.outcome.as_str())
+            .collect();
+        if outcomes.contains(&PASS)
+        {
+            continue;
+        }
+        let excused = !outcomes.is_empty()
+            && prose
+                .iter()
+                .any(|line| proof_runs::names(line, target) && pat.issue_ref.is_match(line));
+        out.push(if excused
+        {
+            Diag::warning(
+                "pr-fuzz-runs",
+                target.as_str(),
+                "its run failed, and the body names an Issue for it; confirm the failure is that \
+                 Issue's and not the change's",
+            )
+        }
+        else
+        {
+            Diag::error(
+                "pr-fuzz-runs",
+                target.as_str(),
+                format!(
+                    "the change owes a local run of this fuzz target ({why}), and no recorded run \
+                     of {} executions at a commit that covers the head passed it; run `cargo \
+                     xtask fuzz {target}` and refresh the runs report",
+                    fuzz::DEFAULT_RUNS
+                ),
+            )
+        });
+    }
+    Ok(out)
+}
+
+/// The checkout of `root`'s repository whose `HEAD` is `head`, `root` itself
+/// first: the fuzz selection reads the workspace of a working tree.
+fn checkout_at(root: &Path, head: &str) -> Option<PathBuf>
+{
+    if git(root, &["rev-parse", "HEAD"]).is_ok_and(|at| at.trim() == head)
+    {
+        return Some(root.to_path_buf());
+    }
+    let listed = git(root, &["worktree", "list", "--porcelain"]).ok()?;
+    let mut path = None;
+    for line in listed.lines()
+    {
+        if let Some(tree) = line.strip_prefix("worktree ")
+        {
+            path = Some(PathBuf::from(tree));
+        }
+        else if line.strip_prefix("HEAD ") == Some(head)
+        {
+            return path.filter(|path| path.is_dir());
+        }
+    }
+    None
+}
+
+/// The fuzz runs the change from `merge_base` to `head` owes that `runs` does
+/// not hold ([`check_fuzz_runs`]).
+///
+/// # Errors
+/// When git or the workspace cannot be read.
+fn fuzz_diags(
+    pat: &Patterns,
+    root: &Path,
+    (base, merge_base, head): (&str, &str, &str),
+    runs: &[Record],
+    body: &str,
+) -> Result<Vec<Diag>>
+{
+    let mut change = Delta::default();
+    let embedded = embedded_at(root, head)?;
+    add_changes(root, (merge_base, head), &embedded, &mut change)?;
+    if change.files.is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    let Some(checkout) = checkout_at(root, head)
+    else
+    {
+        return Ok(vec![Diag::error(
+            "pr-fuzz-runs",
+            short(head),
+            "no worktree has the PR's head checked out, which the fuzz selection reads, so the \
+             fuzz runs the change owes cannot be checked; check it out in one",
+        )]);
+    };
+    let selector = FuzzSelector::load(&checkout)?;
+    let owed = selector.owed(&Vec::from_iter(change.files))?;
+    check_fuzz_runs(pat, &owed, runs, body, |commit| {
+        // A commit off the branch's own line covers nothing.
+        let files = match read_own_line(root, base, commit, head)?
+        {
+            Some(delta) => Vec::from_iter(delta.files),
+            None => return Ok(owed.iter().map(|(target, _)| target.clone()).collect()),
+        };
+        let reached = selector.owed(&files)?;
+        Ok(reached.into_iter().map(|(target, _)| target).collect())
+    })
 }
 
 // ── Issues and milestones ─────────────────────────────────────────────────────
@@ -3038,8 +3253,8 @@ fn gate(
     pat: &Patterns,
     pr: &Value,
     number: u64,
-    base: &str,
-    head: &str,
+    (base, head): (&str, &str),
+    host_runs: &str,
 ) -> Vec<Diag>
 {
     let mut out = check_merge_state(pr);
@@ -3120,6 +3335,21 @@ fn gate(
     {
         out.extend(read_proof_runs(&ctx.root, branch, base, tip));
     }
+    out.extend(read_review(ctx, number, (base, head), host_runs));
+    out
+}
+
+/// The conditions on the review records of pull request `number`:
+/// [`review::gate_diags`], and [`review::host_runs_diag`] for the audit they
+/// find to stand.
+fn read_review(
+    ctx: &BuildContext,
+    number: u64,
+    (base, head): (&str, &str),
+    host_runs: &str,
+) -> Vec<Diag>
+{
+    let mut out = Vec::new();
     let dir = review::record_dir(ctx, number);
     match review::read_records(&dir)
     {
@@ -3132,7 +3362,15 @@ fn gate(
                     syncs_only: line.syncs_only(),
                 })
             };
-            out.extend(review::gate_diags(&records, head, &since));
+            let reviewed = review::gate_diags(&records, head, &since);
+            // Which audit the gate relies on is known only when it has one.
+            if !reviewed
+                .iter()
+                .any(|diag| diag.level == crate::diag::Level::Error)
+            {
+                out.extend(review::host_runs_diag(&records, head, &since, host_runs));
+            }
+            out.extend(reviewed);
         }
         Err(err) => out.push(Diag::error(
             "gate-review-record",
@@ -3183,7 +3421,13 @@ pub fn run_pr_check(ctx: &BuildContext, args: &PrCheckArgs) -> Result<()>
     diags.extend(check_validated_head(&pat, &ctx.root, body, &base, head)?);
     let merge_base = git(&ctx.root, &["merge-base", &base, head])?;
     let proofs = proof_runs::owed(&ctx.root, merge_base.trim(), Tree::Commit(head))?;
-    diags.extend(check_proof_runs(&proofs, body));
+    let report_now = Report::read(&ctx.root, &base, head)?;
+    diags.extend(check_runs_report(&report_now, body));
+    diags.extend(check_proof_runs(&proofs, &report_now.runs, |commit| {
+        proof_runs::owed(&ctx.root, commit, Tree::Commit(head))
+    })?);
+    let range = (base.as_str(), merge_base.trim(), head);
+    diags.extend(fuzz_diags(&pat, &ctx.root, range, &report_now.runs, body)?);
     if !pr.get("milestone").is_none_or(Value::is_null)
     {
         diags.push(Diag::error(
@@ -3195,7 +3439,8 @@ pub fn run_pr_check(ctx: &BuildContext, args: &PrCheckArgs) -> Result<()>
     diags.extend(check_issues(&pat, &ctx.root, args.pr, body, &commits)?);
     if args.gate
     {
-        diags.extend(gate(ctx, &pat, &pr, args.pr, &base, head));
+        let digest = report_now.digest();
+        diags.extend(gate(ctx, &pat, &pr, args.pr, (&base, head), &digest));
     }
     report("pr-check", &diags, Strictness::from_flag(args.strict))
 }
@@ -3627,6 +3872,12 @@ mod tests
             validated_head_candidates(&p, "## Summary\nabcdef12\n"),
             [] as [String; 0]
         );
+        // The runs report names a commit for each run, none the head.
+        let run = local_run(1, Kind::Boot, "abcdef1234567890", "a.rs comments only");
+        let report = Report::of(&["abcdef1234567890"], vec![run]);
+        let body = format!("## Validation\n{}\nHead 0a82b0aa.\n", report.block());
+        assert_eq!(validated_head_candidates(&p, &body), ["0a82b0aa"]);
+        assert!(!states_documentation_only(&p, &body));
     }
 
     /// A verdict line of `cargo xtask compare-images`, with full hashes.
@@ -4284,15 +4535,19 @@ mod tests
                 .expect("on the line")
         };
         assert!(!line(&from).synced);
+        assert!(line(&from).files.is_empty());
         repo.on_master("b.rs", "fn b() {}\nfn c() {}\n");
         repo.merge_master(&[]);
         assert!(line(&from).synced && line(&from).syncs_only());
+        // What a fuzz run must still cover: the PR's own code, no sync's.
+        assert!(line(&from).files.is_empty());
         let synced = repo.commit("a.rs", "// why\nfn a() {}\nlet x = 2;\n");
         assert!(!line(&from).syncs_only());
         assert!(line(&synced).syncs_only());
         repo.on_master("a.rs", "fn a() {}\nlet x = 3;\n");
         repo.merge_master(&[("a.rs", "// why\nfn a() {}\nlet x = 2;\n")]);
         assert!(line(&synced).synced && !line(&synced).syncs_only());
+        assert_eq!(Vec::from_iter(line(&synced).files), ["a.rs"]);
         // A commit the head holds past a merge's second parent is not on the line.
         let master = repo.git(&["rev-parse", "master"]);
         assert_eq!(
@@ -5188,30 +5443,170 @@ mod tests
         assert_eq!(failed_jobs(&pages), ["prove (elf 1/3)", "fuzz"]);
     }
 
-    // Defect caught: a body that names an owed proof run nowhere, or outside
-    // its Validation section, passed.
-    #[test]
-    fn an_owed_proof_run_is_named_in_the_validation_section()
+    /// A passing run at `commit` of the harness or fuzz target `name`.
+    fn local_run(nanos: u64, kind: Kind, commit: &str, name: &str) -> Record
     {
-        let owed = [proof_runs::Owed {
-            package: "driver-binding".to_owned(),
-            path: "decl::proofs::every_builder_finishes".to_owned(),
-            name: "every_builder_finishes".to_owned(),
-            why: "changed in shared/driver-binding/src/decl.rs".to_owned(),
-        }];
-        let named = "## Validation\n\n- `every_builder_finishes`: 41 s\n";
-        assert_eq!(check_proof_runs(&owed, named), Vec::new());
-        for body in [
-            "",
-            "## Validation\n\nNone owed.\n",
-            "## Summary\n\nevery_builder_finishes\n\n## Validation\n\nNone.\n",
-        ]
-        {
-            let diags = check_proof_runs(&owed, body);
-            assert_eq!(rules(&diags), ["pr-proof-runs"], "{body}");
-            assert_eq!(diags[0].level, Level::Error);
+        let mut record = crate::run_record::tests::boot(nanos, commit);
+        record.kind = kind;
+        record.parts[0].name = name.to_owned();
+        record.parts[0].count = (kind == Kind::Fuzz).then_some(fuzz::DEFAULT_RUNS);
+        record
+    }
+
+    fn owed_proof(package: &str, path: &str) -> proof_runs::Owed
+    {
+        proof_runs::Owed {
+            package: package.to_owned(),
+            path: path.to_owned(),
+            name: path.rsplit("::").next().unwrap().to_owned(),
+            why: "changed".to_owned(),
+            sharing: 1,
         }
-        assert_eq!(check_proof_runs(&[], ""), Vec::new());
+    }
+
+    // Defect caught: an owed proof run taken as made from a harness that only
+    // shares its name's end, from another crate, from a run that failed, or
+    // from a commit whose harness is not the head's.
+    #[test]
+    fn an_owed_proof_run_is_a_recorded_pass_of_the_harness_as_the_head_has_it()
+    {
+        let path = "decl::proofs::every_builder";
+        let owed = [owed_proof("binding", path)];
+        let check = |runs: &[Record], changed: &[proof_runs::Owed]| {
+            let changed = |commit: &str| {
+                Ok(
+                    if commit == "new"
+                    {
+                        Vec::new()
+                    }
+                    else
+                    {
+                        changed.to_vec()
+                    },
+                )
+            };
+            rules(&check_proof_runs(&owed, runs, changed).unwrap())
+                .iter()
+                .map(|rule| (*rule).to_owned())
+                .collect::<Vec<String>>()
+        };
+        let run = |commit: &str, name: &str| local_run(1, Kind::Proof, commit, name);
+        let missing = ["pr-proof-runs"];
+        assert_eq!(check(&[], &[]), missing);
+        assert_eq!(
+            check(&[run("new", &format!("binding {path}"))], &[]),
+            [""; 0]
+        );
+        assert_eq!(
+            check(&[run("new", &format!("binding a::{path}"))], &[]),
+            [""; 0]
+        );
+        assert_eq!(
+            check(&[run("new", &format!("binding a{path}"))], &[]),
+            missing
+        );
+        assert_eq!(check(&[run("new", &format!("other {path}"))], &[]), missing);
+        let old = run("old", &format!("binding {path}"));
+        assert_eq!(check(std::slice::from_ref(&old), &[]), [""; 0]);
+        assert_eq!(check(std::slice::from_ref(&old), &owed), missing);
+        let mut failed = run("new", &format!("binding {path}"));
+        failed.parts[0].outcome = "FAILED".to_owned();
+        assert_eq!(check(std::slice::from_ref(&failed), &[]), missing);
+        assert_eq!(check(&[failed, old], &[]), [""; 0]);
+    }
+
+    // Defect caught: one run taken for two harnesses the selection cannot tell
+    // apart.
+    #[test]
+    fn harnesses_that_share_a_path_owe_as_many_proofs()
+    {
+        // The change need not owe both: a proof of the other is none of it.
+        let owed = [proof_runs::Owed {
+            sharing: 2,
+            ..owed_proof("ipc", "proofs::trips")
+        }];
+        let none = |_: &str| Ok(Vec::new());
+        let one = local_run(1, Kind::Proof, "new", "ipc log::proofs::trips");
+        let two = local_run(2, Kind::Proof, "new", "ipc reply::proofs::trips");
+        let left = check_proof_runs(&owed, std::slice::from_ref(&one), none).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            check_proof_runs(&owed, &[one, two], none).unwrap(),
+            Vec::new()
+        );
+    }
+
+    // Defect caught: a fuzz run the change owes left out of the gate, made for
+    // fewer executions, or made before a change that reaches the target; and a
+    // failure excused by an Issue the body names elsewhere.
+    #[test]
+    fn an_owed_fuzz_run_is_a_recorded_pass_that_covers_the_head()
+    {
+        let pat = pat();
+        let owed = [("gpt".to_owned(), "changed".to_owned())];
+        let check = |runs: &[Record], body: &str| -> Vec<Level> {
+            let since = |commit: &str| {
+                Ok(
+                    if commit == "new"
+                    {
+                        Vec::new()
+                    }
+                    else
+                    {
+                        vec!["gpt".to_owned()]
+                    },
+                )
+            };
+            let diags = check_fuzz_runs(&pat, &owed, runs, body, since).unwrap();
+            diags.iter().map(|diag| diag.level).collect()
+        };
+        let run = |commit: &str, name: &str| local_run(1, Kind::Fuzz, commit, name);
+        let excuse = "## Validation\n\n`gpt` fails on #12, as on master.\n";
+        assert_eq!(check(&[], ""), [Level::Error]);
+        assert_eq!(check(&[], excuse), [Level::Error]);
+        assert_eq!(check(&[run("new", "gpt")], ""), []);
+        assert_eq!(check(&[run("new", "fat")], ""), [Level::Error]);
+        assert_eq!(check(&[run("old", "gpt")], ""), [Level::Error]);
+        let mut short = run("new", "gpt");
+        short.parts[0].count = Some(fuzz::DEFAULT_RUNS - 1);
+        assert_eq!(check(&[short], ""), [Level::Error]);
+        let mut failed = run("new", "gpt");
+        failed.parts[0].outcome = "FAIL".to_owned();
+        let failed = [failed];
+        assert_eq!(check(&failed, ""), [Level::Error]);
+        assert_eq!(check(&failed, excuse), [Level::Warning]);
+        let elsewhere = "## Summary\n\n`gpt` #12\n\n## Validation\n\nx\n";
+        assert_eq!(check(&failed, elsewhere), [Level::Error]);
+    }
+
+    // Defect caught: a report edited by hand, or not refreshed after a run,
+    // passed; and a failed run that no one is told of.
+    #[test]
+    fn the_body_holds_the_runs_report_as_the_records_give_it()
+    {
+        let report = Report::default();
+        let body = format!("## Validation\n\n{}", report.block());
+        assert_eq!(check_runs_report(&report, &body), Vec::new());
+        assert_eq!(
+            check_runs_report(&report, &body.replace('\n', "\r\n")),
+            Vec::new()
+        );
+        assert_eq!(
+            rules(&check_runs_report(&report, "## Validation\n")),
+            ["pr-runs-report"]
+        );
+        let mut failed = local_run(1, Kind::Boot, "new", "run 1");
+        failed.outcome = "FAIL".to_owned();
+        failed.parts[0].outcome = "FAIL".to_owned();
+        let later = Report::of(&["new"], vec![failed]);
+        let diags = check_runs_report(&later, &body);
+        assert_eq!(rules(&diags), ["pr-runs-report", "pr-runs-failed"]);
+        assert_eq!(
+            [diags[0].level, diags[1].level],
+            [Level::Error, Level::Warning]
+        );
+        let body = format!("## Validation\n\n{}", later.block());
+        assert_eq!(rules(&check_runs_report(&later, &body)), ["pr-runs-failed"]);
     }
 
     #[test]

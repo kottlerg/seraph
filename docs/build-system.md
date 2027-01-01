@@ -445,7 +445,11 @@ which a build of the full ktest removes; a pack of the ktest bundle copies them 
 line of `sysroot/.image-harness`, and `run --runs` refuses the image of a focused ktest, as that
 record names it, without `--ktest-only-ok`. A bench-only build (`--ktest-bench-only`) records
 `bench-only` there, and `run --runs` boots its image only under `--icount` or `--timing`, as a
-measurement, never as a validation boot.
+measurement, never as a validation boot. Every full build records in `sysroot/.built-from` the
+commit whose tracked files it built and its command line, each `--component` build and each pack
+adds its own, and an image made from more than one tree, or from edited files, is recorded as of no
+commit: a boot's run record takes its commit from there
+([xtask/README.md § `cargo xtask runs-report`](../xtask/README.md#cargo-xtask-runs-report)).
 
 Cargo's own output stays in `target/`. The builds of the std-user programs compile `std`, with
 `core` and `alloc`, from the seraph toolchain mirror, `target/seraph-toolchain/`, which carries
@@ -496,6 +500,7 @@ sysroot/
   .harness                # "init" or "ktest": the bundle every pack composes
   .image-harness          # The test harnesses the packed image boots, and its ktest's selection
   .ktest-selection        # A focused ktest build's test-name prefixes (build --ktest-only)
+  .built-from             # The commit the sysroot was built from, and the commands that made it
   system/                 # Everything one image release defines
     kernel/                 # The installed kernel and bootloader
       kernel                # Microkernel, signed here

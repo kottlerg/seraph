@@ -516,7 +516,7 @@ pub fn is_qemu(argv: &[String]) -> bool
 
 /// The vCPU count of each QEMU system emulator running on the host, read
 /// from `/proc`. Empty where the host has no `/proc`.
-fn running_qemus() -> Vec<u32>
+pub fn running_qemus() -> Vec<u32>
 {
     let Ok(entries) = fs::read_dir("/proc")
     else
@@ -1141,7 +1141,7 @@ pub fn admit(
 
 /// Whether the command runs on a CI runner, where each job is its own host
 /// and the shared host's rules do not apply.
-fn on_ci_runner() -> bool
+pub fn on_ci_runner() -> bool
 {
     std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true")
 }
@@ -1171,7 +1171,7 @@ fn admit_command(ctx: &Context, host: &HostArgs, request: &Request) -> Result<Ad
         return Ok(Admission::none());
     }
     let wait = host.wait_host.map(Duration::from_secs);
-    admit(
+    let admission = admit(
         &lock_dir(ctx),
         request,
         &claim(ctx, host),
@@ -1179,7 +1179,13 @@ fn admit_command(ctx: &Context, host: &HostArgs, request: &Request) -> Result<Ad
         WAIT_POLL,
         &probe_host,
         &crate::term::signal::interrupted,
-    )
+    )?;
+    if matches!(request, Request::Boot { qemus, .. } if *qemus > 1)
+    {
+        crate::run_record::side_by_side();
+    }
+    crate::run_record::admitted();
+    Ok(admission)
 }
 
 /// Admit a build (a command `CliCommand::build_host` names, or a compile a

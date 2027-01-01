@@ -26,7 +26,8 @@ claims.
 1a. When a PR exists, run `cargo xtask pr-check <N>` and report each error
     it prints as a FAIL in the section it belongs to. Of its warnings, only
     the `commit-*-columns` ones are SHOULD departures, which step 8 treats;
-    the others (`pr-closes-and-refs`, `pr-closing-in-prose`, and
+    the others (`pr-closes-and-refs`, `pr-closing-in-prose`,
+    `pr-runs-failed`, a `pr-fuzz-runs` warning, and
     `commit-planning-label`) mark a case a script cannot decide: read each
     and FAIL it only when the
     rule it names is broken. The command decides what a script can: the
@@ -35,7 +36,9 @@ claims.
     the `(fixed by PR #N)` ticks; the commit-message rules of step 8 that
     have a fixed form; and in step 9, that the validated head is the head,
     or that the PR's own delta since it alters only comment lines and no
-    sync since it resolved a conflict in code. Do not re-derive
+    sync since it resolved a conflict in code, that the runs report is what
+    the run records give, and that each owed proof and fuzz run passed at a
+    head that covers the PR's. Do not re-derive
     those by hand. Spend your read on what it cannot decide: whether the
     diff delivers each criterion, whether the body's claims match the diff,
     silent deferrals, test-plan evidence, planning labels, and which local
@@ -193,7 +196,9 @@ claims.
    so set it again in each call). Every `cargo xtask` command in that
    section's blocks, the one in the block of the memory screen included, is a
    build, a boot or a report the PR's author runs: you run none of them, and
-   you judge an owed run by the body's report of it. Read each candidate's
+   you judge an owed run by the body's runs report, the block between
+   `<!-- runs-report -->` and `<!-- /runs-report -->`, which `pr-check` has
+   compared with the run records: read it as fact. Read each candidate's
    hunk and each type or constant change as that section says.
    The boundary set or the userspace boundary boots are owed only when a
    non-inert line meets the Boundary surface definition (a line that only
@@ -228,49 +233,37 @@ claims.
    crate xtask's build compiles in (`shared/gdb-rsp/` among them), as that
    paragraph names them. A run's surface is the one that owes it,
    as When the runs are owed defines it; for the runs a concurrency-fix
-   purpose owes, it is every non-inert line of the PR's own diff. The body's
-   `## Validation` MUST report each owed run with its `--runs` count, its
+   purpose owes, it is every non-inert line of the PR's own diff. The runs
+   report MUST hold each owed run, with its command, its
    outcome, and the head it ran at, and the PR's own non-inert changes to
    that run's surface MUST be the same at that head and at the PR head; or,
-   when none is owed, the body MUST say so and why. Of every run the body
-   reports, owed or not, judge the outcome that stands: a `QEMU-CRASH` run is
-   replaced by its re-run, and a run that ran beside another QEMU and HANGs
-   or fails a timing check by its re-run alone. FAIL when an owed run is
-   missing, its `--runs` count is not stated, its head is
-   absent or does not cover the PR head, or its outcome is missing or is
-   anything other than `PASS`; when a "none owed" statement is absent or
+   when none is owed, the body MUST say so and why. Of every run the report
+   holds, owed or not, judge the outcome that stands: the report marks a
+   `QEMU-CRASH` run and one that ran beside another QEMU and HANGs as replaced
+   by their re-runs, and leaves to you one that ran beside another QEMU and
+   fails a timing check, which its `--alone` re-run replaces. A launch's runs
+   at earlier heads are counted in the report, not listed, and are not judged.
+   FAIL when an owed run is missing, its head does not cover the PR head, or
+   the outcome that stands is anything other than `PASS`; when a "none owed" statement is absent or
    contradicted by the PR's own diff or a stated concurrency-fix purpose;
-   and, for a run the body reports that the PR does not owe, when it is a
+   and, for a run the report holds that the PR does not owe, when it is a
    memory variation or a device cell that HANGs or fails, or a boundary run that HANGs or
    fails and the body gives no link to its record on the open Issue for that
    boundary, or that fails with a defect no open Issue for that boundary
    names. A run the PR does not owe that passed is not a FAIL.
 
-   Kani sizing: when the PR's own diff adds a `#[kani::proof]` harness or
-   changes one's body, bounds (the sizes and counts it fixes, as
-   `docs/coding-standards.md` § Proof Harnesses defines them: its
-   `#[kani::unwind]`, its `kani::assume` limits and the constants they
-   read) or `kani::any` sizes, `docs/testing.md` § Bounded verification
-   owes its local sizing run and `docs/conventions.md` § PR-body checklist
-   discipline owns its report. FAIL when `## Validation` does not give, for
-   each such harness, its verification time, the run's peak resident
-   memory, its unwind bounds and the head it ran at, or when the harness's
-   body, bounds or `kani::any` sizes differ between that head and the PR
-   head (a change to its comments alone does not count). `cargo xtask cells
-   --since origin/master`, run on the PR head, lists these harnesses under
-   `==> local proof runs owed`, with those whose property the change alters,
-   whose runs are owed and reported alike.
+   State the digest the report's last line gives, as `Host runs digest:`
+   and the value, in this section: it names the host runs this audit
+   judged, and the gate refuses an audit whose digest is not the report's
+   at the merge.
 
-   Local fuzz runs: when `cargo xtask cells --since origin/master`, run on
-   the PR head, lists targets under `==> local fuzz runs owed`,
-   `docs/conventions.md` § PR-body checklist discipline owes the report of
-   each one's run at the default count (`cargo xtask fuzz <target>`). FAIL
-   when `## Validation` does not give, for each owed target, its run, its
-   outcome and the head it ran at, or when that head does not cover the PR
-   head (a later change to comments or Markdown alone does not count); and
-   when an outcome is not `PASS` unless the body shows the same run failing
-   at the merge base and links the Issue item that records the defect
-   (`docs/testing.md` § Fuzzing, Predating defects).
+   Local proof and fuzz runs: `pr-check` decides them
+   (`pr-proof-runs`, `pr-fuzz-runs`), and each error it prints is a FAIL,
+   one that says the fuzz runs cannot be checked included. A
+   `pr-fuzz-runs` warning is a target whose run failed and for which the body
+   names an Issue: FAIL unless that Issue records the defect and the body
+   shows the same run failing at the merge base (`docs/testing.md` § Fuzzing,
+   Predating defects).
 
    CPU-count width: a non-inert line the PR's own diff adds that introduces
    a structure with one entry or one bit per CPU is on the Boundary surface
@@ -286,8 +279,8 @@ claims.
     in the diff as described; a stale or false description is a FAIL.
     Context the body gives about things outside the diff (motivation,
     history, settings outside the repository) is not checked against it.
-    Nor is a runs report that a command generated from the run records
-    judged as prose.
+    Nor is the runs report judged as prose: a command made it from the run
+    records. A sentence of the body that contradicts it is a FAIL.
 
 10a. Body wording: of everything the steps above find in the PR body, a
     wording finding, as `docs/conventions.md` § Pre-merge review defines

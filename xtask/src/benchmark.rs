@@ -174,6 +174,9 @@ pub struct RunLog
     /// The trailer's `clocksource=`: the host kernel's clocksource when the
     /// run ended; `None` in a log saved before the trailer recorded it.
     pub clocksource: Option<String>,
+    /// The trailer's `commit=`: the commit the run counts at; `None` for a run
+    /// that counts at none.
+    pub commit: Option<String>,
     /// Each result line.
     pub lines: Vec<RunLine>,
     /// The benchmarks that logged a `FAIL` line.
@@ -219,6 +222,10 @@ pub fn parse_run(text: &str) -> Result<RunLog>
         icount: fields.get("icount") == Some(&"on"),
         outcome: field("outcome")?,
         clocksource: fields.get("clocksource").map(|s| (*s).to_string()),
+        commit: fields
+            .get("commit")
+            .filter(|s| **s != "-")
+            .map(|s| (*s).to_string()),
         lines: Vec::new(),
         failed: Vec::new(),
     };
@@ -824,7 +831,7 @@ pub enum Verdict
 
 impl Verdict
 {
-    const fn label(self) -> &'static str
+    pub const fn label(self) -> &'static str
     {
         match self
         {

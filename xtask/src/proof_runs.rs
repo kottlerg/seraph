@@ -1298,6 +1298,10 @@ pub struct Owed
     pub name: String,
     /// What the change did to it.
     pub why: String,
+    /// How many harnesses of the package have a path in the crate that can end
+    /// in this one's, itself included: Kani names each by that path, which the
+    /// sources' modules give only the end of.
+    pub sharing: usize,
 }
 
 impl Owed
@@ -1319,6 +1323,11 @@ impl Owed
 fn changed(package: &str, base: &[Harness], head: &[Harness]) -> Vec<Owed>
 {
     let same = |a: &Harness, b: &Harness| a.module == b.module && a.name == b.name;
+    let full = |harness: &Harness| {
+        let mut path = harness.module.clone();
+        path.push(harness.name.clone());
+        path
+    };
     let mut owed = Vec::new();
     for harness in head
     {
@@ -1336,13 +1345,14 @@ fn changed(package: &str, base: &[Harness], head: &[Harness]) -> Vec<Owed>
         {
             continue;
         };
-        let mut path = harness.module.clone();
-        path.push(harness.name.clone());
+        let path = full(harness);
+        let sharing = head.iter().filter(|h| full(h).ends_with(&path)).count();
         owed.push(Owed {
             package: package.to_owned(),
             path: path.join("::"),
             name: harness.name.clone(),
             why,
+            sharing,
         });
     }
     owed
@@ -1849,7 +1859,7 @@ pub fn owed(root: &Path, base: &str, head: Tree<'_>) -> Result<Vec<Owed>>
 // ── The report ────────────────────────────────────────────────────────────────
 
 /// Whether `text` holds `word` as a whole word.
-fn names(text: &str, word: &str) -> bool
+pub fn names(text: &str, word: &str) -> bool
 {
     let part = |c: char| c.is_alphanumeric() || c == '_';
     text.match_indices(word).any(|(at, _)| {
@@ -1857,38 +1867,6 @@ fn names(text: &str, word: &str) -> bool
         !text.get(..at).is_some_and(|t| t.ends_with(part))
             && !text.get(end..).is_some_and(|t| t.starts_with(part))
     })
-}
-
-/// The harnesses of `owed` that `section`, the lines of a body's Validation
-/// section, does not name. One that shares its name with another owed harness
-/// is named on a line that gives its source's module too, or its package when
-/// the two share that as well.
-pub fn unreported<'a>(owed: &'a [Owed], section: &[&str]) -> Vec<&'a Owed>
-{
-    let module = |o: &Owed| -> String {
-        let mut segments = o.path.rsplit("::").skip(1).filter(|m| *m != "proofs");
-        segments.next().unwrap_or(&o.package).to_owned()
-    };
-    owed.iter()
-        .filter(|o| {
-            let others: Vec<&Owed> = owed
-                .iter()
-                .filter(|p| p.name == o.name && !std::ptr::eq(*p, *o))
-                .collect();
-            let mut also = Vec::new();
-            if !others.is_empty()
-            {
-                also.push(module(o));
-            }
-            if others.iter().any(|p| module(p) == module(o))
-            {
-                also.push(o.package.clone());
-            }
-            !section
-                .iter()
-                .any(|line| names(line, &o.name) && also.iter().all(|word| names(line, word)))
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -2071,6 +2049,30 @@ mod tests
             ("lib/wire/src/parse.rs", PARSE),
         ];
         assert_eq!(owes(&base, &moved, [&[], &[]]), NONE);
+    }
+
+    // Defect caught: an owed harness whose path another harness of the crate,
+    // which the change does not owe, ends in, so that a proof of the other one
+    // is taken for it.
+    #[test]
+    fn an_owed_harness_counts_every_one_its_path_can_name()
+    {
+        let harness = |module: &[&str], name: &str, text: &str| Harness {
+            source: format!("{}.rs", module.join("/")),
+            module: module.iter().map(|m| (*m).to_owned()).collect(),
+            name: name.to_owned(),
+            parts: vec![(name.to_owned(), text.to_owned())],
+        };
+        let others = [
+            harness(&["log", "proofs"], "trips", "1"),
+            harness(&["log", "proofs"], "round_trips", "1"),
+            harness(&["log"], "trips", "1"),
+        ];
+        let base = [others.as_slice(), &[harness(&["proofs"], "trips", "1")]].concat();
+        let head = [others.as_slice(), &[harness(&["proofs"], "trips", "2")]].concat();
+        let owed = changed("ipc", &base, &head);
+        let found: Vec<(&str, usize)> = owed.iter().map(|o| (o.path.as_str(), o.sharing)).collect();
+        assert_eq!(found, [("proofs::trips", 2)]);
     }
 
     // Defect caught: a harness a macro declares left out, one entry's change
@@ -2961,39 +2963,13 @@ mod tests
         assert!(names.contains("every_compatible_walk_step_records_its_ranges"));
     }
 
-    // Defect caught: a harness the section does not name passed as reported:
-    // by a longer name that holds its own, or by the report of another
-    // module's harness of the same name.
+    // Defect caught: a name found inside a longer one.
     #[test]
-    fn a_harness_is_reported_by_its_whole_name()
+    fn a_name_is_found_as_a_whole_word()
     {
-        let proof = |package: &str, module: &str, name: &str| Owed {
-            package: package.to_owned(),
-            path: format!("{module}::proofs::{name}"),
-            name: name.to_owned(),
-            why: String::new(),
-        };
-        let missing = |owed: &[Owed], lines: &[&str]| -> Vec<String> {
-            unreported(owed, lines)
-                .iter()
-                .map(|o| o.command())
-                .collect()
-        };
-        let one = [proof("ipc", "reply", "every_reply")];
-        assert_eq!(missing(&one, &["- `every_reply`: 12 s"]), NONE);
-        assert_eq!(missing(&one, &["reply::proofs::every_reply 12 s"]), NONE);
-        assert_eq!(missing(&one, &["- `every_reply_of_words`: 12 s"]).len(), 1);
-        assert_eq!(missing(&one, &[]).len(), 1);
-        let two = [
-            proof("ipc", "reply", "round_trips"),
-            proof("ipc", "log", "round_trips"),
-            proof("elf", "log", "round_trips"),
-        ];
-        let lines = [
-            "ipc log::proofs::round_trips 3 s",
-            "elf log::proofs::round_trips 4 s",
-        ];
-        assert_eq!(missing(&two, &lines), [two[0].command()]);
-        assert_eq!(missing(&two, &["round_trips"]).len(), 3);
+        assert!(names("- `every_reply`: 12 s", "every_reply"));
+        assert!(names("reply::proofs::every_reply 12 s", "every_reply"));
+        assert!(!names("- `every_reply_of_words`: 12 s", "every_reply"));
+        assert!(!names("not_every_reply", "every_reply"));
     }
 }

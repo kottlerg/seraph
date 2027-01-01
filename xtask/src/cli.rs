@@ -218,6 +218,12 @@ subcommands! {
         /// merge gate too. Reads GitHub through `gh` (see xtask/README.md).
         PrCheck(PrCheckArgs),
 
+        /// Print the report of the local runs recorded on the branch, as the
+        /// block the pull request's body carries in its `## Validation` section,
+        /// or put it there in a file of the body. `pr-check` renders it again
+        /// and refuses a body whose block differs (see xtask/README.md).
+        RunsReport(RunsReportArgs),
+
         /// Build two commits (by default the merge base with `origin/master` and
         /// `HEAD`) for each architecture and profile in one scratch worktree, and
         /// compare every installed image in the parts a loader reads; print each
@@ -313,6 +319,7 @@ impl CliCommand
             | Self::LintDocs(_)
             | Self::CommitCheck(_)
             | Self::PrCheck(_)
+            | Self::RunsReport(_)
             | Self::ReviewLedger(_)
             | Self::ReleaseScope(_)
             | Self::ThreatScope(_)
@@ -2003,6 +2010,23 @@ args! {
         /// Fail on warnings too.
         #[arg(long)]
         pub strict: bool,
+    }
+}
+
+// ── RunsReport ────────────────────────────────────────────────────────────────
+
+args! {
+    pub struct RunsReportArgs
+    {
+        /// The branch's head, whose own commits' runs the report holds.
+        #[arg(long, value_name = "REV", default_value = "HEAD")]
+        pub head: String,
+
+        /// A file of the pull request's body: write the block into its
+        /// `## Validation` section, in place of the one there, instead of
+        /// printing it.
+        #[arg(long, value_name = "FILE")]
+        pub body_file: Option<PathBuf>,
     }
 }
 

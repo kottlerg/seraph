@@ -55,8 +55,10 @@ use object::read::elf::{FileHeader as _, ProgramHeader as _, SectionHeader as _}
 use object::read::pe::PeFile64;
 
 use crate::arch::Arch;
+use crate::built_from::At;
 use crate::cli::CompareImagesArgs;
 use crate::context::{Context as BuildContext, Profile};
+use crate::run_record::{self, Kind, Source, Start};
 use crate::util::{run_cmd, run_cmd_capture, step};
 
 /// Bytes of the ELF64 file header. A `PT_LOAD` segment that starts at file
@@ -1065,7 +1067,8 @@ fn build_cells(
     Ok(())
 }
 
-/// The files under `dir`, as `/`-separated paths relative to it.
+/// The files under `dir`, as `/`-separated paths relative to it, without its
+/// own build stamp, which names the commit and so differs between any two.
 fn files_under(dir: &Path) -> Result<Vec<String>>
 {
     let mut out = Vec::new();
@@ -1081,7 +1084,7 @@ fn files_under(dir: &Path) -> Result<Vec<String>>
             {
                 pending.push(path);
             }
-            else
+            else if path != Path::new(crate::built_from::STAMP_FILE)
             {
                 let text = path.to_str().context("a sysroot path is not UTF-8")?;
                 out.push(text.replace('\\', "/"));
@@ -1150,6 +1153,26 @@ fn cells(args: &CompareImagesArgs) -> Vec<Cell>
         .collect()
 }
 
+/// The part a cell's comparison with `base` adds to the command's record.
+fn recorded_part(report: &CellReport, base: &str) -> run_record::Part
+{
+    let (outcome, found) = match report.differences.len()
+    {
+        0 => (run_record::PASS, "identical".to_owned()),
+        count => (run_record::FAIL, format!("{count} difference(s)")),
+    };
+    run_record::Part {
+        name: report.cell.label(),
+        outcome: outcome.to_owned(),
+        note: Some(format!(
+            "{} files, {found} to {}",
+            report.files,
+            crate::built_from::short(base)
+        )),
+        ..run_record::Part::default()
+    }
+}
+
 /// Entry point for `cargo xtask compare-images`.
 pub fn run(ctx: &BuildContext, args: &CompareImagesArgs) -> Result<()>
 {
@@ -1170,6 +1193,19 @@ pub fn run(ctx: &BuildContext, args: &CompareImagesArgs) -> Result<()>
         )?,
         None => git(root, &["merge-base", &head, "origin/master"])?,
     };
+    // It compares two commits and nothing of the tree, so it counts at the
+    // head it was given.
+    let start = || Start::of(Kind::Images, Source::Given(At::Commit(head.clone())));
+    run_record::recorded(ctx, start, || compare(ctx, args, &base, &head))
+}
+
+/// Build the images of `base` and `head` in each cell `args` selects, and
+/// compare them.
+fn compare(ctx: &BuildContext, args: &CompareImagesArgs, base: &str, head: &str) -> Result<()>
+{
+    // `main` had the host admit the command as a build.
+    run_record::admitted();
+    let root = ctx.root.as_path();
     let cells = cells(args);
     let common = git(
         root,
@@ -1186,8 +1222,8 @@ pub fn run(ctx: &BuildContext, args: &CompareImagesArgs) -> Result<()>
     build_both(&scratch, KEPT_TARGETS, |side| {
         let commit = match side
         {
-            Side::Base => &base,
-            Side::Head => &head,
+            Side::Base => base,
+            Side::Head => head,
         };
         build_side(&tree, &scratch, (side, commit), &cells, &nested)
     })?;
@@ -1197,12 +1233,16 @@ pub fn run(ctx: &BuildContext, args: &CompareImagesArgs) -> Result<()>
         let dir = |side: Side| scratch.join(side.dir_name()).join(cell.label());
         reports.push(compare_cell(cell, &dir(Side::Base), &dir(Side::Head))?);
     }
-    let report = render(&base, &head, &reports);
+    for report in &reports
+    {
+        run_record::part(recorded_part(report, base));
+    }
+    let report = render(base, head, &reports);
     let short = |sha: &str| sha.get(..12).unwrap_or(sha).to_owned();
     let reports_dir = ctx.target_dir.join("xtask").join("compare-images");
     fs::create_dir_all(&reports_dir)
         .with_context(|| format!("creating {}", reports_dir.display()))?;
-    let path = reports_dir.join(format!("report-{}-{}.txt", short(&base), short(&head)));
+    let path = reports_dir.join(format!("report-{}-{}.txt", short(base), short(head)));
     fs::write(&path, &report).with_context(|| format!("writing {}", path.display()))?;
     print!("{report}");
     println!("report: {}", path.display());
@@ -1217,6 +1257,21 @@ pub fn run(ctx: &BuildContext, args: &CompareImagesArgs) -> Result<()>
 mod tests
 {
     use super::*;
+
+    // Defect caught: two identical images reported as different, since each
+    // sysroot's build stamp names its own commit.
+    #[test]
+    fn the_build_stamp_of_a_sysroot_is_not_compared()
+    {
+        let repo = crate::built_from::tests::Repo::new("compare");
+        let sysroot = repo.0.join("sysroot");
+        fs::create_dir_all(sysroot.join("etc")).unwrap();
+        for path in [".arch", ".built-from", "etc/.built-from"]
+        {
+            fs::write(sysroot.join(path), "x").unwrap();
+        }
+        assert_eq!(files_under(&sysroot).unwrap(), [".arch", "etc/.built-from"]);
+    }
 
     /// A section of an ELF fixture.
     #[derive(Clone)]

@@ -248,6 +248,7 @@ pub const FILE_ROWS: &[(&str, Class, &str)] = &[
         HOST_TOOL,
     ),
     ("xtask/src/commands/review.rs", Class::Host, HOST_TOOL),
+    ("xtask/src/commands/runs_report.rs", Class::Host, HOST_TOOL),
     ("xtask/src/commands/threat_scope.rs", Class::Host, HOST_TOOL),
     (
         "xtask/src/commands/trust_request.rs",

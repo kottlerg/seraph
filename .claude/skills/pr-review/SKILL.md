@@ -17,8 +17,8 @@ needs green CI at the head.
 
 1. `git fetch origin`. The auditor reads the PR's diff against `origin/master` and does not
    fetch.
-2. Refresh the PR body to the head under review: the validated head, the Validation report, the
-   Acceptance ticks, every claim.
+2. Refresh the PR body to the head under review: the validated head, the runs report
+   (`cargo xtask runs-report --body-file <file>`), the Acceptance ticks, every claim.
 3. `cargo xtask pr-check <N>`, and fix what it reports. It checks the commits, the body's boxes
    and validated head, the ticks of each Issue the PR closes or references, and the milestone
    of each it closes, so the audit spends its run on what needs a reader.
@@ -85,7 +85,7 @@ Save both agents' prose as `target/xtask/review/pr<N>/<mode>-<head>.md` and the 
 with the reviewer, and `audit` for an auditor-only run, the audit that completes a run of the
 reviewer alone (a re-audit after it included), or a re-audit; a further run at the same head
 takes the suffix `-<n>`, counting from 2. `xtask/README.md` § `cargo xtask review-ledger`
-defines the record. Seven points it leaves to you:
+defines the record. Eight points it leaves to you:
 
 - `stats.form` is `defects`, and each finding carries `file`, `line`, `status`, `issue`,
   `claim`, and `fix`, with no class or bucket.
@@ -106,6 +106,9 @@ defines the record. Seven points it leaves to you:
   is a later `audit` record at the head.
 - The auditor's `Body wording` section is an entry of `audit.sections` with that name, each
   finding an entry of its `items`; the gate counts them.
+- `audit.host_runs` is the digest the auditor's output states on its `Host runs digest:` line, as
+  it states it, never one read from the body by you: the gate compares it with the runs report's
+  (docs/conventions.md § Pre-merge review).
 
 Save each record file, the `.md` and the `.json`, as its own step: a plain file write with
 nothing else in it, never inside a script that also runs `review-ledger` or the gate. The

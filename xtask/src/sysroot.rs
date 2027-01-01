@@ -476,8 +476,9 @@ pub fn record_arch(ctx: &BuildContext, arch: Arch) -> Result<()>
 /// survive the prune because [`install_rootfs`] keeps each. The prune pass is
 /// authoritative over these and only these. Build-owned trees (`system/kernel/`, `esp/`,
 /// `system/services/`, `programs/`, the rest of `system/tests/`) and metadata
-/// (`.arch`, `.harness`, `.image-harness`, `.ktest-selection`, `NvVars`) are
-/// deliberately absent, so a scoping mistake cannot delete a binary.
+/// (`.arch`, `.harness`, `.image-harness`, `.ktest-selection`, `.built-from`,
+/// `NvVars`) are deliberately absent, so a scoping mistake cannot delete a
+/// binary.
 const ROOTFS_MANAGED_ROOTS: &[&str] = &["system/config", "system/tests/data", "data"];
 
 /// Directories the image holds empty, which `rootfs/` cannot carry since git

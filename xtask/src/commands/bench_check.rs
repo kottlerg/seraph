@@ -10,7 +10,7 @@
 //! The logic is in `crate::benchmark`; this module reads the files and the
 //! host, and `bench-baseline` shares its readers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -18,13 +18,15 @@ use crate::error::{Context as _, Result, bail};
 
 use crate::arch::Arch;
 use crate::benchmark::{
-    BANDS_FILE, BenchMode, ENV_FILE, Key, RunLog, RunSet, Stored, compare, env_differences, fails,
-    gather, is_bench_file, parse_bands, parse_baseline, parse_env, parse_run, report,
-    without_suites, write_env,
+    BANDS_FILE, BenchMode, ENV_FILE, Key, Row, RunLog, RunSet, Stored, Verdict, compare,
+    env_differences, fails, gather, is_bench_file, parse_bands, parse_baseline, parse_env,
+    parse_run, report, without_suites, write_env,
 };
+use crate::built_from::At;
 use crate::cli::BenchCheckArgs;
 use crate::commands::ktest_timing::{accel_settings, first_line, host_cpu};
 use crate::context::Context as BuildContext;
+use crate::run_record::{self, Kind, Part, Source, Start};
 
 /// Entry point for `cargo xtask bench-check`.
 pub fn run(ctx: &BuildContext, args: &BenchCheckArgs) -> Result<()>
@@ -35,7 +37,13 @@ pub fn run(ctx: &BuildContext, args: &BenchCheckArgs) -> Result<()>
     let stored = without_suites(&set, read_baselines(&dir)?, &args.skip_suite)?;
     let bands = read_bands(&dir, args.mode)?;
     let rows = compare(args.mode, &set, &stored, &bands);
-    print!("{}", report(args.mode, &set, &rows));
+    let text = report(args.mode, &set, &rows);
+    print!("{text}");
+    // An icount comparison is CI's (docs/testing.md § Benchmarks).
+    if args.mode == BenchMode::Host
+    {
+        record(ctx, &runs, &rows, &text)?;
+    }
 
     let env = host_env(ctx, args.mode, &set, &runs)?;
     let stored_env = dir.join(ENV_FILE);
@@ -64,6 +72,51 @@ pub fn run(ctx: &BuildContext, args: &BenchCheckArgs) -> Result<()>
         );
     }
     Ok(())
+}
+
+/// Record the host-mode comparison of `runs`, whose rows are `rows` and whose
+/// report is `text`: how many rows have each verdict, and each row off its
+/// baseline. The report itself is too long for a pull request's body, which a
+/// few of them would fill.
+fn record(ctx: &BuildContext, runs: &[RunLog], rows: &[Row], text: &str) -> Result<()>
+{
+    let start = || Start::of(Kind::Bench, Source::Given(runs_at(runs)));
+    run_record::recorded(ctx, start, || {
+        run_record::admitted();
+        let mut verdicts: BTreeMap<&str, usize> = BTreeMap::new();
+        for row in rows
+        {
+            let count = verdicts.entry(row.verdict.label()).or_default();
+            *count = count.saturating_add(1);
+            if row.verdict != Verdict::Within
+            {
+                run_record::part(Part {
+                    name: row.key.to_string(),
+                    outcome: row.verdict.label().to_owned(),
+                    ..Part::default()
+                });
+            }
+        }
+        let counts: Vec<String> = verdicts
+            .iter()
+            .map(|(verdict, count)| format!("{count} {verdict}"))
+            .collect();
+        run_record::note(|record| record.detail = Some(counts.join(", ")));
+        run_record::attach(text);
+        Ok(())
+    })
+}
+
+/// The commit the runs of the comparison count at: the one every log's
+/// trailer names.
+fn runs_at(runs: &[RunLog]) -> At
+{
+    let commits: BTreeSet<Option<&str>> = runs.iter().map(|run| run.commit.as_deref()).collect();
+    match Vec::from_iter(commits)[..]
+    {
+        [Some(commit)] => At::Commit(commit.to_owned()),
+        _ => At::Nowhere("its logs are not all of runs that count at one commit".to_owned()),
+    }
 }
 
 /// Read each of `logs` as one run.

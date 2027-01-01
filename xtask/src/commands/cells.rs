@@ -251,6 +251,47 @@ fn fuzz_targets(root: &Path, workspace: &Workspace) -> Result<Vec<FuzzTarget>>
     Ok(targets)
 }
 
+/// The fuzz targets of a checkout, for asking what a change owes of them.
+#[derive(Debug)]
+pub struct FuzzSelector
+{
+    workspace: Workspace,
+    targets: Vec<FuzzTarget>,
+}
+
+impl FuzzSelector
+{
+    /// The targets of the checkout at `root`, as its working tree has them.
+    ///
+    /// # Errors
+    /// When the workspace or a target's source cannot be read.
+    pub fn load(root: &Path) -> Result<Self>
+    {
+        let workspace = Workspace::load(root)?;
+        let targets = fuzz_targets(root, &workspace)?;
+        Ok(Self { workspace, targets })
+    }
+
+    /// The targets the change of the files `changed` owes a local run of, each
+    /// with why ([`fuzz_owed`]).
+    ///
+    /// # Errors
+    /// As [`fuzz_owed`].
+    pub fn owed(&self, changed: &[String]) -> Result<Vec<(String, String)>>
+    {
+        let owed = fuzz_owed(&self.workspace, &self.targets, changed)?;
+        Ok(match owed.every
+        {
+            Some(why) => self
+                .targets
+                .iter()
+                .map(|target| (target.name.clone(), why.clone()))
+                .collect(),
+            None => owed.targets,
+        })
+    }
+}
+
 /// The path dependencies of the fuzz targets' manifest `manifest`, each as
 /// the name its sources call it by (the key, `-` read as `_`) and its
 /// directory relative to the root; the engine aside, which every target
@@ -365,7 +406,7 @@ fn fuzz_changed(root: &Path, base: &str, changed: &[String]) -> Result<Vec<Strin
             "--",
         ],
     )?;
-    let embedded = pr_check::embedded_at(root, "HEAD")?;
+    let embedded = affected::embedded_at(root, "HEAD")?;
     Ok(beyond_comments(changed, &diff, &embedded))
 }
 
@@ -1833,6 +1874,7 @@ mod tests
             path: "reply::proofs::every_reply".to_owned(),
             name: "every_reply".to_owned(),
             why: "changed in shared/ipc/src/reply.rs".to_owned(),
+            sharing: 1,
         };
         assert!(owing(Some("abc"), vec![proof]).contains(
             "==> local proof runs owed: 1\n  ipc reply::proofs::every_reply: changed in \

@@ -304,9 +304,10 @@ On a stop-kind badge, as [svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.
   takes it. `SUCCESS`; `UNAVAILABLE` (3) when procmgr refuses otherwise than for a key no job of
   that root carries or a root that has ended.
 - The configuration reader's key, which names one run of it: sessiond destroys the reader, and the
-  read refuses the statement. `SUCCESS`.
+  read refuses the statement. `SUCCESS`, after which the run is a candidate no longer;
+  `UNAVAILABLE` (3) when procmgr does not answer the destroy.
 - Any other value, a session not started, a key no session's job carries, or a run of the
-  configuration reader that has ended: `NO_CANDIDATE` (2).
+  configuration reader that has ended or was stopped: `NO_CANDIDATE` (2).
 
 ---
 

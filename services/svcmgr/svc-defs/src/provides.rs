@@ -111,6 +111,11 @@ pub struct Provider
     /// table in docs/capability-model.md § Kind and rights pattern that a
     /// holder may seed, never the stop kind.
     pub kinds: &'static [NamedKind],
+    /// The right of its client kind that admits the shutdown request
+    /// (`ipc::pwrmgr_labels::SHUTDOWN`) on its service endpoint, `None` when
+    /// it serves no such request: what a shutdown actuator's entry carries
+    /// ([`actuates`]).
+    pub shutdown_request: Option<Rights>,
 }
 
 /// The client kind with no named right.
@@ -137,6 +142,7 @@ pub const PROVIDERS: &[Provider] = &[
             "power",
             ipc::acpid_labels::POWER_AUTHORITY,
         )])],
+        shutdown_request: None,
     },
     Provider {
         service: "crashd",
@@ -144,6 +150,7 @@ pub const PROVIDERS: &[Provider] = &[
             "live-core",
             ipc::crashd_labels::LIVE_CORE_AUTHORITY,
         )])],
+        shutdown_request: None,
     },
     Provider {
         service: "pwrmgr",
@@ -151,6 +158,7 @@ pub const PROVIDERS: &[Provider] = &[
             right("shutdown", ipc::pwrmgr_labels::SHUTDOWN_AUTHORITY),
             right("suspend", ipc::pwrmgr_labels::SUSPEND_AUTHORITY),
         ])],
+        shutdown_request: Some(ipc::pwrmgr_labels::SHUTDOWN_AUTHORITY),
     },
     Provider {
         service: "sessiond",
@@ -164,18 +172,22 @@ pub const PROVIDERS: &[Provider] = &[
             right("console", ipc::sessiond_labels::CONSOLE_AUTHORITY),
             right("remote", ipc::sessiond_labels::REMOTE_AUTHORITY),
         ])],
+        shutdown_request: None,
     },
     Provider {
         service: "stopsrc",
         kinds: CLIENT_ONLY,
+        shutdown_request: None,
     },
     Provider {
         service: "swapd",
         kinds: CLIENT_ONLY,
+        shutdown_request: None,
     },
     Provider {
         service: "timed",
         kinds: CLIENT_ONLY,
+        shutdown_request: None,
     },
 ];
 
@@ -369,16 +381,22 @@ fn kind_suffix(service: &str, suffix: &[u8]) -> Result<(u64, bool, Endpoint), Re
     Ok((badge, grant, endpoint.unwrap_or(Endpoint::Service)))
 }
 
-/// Whether an entry of badge `badge` can be a shutdown actuator's: the
-/// client kind carrying a right, which the actuator's gate tests. The entry
-/// is published without `GRANT` too, since the shutdown request moves no cap
+/// Whether an entry of `service` of badge `badge` can be a shutdown
+/// actuator's: the client kind carrying the right that admits the shutdown
+/// request on the service's endpoint ([`Provider::shutdown_request`]), which
+/// the actuator's gate tests. A right that admits another request does not
+/// do: svcmgr would call through the entry and be refused. The entry is
+/// published without `GRANT` too, since the shutdown request moves no cap
 /// and the actuator's name gives its seeders none, which the caller checks
 /// (`services/svcmgr/docs/service-definitions.md` § `shutdown_actuator`).
 #[must_use]
-pub const fn actuates(badge: u64) -> bool
+pub fn actuates(service: &str, badge: u64) -> bool
 {
     let badge = Badge::from_raw(badge);
-    badge.kind().code() == Kind::CLIENT.code() && badge.rights().raw() != 0
+    badge.kind().code() == Kind::CLIENT.code()
+        && provider(service)
+            .and_then(|p| p.shutdown_request)
+            .is_some_and(|right| badge.rights().contains(right))
 }
 
 /// Whether an entry of badge `badge` is authority svcmgr publishes seed-only:

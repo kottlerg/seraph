@@ -486,9 +486,10 @@ pub struct Definition
     pub debug_authority: bool,
     /// `shutdown_actuator = <name>` marks the service as the system's shutdown
     /// actuator; this holds the [`Definition::provides`] entry `<name>` names,
-    /// of the client kind carrying a right (`provides::actuates`). When a `critical = yes` service is permanently down, svcmgr
-    /// derives a SEND stamped with that entry's badge from the actuator's own
-    /// service endpoint and calls the shutdown request through it. The parser
+    /// of the client kind carrying the right that admits the shutdown request
+    /// (`provides::actuates`). When a `critical = yes` service is permanently
+    /// down, svcmgr derives a SEND stamped with that entry's badge from the
+    /// actuator's own service endpoint and calls the shutdown request through it. The parser
     /// requires a restarted service (`restart` other than `never`). `None`
     /// for every other service; [`shutdown_actuator`] picks one actuator from
     /// a scan.

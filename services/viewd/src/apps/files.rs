@@ -572,20 +572,19 @@ impl Apps
         {
             return Err(ipc::fs_errors::INVALID_BADGE);
         }
-        // The file the opening put out of the cache is closed after the open
-        // is made: its close is a call on its own store's server.
-        let _replaced = match served
+        // Each file a step closes, one the opening put out of the cache among
+        // them, is closed within the bound: its close is a call on its own
+        // store's server.
+        match served
         {
             Served::Line(line) => bound.run(
                 |code| undone(*code),
                 || self.open_afresh(reader, node, copy_of(&line)?),
             ),
-            Served::Seal(seal) => bound
-                .run(
-                    |code| undone(*code),
-                    || self.seal_store_file(node.app, &seal),
-                )
-                .map(|_| None),
+            Served::Seal(seal) => bound.run(
+                |code| undone(*code),
+                || self.seal_store_file(node.app, &seal).map(drop),
+            ),
         }?;
         let id = record_open(session, open, &self.sessions, self)?;
         let Some(cap) = open.mint(id)
@@ -597,14 +596,9 @@ impl Apps
         Ok((id, cap))
     }
 
-    /// Open `line`'s file, at `node`, and hold it in `reader`: the file it
-    /// takes the place of, or the code to answer.
-    fn open_afresh(
-        &self,
-        reader: &mut Reader,
-        node: AppNode,
-        line: FileLine,
-    ) -> Result<Option<Box<LineOpen>>, u64>
+    /// Open `line`'s file, at `node`, and hold it in `reader`, the file whose
+    /// place it takes closed; the code to answer otherwise.
+    fn open_afresh(&self, reader: &mut Reader, node: AppNode, line: FileLine) -> Result<(), u64>
     {
         let Reader { files, blocks } = reader;
         let (blocks, _) = blocks.as_chunks_mut::<BLOCK_LEN>();

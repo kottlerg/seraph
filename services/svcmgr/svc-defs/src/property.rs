@@ -351,7 +351,8 @@ fn entry_badge(service: &str, badge: u64) -> bool
 /// within the name bound and their badges of the forms the grammar mints,
 /// `GRANT` only on a badged entry; a stop source's entries all badged and the
 /// source restarted; a shutdown actuator's entry one of its own list, of the
-/// client kind with a right and without `GRANT`, and the actuator in the
+/// client kind with the right of pwrmgr's endpoint, which alone serves the
+/// shutdown request, and without `GRANT`, and the actuator in the
 /// reserve; every `seed` name within the name bound; a `state = yes` recipe's
 /// namespace reaching its state directory; and no session creator on the log
 /// sink, whose round has no slot for it.
@@ -428,11 +429,13 @@ fn definition_holds(service: &str, def: &Definition)
         let actuates = |badge: u64, grant: bool| {
             !grant
                 && badge >> 60 == u64::from(ipc::badge::Kind::CLIENT.code())
-                && rights_of(badge).is_some_and(|r| r.raw() != 0)
+                && service == "pwrmgr"
+                && rights_of(badge)
+                    .is_some_and(|r| r.contains(ipc::pwrmgr_labels::SHUTDOWN_AUTHORITY))
         };
         assert!(
             actuates(actuator.badge, actuator.grant),
-            "a shutdown actuator not named by an entry granting a right"
+            "a shutdown actuator not named by an entry granting the shutdown right"
         );
         assert!(
             def.provides.iter().any(|p| p.name == actuator.name

@@ -14,6 +14,7 @@
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, stop_labels as stop};
 use sessiond_table::{Entry, Key, Page, Place, SESSION_NAME_MAX, is_reader_key, session_name};
 
+use crate::statement::Running;
 use crate::{Sessiond, calls};
 
 /// What a walk of the started sessions reads of one, under a pin on its slot.
@@ -219,16 +220,23 @@ impl Sessiond
 
     /// `STOP_CANDIDATE` of the configuration reader's run listed under `key`:
     /// destroyed under its lock, so its run, which ends on its observed end,
-    /// refuses the statement; `NO_CANDIDATE` once that run has ended, also
-    /// while a later one runs.
+    /// refuses the statement; `NO_CANDIDATE` once it was stopped or has ended,
+    /// also while a later run is under way, and `UNAVAILABLE` when procmgr did
+    /// not take the destroy, after which it stays a candidate.
     fn stop_reader(&self, key: u64) -> IpcMessage
     {
-        let running = self.reader.running();
+        let mut running = self.reader.running();
         if running.handle == 0 || running.key != key
         {
             return IpcMessage::new(stop::NO_CANDIDATE);
         }
-        calls::destroy_process(running.handle);
+        if !calls::destroy_process(running.handle)
+        {
+            return IpcMessage::new(stop::UNAVAILABLE);
+        }
+        // Its run lets its node go once it sees the end; until then the reader
+        // is a dead process, and listing it would offer oomd nothing to free.
+        *running = Running::default();
         drop(running);
         std::os::seraph::log!(notice: "the configuration reader stopped for a stop-authority holder");
         IpcMessage::new(stop::SUCCESS)

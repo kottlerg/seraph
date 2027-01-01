@@ -27,9 +27,11 @@
 //! registrations past its bound, its registration of a child as the crash
 //! service, and what a mapped lent page reads across a forced unmount.
 //!
-//! Four roles are launched by svcmgr from a test recipe, not spawned by a
+//! Five roles are launched by svcmgr from a test recipe, not spawned by a
 //! phase, so each argv token must match its recipe's `argv`: `reboot`, from
 //! the `reboot` recipe the `shutdown` case's reboot boot stages,
+//! `suspend`, from the `suspend-press` and `suspend-alarm` recipes its
+//! `power-button` and `wake-devmgr` boots stage,
 //! `device-sleep`, from the `device-sleep` recipe the `tpm` case stages,
 //! `pstore-writer`, from the `pstore-writer` recipe the `pstore-logd` case
 //! stages, and `reserve-creator`, from the `reserve-creator` recipe
@@ -51,8 +53,9 @@ use crate::phases;
 /// The roles svcmgr launches from a test recipe, which can start before the
 /// harness itself (`svcmgr_defs::launch_order` starts a provider ahead of a
 /// pure consumer, such as svctest).
-const RECIPE_ROLES: [&str; 4] = [
+const RECIPE_ROLES: [&str; 5] = [
     "reboot",
+    "suspend",
     "reserve-creator",
     phases::pstore_writer::ROLE,
     phases::devmgr_sleep::ROLE,

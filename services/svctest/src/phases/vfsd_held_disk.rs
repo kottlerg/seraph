@@ -308,12 +308,12 @@ fn ask(endpoint: u64, request: &IpcMessage) -> Asked
     }
 }
 
-/// What devmgr answers to `QUERY_DEVICE_PHASE`.
-fn device_phase(caps: &Caps) -> Result<DevicePhase, ClassCallError>
+/// What devmgr answers to `QUERY_DEVICE_PHASE` on `send`.
+pub(super) fn device_phase(send: u64) -> Result<DevicePhase, ClassCallError>
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-    unsafe { ipc::query_device_phase(caps.devmgr_phase, ipc_buf, QUERY_MS) }
+    unsafe { ipc::query_device_phase(send, ipc_buf, QUERY_MS) }
 }
 
 /// A request's result, and how long it took.
@@ -372,7 +372,7 @@ fn hold(
     let (minter, mount_cap) = (caps.vfsd_sessions_test, caps.vfsd_mount);
     let [first, second] = roots;
     let first = timed(move || ask(minter, &first));
-    let during = device_phase(caps);
+    let during = device_phase(caps.devmgr_phase);
     let local = [Duration::from_secs(1), PAST_BOUND].map(|at| {
         std::thread::sleep(at.saturating_sub(sent.elapsed()));
         let asked = Instant::now();
@@ -388,7 +388,7 @@ fn hold(
     std::thread::sleep(HOLD.saturating_sub(sent.elapsed()));
     let held = sent.elapsed();
     let (_, ended) = steps(caps.devmgr_sleep, ABORT_STEP, 0);
-    let after = device_phase(caps);
+    let after = device_phase(caps.devmgr_phase);
     Seen {
         steps: (quiet, ended),
         heard,
@@ -527,8 +527,8 @@ fn assert_service_requests(
 /// devmgr answers that no phase is open.
 fn assert_idle(caps: &Caps)
 {
-    let idle =
-        device_phase(caps).unwrap_or_else(|e| panic!("{PHASE}: no answer before the phase: {e:?}"));
+    let idle = device_phase(caps.devmgr_phase)
+        .unwrap_or_else(|e| panic!("{PHASE}: no answer before the phase: {e:?}"));
     assert_ne!(idle, DevicePhase::Open, "{PHASE}: a phase is open already");
 }
 

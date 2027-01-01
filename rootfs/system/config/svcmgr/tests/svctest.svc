@@ -124,6 +124,10 @@
 # devmgr.phase is the SEND on that registry with the right to ask whether such a
 # phase is open alone: the vfsd_held_disk phase asks through it, and the devmgr
 # deny phase that it reaches nothing else. It rides after devmgr.sleep.
+# pwrmgr.suspend is the SEND on pwrmgr's service endpoint with the right to have
+# the machine sleep alone: the system_sleep phase asks for a sleep through it,
+# and the pwrmgr_gate phase that it can neither power off nor reset. It rides
+# after devmgr.phase.
 # stop_authority = yes delivers svcmgr's stop-kind SEND in the slot
 # after that, through which the svcmgr_stop_service phase stops and lists
 # services and lists the stop sources. pmu_authority = yes delivers svcmgr's
@@ -136,7 +140,7 @@
 # class files above, and appends SVCTEST_FIXTURES=<the set's fixtures>
 # (and SVCTEST_PHASES for a set that selects phases) to the env line below; svctest fails a run without that record, or
 # whose image stages other fixtures than it declares. Boot it with
-# `cargo xtask run --test-devices`. See docs/testing.md.
+# `cargo xtask run --test-devices --suspend`. See docs/testing.md.
 #
 # svctest runs at 10, in the fair class. Its band reaches 21, the floor of
 # the strict-priority class and svcmgr's own ceiling, so the
@@ -151,7 +155,7 @@ restart   = never
 critical  = no
 namespace = universal
 cwd       = /data/owners
-seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount vfsd.deny logd.query devmgr.class.serial devmgr.class.input devmgr.class.test-dma devmgr.class.test-fault devmgr.class.serial-deny devmgr.class.input-deny devmgr.class.framebuffer-deny vfsd.swap sessiond.operator devmgr.class.hwrng devmgr.class.hwrng-deny memmgr.swap devmgr.class.rtc svcmgr.grant crashd.core logd.flush logd.follow logd.control devmgr.class.block vfsd.sessions.test logd.sessions.test acpid.power.test swapd.restore pwrmgr.shutdown.test timed.test stopsrc.ctl.test sessiond.shutdown devmgr.sleep devmgr.phase
+seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount vfsd.deny logd.query devmgr.class.serial devmgr.class.input devmgr.class.test-dma devmgr.class.test-fault devmgr.class.serial-deny devmgr.class.input-deny devmgr.class.framebuffer-deny vfsd.swap sessiond.operator devmgr.class.hwrng devmgr.class.hwrng-deny memmgr.swap devmgr.class.rtc svcmgr.grant crashd.core logd.flush logd.follow logd.control devmgr.class.block vfsd.sessions.test logd.sessions.test acpid.power.test swapd.restore pwrmgr.shutdown.test timed.test stopsrc.ctl.test sessiond.shutdown devmgr.sleep devmgr.phase pwrmgr.suspend
 debug_authority = yes
 stop_authority  = yes
 pmu_authority   = yes

@@ -261,9 +261,9 @@ service executes as built, since procmgr verified it.
   runs: devmgr's registry endpoint against `devmgr_labels::REGISTRY_TABLE`, the endpoint its drivers
   query it on against `DRIVER_TABLE`, and its DMA endpoint against `devmgr_dma_labels::TABLE`
   (`services/devmgr/src/main.rs`, `services/devmgr/src/settle.rs`, `services/devmgr/src/dma.rs`);
-  acpid's service endpoint against `acpid_labels::TABLE` (`services/acpid/src/server.rs`); an IOMMU
-  driver's endpoint against `iommu_labels::TABLE` (`services/drivers/iommu/core/src`). Each table
-  states the badge kind and right of each label, so a class SEND reaches no registry label, a
+  acpid's service endpoint against `acpid_labels::TABLE` (`services/acpid/src/server/mod.rs`); an
+  IOMMU driver's endpoint against `iommu_labels::TABLE` (`services/drivers/iommu/core/src`). Each
+  table states the badge kind and right of each label, so a class SEND reaches no registry label, a
   registry SEND no driver, and a driver no label of another's. The variable-length registry requests
   are decoded by `devmgr_labels::decode_dir_path` and `decode_mint` and by `devmgr-firmware`'s
   `acpid_request` (`services/devmgr/firmware/src/acpid_request.rs`), each held to its layout under
@@ -1879,11 +1879,10 @@ configuration role ([signing.md](signing.md)).
 
 ## System Sleep
 
-Implementation status: in part. No service asks for a sleep today. The kernel's entry and its resume
-path are complete on both architectures (`core/kernel/src/system_sleep.rs`).
-[power-management.md](power-management.md) is authoritative for this boundary; this section
-summarizes what it defends. The work left is Issue
-[#1941](https://github.com/kottlerg/seraph/issues/1941) (the request).
+Implementation status: complete on both architectures: the kernel's entry and its resume path
+(`core/kernel/src/system_sleep.rs`) and pwrmgr's `SUSPEND` request. No service of the product asks
+for a sleep. [power-management.md](power-management.md) is authoritative for this boundary; this
+section summarizes what it defends.
 
 **Attacker.** A process that holds the authority to sleep, or that asks for a sleep without it; and
 a device that tries to reach memory while no IOMMU translates.
@@ -1897,7 +1896,7 @@ nothing verifies memory afterwards. The kernel trusts firmware to jump to the ad
 gave it, to leave alone the memory its own map gives to the system, and to start no DMA of its own
 that outlives it.
 
-**Mitigations.** Each says whether it is in place; a planned one comes with the Issue above.
+**Mitigations.** Each is in place.
 
 - Only the kernel chooses where it resumes. In place: `SYS_SYSTEM_SLEEP` takes no address and
   refuses a word it does not define, `SYS_SBI_CALL` rejects System Suspend whatever rights its
@@ -1914,17 +1913,24 @@ that outlives it.
   acpid and pwrmgr hold and which already lets its holder power the machine off; devmgr keeps the
   wider capability each is derived from. There, a holder of a capability over other ports or another
   aperture is refused too, but learns whether the platform can sleep
-  ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_SYSTEM_SLEEP`). On riscv64 it is
-  the `SbiControl` `Suspend` right, which no process holds after init's reap. In place too: devmgr
-  takes the drivers and the devices down on a badge right of their own, `SLEEP_AUTHORITY`, on a name
-  svcmgr gives to no caller and that no product recipe seeds. Planned: devmgr keeps the `Suspend`
-  right, pwrmgr holds a derivation, and a client asks pwrmgr, under a badge right of its own. What a
-  misuse costs is availability until something wakes the machine. The authority is judged at the
-  call and not held through the sleep, so a revoke that returns while a sleep is under way does not
-  cancel it: the machine still sleeps once.
+  ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_SYSTEM_SLEEP`). On riscv64 it is the
+  `SbiControl` `Suspend` right, which devmgr keeps and pwrmgr holds a derivation of. In place too:
+  devmgr takes the drivers and the devices down on a badge right of their own, `SLEEP_AUTHORITY`, on
+  a name svcmgr gives to no caller and that pwrmgr's recipe alone of the product's seeds, and acpid
+  prepares the hardware for a holder of `POWER_AUTHORITY`, pwrmgr alone.
+- A client asks pwrmgr for a sleep, under a badge right of its own. In place: `SUSPEND` needs
+  `SUSPEND_AUTHORITY`, which the shutdown right does not carry and which carries no shutdown, on the
+  name `pwrmgr.suspend`, which svcmgr gives to no caller. No process of the product holds it: the
+  recipes that seed it are svctest's and those of the `shutdown` case's fixture, in no product
+  image. A holder could stop the machine, and every device with it, until a wake source that is
+  armed fires, again and again; pwrmgr refuses a sleep that nothing armed would end. It could read,
+  write and learn nothing by it, and it could end no process.
+- What a misuse of either costs is availability until something wakes the machine. The authority is
+  judged at the call and not held through the sleep, so a revoke that returns while a sleep is under
+  way does not cancel it: the machine still sleeps once.
 - Bus mastering is off on every function and bridge from before the sleep until the IOMMU translates
   again, or until devmgr has failed closed and withdrawn every confined device. In place in devmgr's
-  device phase, which no sleep uses yet. A RISC-V IOMMU's own function and the bridges above it are
+  device phase. A RISC-V IOMMU's own function and the bridges above it are
   excepted, and so is a function of the chipset's own whose bit is hard-wired on: one of base class
   06 with a type-0 header, on a root bus, that has no driver bound and is not confined
   ([power-management.md](power-management.md) § Before the sleep). A device cannot claim the

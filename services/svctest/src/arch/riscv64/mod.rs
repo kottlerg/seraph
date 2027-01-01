@@ -56,6 +56,10 @@ pub const STORE_PAGE_FAULT: u64 = 15;
 /// with as its `argv[0]`.
 pub const RTC_DRIVER_NAME: &[u8] = b"/system/services/drivers/goldfish-rtc";
 
+/// Whether the machine has a power button, which ends a sleep asked for without
+/// a delay: QEMU's `virt` has none.
+pub const HAS_POWER_BUTTON: bool = false;
+
 /// Execute `unimp`, which raises an illegal-instruction exception; the thread never returns from it.
 pub fn illegal_instruction() -> !
 {

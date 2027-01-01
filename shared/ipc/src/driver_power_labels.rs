@@ -23,7 +23,8 @@ use crate::badge::{Badge, Kind, Rights};
 use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 
 /// Take the device into a sleep: end the request in flight, start no other,
-/// and leave the device quiet with every interrupt line acknowledged.
+/// and leave the device quiet with every interrupt line acknowledged, and a
+/// line that devmgr may share unbound.
 ///
 /// `data[0]` is the delay in milliseconds after which the machine is to wake,
 /// 0 for none; an `rtc` driver alone acts on it. No capability. On

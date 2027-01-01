@@ -856,8 +856,9 @@ fn is_test_twin(name: &str) -> bool
 }
 
 /// The published names, besides the negative-test twins, only a test recipe
-/// may seed: devmgr's sleep authority, which stops the machine's drivers and
-/// which no shipped service asks for (`ipc::published_names::DEVMGR_SLEEP`); the
+/// may seed: pwrmgr's suspend authority, with which its holder stops the
+/// machine until something wakes it and which no shipped service holds
+/// (`ipc::published_names::PWRMGR_SUSPEND`); the
 /// test session minters of vfsd and logd, whose sessions a test
 /// opens, ends and resets beside sessiond's
 /// (`ipc::vfsd_labels::SESSION_MINTER_TEST_BADGE`,
@@ -867,9 +868,9 @@ fn is_test_twin(name: &str) -> bool
 /// (`ipc::published_names::ACPID_POWER_TEST`).
 const TEST_ONLY_SEEDS: &[&[u8]] = &[
     ipc::published_names::ACPID_POWER_TEST,
-    ipc::published_names::DEVMGR_SLEEP,
     ipc::published_names::LOGD_SESSIONS_TEST,
     ipc::published_names::PWRMGR_SHUTDOWN_TEST,
+    ipc::published_names::PWRMGR_SUSPEND,
     ipc::published_names::TIMED_TEST,
     ipc::published_names::VFSD_SESSIONS_TEST,
     ipc::stopsrc_labels::GRANT_NAME,
@@ -1615,6 +1616,16 @@ mod tests
         assert_eq!(
             judged("binary = /system/services/pwrmgr\nseed = pwrmgr.deny\n"),
             (services, Role::Test)
+        );
+        // No shipped recipe may hold the authority to stop the machine, while
+        // pwrmgr itself stops the drivers.
+        assert_eq!(
+            judged("binary = /system/services/x\nseed = pwrmgr.suspend\n"),
+            (services, Role::Test)
+        );
+        assert_eq!(
+            judged("binary = /system/services/pwrmgr\nseed = devmgr.sleep\n"),
+            (services, Role::System)
         );
         // The repository's recipes: the default ones publish no twin, the test
         // ones do.

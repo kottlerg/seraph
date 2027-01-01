@@ -20,6 +20,7 @@ acpid/
     ├── events.rs         # The fixed power button and the GPEs: arm, scan, dispatch, re-enable
     ├── event_device.rs   # Generic Event Devices and control-method power buttons: discovery,
     │                     # each line's method, what is armed for a sleep, the last take
+    ├── sleep.rs          # Its part of a sleep: `_PRW` wake devices, `_PTS`, arm, the way back
     ├── hotplug.rs        # PCI hotplug: the `Notify` values, the slot's port, `_EJ0` and `_OST`
     ├── walk.rs           # The `_STA` / `_INI` initialization walk
     ├── bridge.rs         # Host bridges: `_HID`/`_CID`, `_SEG`, `_BBN`, `_OSC`, `_CRS`, `_PRT`
@@ -32,8 +33,11 @@ acpid/
     ├── platform.rs       # The evaluator's `Host`: region grants, configuration access
     ├── startup.rs        # The start-up sequence and the pushes
     ├── event_lines.rs    # The event devices' interrupts: from devmgr, the event-line thread
-    ├── server.rs         # The work loop, the receivers, the event and hotplug threads,
-    │                     # `WAIT_EVENT`, `QUERY_SLEEP`
+    ├── server/
+    │   ├── mod.rs            # The work loop, the receivers, the event and hotplug threads,
+    │   │                     # `WAIT_EVENT`, `QUERY_SLEEP`
+    │   └── suspend.rs        # The requests around a sleep: `SLEEP_PREPARE`, `SLEEP_LEFT`,
+    │                         # `SLEEP_DONE`
     └── arch/
         ├── mod.rs            # Arch dispatch: `arch::current`
         ├── x86_64/mod.rs     # ACPI mode, port I/O, the APIC model, PM1a_CNT or the
@@ -44,9 +48,9 @@ acpid/
 ```
 
 The library (`lib.rs`, `walk.rs`, `bridge.rs`, `table.rs`, `power.rs`, `events.rs`,
-`event_device.rs`, `hotplug.rs`) holds the evaluation logic and is host-tested over the QEMU tables
-`shared/aml/fixtures/` holds; the binary gives it a `Host` that reaches hardware only through
-devmgr.
+`event_device.rs`, `sleep.rs`, `hotplug.rs`) holds the evaluation logic and is host-tested over the
+QEMU tables `shared/aml/fixtures/` holds; the binary gives it a `Host` that reaches hardware only
+through devmgr.
 
 ---
 
@@ -80,12 +84,13 @@ on that endpoint (§ Power requests); a request sent during start-up waits in th
 
 ## Power requests
 
-acpid serves `ipc::acpid_labels` on its endpoint from two receiver threads, which hand each
-`SLEEP`, `QUERY_SLEEP` and `RESET` to the evaluation thread and wait for its answer, so every
-evaluation runs in turn on the one thread that owns the namespace. Every request passes the request
-gate first ([docs/ipc-design.md](../../docs/ipc-design.md) § Request Contract), with the table
-`acpid_labels::TABLE`: every label needs the badge's `POWER_AUTHORITY` and its exact word count,
-and a refused request's capabilities are deleted. The handler then checks the arguments' values.
+acpid serves `ipc::acpid_labels` on its endpoint from two receiver threads, which hand each `SLEEP`,
+`QUERY_SLEEP`, `RESET` and request of a system sleep to the evaluation thread and wait for its
+answer, so every evaluation runs in turn on the one thread that owns the namespace. Every request
+passes the request gate first ([docs/ipc-design.md](../../docs/ipc-design.md) § Request Contract),
+with the table `acpid_labels::TABLE`: every label needs the badge's `POWER_AUTHORITY` and its exact
+word count, and a refused request's capabilities are deleted. The handler then checks the arguments'
+values.
 
 - `SLEEP`, with the state in `data[0]`, of which only S5 (soft-off) is served, and the end in
   `data[1]` (`acpid_labels::END_ORDERLY` or `END_ABRUPT`; `INVALID_REQUEST` for another state or
@@ -135,6 +140,8 @@ and a refused request's capabilities are deleted. The handler then checks the ar
   `NO_DEVICE` when acpid has no event to wait for: neither a fixed power button (a FADT that
   declares one, the SCI and the PM1a event block) nor a control-method one whose press can reach
   acpid (§ Event devices). QEMU's `virt` has neither.
+- `SLEEP_PREPARE`, `SLEEP_LEFT` and `SLEEP_DONE`: acpid's part of a sleep the machine wakes from
+  (§ System sleep).
 
 On the success path of `SLEEP` and `RESET` the platform powers off or resets and no reply arrives. A
 `SUCCESS` reply to `SLEEP` means the platform still runs 10 s after the writes, and to `RESET` that
@@ -244,11 +251,39 @@ I/O APIC keeps none pending. A level is still there when the next acpid takes th
 Seraph boots under QEMU has either device, so this path is host-tested up to the calls on devmgr and
 the kernel alone.
 
-A sleep needs two more answers of these sources, which the library gives and no request asks for yet
-([docs/power-management.md](../../docs/power-management.md) § Wake Sources and § An event that
-arrives before the sleep): which of them can wake the machine (`event_device::armed`), and a last
-take that runs the method of each line that has fired and acknowledges no other
-(`event_device::last_take`).
+### System sleep
+
+pwrmgr takes the machine through a sleep
+([docs/power-management.md](../../docs/power-management.md) § Overview), and asks acpid for three
+steps of it (`src/sleep.rs`, `src/server/suspend.rs`), the same on both architectures:
+
+1. `SLEEP_PREPARE`, with the wake sources the drivers set in `data[0]`, once the devices are asleep.
+   acpid holds the threads that take events, runs `\_PTS(3)` and each wake device's `_DSW` or
+   `_PSW`, clears every event's status once, enables the events that wake the machine, and takes
+   each interrupt line a last time. The wake events are the power button, the GPE of each device
+   whose `_PRW` names one of the GPE0 block for S3, and, when the drivers set it, the clock's alarm;
+   and each wake-capable line of an event device. The reply carries what was armed in `data[0]`
+   (`ARMED_POWER_BUTTON`, `ARMED_DEVICE_EVENT`) and the operand of the kernel's sleep call in
+   `data[1]`: the `SLP_TYP` values of `\_S3_` on x86-64, 0 on RISC-V. An event that has arrived and
+   is not delivered or not finished with refuses it, `EVENT_PENDING`, and is handled as any other;
+   tables without `\_S3_`, or no sleep register, refuse it on x86-64, `NO_DEVICE`. Nothing stays
+   armed or held then.
+2. `SLEEP_LEFT`, with whether the machine slept in `data[0]`, once the kernel's call has returned.
+   acpid returns the hardware to ACPI mode, clears the wake status, the button's and the alarm's
+   after a wake, turns the devices' wake events off and runs `\_WAK(3)`. The press that woke the
+   machine is so cleared and not reported. Without a wake no status is cleared, since the event that
+   ended the attempt is still to be handled.
+3. `SLEEP_DONE`, once the devices are back. acpid sets the events up as at its start, handles what
+   has latched or signalled meanwhile, acknowledges every line and lets the threads go on. pwrmgr
+   sends it at its start too, for a sleep its last instance left open.
+
+Between the first and the last acpid acknowledges no interrupt line, by which the kernel sees an
+event that comes after the last take and refuses the sleep
+([docs/power-management.md](../../docs/power-management.md) § An event that arrives before the
+sleep). A method that faults is logged, and the step goes on. acpid logs `sleep: S3 prepared,
+armed=...` or why it refused, and `sleep: over, the events are handled again`. Its recipe takes
+`reserve = yes`, since its part after the wake runs while the disks are held
+([`reserve`](../svcmgr/docs/service-definitions.md#reserve)).
 
 ---
 

@@ -118,10 +118,11 @@ pub trait Power<T>
     fn begin(&mut self) {}
 
     /// Leave the device quiet and every interrupt line acknowledged, and
-    /// acknowledge none from then on. `wake_delay` is the delay in milliseconds
-    /// after which the machine is to wake; returns whether the driver set an
-    /// alarm for it. Whether the alarm's line can wake the machine is devmgr's
-    /// to know.
+    /// acknowledge none from then on; a line devmgr may share is unbound, since
+    /// another device's interrupt would leave it owing. `wake_delay` is the delay
+    /// in milliseconds after which the machine is to wake; returns whether the
+    /// driver set an alarm for it. Whether the alarm's line can wake the machine
+    /// is devmgr's to know.
     ///
     /// # Errors
     /// The device is not quiet; it serves on once the gate opens.

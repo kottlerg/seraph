@@ -52,6 +52,10 @@ pub const STORE_PAGE_FAULT: u64 = 14;
 /// with as its `argv[0]`.
 pub const RTC_DRIVER_NAME: &[u8] = b"/system/services/drivers/cmos-rtc";
 
+/// Whether the machine has a power button, which ends a sleep asked for without
+/// a delay: QEMU's q35 has one.
+pub const HAS_POWER_BUTTON: bool = true;
+
 /// Execute `ud2`, which raises `#UD`; the thread never returns from it.
 pub fn illegal_instruction() -> !
 {

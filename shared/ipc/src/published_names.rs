@@ -88,9 +88,16 @@ pub const ROOTFS_ROOT: &[u8] = b"rootfs.root";
 /// [`pwrmgr_labels::REBOOT`] through the returned cap.
 pub const PWRMGR_SHUTDOWN: &[u8] = b"pwrmgr.shutdown";
 
+/// SEND on pwrmgr's service endpoint with a client badge carrying
+/// `pwrmgr_labels::SUSPEND_AUTHORITY` alone: its holder may have the machine
+/// sleep ([`pwrmgr_labels::SUSPEND`]), and neither power it off nor reset it.
+/// Seed-only, and seeded only by svctest and by test fixtures: no shipped
+/// recipe holds it (xtask/src/layers.rs).
+pub const PWRMGR_SUSPEND: &[u8] = b"pwrmgr.suspend";
+
 /// No-authority SEND on pwrmgr's service endpoint: a client badge with no
 /// right. Used by negative tests (e.g. svctest's `pwrmgr_gate`) that
-/// need a cap pointing at pwrmgr without the shutdown right to verify the
+/// need a cap pointing at pwrmgr without a right to verify the
 /// authority gate rejects it.
 pub const PWRMGR_DENY: &[u8] = b"pwrmgr.deny";
 
@@ -159,9 +166,9 @@ pub const DEVMGR_ACPI: &[u8] = b"devmgr.acpi";
 /// `devmgr_labels::SLEEP_AUTHORITY` alone: the steps of a system sleep's
 /// device phase, which withdraw, suspend and resume the machine's drivers
 /// (`devmgr_labels::SLEEP_STEP`, docs/power-management.md § Devices).
-/// Seed-only and seeded only by svctest's recipe, whose `devmgr_sleep`
-/// phase takes the whole device phase, and by that of its `device-sleep`
-/// role; no shipped recipe holds it (xtask/src/layers.rs).
+/// Seed-only and seeded by pwrmgr, which takes the machine through a sleep,
+/// and, in an svctest image, by svctest's recipe, whose `devmgr_sleep` phase
+/// takes the whole device phase, and by that of its `device-sleep` role.
 pub const DEVMGR_SLEEP: &[u8] = b"devmgr.sleep";
 
 /// SEND on devmgr's registry endpoint with a client badge carrying

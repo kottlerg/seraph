@@ -6,9 +6,9 @@
 //! Architecture dispatch module.
 //!
 //! This is the only file in svctest permitted to contain `#[cfg(target_arch)]`
-//! guards. A phase reaches the register-file layout, the RTC driver's name, an
-//! illegal instruction and the exit reason of a store page fault through the
-//! `arch::current` re-export.
+//! guards. A phase reaches the register-file layout, the RTC driver's name,
+//! whether there is a power button, an illegal instruction and the exit reason
+//! of a store page fault through the `arch::current` re-export.
 
 #[cfg(target_arch = "x86_64")]
 #[path = "x86_64/mod.rs"]

@@ -214,7 +214,7 @@ mod tests
     use super::*;
 
     // Defect guarded: a sanctioned function gated by another extension's
-    // right, so that a cap narrowed to one right (pwrmgr's Reset-only
+    // right, so that a cap narrowed to one right (devmgr's Reset and Suspend
     // derivation) forwards an extension it was never given, or a register the
     // function does not take forwarded as the caller set it.
     #[test]

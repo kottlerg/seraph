@@ -100,7 +100,7 @@ xtask/
 │   │       ├── debug_port/     # The debug-port case: mod.rs; echo.rs (the transport boot),
 │   │       │                   #   gdb.rs (the GDB stub boot)
 │   │       └── shutdown/       # The shutdown case: mod.rs; reboot.rs, power_button.rs,
-│   │                           #   core_death.rs
+│   │                           #   core_death.rs, wake_devmgr.rs; sleeper.rs
 │   └── term/                   # Host-terminal adapters for the QEMU launch pipeline
 ├── targets/                    # Custom target JSON specs (see targets/README.md)
 └── wrapper-shim/               # rustc / clippy-driver dispatch shim (see Sub-crates)
@@ -463,7 +463,7 @@ The launch options, the same in both modes:
 | `--arch` | Target architecture (default: `x86_64`) |
 | `--cpus` | Number of vCPUs to expose to the guest (default: `4`; bounded by `1..=8192`, `boot_protocol::MAX_CPUS`, the boot protocol's CPU ceiling) |
 | `--threads-per-core` | Logical CPUs per core in the guest's topology (default: `1`; must divide `--cpus`). Above 1 the launch passes `-smp <cpus>,threads=<n>`, and QEMU derives the cores from it. On x86_64 the guest's `CPUID` leaf 0BH reports the SMT level under TCG and KVM alike, so `2` boots SMT sibling pairs, which the kernel's placement spreads threads across ([core/kernel/docs/scheduler.md](../core/kernel/docs/scheduler.md) § SMT Awareness); ktest's `integration::smt_siblings` logs the cores it finds. On riscv64 the kernel takes each hart as a core of its own whatever the topology says |
-| `--numa-nodes` | NUMA nodes in the guest's machine (default: `1`, which passes no `-numa`; bounded by `1..=256`, `boot_protocol::MAX_NUMA_NODES`). Must divide `--cpus` into whole cores of `--threads-per-core` and `--mem` into whole MiB. Above 1 each node is a socket (`-smp` `sockets=<n>`) with an equal, contiguous share of the vCPUs and the memory, and every pair of nodes is 21 apart, not 20, the distance the kernel takes when the firmware gives none, so a boot's reported distances show that the firmware's were read. The firmware's tables (the ACPI SRAT and SLIT, and the device tree's `numa-node-id` and `distance-map`) name the nodes, which the kernel reports. A multi-node ktest boot runs at `--mem 1024`: ktest's retype cases need about 280 MiB in the largest RAM cap, and at the default 512 MiB split over two nodes the cut at the node boundary leaves each RAM cap under 256 MiB. After `cargo xtask mkdisk --harness ktest`, `cargo xtask run --arch <a> --runs 1 --timeout <s> --cpus 4 --numa-nodes 2 --mem 1024 --require '\[ktest\] numa nodes=2 cpu_nodes=2 ram_nodes=2 remote=21'` boots it and checks ktest's `integration::numa_topology` line. A multi-node svctest boot runs svctest's `memmgr_numa_refill` phase, which skips on one node: after `cargo xtask mkdisk --svctest ci`, `cargo xtask run --arch <a> --runs 1 --timeout 3060 --cpus 4 --numa-nodes 2 --mem 1024 --test-devices --require '\[svctest\] numa refill nodes=2 local'` boots it and checks the phase's line |
+| `--numa-nodes` | NUMA nodes in the guest's machine (default: `1`, which passes no `-numa`; bounded by `1..=256`, `boot_protocol::MAX_NUMA_NODES`). Must divide `--cpus` into whole cores of `--threads-per-core` and `--mem` into whole MiB. Above 1 each node is a socket (`-smp` `sockets=<n>`) with an equal, contiguous share of the vCPUs and the memory, and every pair of nodes is 21 apart, not 20, the distance the kernel takes when the firmware gives none, so a boot's reported distances show that the firmware's were read. The firmware's tables (the ACPI SRAT and SLIT, and the device tree's `numa-node-id` and `distance-map`) name the nodes, which the kernel reports. A multi-node ktest boot runs at `--mem 1024`: ktest's retype cases need about 280 MiB in the largest RAM cap, and at the default 512 MiB split over two nodes the cut at the node boundary leaves each RAM cap under 256 MiB. After `cargo xtask mkdisk --harness ktest`, `cargo xtask run --arch <a> --runs 1 --timeout <s> --cpus 4 --numa-nodes 2 --mem 1024 --require '\[ktest\] numa nodes=2 cpu_nodes=2 ram_nodes=2 remote=21'` boots it and checks ktest's `integration::numa_topology` line. A multi-node svctest boot runs svctest's `memmgr_numa_refill` phase, which skips on one node: after `cargo xtask mkdisk --svctest ci`, `cargo xtask run --arch <a> --runs 1 --timeout 3360 --cpus 4 --numa-nodes 2 --mem 1024 --test-devices --suspend --require '\[svctest\] numa refill nodes=2 local'` boots it and checks the phase's line |
 | `--mem` | Guest memory size in MiB (default: `512`) |
 | `--riscv-mmu` | Guest RISC-V paging-mode ceiling (default: `sv48`; riscv64 only, ignored on x86_64). Sets the QEMU `svNN` CPU properties, which cap the `satp` modes the CPU implements (and the DTB `mmu-type` QEMU authors); the bootloader takes the DTB `mmu-type` as the candidate (Sv57 when the firmware publishes no DTB, as under EDK2) and confirms it with a `satp` write-probe that falls back to the next-narrower mode ([core/boot/docs/page-tables.md](../core/boot/docs/page-tables.md) § Mode negotiation), and the kernel recovers the active mode from `satp`, per [docs/memory-model.md](../docs/memory-model.md) § RISC-V (Sv39 / Sv48 / Sv57). The default sets `sv48` because QEMU's `rva23s64` CPU otherwise offers `sv39` alone |
 | `--riscv-zkr` | Whether the guest RISC-V CPU implements the Zkr entropy source (default: `on`; riscv64 only, ignored on x86_64). Appends `zkr=on` or `zkr=off` to the QEMU `-cpu` model. With it, OpenSBI grants S-mode the `seed` CSR and the kernel's pool seeds from it beside the firmware boot seed (`entropy: seeded from hardware RNG`); `off` boots the path without the source, where the kernel's probe of the CSR traps and the pool seeds from the boot seed and jitter ([core/kernel/docs/entropy.md](../core/kernel/docs/entropy.md) § Sources and graceful degradation). Runs with `off` are manual ([docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage tiers) |
@@ -478,7 +478,7 @@ The launch options, the same in both modes:
 | `--debug-port` | Attach the debug port (see Attached devices): a `virtio-serial-pci` device with one `virtconsole` port, which devmgr binds as the debug port ([services/drivers/virtio/console/README.md](../services/drivers/virtio/console/README.md)), its host end a TCP server on `127.0.0.1:PORT` that does not wait for a client. A host debugger connects with `target remote localhost:PORT`. The console keeps the UART on `-serial stdio` |
 | `--debug-target` | Stage the GDB stub ([system/services/gdbstub/README.md](../services/gdbstub/README.md)) for this boot, attached to the process whose `argv[0]` is `NAME` (for a service, the first word of its recipe's `argv`): write the stub's template from `system/config/svcmgr/debug/` into `system/config/svcmgr/services/` with `NAME` appended to its `argv`, repack the disk images in the layout they have (`disk.img`'s block size, and `disk-data.img` when it is there), and print the host GDB command line, with the store file of the process binary's build id (`symbols/<build-id>.elf`) for symbols when a staged recipe names it or it is installed in `programs/`, `system/services/`, `system/tests/fixtures/programs/` or `system/tests/fixtures/`, searched in that order; the stub reports the load bias, so GDB relocates the symbols itself. `NAME` is one word of at most 64 bytes, procmgr's name length. The stub is removed and the images repacked in that layout when QEMU exits; a `run` interrupted before that leaves it staged until a `build` or a full `mkdisk` reinstalls the sysroot's recipes, or the next `run --debug-target`; `mkdisk --repack-only` keeps it. Requires `--debug-port` |
 | `--test-devices` | Attach the test devices (see Attached devices): `edu` and five `pci-testdev` functions, which svctest's devmgr phases drive and which no other launch attaches. svctest fails, naming this flag, when they are missing. The svctest boot also needs the test class files staged ([docs/testing.md](../docs/testing.md#gating) § Gating) |
-| `--suspend` | Launch a machine whose guest can sleep ([docs/power-management.md](../docs/power-management.md)). On x86_64 it passes `-global ICH9-LPC.disable_s3=0`, after the `ICH9-LPC.disable_s3=1` of every x86_64 launch, and the interactive boot also serves a QMP socket and prints the [`cargo xtask wake`](#cargo-xtask-wake) command that names it. On riscv64 it starts QEMU once more, before the boot, to write the machine's device tree, adds the node that has OpenSBI offer System Suspend, and passes the result with `-dtb` (`src/sleep_launch.rs`; [docs/build-system.md](../docs/build-system.md#qemu-and-firmware) § QEMU and Firmware); an interrupt the guest armed wakes it. With `--runs` no wake socket is served, so on both architectures the guest arms its own wake |
+| `--suspend` | Launch a machine whose guest can sleep ([docs/power-management.md](../docs/power-management.md)). On x86_64 it passes `-global ICH9-LPC.disable_s3=0`, after the `ICH9-LPC.disable_s3=1` of every x86_64 launch, and the interactive boot also serves a QMP socket and prints the [`cargo xtask wake`](#cargo-xtask-wake) command that names it. On riscv64 it starts QEMU once more, before the boot, to write the machine's device tree, adds the node that has OpenSBI offer System Suspend, and passes the result with `-dtb` (`src/sleep_launch.rs`; [docs/build-system.md](../docs/build-system.md#qemu-and-firmware) § QEMU and Firmware); an interrupt the guest armed wakes it. With `--runs` no wake socket is served, so on both architectures the guest arms its own wake. A svctest boot needs this flag: its `system_sleep` phase sleeps the machine and wakes it by the clock's alarm, and fails, naming the flag, without it |
 | `--icount` | Count instructions: QEMU runs the machine on single-threaded TCG (`-accel tcg,thread=single`) with `-icount shift=0,sleep=on,align=off`, so while a vCPU runs, the guest's clock, and the cycle counters the benchmarks read, advance one tick per retired instruction, and at one CPU a window that does not idle, and that no interrupt or other thread enters, counts the same from run to run unless its path's cost depends on the order of earlier host-timed events; at more than one CPU the vCPUs share the clock, so a window also counts the other vCPUs' instructions ([docs/testing.md § Benchmarks](../docs/testing.md#benchmarks-bench-cell)). While every vCPU idles, the clock follows the host's time up to the next timer deadline (`sleep=on`), so a device completion, which lands on the host's clock, ends the idle as it would on hardware; under `sleep=off` the clock would jump to that deadline ahead of the host's I/O, and a guest's I/O timeout would expire before the device answered. A window that idles therefore counts host time: a gated benchmark's window must not idle, and a benchmark that waits on a device is reported, not gated ([§ `cargo xtask bench-check`](#cargo-xtask-bench-check)). Always TCG, whatever `SERAPH_ACCEL` says. On x86_64 the `-cpu` model also takes `-x2apic`: QEMU's icount cannot serve the x2APIC timer (`Bad icount read` once the kernel arms it), so the kernel runs its xAPIC paths. The bench cell's boots ([§ `cargo xtask bench-check`](#cargo-xtask-bench-check)); a functional boot does not take it |
 | `--display` | What the guest presents for display (see Attached devices): `window`, QEMU std VGA in a display window; `framebuffer`, the adapter with no window (`-display none`), on a host with or without a graphical backend, so the bootloader hands the kernel a GOP framebuffer and devmgr spawns the framebuffer driver: the framebuffer device cell ([docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage tiers); `headless`, no adapter, so devmgr spawns no framebuffer driver. Default: `window` for the interactive boot, `headless` with `--runs`, which refuses `window` |
 | `--debug-listen` | Expose the guest's gdbstub without pausing it (QEMU `-s`, tcp::1234), so a wedged guest can be attached to post hoc: `gdb -ex 'target remote :1234'`. With `--runs`, requires `--parallel 1` (one gdbstub port). Conflicts with `--gdb` |
@@ -1032,7 +1032,7 @@ a plain repack would restore the removed recipes):
 
 ```sh
 cargo xtask mkdisk --repack-only --svctest ci --arch x86_64
-cargo xtask run --arch x86_64 --test-devices
+cargo xtask run --arch x86_64 --test-devices --suspend
 ```
 
 Example — boot the staged svctest set from a 4Kn disk, then with the data
@@ -1040,9 +1040,9 @@ partition on a second disk:
 
 ```sh
 cargo xtask mkdisk --repack-only --block-size 4096
-cargo xtask run --arch x86_64
+cargo xtask run --arch x86_64 --suspend
 cargo xtask mkdisk --repack-only --split-data
-cargo xtask run --arch x86_64 --second-disk disk-data.img
+cargo xtask run --arch x86_64 --suspend --second-disk disk-data.img
 ```
 
 Example — switch to ktest, run, then switch back to regular init:
@@ -1169,7 +1169,7 @@ options it takes:
 | `pstore` | x86_64 (3), riscv64 (3) | ktest | ktest | none |
 | `varstore` | x86_64 (5), riscv64 (1) | ktest | ktest | none |
 | `pstore-logd` | x86_64 (3), riscv64 (3) | init | usertest | none |
-| `shutdown` | x86_64 (11), riscv64 (10) | init | usertest | `--cause` |
+| `shutdown` | x86_64 (12), riscv64 (11) | init | usertest | `--cause` |
 | `debug-port` | x86_64 (2), riscv64 (2) | init | host run | `--port`, `--gdb` |
 | `signing` | x86_64 (16), riscv64 (16) | init | usertest | `--release` |
 | `dma-confinement` | x86_64 (2), riscv64 (2) | init | usertest | none |
@@ -1609,9 +1609,9 @@ cargo xtask test shutdown [--arch x86_64|riscv64] [--cause NAME[,NAME...]] [--cp
 
 | Option | Default | Description |
 |---|---|---|
-| `--cause` | every cause of the arch | The causes to boot for, one boot each, in the order below however they are named: `reboot`, `power-button` (x86_64 only), `memmgr`, `memmgr-loop`, `memmgr-deadlock`, `procmgr` (a request worker), `procmgr-reaper` (procmgr's reaper thread), `svcmgr`, `devmgr`, `vfsd`, `logd`; repeatable, or comma-separated |
+| `--cause` | every cause of the arch | The causes to boot for, one boot each, in the order below however they are named: `reboot`, `power-button` (x86_64 only), `wake-devmgr`, `memmgr`, `memmgr-loop`, `memmgr-deadlock`, `procmgr` (a request worker), `procmgr-reaper` (procmgr's reaper thread), `svcmgr`, `devmgr`, `vfsd`, `logd`; repeatable, or comma-separated |
 
-Without `--cause` the case makes eleven boots on x86_64 and ten on riscv64. A cause the arch does
+Without `--cause` the case makes twelve boots on x86_64 and eleven on riscv64. A cause the arch does
 not have is refused. Each boot is headless with a QMP socket, and passes on QMP's `SHUTDOWN` event
 giving the cause's reason, with QEMU exiting on its own; each boot to its marker is bounded by
 five minutes.
@@ -1631,17 +1631,34 @@ event;
 [docs/testing.md](../docs/testing.md#reboot-shutdown-case) § Reboot says what each architecture's
 path is. The QMP socket is `reboot.qmp` in the case's socket directory ([§ Cases](#cases)).
 
-**Power button** (x86_64 only: QEMU's riscv64 `virt` machine has no fixed power button). Boots the
-current sysroot, and waits up to five minutes for acpid's `events armed` line and the terminal's
-READY line. It then presses the ACPI power button with QMP `system_powerdown` and waits on the same
-connection for QMP's `SHUTDOWN` event. It passes when pwrmgr's `power button: shutting down` line,
+**Power button** (x86_64 only: QEMU's riscv64 `virt` machine has no fixed power button). Presses the
+button before a sleep, to end one, and on the running machine, in one boot. It stages the
+`suspend-press` recipe (svctest's `suspend` role, seeded with `pwrmgr.suspend`) as the reboot boot
+stages its own, boots the current sysroot as `run --suspend` does with QEMU's gdbstub on a unix
+socket, and waits up to five minutes for the fixture's `suspend fixture: the first request follows`
+line. It stops the machine at a hardware
+breakpoint on devmgr's last step before the sleep, presses the ACPI power button with QMP
+`system_powerdown` and lets it run on: the fixture must be answered `INTERRUPTED`. In the second
+request it waits for QMP's `SUSPEND` event and wakes the machine with `system_wakeup`: the fixture
+must be answered `SUCCESS`, with no shutdown begun. It then presses the button once more. It passes
+when pwrmgr's `power button: shutting down` line,
 then sessiond's `every session ended for shutdown` line, then pwrmgr's `sessions ended: ` line,
-then acpid's `sleep: entering S5, PM1a_CNT=` line appear, in that order, within a minute of the
+then acpid's `sleep: entering S5, PM1a_CNT=` line appear, in that order, within a minute of that
 press, with acpid's `power button pressed` line anywhere before the last, the `SHUTDOWN` event's
 reason is `guest-shutdown`, and QEMU exits on its own within 30 seconds;
-[docs/testing.md](../docs/testing.md#power-button-shutdown-case) § Power button says what the
-press runs through. The QMP socket is `power-button.qmp` in the case's socket directory
-([§ Cases](#cases)).
+[docs/testing.md](../docs/testing.md#power-button-shutdown-case) § Power button says what each
+press runs through. The sockets are `power-button.qmp` and `power-button.gdb` in the case's socket
+directory ([§ Cases](#cases)).
+
+**Failed wake** (`wake-devmgr`: devmgr stops answering as the machine wakes). Stages the
+`suspend-alarm` recipe (the same role, asking for one sleep of 5 s), boots as the power-button boot
+does, sets a hardware breakpoint on devmgr's first step after a wake once the fixture's line has
+appeared, and wedges devmgr at that stop by writing a jump to itself there. It passes when QMP's
+`SHUTDOWN` event gives reason `guest-shutdown` 175 to 240 seconds after the wedge, pwrmgr's
+180-second bound on one step being what ends the wait, and QEMU exits on its own;
+[docs/testing.md](../docs/testing.md#failed-wake-shutdown-case) § Failed wake says why devmgr is
+wedged and not killed. The sockets are `wake-devmgr.qmp` and `wake-devmgr.gdb` in the case's socket
+directory ([§ Cases](#cases)).
 
 **Core death** (`memmgr`, `procmgr`, `procmgr-reaper`, `svcmgr`, `devmgr`, `vfsd`, `logd`: the death
 of a core or critical service powers the system off). Each boot kills its cause's service by moving

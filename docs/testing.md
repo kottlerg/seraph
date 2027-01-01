@@ -3657,7 +3657,7 @@ a defect of `master`, recorded and fixed before the release
 ([conventions.md](conventions.md#ci-gating) § CI Gating). A `plan` job selects the jobs (`cargo
 xtask kani --plan`): every crate that holds a harness, each one job or one job a shard (below), less
 each job whose pass a run of this repository stored at the same inputs (Stored passes below), at
-most four `prove` jobs side by side. An input of every proof is Cargo's configuration, the toolchain
+most two `prove` jobs side by side. An input of every proof is Cargo's configuration, the toolchain
 pin, the command's own source, which holds the Kani pin, the arguments and the judge, and
 `kani.yml`, whose `prove` job runs the command and stores its pass. The workspace manifest and lock
 file count by each crate's share of them (a lock entry its build resolves, or a line of the manifest
@@ -3809,8 +3809,8 @@ layout proofs of version 1): app-manifest's 1371 s in four shards of 333 to 369 
 1380 s in four of 311 to 370 s, devmgr-firmware's 1685 s in five of 318 to 371 s, elf's 911 s in
 three of 281 to 325 s, fatfs-parse's 1261 s in three of 411 to 436 s, ipc's 9906 s in twenty-six of
 307 to 449 s, objsig's 2279 s in six of 355 to 409 s, and sessiond-config's 4580 s in twelve of 342
-to 448 s. Each job adds about 1.5 minutes of setup and build. The whole set is 82 jobs, at most four
-side by side (`max-parallel` in `kani.yml`), an estimated 2 hours 20 minutes at the 6.9 minutes a
+to 448 s. Each job adds about 1.5 minutes of setup and build. The whole set is 82 jobs, at most two
+side by side (`max-parallel` in `kani.yml`), an estimated 4 hours 45 minutes at the 6.9 minutes a
 job took in run 50601983086. Before the bound, the 19 jobs of `build-test` run 45811677579 took 22.5
 minutes from the first start to the last end, as runners came free beside the rest of the run, which
 ended a minute later.

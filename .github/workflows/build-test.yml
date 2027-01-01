@@ -4,8 +4,8 @@
 # .github/workflows/build-test.yml
 
 # The canonical CI tier: host tests on every push and pull request, and the
-# architecture x profile x harness boots and the benchmark cell the change
-# owes, which the select job computes (docs/build-system.md § Continuous
+# architecture x profile x harness boots, the one-CPU svctest boots and the
+# benchmark cell the change owes, which the select job computes (docs/build-system.md § Continuous
 # Integration; docs/testing.md § Coverage tiers). The summary job is the one
 # check branch protection requires. It holds no Kani and no fuzz job:
 # kani-fuzz.yml runs them on master and gates nothing (docs/conventions.md
@@ -54,6 +54,8 @@ jobs:
     outputs:
       validate: ${{ steps.cells.outputs.validate }}
       validate-owed: ${{ steps.cells.outputs.validate-owed }}
+      one-cpu: ${{ steps.cells.outputs.one-cpu }}
+      one-cpu-owed: ${{ steps.cells.outputs.one-cpu-owed }}
       build: ${{ steps.cells.outputs.build }}
       build-owed: ${{ steps.cells.outputs.build-owed }}
       bench: ${{ steps.cells.outputs.bench }}
@@ -722,6 +724,88 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  one-cpu:
+    # The one-CPU cell's svctest boot (docs/testing.md § Coverage tiers,
+    # One-CPU cell): the debug svctest image of each architecture at one CPU,
+    # where a thread at an RT level that waits by yielding keeps the CPU from
+    # the thread it waits for, which a 4-CPU boot runs on another CPU. A job
+    # of its own, beside the validate cells, so that it adds nothing to the
+    # svctest cells' length and fails under its own name. After the build
+    # job, and run whatever the other entries' outcomes, as validate is. The
+    # select job owes it when it owes the svctest cells, whose image it boots.
+    needs: [select, build]
+    if: >-
+      ${{ !cancelled() && needs.build.result != 'skipped'
+      && needs.select.outputs.one-cpu-owed == 'true' }}
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select.outputs.one-cpu) }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install QEMU and firmware
+        uses: ./.github/actions/qemu-packages
+        with:
+          mode: install
+
+      - name: Fetch the tree (${{ matrix.arch }}, debug)
+        uses: ./.github/actions/tree
+        with:
+          mode: fetch
+          name: tree-${{ matrix.arch }}-debug
+          arch: ${{ matrix.arch }}
+
+      - name: Stage svctest and repack disk
+        # As the validate job's svctest cells stage it.
+        run: xtask mkdisk --arch ${{ matrix.arch }} --repack-only --svctest ci
+
+      - name: Run svctest at one CPU
+        # The launch of the One-CPU cell's commands (docs/testing.md
+        # § Coverage tiers). The budget is derived from the worst pass beside
+        # it, as the validate job's are; the passes are those of the run of
+        # 2027-01-01 03:30 UTC, head cd34ebbe8, and leave out the up to 27 s the
+        # sleep of svctest's system_sleep adds, which the budgets hold. A pass
+        # over half of it is flagged as the validate job flags one.
+        run: |
+          case "${{ matrix.arch }}" in
+            riscv64) budget=2880 ;;  # worst pass 928.0 s
+            x86_64)  budget=2160 ;;  # worst pass 673.1 s
+            *) echo "no budget for this cell" >&2; exit 1 ;;
+          esac
+          started=$SECONDS
+          xtask run --arch ${{ matrix.arch }} --cpus 1 \
+            --runs 1 --timeout "$budget" \
+            --save-logs target/xtask/run-saved --test-devices --suspend \
+            --crash-reports reports
+          took=$((SECONDS - started))
+          if [ "$took" -gt $((budget / 2)) ]; then
+            echo "::warning title=boot budget::the one-CPU svctest boot took ${took} s, over half of its ${budget} s budget; re-derive the budget (docs/build-system.md § Continuous Integration)."
+          fi
+
+      - name: Upload run logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: run-${{ matrix.arch }}-debug-one-cpu
+          path: |
+            target/xtask/run/**/*.log
+            target/xtask/run/**/*.crash.txt
+            target/xtask/run/**/*.stall.txt
+          if-no-files-found: ignore
+
+      - name: Upload saved run logs
+        # Kept as the validate cells' saved logs are.
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: run-saved-${{ matrix.arch }}-debug-one-cpu
+          path: |
+            target/xtask/run-saved/*.log
+            target/xtask/run-saved/*.crash.txt
+            target/xtask/run-saved/*.stall.txt
+          if-no-files-found: ignore
+          retention-days: 14
 
   bench:
     # The benchmark cell: the bench-only ktest image and the userspace ubench
@@ -841,7 +925,7 @@ jobs:
     # change owes it nothing passes. A check that never reports blocks a
     # merge, so the cells, which run only when owed, are not required
     # checks themselves.
-    needs: [select, host-tests, qemu-debs, build, validate, bench]
+    needs: [select, host-tests, qemu-debs, build, validate, one-cpu, bench]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -850,6 +934,7 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           VALIDATE_OWED: ${{ needs.select.outputs.validate-owed }}
+          ONE_CPU_OWED: ${{ needs.select.outputs.one-cpu-owed }}
           BUILD_OWED: ${{ needs.select.outputs.build-owed }}
           BENCH_OWED: ${{ needs.select.outputs.bench-owed }}
         run: |
@@ -858,6 +943,7 @@ jobs:
             result=$(jq -r --arg job "$job" '.[$job].result' <<<"$NEEDS")
             case "$job" in
               validate) owed=$VALIDATE_OWED ;;
+              one-cpu) owed=$ONE_CPU_OWED ;;
               build) owed=$BUILD_OWED ;;
               bench) owed=$BENCH_OWED ;;
               *) owed=true ;;

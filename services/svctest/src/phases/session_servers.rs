@@ -21,7 +21,8 @@
 //! next restart revokes.
 //!
 //! A phase that fills memory takes a [`ServersUp`] first, the wait for the
-//! servers an earlier fill had stopped.
+//! servers an earlier fill had stopped, and so does `super::fair_load`, whose
+//! measured windows a server's start would run in.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -260,6 +261,9 @@ const SERVERS_STALL: Duration = Duration::from_secs(60);
 /// phase that fills to the floor again after it held memory critical, where
 /// oomd may have stopped the servers, must wait again first.
 ///
+/// `super::fair_load` fills nothing: it spends one at its start, so that no
+/// server starts in the windows it measures.
+///
 /// oomd stops the boot servers in a phase that holds memory critical for its
 /// grace, and sessiond starts each again 10 s later, once the level it reads is
 /// below critical. A fill that begins between that read and the leader's first
@@ -284,7 +288,7 @@ impl ServersUp
             progress.look();
             if let Some(why) = progress.ended()
             {
-                panic!("{phase}: {missing} did not run, and the fill would race its start: {why}");
+                panic!("{phase}: {missing} did not run, and would start inside the phase: {why}");
             }
             waited = true;
             std::thread::sleep(Duration::from_millis(50));

@@ -18,6 +18,7 @@ use process_abi::{PROCESS_ABI_VERSION, PROCESS_MAIN_TLS_MAX_PAGES, resolve_stack
 use process_layout::{ProcessLayout, choose_process_layout};
 pub use process_table::image_share::Sharing;
 use process_table::image_share::{self, ImageKey, SegmentSpan, ShareLayout};
+use process_table::teardowns::Turn;
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use syscall_abi::{
@@ -4195,7 +4196,7 @@ impl Drop for MemmgrSendGuard
 {
     fn drop(&mut self)
     {
-        notify_memmgr_died(self.memmgr_ep, self.badge, self.ipc_buf);
+        notify_memmgr_died(self.memmgr_ep, self.badge, self.ipc_buf, Repeats::AtOnce);
         if self.cap != 0
         {
             let _ = syscall::cap_delete(self.cap);
@@ -4538,13 +4539,60 @@ pub fn query_residency(
 /// memmgr's ledger lock, rather than a hold in a loop of back-to-back calls.
 const TEARDOWN_WAIT_PAUSE_MS: u64 = 1;
 
+/// How [`notify_memmgr_died`] goes on while memmgr replies `TEARDOWN_MORE`.
+#[derive(Debug)]
+pub(crate) enum Repeats<'a>
+{
+    /// Once the teardown thread, whose turn this is, has given way
+    /// ([`give_way`]): the process ran, so its client chose how many batches its
+    /// record takes, by the memory it held and by what others derived from its
+    /// grants. Only on a teardown thread, for which no request waits.
+    GivingWay(&'a mut Turn),
+    /// At once, at the caller's level: the process never ran, so its record
+    /// holds what its create charged to it and no more, and the caller may be
+    /// a worker that serves requests.
+    AtOnce,
+}
+
+/// Let the threads below procmgr's level have the CPU between two calls of a
+/// teardown: at [`ipc::sched_policy::RELEASE_PRIORITY`] every ready thread of a
+/// level above goes first. Once `turn` is over the thread yields there too, so
+/// that every ready fair thread goes first, and its next turn begins as it
+/// returns. So a thread of a level between waits for one call at most, and a
+/// fair one shares the CPU with the teardown as with a fair thread. It returns
+/// at once when no thread is ready. Called with no lock held
+/// ([`at_release_priority`]).
+fn give_way(turn: &mut Turn)
+{
+    let over = turn.is_over(crate::now_ns());
+    at_release_priority(|| {
+        if over
+        {
+            let _ = syscall::thread_yield();
+        }
+    });
+    if over
+    {
+        *turn = Turn::begun(crate::now_ns());
+    }
+}
+
 /// Notify memmgr that a process died. Memmgr returns every memory cap attributed
 /// to the process badge to the free pool, one bounded batch per call, so the
-/// call is repeated at once while memmgr replies `TEARDOWN_MORE`, and after a
-/// pause of `TEARDOWN_WAIT_PAUSE_MS` while it replies `TEARDOWN_WAIT`; once it
-/// replies the end, the memory is back (services/memmgr/docs/ipc-interface.md
+/// call is repeated as `repeats` says while memmgr replies `TEARDOWN_MORE`, and
+/// after a pause of `TEARDOWN_WAIT_PAUSE_MS` while it replies `TEARDOWN_WAIT`;
+/// once it replies the end, the memory is back (services/memmgr/docs/ipc-interface.md
 /// § Label 4). An interrupted call is made again. Idempotent on memmgr's side.
-pub(crate) fn notify_memmgr_died(memmgr_ep: u64, memmgr_badge: u64, ipc_buf: *mut u64)
+///
+/// Every call is made at the caller's own level: memmgr's batch is bounded, and
+/// a call made in the fair class would leave the reply to wait for the threads
+/// that share it.
+pub(crate) fn notify_memmgr_died(
+    memmgr_ep: u64,
+    memmgr_badge: u64,
+    ipc_buf: *mut u64,
+    mut repeats: Repeats<'_>,
+)
 {
     if memmgr_ep == 0 || memmgr_badge == 0
     {
@@ -4562,7 +4610,12 @@ pub(crate) fn notify_memmgr_died(memmgr_ep: u64, memmgr_badge: u64, ipc_buf: *mu
             Ok(reply)
                 if reply.label == memmgr_errors::SUCCESS
                     && reply.word(0) == memmgr_labels::TEARDOWN_MORE =>
-            {}
+            {
+                if let Repeats::GivingWay(turn) = &mut repeats
+                {
+                    give_way(turn);
+                }
+            }
             Ok(reply)
                 if reply.label == memmgr_errors::SUCCESS
                     && reply.word(0) == memmgr_labels::TEARDOWN_WAIT =>

@@ -19,13 +19,13 @@
 
 use crate::image_cache;
 use crate::process::{
-    TableState, Tables, at_release_priority, forward_death_to_logd, notify_memmgr_died,
+    Repeats, TableState, Tables, at_release_priority, forward_death_to_logd, notify_memmgr_died,
     release_registry,
 };
 use process_table::ends::End;
 use process_table::holds::{HoldEvent, KernelAnswer, Plan};
 use process_table::observers::Observer;
-use process_table::teardowns::Teardown;
+use process_table::teardowns::{Teardown, Turn};
 use process_table::{ProcessEntry, resync_exit_reason};
 use std::sync::MutexGuard;
 use syscall_abi::SyscallError;
@@ -407,25 +407,34 @@ pub fn retire_loop(tables: &Tables) -> !
 /// reaper.
 pub fn teardown_loop(ctx: &crate::ProcmgrCtx, ipc_buf: *mut u64) -> !
 {
+    let mut turn = Turn::begun(crate::now_ns());
     loop
     {
-        run_teardown(&ctx.tables, ctx.memmgr_ep, ipc_buf);
+        run_teardown(&ctx.tables, ctx.memmgr_ep, ipc_buf, &mut turn);
         crate::reap_checks(ctx);
     }
 }
 
-/// Wait for a teardown that may begin, and run it.
+/// Wait for a teardown that may begin, and run it. `turn` is the thread's, which
+/// goes on from one teardown to the next, and over a wait for one: whoever
+/// wakes the thread may have had the CPU ahead of every fair thread that waits.
 #[inline(never)]
-fn run_teardown(tables: &Tables, memmgr_ep: u64, ipc_buf: *mut u64)
+fn run_teardown(tables: &Tables, memmgr_ep: u64, ipc_buf: *mut u64, turn: &mut Turn)
 {
     let (state, next) = await_teardown(tables);
     let badge = match next
     {
-        Teardown::Process(entry) => tear_down(state, entry, memmgr_ep, ipc_buf),
+        Teardown::Process(entry) => tear_down(state, entry, memmgr_ep, ipc_buf, turn),
         Teardown::Reclaim(held) =>
         {
             drop(state);
-            reclaim(memmgr_ep, held.memmgr_badge, held.memmgr_send_cap, ipc_buf);
+            reclaim(
+                memmgr_ep,
+                held.memmgr_badge,
+                held.memmgr_send_cap,
+                ipc_buf,
+                Repeats::GivingWay(turn),
+            );
             held.badge
         }
     };
@@ -460,6 +469,7 @@ fn tear_down(
     entry: ProcessEntry,
     memmgr_ep: u64,
     ipc_buf: *mut u64,
+    turn: &mut Turn,
 ) -> u64
 {
     // Settled by its stop, which every teardown follows.
@@ -470,7 +480,7 @@ fn tear_down(
     let tail = teardown_entry(entry, end, &mut state);
     drop(state);
     at_release_priority(|| tail.objects.release());
-    tail.finish(memmgr_ep, ipc_buf)
+    tail.finish(memmgr_ep, ipc_buf, Repeats::GivingWay(turn))
 }
 
 /// Destroy the child `badge` names whose create procmgr refuses after its
@@ -488,15 +498,7 @@ fn tear_down(
 pub fn destroy_created(badge: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables)
 {
     let tail = {
-        let mut state = tables.lock();
-        // A verb on its job may hold it meanwhile.
-        while state
-            .table
-            .entry(badge)
-            .is_some_and(|e| e.holds.in_flight())
-        {
-            state = tables.wait_holds(state);
-        }
+        let mut state = lock_unheld(badge, tables);
         let Some(entry) = state.table.take_refused(badge, delete_relay)
         else
         {
@@ -507,16 +509,31 @@ pub fn destroy_created(badge: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &T
         tail
     };
     tail.objects.release();
-    let _ = tail.finish(memmgr_ep, ipc_buf);
+    let _ = tail.finish(memmgr_ep, ipc_buf, Repeats::AtOnce);
     let job_observers = tables.lock().table.end_refused(badge);
     crate::job_control::post_job_end(&job_observers);
 }
 
-/// Have memmgr reclaim the memory of the dead process `memmgr_badge`, then
-/// delete `send`, procmgr's badged memmgr SEND for it, `0` for none.
-fn reclaim(memmgr_ep: u64, memmgr_badge: u64, send: u64, ipc_buf: *mut u64)
+/// Lock the table with no verb on the job of the child `badge` holding it.
+fn lock_unheld(badge: u64, tables: &Tables) -> MutexGuard<'_, TableState>
 {
-    notify_memmgr_died(memmgr_ep, memmgr_badge, ipc_buf);
+    let mut state = tables.lock();
+    while state
+        .table
+        .entry(badge)
+        .is_some_and(|e| e.holds.in_flight())
+    {
+        state = tables.wait_holds(state);
+    }
+    state
+}
+
+/// Have memmgr reclaim the memory of the dead process `memmgr_badge`, its calls
+/// repeated as `repeats` says, then delete `send`, procmgr's badged memmgr SEND
+/// for it, `0` for none.
+fn reclaim(memmgr_ep: u64, memmgr_badge: u64, send: u64, ipc_buf: *mut u64, repeats: Repeats<'_>)
+{
+    notify_memmgr_died(memmgr_ep, memmgr_badge, ipc_buf, repeats);
     if send != 0
     {
         let _ = syscall::cap_delete(send);
@@ -715,7 +732,7 @@ impl TeardownTail
     /// no region attaches it, a parked reclaim's included; then post the
     /// child's end; then forward the death to logd. Returns the child's badge.
     /// Called with no lock held, once the child's kernel objects are released
-    /// ([`Objects::release`]).
+    /// ([`Objects::release`]), with `repeats` for the calls to memmgr.
     ///
     /// The end goes to the death relay as the entry `(exit_reason, 0)` and to
     /// the end queue as `(exit_reason, end_correlator)`, the entries a death
@@ -730,7 +747,7 @@ impl TeardownTail
     /// holder that learns of the end finds the pages of the subtree a destroy
     /// ended back in memmgr's pool, unless held. A post to a full queue is
     /// dropped, as the kernel drops a death post.
-    fn finish(self, memmgr_ep: u64, ipc_buf: *mut u64) -> u64
+    fn finish(self, memmgr_ep: u64, ipc_buf: *mut u64, repeats: Repeats<'_>) -> u64
     {
         // The child's index runs come down from procmgr before memmgr
         // reclaims its account, and the sets it held last go back.
@@ -741,7 +758,7 @@ impl TeardownTail
         crate::trust::release_sets(&self.freed_sets, memmgr_ep, ipc_buf);
         if let Some((memmgr_badge, memmgr_send_cap)) = self.reclaim
         {
-            reclaim(memmgr_ep, memmgr_badge, memmgr_send_cap, ipc_buf);
+            reclaim(memmgr_ep, memmgr_badge, memmgr_send_cap, ipc_buf, repeats);
         }
         image_cache::release(self.image_ref, ipc_buf);
         for (queue, tag) in [(self.relay, 0), (self.end_queue, self.end_correlator)]

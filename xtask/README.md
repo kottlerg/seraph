@@ -2551,8 +2551,8 @@ host fails at once naming it, or with `--wait-host` waits for it, printing what 
 ### `cargo xtask cells`
 
 Print the CI cells a change owes ([docs/conventions.md](../docs/conventions.md#ci-gating) § CI
-Gating), which `build-test.yml`'s `select` job runs to build its `validate` and `bench`
-matrices, and the local fuzz and proof runs a pull request's change owes.
+Gating), which `build-test.yml`'s `select` job runs to build its `validate`, `one-cpu`, `build`
+and `bench` matrices, and the local fuzz and proof runs a pull request's change owes.
 
 ```
 cargo xtask cells [--since <COMMIT> | --since-green <REV> | --since-covered <REV>]
@@ -2564,7 +2564,7 @@ cargo xtask cells [--since <COMMIT> | --since-green <REV> | --since-covered <REV
 | `--since <COMMIT>` | no base | The change from the merge base of this commit and `HEAD` to the working tree |
 | `--since-green <REV>` | no base | The change from the newest commit of `REV`'s first-parent history, 200 commits at most, whose `build-test` run on a push to `master` passed (`gh run list`, the 200 newest runs); every cell, after a `WARNING:` line, when there is none or the runs cannot be read. A push to `master` takes this base, so `master`'s own runs prove every commit, and a cell a red or cancelled run left unproven stays owed |
 | `--since-covered <REV>` | no base | As `--since-green`, but a commit whose run has not finished counts too, unless a newer commit of the history has a red or cancelled run, which took that change in and failed: a pull request takes this base, so it is not charged the change a running `master` run is proving; a red or cancelled run's change stays owed, and a merge on a running tip joins its batch under the merge gate's rule (`gate-base-green`) |
-| `--github-output <FILE>` | none | Append the workflow's outputs to `FILE` (`$GITHUB_OUTPUT`): `validate`, `build` and `bench`, each a matrix's `include` list, `build` holding one tree per architecture and profile a `validate` cell is owed in and the release trees when the `bench` cell is owed, those with `bench` true; `validate-owed`, `build-owed` and `bench-owed`, whether the list is not empty; `ktest-bench`, whether the `bench` cell's ktest boots are owed; `base`, the base commit the selection measured from, empty when there is none |
+| `--github-output <FILE>` | none | Append the workflow's outputs to `FILE` (`$GITHUB_OUTPUT`): `validate`, `one-cpu`, `build` and `bench`, each a matrix's `include` list, `one-cpu` holding each architecture when the svctest cells are owed, `build` holding one tree per architecture and profile a `validate` cell is owed in and the release trees when the `bench` cell is owed, those with `bench` true; `validate-owed`, `one-cpu-owed`, `build-owed` and `bench-owed`, whether the list is not empty; `ktest-bench`, whether the `bench` cell's ktest boots are owed; `base`, the base commit the selection measured from, empty when there is none |
 
 Without a base, every cell is owed. With one, the command places each changed file (`git diff
 --name-only` from the merge base of the base and `HEAD` to the working tree, a rename as both its
@@ -2590,13 +2590,13 @@ command, naming it ("add its row"), so a crate moved to a directory no row holds
 misplaced; a deleted file no rule places is `build`.
 
 The change owes the cells of its most demanding file, in the order `docs`, `host`, `programs`,
-`services`, `kernel`, `build`: `kernel` and `build` owe every `validate` cell and the `bench`
-cell with its ktest boots; `services` owes the svctest and usertest cells and the `bench` cell's
-ubench boots; `programs` owes the usertest cells alone, since no image but usertest's holds a file
-of the programs layer; `docs` and `host` owe no boot. The host tests check that every
-tracked file is placed, that every row holds a tracked file, that no module of xtask a cell runs
-uses one the record calls `host`, and that each layer owes exactly the cells whose images hold its
-files (`layers::Image`).
+`services`, `kernel`, `build`: `kernel` and `build` owe every `validate` cell, the one-CPU cell and
+the `bench` cell with its ktest boots; `services` owes the svctest, one-CPU and usertest cells and
+the `bench` cell's ubench boots; `programs` owes the usertest cells alone, since no image but
+usertest's holds a file of the programs layer; `docs` and `host` owe no boot. The host tests check
+that every tracked file is placed, that every row holds a tracked file, that no module of xtask a
+cell runs uses one the record calls `host`, and that each layer owes exactly the cells whose images
+hold its files (`layers::Image`).
 
 The local fuzz runs a change owes are listed apart from the cells: no CI run of a pull request
 fuzzes, so its author runs each owed target at the default count (`cargo xtask fuzz <target>`) and

@@ -607,6 +607,29 @@ service the image trusts gets a band that reaches that class. The caps of a cras
 gone are released the same way, on the crash decliner's thread (§ Concurrency), and so are the
 copies of an exited thread's cap, on the retire thread.
 
+**memmgr's part.** memmgr gives a process's memory back one bounded batch a call, at its own level
+([ipc-interface.md](../memmgr/docs/ipc-interface.md) § Label 4: `PROCESS_DIED`). How many calls that
+takes is a client's choice too: it grows with the memory the process held, and with what others
+derived from the grants it took through a charge-only node handle. So while memmgr answers
+`TEARDOWN_MORE`, the teardown thread gives way before each next call (`process::give_way`), and the
+threads below procmgr wait as they do for the release of the kernel objects:
+
+- It goes down to `RELEASE_PRIORITY` before every one of these calls, so every ready service runs
+  first. A call is never split, so a service waits for one call at most of each teardown thread at
+  such calls on its CPU.
+- It yields there once its turn is over, 20 ms after it last yielded
+  (`process_table::teardowns::TEARDOWN_TURN_NS`): the slice of a fair thread of that level
+  ([scheduler.md](../../core/kernel/docs/scheduler.md) § Time Slice Policy). All the time since then
+  counts, whatever the thread did in it: the turn goes on over a wait for the next teardown, since a
+  client that ends one process after another would else begin it again each time. Every ready fair
+  thread then goes first, so one waits for a turn and the call that ends it, as for a fair thread of
+  level 20, of each such thread.
+
+With no thread ready the next call follows at once. The call itself is made at `PROCMGR_PRIORITY`,
+so that its reply waits for no fair thread. A child whose create is refused never ran, so its record
+holds only what its create charged to it: its calls follow each other at once, on the create's
+worker.
+
 **A thread that exits in a process that runs on.** A sweep of the process's registry finds it, and
 deletes procmgr's cap. When an attach had handed copies of that cap out, a debugger chose how many
 capabilities lie below it, so the sweep only takes the thread off the list, and the **retire

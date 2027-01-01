@@ -45,9 +45,9 @@
 //! (`acpid_request`) and of those a registry worker or the DMA thread answers
 //! itself (`worker_request`), and finds the PCI Express hotplug slots, decides
 //! their native-control grant and their poller's actions, and places, programs
-//! and admits a hot-added function's BARs and record (`hotplug`), and names the
-//! requests refused while devmgr's `CSpace` is short of its headroom
-//! (`headroom`), and finds the capability registers acpid may not write
+//! and admits a hot-added function's BARs and record (`hotplug`), and sizes the
+//! headroom devmgr holds its `CSpace` above and names the requests refused while
+//! it is short (`headroom`), and finds the capability registers acpid may not write
 //! (`config_guard`), and saves each PCI function's configuration before a
 //! system sleep and restores it after, bus mastering off until the IOMMU is
 //! back (`sleep`), and bounds the registry requests that hold a worker while

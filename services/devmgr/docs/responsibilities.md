@@ -681,16 +681,24 @@ body of each `Mmio`, `IoPort`, and `Interrupt` derivation, draws whole pages fro
 growth budget the slot pages come from, and each page it takes lowers the capacity by a page's
 slots. devmgr holds its headroom above a low-water mark through `std::os::seraph::CSpaceHeadroom`,
 whose rule [runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § CSpace slot headroom
-states: below `CSPACE_LOW_WATER` plus a page's slots, or a growth budget below a page, it funds
-the slot-page pool from memmgr for `CSPACE_TOPUP_SLOTS`, twice the mark (`src/headroom.rs`).
+states, with two marks (`firmware/src/headroom.rs`): below a growth budget of the arena pages
+`CSPACE_BODIES` take, or a headroom of `CSPACE_LOW_WATER` plus those pages' slots, it funds the
+slot-page pool from memmgr for `CSPACE_TOPUP_SLOTS`, three times the slot mark, and those pages.
 
-The mark is the most one record's bind takes, at the declaration bound of resources
-(`spawn::MAX_BOUND_RESOURCES`): devmgr's carved cap and the driver's copy of each resource, the
-spawn's other copies (the end round's endpoints, the badged creator, the argv and env, procmgr's
-create reply, the death observer's copy), and the arena pages the bodies of those caps take,
-counted as the slots of those pages, with the requests the registry's workers and the DMA thread
-serve meanwhile: about 450 slots. The page `CSpaceHeadroom` holds beyond the mark keeps the first
-of those arena pages funded.
+Together the marks are the most one record's bind takes, its carves and its driver's spawn, at the
+declaration bound of resources (`spawn::MAX_BOUND_RESOURCES`), with what the other threads take
+meanwhile, so a bind the hold admits lacks neither a slot nor a body:
+
+- **`CSPACE_BODIES`**, 163 bodies, six arena pages: devmgr's carved cap and the driver's copy of
+  each resource, the function's configuration page and the bind's copy of it, its MSI-X table's
+  pages, and the requests the registry's workers and the DMA thread serve meanwhile, any of which
+  may make one (on x86-64 a worker derives the `IoPort` cap of a fixed ACPI register block). They
+  are held as growth budget, apart from the slots, because the headroom also counts the free slots
+  of pages the `CSpace` already has, which hold no body.
+- **`CSPACE_LOW_WATER`**, 236 slots: one for each of those bodies; the device's DMA capability, the
+  driver's endpoints with their slabs and the copy of its binary; the spawn's other copies (the end
+  round's endpoints, the badged creator, the argv and env, procmgr's create reply, the death
+  observer's copy); and a page's slots for a directory page the `CSpace` may spend as it grows.
 
 devmgr holds it before each turn of the control thread's loop (acpid's requests, hotplug jobs,
 withdrawals, and the bind passes they start), before each record's carves (PCI and platform), before
@@ -700,7 +708,7 @@ add job, before each registry request a worker serves but one that takes no slot
 failed top-up is retried at the next hold; the control thread logs a run of them once, whichever
 thread's top-up failed.
 
-While the headroom is short of the mark and its top-up was refused, devmgr takes no capability it
+While the `CSpace` is short of either mark and its top-up was refused, devmgr takes no capability it
 would keep, so the slots left and the IPC receive reserve the next top-up's reply needs stay free: a
 record's carves and a driver spawn fail, logged, and the record is not bound; a hotplug slot whose
 grant has come waits, logged once, and a later turn manages it or leaves it to the firmware, either

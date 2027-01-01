@@ -101,10 +101,12 @@ const SPAWN_CSPACE_TOPUP_SLOTS: u64 = 128;
 /// Best-effort: a failed top-up leaves the spawn to fail at its own
 /// capability allocation if the headroom is truly spent.
 fn hold_cspace_headroom(self_cspace: u64) {
-    if crate::sys::alloc::seraph::cspace_below_low_water(self_cspace, SPAWN_CSPACE_LOW_WATER) {
+    // A spawn makes no body in the arena.
+    if crate::sys::alloc::seraph::cspace_below_low_water(self_cspace, SPAWN_CSPACE_LOW_WATER, 0) {
         let _ = crate::sys::alloc::seraph::fund_cspace_slot_budget(
             self_cspace,
             SPAWN_CSPACE_TOPUP_SLOTS,
+            0,
         );
     }
 }

@@ -869,9 +869,10 @@ debits the growth budget like a slot page, so `CAP_INFO_CSPACE_CAPACITY` and
 `CAP_INFO_CSPACE_BUDGET` count it, and an empty pool fails the call with the refillable
 `OutOfMemory`, which `SYS_POOL_DONATE` lifts. Since a call may need a page
 for its body when slot headroom is ample, a funder holds a page of budget beyond the slots it funds
-(`syscall_abi::cspace_topup_pages`); a funder that knows its bodies in advance sizes its donation
-with `CSPACE_BODIES_PER_PAGE` and `IOPORT_BINDING_TABLE_PAGES`, which the ABI publishes and the
-kernel asserts, as init funds its own `CSpace`
+(`syscall_abi::cspace_topup_pages`), or the pages of the bodies it states
+(`syscall_abi::cspace_topup_pages_for`); init, which funds its own `CSpace` before its first
+operation, sizes its donation with `CSPACE_BODIES_PER_PAGE` and `IOPORT_BINDING_TABLE_PAGES`, which
+the ABI publishes and the kernel asserts
 ([init Bootstrap Stages](../../../services/init/docs/bootstrap.md)). A port-binding table takes
 three whole pool pages instead, and never outlives its pool: the thread's dealloc returns it, or,
 when the thread's `CSpace` dies first, that teardown does, under the thread's `sched_lock` in both

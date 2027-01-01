@@ -332,8 +332,7 @@ pub fn tier_priority(tier: driver_binding::decl::Tier) -> u8
 /// function's BARs (`driver_binding::resources::MAX_PCI_RANGES`) and either
 /// its wired line or the most message-signaled vectors a declaration
 /// requests, one `Interrupt` resource each.
-pub const MAX_BOUND_RESOURCES: usize =
-    driver_binding::resources::MAX_PCI_RANGES + driver_binding::decl::MAX_MSI_VECTORS as usize;
+pub const MAX_BOUND_RESOURCES: usize = driver_binding::resources::MAX_RESOURCES;
 
 /// What devmgr needs to start a driver it has bound to a device and deliver
 /// it the device's resource list (docs/driver-binding.md § Binding).

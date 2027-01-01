@@ -58,5 +58,5 @@ After the merge, when it is not Markdown-only and shares a file with another mer
 previous release tag, run the composition check of docs/conventions.md § Composition check as
 `.claude/agents/worker.md` § Composition check describes, and give its verdict line to the
 maintainer. A defect it finds is fixed in a new PR, or recorded, on the Issue that names its work
-or, when its correction is Markdown-only, on the scope's rolling Issue (docs/conventions.md
-§ Recording findings).
+or, when docs/conventions.md § Recording findings has its Markdown-only correction collected, on the
+scope's rolling Issue.

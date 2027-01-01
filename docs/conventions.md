@@ -377,22 +377,22 @@ A PR's head MUST contain `master` when it merges, unless all of these hold at th
   master`, so a rename names both its paths) names no file that the PR's own change from it
   names, apart from Markdown files that no build embeds;
 - GitHub reports the PR mergeable without conflict, and, when the two changes share such a
-  Markdown file, a trial merge of the PR's head into `master`'s tip (`git merge-tree
-  --write-tree`) is clean and, unless the PR changes only such Markdown, `master` changed the
-  file only since its previous release tag;
+  Markdown file, `master` changed it only since its previous release tag and a trial merge of
+  the PR's head into `master`'s tip (`git merge-tree --write-tree`) is clean;
 - `master`'s tip admits a merge (§ CI Gating): its CI run has finished green, or the PR joins
   the batch above the newest green run.
 
 The PR's green CI at its head and its run record for the head are owed as for any merge. When
 `master`'s change names a file the PR changes other than Markdown that no build embeds, comment-only
-or not, or when a shared Markdown file fails the third condition, the PR syncs before it merges,
-under the rules below; the gate's `gate-includes-master` refusal names which. A Markdown file that
-both changed and that merges clean owes no sync: the merge combines the two edits without anyone
-reading them together, so two edits that contradict each other in one document are caught by the
-composition check after the merge (§ Composition check), which reads the files two merges since the
-previous release tag share, or, after a Markdown-only merge, which owes no such check, by the
-release review. A shared Markdown file that `master` changed before that tag is outside the check's
-reach, so it owes a sync when the PR's merge owes the check.
+or not, or when a shared Markdown file does not merge clean or was changed by `master` before its
+previous release tag, the PR syncs before it merges, under the rules below; the gate's
+`gate-includes-master` refusal names which. A Markdown file that both changed and that merges clean
+owes no sync: the merge combines the two edits without anyone reading them together, so two edits
+that contradict each other in one document are caught by the composition check after the merge
+(§ Composition check), which reads the files two merges since the previous release tag share, or,
+for a Markdown-only merge, which owes no such check, by the release review, which reads the merges
+since that tag. A shared Markdown file that `master` changed before that tag is outside the reach of
+both, so it owes a sync.
 `master`'s change holds every merge of the batch that the PR's head does not contain, so a PR joins
 a batch only when no merge of it before the PR's own shares a file with it under these rules, apart
 from a merge the head contains, which a sync built the head with; two PRs that share only Markdown
@@ -525,8 +525,10 @@ Production says.
 
 A correction to a PR that has just merged, when it changes only Markdown that no build embeds, MUST
 NOT get a PR of its own: it is recorded as an unticked item on the rolling Issue of its scope, and
-one PR collects that scope's items and ticks them, as any drain does (§ Follow-up Issues). What this
-gives up: the wrong statement stands on `master` until that PR merges.
+one PR collects that scope's items and ticks them, as any drain does (§ Follow-up Issues). Two
+corrections do not wait for it: one that turns `master`'s CI green again (§ CI Gating), and one that
+§ Release Production step 3 owes a release fix PR. What this gives up: the wrong statement stands on
+`master` until the collecting PR merges.
 
 ### Ledger
 

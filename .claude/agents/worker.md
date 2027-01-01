@@ -326,10 +326,9 @@ overwrites them. When the failure matches an open Issue, or a process was killed
 signature you cannot explain, record the copied log's path in your status (§ Reporting) before
 the re-run.
 
-Run every command through `cargo xtask`. Boot with
-`cargo xtask run --arch <a> --runs 1 --timeout <s>`, which boots the same sysroot as the
-`cargo xtask run` that `.claude/CLAUDE.md` § Validation names and judges the same pass marker, with
-a bound. Run `cargo xtask clean` between architectures.
+Run every command through `cargo xtask`. Boot with `cargo xtask run --arch <a> --runs 1 --timeout
+<s>`, which judges the boot's terminal pass marker under a bound; docs/testing.md § Coverage tiers
+gives each owed run's command. Run `cargo xtask clean` between architectures.
 
 Orchestrated:
 
@@ -444,5 +443,5 @@ is not Markdown-only and shares a file with another merge since the previous rel
 previous release tag, and that it is a composition check, and save its prose as
 `target/xtask/review/pr<N>/composition-<merge>.md`. Hand back its verdict line. A
 defect it reports is fixed in a new PR on a new branch cut from `master`, which you drive as
-this file describes, or recorded for a collecting PR when its correction is Markdown-only
-(docs/conventions.md § Recording findings); a defect in work an open Issue names is recorded there.
+this file describes, or recorded for a collecting PR when docs/conventions.md § Recording findings
+says so of its Markdown-only correction; a defect in work an open Issue names is recorded there.

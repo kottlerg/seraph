@@ -445,16 +445,15 @@ and until it lands merge only a PR whose head contains `master` and whose CI sel
 after the run of `master`'s tip ended, as the gate requires.
 
 After each merge that is not Markdown-only and shares a file with another merge since the previous
-release tag, send the merged PR's worker `composition check <merge>` (docs/conventions.md
-§ Composition check; `.claude/agents/worker.md` § Composition check), its worktree parked first; a
+release tag, send the merged PR's worker `composition check <merge>` (docs/conventions.md §
+Composition check; `.claude/agents/worker.md` § Composition check), its worktree parked first; a
 worker already retired is respawned for it. A Markdown-only merge, or one that shares no file, owes
-no check. A
-defect the check finds is the worker's next PR, which you schedule like any other, unless its
-correction is Markdown-only, which is recorded and collected (docs/conventions.md § Recording
-findings); a defect in work an open Issue
-names is recorded there and leads to no PR. Once a check hands back and leaves the worker no PR,
-nothing is left for it: remove its parked worktree (§ Worktree removal). A defect PR's own merge
-owes a check on the same terms as any other, and the worktree then waits for that check.
+no check. A defect the check finds is the worker's next PR, which you schedule like any other,
+unless docs/conventions.md § Recording findings has its Markdown-only correction recorded and
+collected; a defect in work an open Issue names is recorded there and leads to no PR. Once a check
+hands back and leaves the worker no PR, nothing is left for it: remove its parked worktree (§
+Worktree removal). A defect PR's own merge owes a check on the same terms as any other, and the
+worktree then waits for that check.
 
 Order merges to minimize re-validation. A PR that other open PRs are stacked on (their branches hold
 its commits) merges first: before any PR that touches files it touches, and as soon as its gate

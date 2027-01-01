@@ -39,6 +39,7 @@ mod idle_wake_race;
 mod irq_route_delete_race;
 mod lifecycle_storm;
 mod load_balance_handoff_steal;
+mod log_signal_rebind;
 mod merge_tail_create;
 pub(crate) mod msg_inject_delete_race;
 mod mutual_hold;
@@ -279,6 +280,7 @@ pub fn run_all(ctx: &TestContext)
         "stress::timed_out_waiters_passed",
         timed_out_waiters_passed::run(ctx)
     );
+    run_integration_test!("stress::log_signal_rebind", log_signal_rebind::run(ctx));
     run_integration_test!(
         "stress::double_enqueue_storm",
         double_enqueue_storm::run(ctx)

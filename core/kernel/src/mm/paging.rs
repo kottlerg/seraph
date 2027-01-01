@@ -333,16 +333,16 @@ pub enum MapOutcome
     /// No prior mapping existed at this VA (the leaf was not-present).
     ///
     /// x86-64 does not cache not-present translations (Intel SDM 4.10.2.3), so
-    /// no remote CPU holds a stale entry. RISC-V may cache an invalid PTE, but
-    /// an access through it is a spurious fault the handler resolves against the
-    /// now-present live PTE. Either way, no remote shootdown is required.
+    /// no CPU holds a stale entry. RISC-V may cache an invalid PTE, but an access
+    /// through it is a spurious fault the handler resolves against the
+    /// now-present live PTE. Either way, no CPU has to drop anything.
     Fresh,
     /// A prior mapping existed; the rewrite keeps the same frame and only
     /// *widens* permissions (new rights ⊇ prior).
     ///
     /// No remote shootdown is required (core/kernel/docs/memory-internals.md
-    /// § SMP TLB Shootdown); the local flush still runs so the initiating CPU sees
-    /// the new rights.
+    /// § SMP TLB Shootdown); the local flush still runs, for a piece once at its
+    /// end, which spares the initiating CPU the fault.
     Widen,
     /// A prior mapping existed and the rewrite can leave a *dangerous* stale
     /// entry on a remote CPU — a different frame (use-after-free / stale data)

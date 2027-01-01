@@ -4279,9 +4279,9 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   permission narrowing, frame replacement) complete a synchronous cross-CPU TLB
   shootdown before returning; fresh maps and permission widenings instead rely on the
   page-fault handler's spurious-fault retry, which re-walks the live page table on
-  first remote access (see [memory-internals.md](memory-internals.md) § SMP TLB Shootdown). A call
-  that changes nothing another CPU can cache, because another call has just made the change and has
-  not returned, completes a shootdown of its own before it returns.
+  the first access that faults (see [memory-internals.md](memory-internals.md) § SMP TLB
+  Shootdown). A call that changes nothing another CPU can cache, because another call has just made
+  the change and has not returned, completes a shootdown of its own before it returns.
   Either way the end state is coherent before the access completes. A call continued between its
   2 MiB pieces (§ Continued Syscalls) is not atomic for its whole span: until it returns, another
   thread can observe the pieces done changed and the rest not, and each piece completes its

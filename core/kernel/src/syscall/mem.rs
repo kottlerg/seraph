@@ -34,10 +34,10 @@ use syscall::SyscallError;
 
 /// Pages of a mapping syscall's piece (`syscall::long_call::in_pieces`):
 /// one leaf table's worth, the 2 MiB pieces of
-/// `mm::address_space::region_pieces`. A page costs a page-table walk, a
-/// leaf write and a local invalidation, or a pin's one frame-map count, and
-/// the pages are as many as the caller names, so each call takes this CPU's
-/// pending interrupts and tests whether it continues
+/// `mm::address_space::region_pieces`. A page costs a page-table walk and a
+/// leaf write, or a pin's one frame-map count, and the pages are as many as
+/// the caller names, so each call takes this CPU's pending interrupts and
+/// tests whether it continues
 /// (`long_call::stops_after_batch`) between two pieces
 /// (core/kernel/docs/memory-internals.md § Interrupt Windows of the Mapping
 /// Syscalls).
@@ -543,7 +543,7 @@ unsafe fn map_piece(
 /// mapped in one step, already coalesced; every other page, and a group that
 /// step declines, page by page (core/kernel/docs/memory-internals.md § NAPOT
 /// Contiguity (RISC-V)), in one [`Edit`], so that the leaves the piece
-/// replaces cost one remote invalidation. Either way a call leaves what
+/// replaces cost one invalidation. Either way a call leaves what
 /// mapping page by page leaves: the pages before the first that fails stay
 /// mapped, and that one fails with `OutOfMemory`. The caller promotes the
 /// windows the piece completed (core/kernel/docs/memory-internals.md § Large
@@ -1145,7 +1145,7 @@ pub fn sys_mem_protect(tf: UserFrame) -> Result<Progress, SyscallError>
 
 /// Protect the `pages` pages from `va`, one 2 MiB piece of a
 /// `SYS_MEM_PROTECT` span, to `flags`, in one `Edit`, so that the leaves the
-/// piece narrows cost one remote invalidation; then make each window the
+/// piece changes cost one invalidation; then make each window the
 /// protect left one translation one large leaf again
 /// (core/kernel/docs/memory-internals.md § Large Leaves). Each page is also
 /// bounded by its own leaf's grant, the Write and Execute of the capability

@@ -471,8 +471,8 @@ jobs:
         # ktest cell's worst there was 141.0 s, and it keeps the higher worst
         # of the 174 build-test runs from 2026-11-17 22:44 to 2026-11-18 15:28
         # UTC. The svctest cells' worsts are of the passing runs of 2027-01-01
-        # from 05:52 to 08:13 UTC, which hold svctest's sleep of the machine;
-        # 14 s are added to the passes of every head but 795248584, for the
+        # from 06:42 to 08:13 UTC, which hold svctest's sleep of the machine
+        # and the 60 s wait of its timed_rtc_answer phase; 14 s are added to the passes of every head but 795248584, for the
         # refused sleep (system_sleep_abort) and the pages on the swap disk in
         # the sleep, which only that head had. The ktest cells' worsts leave
         # out the 10 s of their two sleeps (integration::system_sleep_wakes),
@@ -765,13 +765,14 @@ jobs:
         # § Coverage tiers). The budget is derived from the worst pass beside
         # it, as the validate job's are; the passes are of the runs of
         # 2027-01-01 from 03:30 to 08:13 UTC. riscv64's, of head cd34ebbe8,
-        # counts 41 s more for svctest's system_sleep_abort and system_sleep,
-        # which that head did not run, and x86_64's, of head 4fbdd60ce, which
-        # slept once, 14 s more. A pass over half of it is flagged as the
-        # validate job flags one.
+        # counts 96 s more: 41 s for svctest's system_sleep_abort and
+        # system_sleep, which that head did not run, and 55 s for the 60 s its
+        # timed_rtc_answer waits. x86_64's, of head 4fbdd60ce, which slept once
+        # and made that wait, counts 14 s more. A pass over half of it is
+        # flagged as the validate job flags one.
         run: |
           case "${{ matrix.arch }}" in
-            riscv64) budget=2940 ;;  # worst pass 969.0 s
+            riscv64) budget=3120 ;;  # worst pass 1024.0 s
             x86_64)  budget=2340 ;;  # worst pass 761.7 s
             *) echo "no budget for this cell" >&2; exit 1 ;;
           esac

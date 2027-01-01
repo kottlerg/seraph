@@ -150,8 +150,9 @@ fn main() -> !
     // version + opaque payload bytes, and the device badge of the driver
     // spawned for it is `devmgr_labels::device_badge::encode(index)`. A PCI function whose driver declares the
     // VirtIO status reset, and so is given the VirtIO register layout, gets an
-    // entry of kind VIRTIO_PCI, the framebuffer one of kind FRAMEBUFFER;
-    // every other entry carries no startup info.
+    // entry of kind VIRTIO_PCI, the framebuffer one of kind FRAMEBUFFER, and a
+    // platform record with device info one of that info's kind (a CMOS RTC's
+    // RTC_REGISTERS); every other entry carries no startup info.
     let mut catalog = DeviceCatalog::default();
 
     let mut watch = driver_watch(&records);
@@ -323,14 +324,17 @@ fn main() -> !
             hotplug.grant(carve.bridges, &mut records, carve.caps);
             hotplug.run(&registry, &mut records, &mut carve, &mut watch, ipc_buf)
         };
-        let phase_over = sleep.run(&mut sleep::Machine {
-            registry: &registry,
-            records: &mut records,
-            hotplug: &hotplug,
-            carve: &mut carve,
-            watch: &mut watch,
-            ipc_buf,
-        });
+        // No phase opens while hotplug jobs are left, of which acpid's would
+        // wait for its end.
+        let phase_over = !hotplug_queued
+            && sleep.run(&mut sleep::Machine {
+                registry: &registry,
+                records: &mut records,
+                hotplug: &mut hotplug,
+                carve: &mut carve,
+                watch: &mut watch,
+                ipc_buf,
+            });
         sleep.take_deaths(&registry, &watch, &mut caps.withdrawals, ipc_buf);
         // No longer than the earliest create retry, or the answer of an acpid
         // whose eject waits, is due, so it runs then whatever else wakes the
@@ -2901,9 +2905,10 @@ impl DeviceCatalog
 
     /// Append an entry that carries no startup info and return its badge,
     /// or `None` when the catalog cannot grow: the device badge of a driver
-    /// that fetches no runtime metadata (serial, RTC, and a PCI-bound driver
-    /// that declares no `VirtIO` status reset, and so is given no `VirtIO`
-    /// register layout), so its ready report and death post name it like
+    /// that fetches no runtime metadata (serial, a platform record's driver
+    /// whose record has no device info, and a PCI-bound driver that declares no
+    /// `VirtIO` status reset, and so is given no `VirtIO` register layout), so
+    /// its ready report and death post name it like
     /// every other driver's.
     pub fn add_without_info(&mut self) -> Option<u64>
     {
@@ -2920,6 +2925,7 @@ const NO_INFO_KIND: u32 = 0;
 const _: () = assert!(
     ipc::device_info_kind::VIRTIO_PCI != NO_INFO_KIND
         && ipc::device_info_kind::FRAMEBUFFER != NO_INFO_KIND
+        && ipc::device_info_kind::RTC_REGISTERS != NO_INFO_KIND
 );
 
 /// What a spawned driver is served as: a device class, by the name its

@@ -61,8 +61,12 @@
 //! the target's CPU run against each other. The controller waits longer for
 //! that flag, up to [`HELD_WAIT_US`], and a round without it fails the cell.
 //! The caller reports the round's handle gone once a call has returned
-//! `InvalidCapability`; the controller waits for that report, bounded, before
-//! the next round, whose target alternates between two stacks.
+//! `InvalidCapability`; the controller waits for that report, bounded. The
+//! caller's syscall can hold the last reference, and the reaper then stops and
+//! frees the target some time after the caller saw the handle go, the target
+//! running on until then. So the controller also waits, bounded, until
+//! `memory_base` has the target's bytes back, before the next round's target
+//! starts on a stack.
 //!
 //! Accepted results, per call (anything else is recorded as bad):
 //! - every call: `InvalidCapability` once the handle is gone, which ends the
@@ -88,10 +92,9 @@
 //! touches the freed target; the cell itself cannot see a read of freed memory
 //! that happens to find plausible contents.
 //!
-//! Required at the end: `memory_base` has every byte back, so each target was
-//! freed. The reaper frees a target whose last reference the caller's syscall
-//! dropped, some time after the caller saw the handle go, so the cell waits
-//! for it and the next cell measures the memory from a settled value.
+//! Required at the end of each round and of each phase: `memory_base` has every
+//! byte back, so each target and each caller was freed, and the next round,
+//! phase or cell measures the memory from a settled value.
 //!
 //! Needs **≥ 3 CPUs**.
 
@@ -152,8 +155,8 @@ const READ_TRIES: u32 = 10_000;
 /// Bound on the wait for the caller to exit, in 1 ms polls.
 const EXIT_POLLS: u32 = 2000;
 
-/// Bound on the wait for the reaper to free the last target, in 1 ms polls,
-/// in [`crate::scaled_polls`] units.
+/// Bound on each wait for the reaper to free a round's target, or what a phase
+/// took, in 1 ms polls, in [`crate::scaled_polls`] units.
 const MEMORY_POLLS: u32 = 5000;
 
 /// Register buffer size; holds the arch `TrapFrame`
@@ -256,21 +259,31 @@ pub fn run(ctx: &TestContext) -> TestResult
     }
     thread_set_affinity(ctx.thread_cap, CONTROLLER_CPU)
         .map_err(|_| "stress::thread_cap_delete_under_use: pin controller failed")?;
-    let result = settled(ctx);
+    let result = phases(ctx);
     let restore = thread_set_affinity(ctx.thread_cap, u32::MAX)
         .map_err(|_| "stress::thread_cap_delete_under_use: restore controller affinity failed");
     result?;
     restore
 }
 
-/// Run the phases, and wait until every byte they took is back.
-fn settled(ctx: &TestContext) -> TestResult
+/// Run `step`, and wait until every byte of `memory_base` it took is back,
+/// also after a failed step, whose threads may run on a stress stack until
+/// then. The step's own failure comes first.
+fn settled<T>(
+    ctx: &TestContext,
+    step: impl FnOnce() -> Result<T, &'static str>,
+) -> Result<T, &'static str>
 {
     let before = cap_info(ctx.memory_base, CAP_INFO_MEMORY_AVAILABLE)
         .map_err(|_| "stress::thread_cap_delete_under_use: cap_info(MEMORY_AVAILABLE) failed")?;
-    phases(ctx)?;
-    spawn::wait_memory_baseline(ctx.memory_base, before, crate::scaled_polls(MEMORY_POLLS))
-        .map_err(|_| "stress::thread_cap_delete_under_use: the memory of a target did not return")
+    let result = step();
+    let returned =
+        spawn::wait_memory_baseline(ctx.memory_base, before, crate::scaled_polls(MEMORY_POLLS))
+            .map_err(
+                |_| "stress::thread_cap_delete_under_use: the memory of a thread did not return",
+            );
+    let value = result?;
+    returned.map(|()| value)
 }
 
 /// Run one phase of [`CYCLES`] rounds per way of freeing, and check each.
@@ -288,7 +301,7 @@ fn phases(ctx: &TestContext) -> TestResult
     ]
     {
         crate::log(name);
-        let landed = phase(ctx, free)?;
+        let landed = settled(ctx, || phase(ctx, free))?;
         report(&landed)?;
     }
     Ok(())
@@ -371,7 +384,8 @@ fn phase(ctx: &TestContext, free: Free) -> Result<[u32; FLAGS], &'static str>
     let mut caller = None;
     let mut landed = [0u32; FLAGS];
     let ran = start_caller(ctx, done, &mut caller).and_then(|()| {
-        (0..CYCLES).try_for_each(|cycle| round(ctx, free, cycle, done, &mut landed))
+        (0..CYCLES)
+            .try_for_each(|cycle| settled(ctx, || round(ctx, free, cycle, done, &mut landed)))
     });
     let ended = caller.map_or(Ok(()), finish);
     // Every delete runs, whatever an earlier one returned.
@@ -417,9 +431,9 @@ fn create_thread(
     );
     // stress stacks 0 to 2 belong to this test: 0 to the caller, 1
     // and 2 to the targets, which alternate between them. Stress tests run
-    // sequentially; a round's target is freed, and so ended wherever it was,
-    // before the controller sees the caller's report that ends the round, so
-    // a stack is never reused while its previous target runs; the caller's is
+    // sequentially. Each round ends once `memory_base` has the target's bytes
+    // back (`settled`), which the free returns after it has stopped the target,
+    // so no target's stack is in use when the next one starts; the caller's is
     // reused only by the next phase's caller, after this one has exited.
     // SAFETY: `STRESS_STACKS` is a static array of stacks, reached only through `addr_of!`.
     let top = unsafe { ChildStack::top_at(core::ptr::addr_of!(super::STRESS_STACKS), stack) }?;

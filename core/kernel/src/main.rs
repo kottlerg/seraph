@@ -1241,11 +1241,10 @@ unsafe fn kernel_entry_post_rebase(
             };
 
             // The descriptors are already in the InitInfo region, written
-            // there in Phases 7 and 8 right after the header and the
+            // there in Phase 7 right after the header and the
             // boot-module name table, within the capacity Phase 7 sized the
             // region for.
-            // SAFETY: single-threaded boot; cspace_layout produced by Phases 7
-            // and 8.
+            // SAFETY: single-threaded boot; cspace_layout produced by Phase 7.
             let desc_slice = unsafe { cap::descriptors(&cspace_layout) };
             let desc_count = desc_slice.len();
 
@@ -1891,7 +1890,7 @@ unsafe fn kernel_entry_post_rebase(
 
         // Zero every bootloader reclaim range before init can run: the last
         // kernel read of the BootInfo page (the framebuffer and the boot device above) and of the
-        // reclaim array is behind this point, and the caps Phase 7 and 8 minted
+        // reclaim array is behind this point, and the caps Phase 7 minted
         // over the ranges reach userspace once init is enqueued
         // (core/kernel/docs/initialization.md § Phase 9).
         // SAFETY: single-threaded Phase 9; nothing reads a recorded range after
@@ -2170,8 +2169,8 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     // tag-field width (RISC-V: a too-narrow ASID), aliasing address spaces —
     // a fatal heterogeneity. (`< num_tags` also covers a CPU with no tags at
     // all; on x86 enable_tagged_tlb returns 4096 or 0, so only 0 trips it.)
-    // SAFETY: ring 0 / S-mode; kernel root active; once per AP, before any
-    // tagged activate.
+    // SAFETY: ring 0 / S-mode; kernel root active; once in each start of this
+    // CPU, before its first tagged activate.
     let ap_hw_tags = unsafe { arch::current::paging::enable_tagged_tlb() };
     if mm::tag_allocator::tagging_enabled() && ap_hw_tags < mm::tag_allocator::num_tags()
     {

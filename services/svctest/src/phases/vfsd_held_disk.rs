@@ -44,7 +44,7 @@ use namespace_protocol::{NamespaceRights, NsError};
 
 use crate::bootstrap::Caps;
 use crate::ipc_util::ns::ns_lookup;
-use crate::phases::devmgr_sleep::{kept, served_before, step, steps};
+use crate::phases::devmgr_sleep::{Before, await_back, kept, served_before, step, steps};
 use crate::phases::held_clients::{Prepared, Sent};
 use crate::phases::unmount::{OWNERS, UNFORCED, data_drivers, unmount_request};
 use crate::phases::vfsd_sessions::{end, minter_of, open, path_root, path_root_request};
@@ -87,6 +87,11 @@ const UNSTALLED: Duration = Duration::from_secs(5);
 
 /// How long no round of a [`Writer`] ends, for its driver to be held.
 const SETTLED: Duration = Duration::from_millis(500);
+
+/// How long the rounds of the [`Writer`]s may go on once devmgr has answered the
+/// last step before the sleep, whose block driver takes no request then: past
+/// the one under way, on the slowest host. A test wait bound.
+const HELD_WITHIN: Duration = Duration::from_secs(30);
 
 /// The bound on devmgr's answer to a query of the phase, which waits for
 /// nothing. A test wait bound.
@@ -210,17 +215,28 @@ impl Writer
     }
 }
 
-/// Wait until no round of a writer ends any more, its driver held.
-fn await_held(writers: &[Writer])
+/// Wait until no round of a writer ends any more, its driver held: why not, when
+/// a writer has ended or its rounds go on for [`HELD_WITHIN`]. It panics nowhere,
+/// since the serial driver is withdrawn.
+fn await_held(writers: &[Writer]) -> Result<(), String>
 {
     let rounds = || writers.iter().map(Writer::rounds).collect::<Vec<_>>();
+    let start = Instant::now();
     loop
     {
         let before = rounds();
         std::thread::sleep(SETTLED);
+        if let Some(writer) = writers.iter().find(|writer| writer.thread.is_finished())
+        {
+            return Err(format!("the writer of {} ended", writer.path));
+        }
         if rounds() == before
         {
-            return;
+            return Ok(());
+        }
+        if start.elapsed() >= HELD_WITHIN
+        {
+            return Err(format!("the writers' rounds went on for {HELD_WITHIN:?}"));
         }
     }
 }
@@ -351,18 +367,34 @@ struct Seen
 /// `roots` on the session minter among them, and abort the phase past the bound.
 /// Nothing is asserted meanwhile: the serial driver is withdrawn, and the console
 /// would miss it.
+///
+/// # Errors
+/// Why the disks were not held, the phase aborted with no request sent: a step
+/// devmgr refused, or writers it did not hold.
 fn hold(
     caps: &Caps,
     session_root: u64,
     roots: [Box<IpcMessage>; 2],
     writers: &[Writer],
     clients: Box<Prepared>,
-) -> Seen
+) -> Result<Box<Seen>, String>
 {
     let root = std::os::seraph::root_dir_cap();
     let begun = Instant::now();
     let (_, quiet) = steps(caps.devmgr_sleep, SLEEP_STEP, 0);
-    await_held(writers);
+    let held = if quiet == devmgr_errors::SUCCESS
+    {
+        await_held(writers)
+    }
+    else
+    {
+        Err(format!("a step before the sleep has status {quiet:#x}"))
+    };
+    if let Err(why) = held
+    {
+        let (_, ended) = steps(caps.devmgr_sleep, ABORT_STEP, 0);
+        return Err(format!("{why}; the abort's status is {ended:#x}"));
+    }
     let service_gone = clients.end_service(caps);
     let hear = || step(caps.devmgr_sleep, SLEEP_STEP, 0).0;
     let heard = hear();
@@ -389,7 +421,7 @@ fn hold(
     let held = sent.elapsed();
     let (_, ended) = steps(caps.devmgr_sleep, ABORT_STEP, 0);
     let after = device_phase(caps.devmgr_phase);
-    Seen {
+    Ok(Box::new(Seen {
         steps: (quiet, ended),
         heard,
         service_gone,
@@ -401,7 +433,7 @@ fn hold(
         unmounted,
         roots,
         clients,
-    }
+    }))
 }
 
 impl Seen
@@ -532,6 +564,20 @@ fn assert_idle(caps: &Caps)
     assert_ne!(idle, DevicePhase::Open, "{PHASE}: a phase is open already");
 }
 
+/// Fail the phase for `why`, the phase of the devices aborted, once the drivers
+/// `withdrawn` serve again. A writer that failed says first what it was.
+fn fail_unheld(withdrawn: &[Before], writers: [Writer; 2], why: &str) -> !
+{
+    await_back(withdrawn);
+    for writer in writers
+        .into_iter()
+        .filter(|writer| writer.thread.is_finished())
+    {
+        writer.finish();
+    }
+    panic!("{PHASE}: the disks were not held: {why}");
+}
+
 /// See the module documentation.
 fn held_disk_phase(caps: &Caps)
 {
@@ -548,7 +594,11 @@ fn held_disk_phase(caps: &Caps)
     let writers = FILES.map(Writer::start);
     let roots = ROOTS.map(|path| path_root_request(&session, path));
 
-    let seen = hold(caps, session_root, roots, &writers, clients);
+    let seen = match hold(caps, session_root, roots, &writers, clients)
+    {
+        Ok(seen) => seen,
+        Err(why) => fail_unheld(&withdrawn, writers, &why),
+    };
     for before in &withdrawn
     {
         let _ = kept(before);

@@ -605,13 +605,15 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
             rights: Rights::NONE,
         },
     ],
-    // The single-right endpoints: pwrmgr, acpid, crashd, the framebuffer,
-    // input and rtc, a row each; the hardware RNG's row is asserted in
-    // `shared/hwrng-protocol`, which this crate cannot depend on.
+    // pwrmgr's service endpoint: the client, with its shutdown and suspend
+    // rights.
     &[KindRights {
         kind: Kind::CLIENT,
         rights: pwrmgr_labels::CLIENT_RIGHTS,
     }],
+    // The single-right endpoints: acpid, crashd, the framebuffer, input and
+    // rtc, a row each; the hardware RNG's row is asserted in
+    // `shared/hwrng-protocol`, which this crate cannot depend on.
     &[KindRights {
         kind: Kind::CLIENT,
         rights: acpid_labels::CLIENT_RIGHTS,

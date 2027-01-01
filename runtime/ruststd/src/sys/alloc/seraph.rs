@@ -1849,10 +1849,11 @@ pub unsafe fn mem_map_funded(
 ///
 /// # Errors
 /// The last map's error: `OutOfMemory` when a top-up could not be had or the
-/// map still found a pool exhausted after the last one (the page-table pool,
-/// or the `CSpace` pool that a mapping past the region's inline records draws
-/// on and no page-table top-up refills), else the error of a map refused for
-/// another reason (`syscall::mmio_map` § Errors).
+/// map still found the page-table pool exhausted after the last one, else the
+/// error of a map refused for another reason (`syscall::mmio_map` § Errors).
+/// `QuotaExceeded`, when the region is mapped at 4 other places already, is one
+/// no top-up lifts: a capability derived for the same range has 4 places of its
+/// own.
 ///
 /// # Safety
 /// The contract of `syscall::mmio_map` for the span the region covers at `va`
@@ -1895,14 +1896,14 @@ pub fn cspace_general_headroom(self_cspace: u64) -> u64 {
 /// `syscall_abi::cspace_topup_pages`, requests Memory from memmgr in runs of
 /// any length ([`donate_pool_pages`]) and donates each to the pool with
 /// `pool_donate`. After a success, `slots` general allocations succeed, and the
-/// body arena can still take one more page: up to 31 further bodies (memory
-/// split children, `Mmio`, `IoPort`, or `Interrupt` derivations, `SchedControl`
-/// derivations of part of a range). No greater `slots` promises it a second
-/// page, since the headroom counts the free slots of pages the `CSpace` already
-/// has, which hold no body: a burst of more such operations calls this before
-/// each 31 of them, or states their number in `bodies`. Call before a known
-/// burst of cap acquisitions, or periodically to keep headroom above a
-/// low-water mark, so a service never meets the hard `OutOfMemory` of an exhausted `CSpace`.
+/// body arena can still take one more page: up to 31 further bodies (the
+/// operations `syscall_abi::CSPACE_BODIES_PER_PAGE` lists). No greater `slots`
+/// promises it a second page, since the headroom counts the free slots of pages
+/// the `CSpace` already has, which hold no body: a burst of more such
+/// operations calls this before each 31 of them, or states their number in
+/// `bodies`. Call before a known burst of cap acquisitions, or periodically to
+/// keep headroom above a low-water mark, so a service never meets the hard
+/// `OutOfMemory` of an exhausted `CSpace`.
 ///
 /// The headroom is shared by every capability allocation of the process, so
 /// the top-up is not reserved for the caller's burst: another thread's

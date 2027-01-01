@@ -20,9 +20,10 @@
 //! located in them by a binary search (`aia_encoding::locate`). [`probe_domains`]
 //! then checks that each one forwards (§ Probe). A refused domain is logged
 //! with its id range and the check it failed, its base on the serial port
-//! alone, and implements no id; one refused after its window check passed is
-//! disabled, so a domain the firmware left enabled forwards into no identity
-//! the kernel hands out. The boot halts when none is left.
+//! alone, and implements no id; one refused after its window check passed, by
+//! the probe too, is disabled, so it forwards into no identity the kernel hands
+//! out, and kept in [`REFUSED`], from which a wake disables it again
+//! ([`resume_domains`]). The boot halts when none is left.
 //!
 //! # Delivery
 //! The M-mode firmware delegates every wired source to a supervisor-level APLIC
@@ -126,30 +127,19 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use boot_protocol::MAX_APLICS;
 
 use super::aia_encoding::{
-    APLIC_MAX_HART_INDEX, Claimed, Domain, DomainCheck, FIRST_DEVICE_EID, IMSIC_MAX_IDS, IPI_EID,
-    SourceRoute, admit_domain, aplic_mode_is_level, aplic_msi_target, aplic_source_mode, claimed,
-    domains_below, id_limit, imsic_ids_valid, imsic_reg_words, ipi_message, locate,
-    lowest_free_eid,
+    APLIC_CLRIENUM, APLIC_MAX_HART_INDEX, Claimed, Domain, DomainCheck, DomainRegisters,
+    FIRST_DEVICE_EID, IMSIC_MAX_IDS, IPI_EID, RefusedDomains, SourceRoute, admit_domain,
+    aplic_mode_is_level, aplic_msi_target, aplic_source_mode, bring_back, bring_up, claimed,
+    disable, domains_below, id_limit, imsic_ids_valid, imsic_reg_words, ipi_message, locate,
+    lowest_free_eid, sourcecfg_offset,
 };
 use crate::irq::{Slot, SlotEntry};
 use crate::mm::paging::phys_to_virt;
 
 // ── APLIC registers ───────────────────────────────────────────────────────────
 
-/// Domain configuration register.
-const APLIC_DOMAINCFG: u64 = 0x0000;
-
-/// `domaincfg` Interrupt Enable bit.
-const DOMAINCFG_IE: u32 = 1 << 8;
-
-/// `domaincfg` Delivery Mode bit: 1 selects MSI delivery.
-const DOMAINCFG_DM: u32 = 1 << 2;
-
 /// Writing a source number here sets its enable bit.
 const APLIC_SETIENUM: u64 = 0x1EDC;
-
-/// Writing a source number here clears its enable bit.
-const APLIC_CLRIENUM: u64 = 0x1FDC;
 
 /// `sourcecfg` source mode Detached: the source's wire is ignored and only
 /// software sets its pending bit.
@@ -162,12 +152,6 @@ const SOURCE_MODE_EDGE1: u32 = 4;
 /// Writing a source number here (little-endian) sets its pending bit, for a
 /// level-sensitive source only while it is asserted.
 const APLIC_SETIPNUM_LE: u64 = 0x2000;
-
-/// Offset of source `source`'s `sourcecfg` register (sources from 1).
-const fn sourcecfg_offset(source: u32) -> u64
-{
-    source as u64 * 4
-}
 
 /// Offset of source `source`'s `target` register (sources from 1).
 const fn target_offset(source: u32) -> u64
@@ -211,6 +195,10 @@ static DOMAINS: [DomainSlot; MAX_APLICS] = [const {
         sources: AtomicU32::new(0),
     }
 }; MAX_APLICS];
+
+/// The domains refused after their window check passed (module doc § Domains), written
+/// and read as [`DOMAINS`] is.
+static REFUSED: RefusedDomains = RefusedDomains::new();
 
 /// Number of admitted domains in [`DOMAINS`].
 static DOMAIN_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -374,7 +362,7 @@ pub unsafe fn init_bsp()
             // register `bring_up` writes; the direct map covers them (Phase 3
             // maps them when they lie above the RAM ceiling). Interrupts are
             // disabled (caller contract).
-            if unsafe { bring_up(admitted) }
+            if unsafe { bring_up(&Window(admitted.base), admitted.sources) }
             {
                 Ok(admitted)
             }
@@ -388,22 +376,15 @@ pub unsafe fn init_bsp()
             Ok(admitted) => insert_domain(admitted),
             Err(check) =>
             {
-                if check.disables()
-                {
-                    // SAFETY: the window passed its check, so `domaincfg`,
-                    // at offset 0, lies in it; the direct map covers it as it
-                    // does an admitted domain's. Interrupts are disabled
-                    // (caller contract).
-                    unsafe { aplic_write(reported.base, APLIC_DOMAINCFG, 0) };
-                }
-                refuse(
-                    Domain {
-                        base: reported.base,
-                        gsi_base: reported.gsi_base,
-                        sources: reported.sources,
-                    },
-                    check,
-                );
+                let refused = Domain {
+                    base: reported.base,
+                    gsi_base: reported.gsi_base,
+                    sources: reported.sources,
+                };
+                // SAFETY: a window that passed its check holds the domain's
+                // registers, and the direct map covers it as it does an admitted
+                // domain's.
+                unsafe { refuse(refused, check) };
                 first_refused.get_or_insert((reported.base, check));
             }
         }
@@ -432,71 +413,47 @@ pub unsafe fn init_bsp()
     );
 }
 
-/// Put the admitted domain `admitted` in MSI delivery mode with every source
-/// disabled and inactive, then enable it; false, with the domain left
-/// disabled, when it does not read back MSI delivery mode.
-///
-/// # Safety
-/// The domain's window holds every register of its sources and lies in the
-/// direct map; interrupts are disabled.
-unsafe fn bring_up(admitted: Domain) -> bool
-{
-    let base = admitted.base;
-    // SAFETY: caller contract: `domaincfg` lies in the window.
-    unsafe { aplic_write(base, APLIC_DOMAINCFG, DOMAINCFG_DM) };
-    for source in 1..=admitted.sources
-    {
-        // SAFETY: as for `domaincfg`: `clrienum` lies in the window.
-        unsafe { aplic_write(base, APLIC_CLRIENUM, source) };
-        // SAFETY: `source` is one of the domain's, whose `sourcecfg`
-        // registers the window holds (caller contract).
-        unsafe { aplic_write(base, sourcecfg_offset(source), 0) };
-    }
-    // SAFETY: as for the first `domaincfg` write.
-    unsafe { aplic_write(base, APLIC_DOMAINCFG, DOMAINCFG_IE | DOMAINCFG_DM) };
-    if aplic_read(base, APLIC_DOMAINCFG) & DOMAINCFG_DM == 0
-    {
-        // SAFETY: as for the first `domaincfg` write.
-        unsafe { aplic_write(base, APLIC_DOMAINCFG, 0) };
-        return false;
-    }
-    true
-}
-
 /// Bring every usable domain up again on the wake from a sleep, over which the domains
-/// may have lost their state: MSI delivery mode, every source disabled and inactive
-/// ([`bring_up`]). The routed sources follow ([`restore_route`]). Halts naming the
-/// domain when one does not take the mode it took at boot. The firmware restores what
-/// only it can write, the delegation and the MSI address configuration, before it
-/// resumes the hart.
+/// may have lost their state: MSI delivery mode, every source disabled and inactive.
+/// The refused ones are disabled again first ([`bring_back`]). The routed
+/// sources follow ([`restore_route`]). Halts naming the domain when a usable one does
+/// not take the mode it took at boot. The firmware restores what only it can write, the
+/// delegation and the MSI address configuration, before it resumes the hart.
 ///
 /// # Safety
 /// S-mode with interrupts disabled and every other hart stopped, after the boot.
 #[cfg(not(test))]
 pub unsafe fn resume_domains()
 {
-    for index in 0..domain_count()
+    let admitted = (0..domain_count()).map(domain);
+    // SAFETY: the window of an admitted domain, and that of each one kept as refused,
+    // passed its check and lies in the direct map, an admitted one's holding its
+    // sources' registers; interrupts are disabled (contract).
+    if let Err(lost) = unsafe { bring_back(REFUSED.bases(), admitted, Window) }
     {
-        let resumed = domain(index);
-        // SAFETY: an admitted domain's window holds its sources' registers and lies
-        // in the direct map; interrupts are disabled (contract). A domain the probe
-        // refused has no source, and keeps forwarding none.
-        if !unsafe { bring_up(resumed) }
-        {
-            crate::fatal_args(format_args!(
-                "aia: an APLIC domain lost MSI delivery mode over the sleep gsi-base={}",
-                resumed.gsi_base
-            ));
-        }
+        crate::fatal_args(format_args!(
+            "aia: an APLIC domain lost MSI delivery mode over the sleep gsi-base={}",
+            lost.gsi_base
+        ));
     }
 }
 
-/// Log the refusal of `refused` for failing `check`: its id range and the
-/// check as a log line, its window's physical base on the serial port alone
-/// (core/kernel/docs/cross-boundary-disclosure.md § Kernel console
-/// diagnostics).
-fn refuse(refused: Domain, check: DomainCheck)
+/// Refuse `refused` for failing `check`: disable it, and keep it for a wake to disable
+/// again ([`REFUSED`]), where the check asks for it ([`DomainCheck::disables`]), then
+/// log its id range and the check, and its window's physical base on the serial port
+/// alone (core/kernel/docs/cross-boundary-disclosure.md § Kernel console diagnostics).
+///
+/// # Safety
+/// Where the check disables it, `refused`'s window passed its check and lies in the
+/// direct map.
+unsafe fn refuse(refused: Domain, check: DomainCheck)
 {
+    if check.disables()
+    {
+        // SAFETY: the window holds the domain's registers (contract).
+        unsafe { disable(&Window(refused.base)) };
+        REFUSED.keep(refused.base);
+    }
     crate::kprintln!(
         warn: "aia: APLIC domain refused gsi-base={} sources={} check={}",
         refused.gsi_base,
@@ -576,7 +533,8 @@ fn insert_domain(admitted: Domain)
 /// Probe each admitted domain (module doc § Probe): make it forward one source
 /// to identity [`PROBE_EID`] of the executing hart's file and wait up to
 /// [`PROBE_WAIT_MS`] for it. A domain whose forward does not arrive is logged
-/// and refused: it keeps its place with no sources, so it implements no id.
+/// and refused ([`refuse`], which disables it): it keeps its place with no sources, so
+/// it implements no id.
 /// Halts the boot when no domain is left, naming the first refused one.
 ///
 /// # Safety
@@ -606,7 +564,8 @@ pub unsafe fn probe_domains(hart: u32)
         }
         else
         {
-            refuse(probed, DomainCheck::Probe);
+            // SAFETY: as for the probe.
+            unsafe { refuse(probed, DomainCheck::Probe) };
             first_refused.get_or_insert((probed.base, DomainCheck::Probe));
             store_domain(
                 index,
@@ -1177,6 +1136,24 @@ unsafe fn aplic_write(base: u64, offset: u64, val: u32)
     // the compiler.
     unsafe { core::ptr::write_volatile(vaddr as *mut u32, val) };
     mmio::mmio_to_mmio_barrier();
+}
+
+/// The registers of the APLIC domain whose window is at this physical base.
+struct Window(u64);
+
+impl DomainRegisters for Window
+{
+    unsafe fn read(&self, offset: u64) -> u32
+    {
+        aplic_read(self.0, offset)
+    }
+
+    unsafe fn write(&self, offset: u64, value: u32)
+    {
+        // SAFETY: the base of a window `init_bsp` checked, in the direct map, and a
+        // register of its domain (contract).
+        unsafe { aplic_write(self.0, offset, value) };
+    }
 }
 
 /// Write `value` to the executing hart's IMSIC indirect register `select`.

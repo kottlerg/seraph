@@ -10,8 +10,8 @@
 //! binding's lock, in the timer's interrupt or in the idle loop. So
 //! it goes past the waits that are over in one hold of the notification's lock and no
 //! further ([`crate::ipc::pass`]). What is left the CPU does later, where it can open
-//! an interrupt window: at the end of a long call's own window
-//! ([`crate::cap::object::interrupt_window`]), before it returns to user code
+//! an interrupt window: at the end of a long call's own window, unless the call has
+//! disabled preemption ([`at_window_end`]), before it returns to user code
 //! (`percpu::return_work::SIGNAL`), or in its idle loop. Until then the notification
 //! stands on the CPU's list, which holds a reference to it.
 //!
@@ -287,12 +287,27 @@ pub fn work_pending() -> bool
     !this_cpu_list().is_empty()
 }
 
+/// Make `finish`, this CPU's [`finish`], at the end of an interrupt window
+/// ([`crate::cap::object::interrupt_window`]), unless the caller has disabled
+/// preemption. Such a caller is within one bounded step, which another CPU may be
+/// waiting for (`cap::owed`), and the threads a finish goes past are as many as
+/// clients queue. A later window, or the return to user code, finishes the signals: a
+/// call that came here returns with [`crate::percpu::return_work::SIGNAL`] posted.
+pub fn at_window_end(finish: impl FnOnce())
+{
+    if !crate::percpu::preemption_disabled()
+    {
+        finish();
+    }
+}
+
 /// Finish the signals this CPU has listed: one load and a branch when there is none.
 ///
-/// Called at the end of an interrupt window, by the return work of a system call, of
-/// an interrupt and of an exception, and by the idle loop. What came meanwhile stays for
-/// the CPU's next such point: a CPU that runs a thread has its tick for the latest, and
-/// an idle one asks [`work_pending`] before it halts.
+/// Called at the end of an interrupt window ([`at_window_end`]), by the return
+/// work of a system call, of an interrupt and of an exception, and by the idle
+/// loop. What came meanwhile stays for the CPU's next such point: a CPU that
+/// runs a thread has its tick for the latest, and an idle one asks
+/// [`work_pending`] before it halts.
 ///
 /// # Safety
 /// No lock is held, and the caller runs in kernel context where interrupts may be
@@ -502,6 +517,29 @@ mod tests
         assert_eq!(bench.signal(0), None);
         assert_eq!(bench.references(0), 2);
         assert_eq!(bench.finish(), (vec![], 1, false));
+    }
+
+    // Defect guarded: a window of a step that another CPU waits for, which goes past
+    // every thread that clients queued at a notification.
+    #[test]
+    fn a_window_with_preemption_disabled_leaves_the_signal_to_a_later_one()
+    {
+        crate::host::one_cpu();
+        let bench = Bench::new();
+        for _ in 0..3
+        {
+            bench.joins_and_times_out(0);
+        }
+        let waiter = bench.joins(0);
+        assert_eq!(bench.signal(0), None);
+
+        crate::percpu::preempt_disable();
+        at_window_end(|| panic!("a finish with preemption disabled"));
+        crate::percpu::preempt_enable();
+
+        let mut finished = None;
+        at_window_end(|| finished = Some(bench.finish()));
+        assert_eq!(finished, Some((vec![waiter], 1, false)));
     }
 
     // Defect guarded: the signal of an interrupt that comes during a finish counts as

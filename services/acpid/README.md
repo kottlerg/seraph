@@ -195,7 +195,9 @@ Once the start-up ends, acpid arms the events:
   devmgr would tell a later acpid that it is a restart. When the events are armed,
   a handled event whose status is set is dispatched: it was latched after that clear, or by a
   dead acpid of the boot that had not handled it, since a status bit is cleared only once its
-  event is handled, by a `SLEEP`, or by an acpid that cannot take the SCI. An event latched
+  event is handled, by a `SLEEP`, by a `SLEEP_PREPARE`, which keeps a press it finds in memory
+  alone and is refused for it, by a `SLEEP_LEFT` after a wake (the button's, not a GPE's), or by an
+  acpid that cannot take the SCI. An event latched
   before one of those cleared it is not dispatched by a later acpid, even when the acpid that
   took it died before handling it.
 - acpid logs `events armed, start=... gsi=... power_button=... gpes=...` with the start, the SCI's
@@ -266,8 +268,9 @@ steps of it (`src/sleep.rs`, `src/server/suspend.rs`), the same on both architec
    (`ARMED_POWER_BUTTON`, `ARMED_DEVICE_EVENT`) and the operand of the kernel's sleep call in
    `data[1]`: the `SLP_TYP` values of `\_S3_` on x86-64, 0 on RISC-V. An event that has arrived and
    is not delivered or not finished with refuses it, `EVENT_PENDING`, and is handled as any other;
-   tables without `\_S3_`, or no sleep register, refuse it on x86-64, `NO_DEVICE`. Nothing stays
-   armed or held then.
+   the clock's alarm on a machine with the fixed hardware whose events acpid could not take, which
+   could not end the sleep, refuses it, `ALARM_NOT_ARMED`; tables without `\_S3_`, or no sleep
+   register, refuse it on x86-64, `NO_DEVICE`. Nothing stays armed or held then.
 2. `SLEEP_LEFT`, with whether the machine slept in `data[0]`, once the kernel's call has returned.
    acpid returns the hardware to ACPI mode, clears the wake status, the button's and the alarm's
    after a wake, turns the devices' wake events off and runs `\_WAK(3)`. The press that woke the

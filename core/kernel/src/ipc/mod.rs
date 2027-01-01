@@ -368,13 +368,14 @@ impl WaitQueue
     }
 
     /// Take the running thread `tcb` off, which this queue links and which goes on
-    /// without its wait here: end that wait, unless the timer has ended it, and
-    /// remove its deadline. The thread then finishes the wait ([`finish_wait`]), whose
-    /// result means nothing, before it begins another.
+    /// without its wait here: end that wait, unless the timer or a change of the
+    /// thread's fault handler has ended it, and remove its deadline. The thread then
+    /// finishes the wait ([`finish_wait`]), whose result means nothing, before it
+    /// begins another.
     ///
     /// # Safety
     /// `tcb` is the running thread's TCB, on this queue, and has not committed the
-    /// wait, so no event from outside but the timer ends it; the source lock is held,
+    /// wait, so no event from outside but those two ends it; the source lock is held,
     /// and no sleep-list lock.
     pub(crate) unsafe fn take_back(&mut self, tcb: *mut ThreadControlBlock)
     {
@@ -493,13 +494,19 @@ pub(crate) unsafe fn cancel_timed_entry(tcb: *mut ThreadControlBlock)
 /// wait it has begun and not yet committed
 /// (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants,
 /// invariant 8). The timer can end the wait from here on. The list has no capacity
-/// to exhaust. An event that ended the wait before this, which none can at an
-/// object whose lock the thread has held since it was linked, leaves the thread
-/// unlisted.
+/// to exhaust. An event that ends the wait between the deadline's store and the
+/// add clears the deadline, and leaves the thread unlisted.
+///
+/// A thread that publishes its name with no lock that keeps the events out cannot
+/// call this after it: it stores the deadline with
+/// [`crate::sched::arm_sleep_deadline`] before the publish, and lists itself after.
 ///
 /// # Safety
-/// `tcb` is the running caller, which has begun a wait; no scheduler or sleep-list
-/// lock is held.
+/// `tcb` is the running caller, which has begun a wait, and no event can have ended
+/// that wait yet: nothing names the thread for it, the lock of the object that links
+/// it has been held since the link, or the server that has it is still owed the wake
+/// by this thread. An event that ended it before this would find no deadline, and
+/// the entry would outlive the wait. No scheduler or sleep-list lock is held.
 pub(crate) unsafe fn arm_timed_park(tcb: *mut ThreadControlBlock, deadline: u64)
 {
     // SAFETY: tcb is the running caller, and is in no sleep list (contract).

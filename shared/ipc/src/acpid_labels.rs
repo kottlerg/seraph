@@ -65,10 +65,12 @@ pub const RESET: u64 = 2;
 /// delivers it; one whose reply cannot be delivered (the caller died) is
 /// kept for the next `WAIT_EVENT`. A press of the fixed button that acpid had
 /// not delivered when it died stays latched in the hardware and is delivered
-/// by the restarted acpid, unless a `SLEEP` that returned cleared its status
-/// first; a press of a control-method button is lost with the acpid whose
-/// method reported it, and one signalled by an edge while no acpid runs can be
-/// lost too.
+/// by the restarted acpid, unless its status was cleared first: by a [`SLEEP`]
+/// that returned, by a [`SLEEP_PREPARE`], which takes the press it finds and
+/// keeps it in acpid's memory alone once it is refused for it, or by a
+/// [`SLEEP_LEFT`] after a wake; a press of a control-method button is lost with
+/// the acpid whose method reported it, and one signalled by an edge while no
+/// acpid runs can be lost too.
 /// One caller waits at a time: a `WAIT_EVENT` that arrives while
 /// another waits takes its place, and the earlier one is replied
 /// [`super::acpid_errors::SUPERSEDED`]. Replies
@@ -118,7 +120,9 @@ pub const QUERY_SLEEP: u64 = 4;
 /// armed, a mask of [`ARMED_POWER_BUTTON`] and [`ARMED_DEVICE_EVENT`];
 /// `data[1]` = the call's operand, 0 on RISC-V. Replies
 /// [`super::acpid_errors::EVENT_PENDING`] when an event has arrived that was
-/// not delivered, or not finished with, and
+/// not delivered, or not finished with,
+/// [`super::acpid_errors::ALARM_NOT_ARMED`] when the sources name the clock's
+/// alarm, which needs the fixed RTC event, and acpid holds no fixed event, and
 /// [`super::acpid_errors::NO_DEVICE`] when the tables describe no S3 (never
 /// on RISC-V, where the firmware's SBI decides); nothing is then armed or held.
 pub const SLEEP_PREPARE: u64 = 5;

@@ -33,9 +33,9 @@
 //! `restart = on_failure`. The new timed resolves the RTC after the
 //! driver's restart, so it must find the new instance past the withdrawn
 //! ordinal: `SystemTime::now()` must give a time again before its wait ends
-//! (`super::progress`), where
-//! a timed that resolved the withdrawn ordinal answers
-//! `WALL_CLOCK_UNAVAILABLE` for the boot and `now()` gives `UNIX_EPOCH`.
+//! (`super::progress`), where a timed that took the withdrawn ordinal for the
+//! end of the class would resolve no driver at any attempt, answer
+//! `WALL_CLOCK_UNAVAILABLE`, and leave `now()` at `UNIX_EPOCH`.
 //!
 //! The RTC create-retry phase before it, which runs when the `memhog` fixture
 //! is staged, and `stopsrc` too when oomd stops, has devmgr's restart of the
@@ -73,8 +73,8 @@
 //! ordinal, so the next phase's kill of it is a served driver's death, which
 //! devmgr restarts, and devmgr's line for the retry that started it. Without
 //! the retry devmgr logs the restart as failed and leaves the record with no
-//! driver, and the phase fails. Its restart leaves timed holding the withdrawn
-//! ordinal, which the RTC restart phase's kill of timed resolves again.
+//! driver, and the phase fails. timed keeps its offset and holds no reference to
+//! the driver between its reads, so the restart does not touch it.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -89,6 +89,7 @@ use crate::arch::current::RTC_DRIVER_NAME;
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
 use crate::ipc_util::time::epoch_to_ymdhms;
+use crate::phases::devmgr::{RETRY_STALL, await_restarted};
 use crate::phases::progress::Progress;
 use crate::phases::session_servers::ServersUp;
 use crate::runner::Phase;
@@ -223,7 +224,7 @@ enum RtcAnswer
 {
     /// The time, with a capability beside it.
     ExtraCap,
-    /// The time.
+    /// The time at once, for each read.
     Time,
     /// The time, once it has held the read for [`HOLD`], and the time at once
     /// for each read after that.
@@ -457,20 +458,32 @@ fn hold_own_read(own: &OwnTimed, time: &IpcMessage) -> IpcMessage
     // SAFETY: as above.
     unsafe { ipc::ipc_reply(time, ipc_buf) }
         .unwrap_or_else(|e| panic!("{RTC_ANSWER}: the reply to the held read failed ({e})"));
+    let (reply, again) = serve_until_answered(own, time, "Held");
+    assert!(
+        again,
+        "{RTC_ANSWER}: timed took the time of a held read for the time of its answer"
+    );
+    reply
+}
+
+/// Answer each further read of `own`'s timed with `time` until timed has answered
+/// a `GET_WALL_TIME`, in the case `case`: that answer, and whether there was a
+/// read. timed makes a read again whose round trip took too long, on a host slow
+/// enough one that was answered at once too.
+fn serve_until_answered(own: &OwnTimed, time: &IpcMessage, case: &'static str)
+-> (IpcMessage, bool)
+{
     let service = own.service;
-    let client = std::thread::spawn(move || ask_own_timed(service, "Held"));
+    let client = std::thread::spawn(move || ask_own_timed(service, case));
     let mut again = false;
     while !client.is_finished()
     {
         again |= serve_own_read(own, time);
     }
-    assert!(
-        again,
-        "{RTC_ANSWER}: timed took the time of a held read for the time of its answer"
-    );
-    client
+    let reply = client
         .join()
-        .unwrap_or_else(|_| panic!("{RTC_ANSWER}: the client of a held timed panicked"))
+        .unwrap_or_else(|_| panic!("{RTC_ANSWER}: {case}: the client of timed panicked"));
+    (reply, again)
 }
 
 /// Serve the clock to `own`'s timed as `answer` says, give its reply to a
@@ -480,16 +493,24 @@ fn own_timed_reply(own: &OwnTimed, answer: RtcAnswer) -> IpcMessage
     let time = IpcMessage::builder(rtc_errors::SUCCESS).word(0, OWN_RTC_US);
     let read = |reply: &IpcMessage| {
         answer_own_timed(own.driver, rtc_labels::RTC_GET_EPOCH_TIME, reply);
-        ask_own_timed(own.service, &format!("{answer:?}"))
     };
     let reply = match answer
     {
-        RtcAnswer::ExtraCap => read(
-            &time
-                .cap(own_send(own.driver, syscall::RIGHTS_EP_SEND))
-                .build(),
-        ),
-        RtcAnswer::Time => read(&time.build()),
+        RtcAnswer::ExtraCap =>
+        {
+            read(
+                &time
+                    .cap(own_send(own.driver, syscall::RIGHTS_EP_SEND))
+                    .build(),
+            );
+            ask_own_timed(own.service, "ExtraCap")
+        }
+        RtcAnswer::Time =>
+        {
+            let time = time.build();
+            read(&time);
+            serve_until_answered(own, &time, "Time").0
+        }
         RtcAnswer::Held => hold_own_read(own, &time.build()),
     };
     destroy_own_timed(own);
@@ -656,13 +677,6 @@ pub fn system_time_phase(_: &Caps)
 /// module.
 pub(super) const DEVMGR_NAME: &[u8] = b"devmgr";
 
-/// How long the RTC create-retry phase waits for each of devmgr's lines and
-/// for the retried driver with nothing logged: past the longest pause between
-/// devmgr's retries (32 s, `retry_delay_ms` in
-/// services/devmgr/firmware/src/restart.rs), its whole schedule (63 s) and a
-/// settle bound. A test wait bound.
-const RETRY_STALL: Duration = Duration::from_secs(90);
-
 /// Have devmgr's restart of the RTC driver refused while memory is critical,
 /// and require devmgr to retry its create until the driver starts (see the
 /// module documentation).
@@ -744,7 +758,12 @@ pub fn rtc_create_retry_phase(caps: &Caps)
         killed_us,
         phase,
     );
-    await_served(caps.rtc_class, next, phase);
+    // The next phase kills the retried driver at once, whose death devmgr
+    // restarts only once its batch has settled and served it
+    // (services/devmgr/docs/responsibilities.md § When a driver restarts). A
+    // listed driver can still be in its batch.
+    let served = await_restarted(caps.rtc_class, next, phase);
+    let _ = syscall::cap_delete(served);
     assert!(
         super::crash::badge_named(authority, RTC_DRIVER_NAME).is_some_and(|b| b != rtc),
         "{phase}: devmgr serves an RTC driver LIST_PROCESSES does not list as a new process"
@@ -868,37 +887,6 @@ fn await_settle(class: u64, dead: u64) -> (Settle, u32)
         Err(e) => Settle::Failed(e),
     };
     (settled, live)
-}
-
-/// Wait until devmgr serves a driver at the `rtc` class's ordinal `next`,
-/// through `class`, the class's SEND: the retried driver, which the next
-/// phase kills at once, and whose death devmgr restarts only once its batch
-/// has settled and served it (services/devmgr/docs/responsibilities.md § When
-/// a driver restarts). A listed driver can still be in its batch. The query
-/// waits while a retry's settle runs and answers `NO_DEVICE` between the
-/// retries.
-fn await_served(class: u64, next: u64, phase: &str)
-{
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    let served = Progress::start()
-        .stalled_after(RETRY_STALL)
-        .until(POLL_INTERVAL, |_| {
-            // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-            match unsafe { ipc::query_device(class, next, ipc_buf) }
-            {
-                Ok(served) =>
-                {
-                    let _ = syscall::cap_delete(served);
-                    Some(())
-                }
-                Err(ipc::ClassCallError::Refused(ipc::devmgr_errors::NO_DEVICE)) => None,
-                Err(e) => panic!("{phase}: querying the RTC class at ordinal {next} ({e:?})"),
-            }
-        });
-    if let Err(why) = served
-    {
-        panic!("{phase}: devmgr's retries did not serve the RTC driver at ordinal {next}: {why}");
-    }
 }
 
 /// Attach to devmgr, `process`: the caps of its threads, main thread first, as many

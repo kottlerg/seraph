@@ -114,7 +114,7 @@ pub struct Machine<'a, 'c>
 {
     pub registry: &'a Registry,
     pub records: &'a mut bind::Records,
-    pub hotplug: &'a Hotplug,
+    pub hotplug: &'a mut Hotplug,
     pub carve: &'a mut bind::Carve<'c>,
     pub watch: &'a mut settle::DriverWatch,
     pub ipc_buf: *mut u64,
@@ -431,14 +431,13 @@ impl SleepService
 
     /// Note a phase that is over for `QUERY_DEVICE_PHASE`, before its owner has
     /// the last step's answer and before the withdrawn drivers are bound anew: the
-    /// disks are served again. One that failed is over too, since no step can
+    /// disks are served again. One that failed has ended too, since no step can
     /// bring them back: a client gives its driver up as it does outside a phase.
+    /// One over with the root disk lost and another disk still suspended ends
+    /// once [`Open::close`] has resumed that one.
     fn note_end(&self, registry: &Registry)
     {
-        if self
-            .open
-            .as_ref()
-            .is_some_and(|open| open.phase.over() || open.phase.failed())
+        if self.open.as_ref().is_some_and(|open| open.phase.ended())
         {
             registry.phase_ended();
         }
@@ -469,6 +468,7 @@ impl SleepService
                 open.phase.to_withdraw() as u64
             );
             machine.registry.phase_opened();
+            machine.hotplug.answer_ejects();
             self.open = Some(open);
         }
         let Some(open) = &mut self.open
@@ -603,6 +603,7 @@ impl Open
         if self.phase.root_lost()
         {
             self.phase.finish_alone(&mut self.held.on(machine));
+            machine.registry.phase_ended();
             machine
                 .registry
                 .drop_restarts(&mut machine.carve.caps.withdrawals, |_| true);
@@ -739,11 +740,18 @@ impl Moves<'_, '_, '_>
         let Machine {
             registry,
             records,
-            hotplug,
             carve,
             ipc_buf,
             ..
         } = &mut *self.machine;
+        // Leaving, so no start that is pending, a create retry included, is
+        // made. Each is removed once its driver's withdrawal is over, which
+        // gives the pages of its BARs back: by its slot's removal job, or by
+        // `Hotplug::run`.
+        for &at in &gone
+        {
+            records.leave(at);
+        }
         for &at in &gone
         {
             registry.withdraw_at(at, &mut carve.caps.withdrawals, *ipc_buf);
@@ -758,20 +766,6 @@ impl Moves<'_, '_, '_>
                 .is_some_and(|device| gone.contains(&firmware::acpid::address(device))),
             RecordId::Platform(_) => false,
         });
-        for &at in &gone
-        {
-            // A managed slot's record stays, bound, for the removal its poller
-            // asks for, which gives the pages of its BARs back.
-            let _ = if hotplug.manages(at)
-            {
-                records.hold(at)
-            }
-            else
-            {
-                records.remove(at)
-            };
-        }
-        records.release_removed();
         if let Some(configuration) = &mut self.held.configuration
         {
             let _ = configuration.settle(&self.held.windows);

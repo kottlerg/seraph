@@ -28,9 +28,10 @@ use std::time::Duration;
 use held_disk::{Next, Phase, Sending, expired, held_off};
 use ipc::IpcMessage;
 use namespace_protocol::NsError;
+use session::hold::Server;
 use syscall_abi::SyscallError;
 
-use crate::hold::{Hold, Server, server};
+use crate::hold::{Hold, server};
 
 /// Bound on what one request waits for filesystem drivers. The namespace
 /// threads serve every walk of the system's tree, and a session wait set's
@@ -73,7 +74,8 @@ pub struct Deadline<'a>
 impl<'a> Deadline<'a>
 {
     /// The deadline of a request the calling thread received now. A thread has
-    /// one at a time, since each takes a place of its endpoint.
+    /// one at a time, since each takes a place of its endpoint, apart from those a
+    /// request makes while [`crate::hold::on_own`] has its first keep the place.
     pub fn start(hold: &'a Hold) -> Self
     {
         Self::within(hold, FALLTHROUGH_TIMEOUT)
@@ -327,41 +329,34 @@ impl<'a> Deadline<'a>
 
     /// Make the walk `attempt` again after an `IoError`, which one its bound
     /// ended gives, and after a `Held`, which vfsd's own namespace answers for a
-    /// phase and which is asked again within the bound. One that a driver answers
-    /// with an error of its own is given up at once with no phase since it began,
-    /// and after one more walk with one.
+    /// phase and which is asked again within the bound (`session::hold::walk`).
+    /// One that a driver answers with an error of its own is given up at once with
+    /// no phase since it began, and after one more walk with one.
     ///
     /// # Errors
     ///
-    /// The walk's, and `Held` for one that is [`Deadline::refused`].
-    pub fn walk<T>(&self, mut attempt: impl FnMut() -> Result<T, NsError>) -> Result<T, NsError>
+    /// The walk's, `IoError` in place of a `Held` that was still answered at the
+    /// bound; and `Held` for one that is [`Deadline::refused`], and no other.
+    pub fn walk<T>(&self, attempt: impl FnMut() -> Result<T, NsError>) -> Result<T, NsError>
     {
         if !self.enter()
         {
             return Err(self.error());
         }
-        loop
-        {
-            match attempt()
-            {
-                Err(e @ (NsError::IoError | NsError::Held)) =>
+        session::hold::walk(
+            attempt,
+            |error| {
+                if error == NsError::Held
                 {
-                    let again = if e == NsError::Held
-                    {
-                        self.held_off()
-                    }
-                    else
-                    {
-                        self.goes_on()
-                    };
-                    if !again
-                    {
-                        return Err(if self.refused() { NsError::Held } else { e });
-                    }
+                    self.held_off()
                 }
-                walked => return walked,
-            }
-        }
+                else
+                {
+                    self.goes_on()
+                }
+            },
+            || self.refused(),
+        )
     }
 }
 

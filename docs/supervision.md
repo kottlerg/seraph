@@ -314,8 +314,9 @@ whole process with the voluntary exit code `EXIT_SETUP_FAILED` (`0x0F11`) throug
 `ipc::setup_failure::exit`, which is `SYS_ASPACE_EXIT` from whichever thread fails, so a thread
 already started ends with the rest. devmgr, vfsd, sessiond, fatfs, virtio-blk and the IOMMU drivers,
 whose lines a log sender thread sends, log the reason and end with the same code through
-`std::process::exit`, which drains the sender first. The line comes first, at the level [logd IPC
-interface § Levels](../services/logd/docs/ipc-interface.md#levels) gives a fatal line, since the
+`std::process::exit`, which drains the sender first; so do cmos-rtc, goldfish-rtc and tpm from the
+start of their power thread on, which starts their sender. The line comes first, at the level [logd
+IPC interface § Levels](../services/logd/docs/ipc-interface.md#levels) gives a fatal line, since the
 exit cannot log. A process that ends is one its supervisor can act on, and its end releases its
 endpoints' last Receive right, so a call to it fails `NoReceiver` instead of waiting unreceived (§
 Core Set and System Death). init's own setup failures end in its logged halt, and svcmgr's by a
@@ -459,9 +460,10 @@ address-space one with `ipc::pwrmgr_labels::CORE_DEATH_ADDRESS_SPACE` ORed in, s
 which end it is. svcmgr keeps
 the queue's original and delivers a derivation carrying only the receive right to the shutdown
 actuator, pwrmgr, in the bootstrap round of each of its launches
-([`shutdown_actuator`](../services/svcmgr/docs/service-definitions.md#shutdown_actuator)). pwrmgr
-waits on that queue beside its service endpoint, in one wait set; an entry on it is a core death,
-and pwrmgr powers the platform off at once (§ Core Set and System Death;
+([`shutdown_actuator`](../services/svcmgr/docs/service-definitions.md#shutdown_actuator)). pwrmgr's
+main thread, which serves no request, waits on that queue beside the notification of a failed wake,
+in one wait set, while threads of their own serve its endpoint; an entry on it is a core death, and
+pwrmgr powers the platform off at once (§ Core Set and System Death;
 [services/pwrmgr/README.md](../services/pwrmgr/README.md#responsibilities)). A queue svcmgr cannot
 create, an observer it cannot bind, or a wait set pwrmgr cannot make, is logged at error level, and
 the deaths it would carry then go unobserved; svcmgr keeps the queue when one of its binds holds.

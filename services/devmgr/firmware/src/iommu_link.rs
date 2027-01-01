@@ -117,11 +117,24 @@ impl Link
             .map(|(to, _)| to)
     }
 
-    /// Whether the instance `to` serves now.
+    /// Whether what `to` answers holds: it is the instance serving, or the one
+    /// that served when a sleep took the units. An aborted sleep gives its
+    /// tables back as they are, and a wake replaces it with one that is given
+    /// what its answers left recorded, so an answer that comes while it rests
+    /// is as good as any, and its call is not made again on it.
     #[must_use]
     pub fn serves(&self, to: Called) -> bool
     {
-        self.serving() == Some(to)
+        matches!(self.phase, Phase::Ready | Phase::Resting)
+            && self.instance.is_some_and(|(at, _)| at == to)
+    }
+
+    /// Whether `to` is the instance that served when a sleep took the units,
+    /// whose calls a wake makes again on another one.
+    #[must_use]
+    pub fn rests(&self, to: Called) -> bool
+    {
+        self.phase == Phase::Resting && self.serves(to)
     }
 
     /// Whether a restart is due or runs.
@@ -210,7 +223,8 @@ impl Link
     }
 
     /// A sleep takes the units: the serving instance is called no more until
-    /// [`Self::resume`] or another one serves.
+    /// [`Self::resume`] or another one serves. A call under way is waited for by
+    /// its caller alone ([`Self::serves`]).
     pub fn rest(&mut self) -> Step<()>
     {
         self.step(|link| {
@@ -460,6 +474,24 @@ mod tests
         assert_eq!(link.resume(), moved(()));
         assert_eq!(link.resume(), still(()));
         assert!(link.serves(BOOT) && !link.waits());
+    }
+
+    // Defect caught: a call under way as the sleep begins made a second time on
+    // the instance that carried it out, or one a wake's instance was not given
+    // taken for done.
+    #[test]
+    fn an_answer_holds_while_its_instance_rests_and_not_after_a_wake()
+    {
+        let mut link = serving();
+        assert!(link.serves(BOOT) && !link.rests(BOOT));
+        assert_eq!(link.rest(), moved(()));
+        assert!(link.serves(BOOT) && link.rests(BOOT));
+        assert!(!link.serves(NEXT) && !link.rests(NEXT));
+        assert_eq!(link.resume(), moved(()));
+        assert!(link.serves(BOOT) && !link.rests(BOOT));
+        assert_eq!(link.rest(), moved(()));
+        assert_eq!(link.begin_rebuild(), moved(Some(BOOT_BADGE)));
+        assert!(!link.serves(BOOT) && !link.rests(BOOT));
     }
 
     // Defect caught: an instance that died while the machine was going to

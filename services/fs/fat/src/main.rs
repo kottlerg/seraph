@@ -129,9 +129,10 @@ mod held;
 
 use core::num::NonZeroU64;
 use std::os::seraph::thread::BuilderExt;
-use std::os::seraph::{MemoryPressure, StartupInfo, startup_info};
+use std::os::seraph::{MemoryPressure, ObjectGrant, StartupInfo, startup_info};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use alloc::{FatError, allocate_cluster, release_added};
 use backend::{FatfsBackend, NodeTable};
@@ -149,7 +150,8 @@ use file::{Opens, ReadState};
 use fs_session::charged::{Held, PageWindow};
 use fs_session::donation::{spawn_donation_end_thread, take_sweep, wake_loop};
 use fs_session::endpoints::{
-    ENDPOINTS_PER_SET, Endpoints, MAX_ENDPOINT_SETS, Refusal as EndpointRefusal, set_of, tag_of,
+    ENDPOINTS_PER_SET, Endpoints, MAX_ENDPOINT_SETS, Refusal as EndpointRefusal, index_in_set,
+    set_of, slot_at, tag_of,
 };
 use fs_session::lent::{self, Lent, LentBytes};
 use fs_session::request::{
@@ -159,6 +161,7 @@ use fs_session::sweep::SweepSchedule;
 use ipc::fs_labels::{EndpointOp, EndpointRequest};
 use ipc::gate::Admitted;
 use ipc::serve::{Reply, next_request};
+use ipc::wait_set::WaitSet;
 use ipc::{IpcMessage, fs_labels};
 use namespace_protocol::driver::{self, CreateOpen, DriverOp, Holder, WriteAt, WriteMemory};
 use namespace_protocol::{
@@ -559,10 +562,10 @@ struct Dispatch
     sweeps: SweepSchedule,
     /// The per-session endpoints.
     endpoints: Endpoints<SessionEndpoint>,
-    /// The wait set of each set of per-session endpoints, 0 until its first
+    /// The wait set of each set of per-session endpoints, made when its first
     /// endpoint is added; each is served by one receive thread
     /// ([`set_loop`]).
-    sets: [u64; MAX_ENDPOINT_SETS],
+    sets: EndpointSets,
 }
 
 impl Dispatch
@@ -581,7 +584,7 @@ impl Dispatch
             nodes,
             sweeps: SweepSchedule::new(),
             endpoints,
-            sets: [0; MAX_ENDPOINT_SETS],
+            sets: core::array::from_fn(|_| WaitSet::default()),
         })
     }
 }
@@ -743,19 +746,23 @@ fn between_turns(
     }
 }
 
-/// A receive thread of the per-session endpoints in the wait set `set`: wait
-/// for one to be called, then, under the driver lock, find it, take its call
-/// with a receive that does not block, serve it, answer it, and do the work
-/// between turns ([`between_turns`]). An endpoint ended since the set
+/// A receive thread of the per-session endpoints in the wait set of index
+/// `index`: wait for one to be called, then, under the driver lock, find it,
+/// take its call with a receive that does not block, serve it, answer it, and do
+/// the work between turns ([`between_turns`]). An endpoint ended since the set
 /// reported it is not served, and neither is one whose caller left before the
-/// receive. A request that found the block device gone wakes the service
-/// loop, which ends the driver (module docs, Dispatch), and the thread ends.
+/// receive, or whose receive side vfsd has revoked. That one is still a member,
+/// reported for as long as a call is queued on it, so a stray set is replaced
+/// ([`renew_set`]) as soon as it reports, and while memory is short to replace
+/// it, the thread sleeps [`RENEW_BACKOFF`] with the lock free before each report
+/// it serves. A request that found the block device gone wakes the service loop,
+/// which ends the driver (module docs, Dispatch), and the thread ends.
 /// A wait or a receive that fails goes to the guard, which paces the next one
 /// and ends the driver when the failure lasts (docs/ipc-design.md §
 /// Receive-Failure Policy): the set reports a waiting caller again at once,
 /// so a receive that keeps failing would otherwise spin. One thread's end
 /// alone would leave the set's endpoints unserved.
-fn set_loop(sh: &'static Shared, set: u64) -> !
+fn set_loop(sh: &'static Shared, index: usize) -> !
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     if ipc_buf.is_null()
@@ -766,18 +773,36 @@ fn set_loop(sh: &'static Shared, set: u64) -> !
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut reply = Reply::in_wait_set();
     let mut pending: Option<Undo> = None;
+    let mut waited = set_now(&sh.lock().sets, index);
     loop
     {
-        let token = match syscall::wait_set_wait(set)
+        let token = match syscall::wait_set_wait(waited)
         {
             Ok(token) => token,
             Err(e) =>
             {
-                guard.on_failure(e);
+                let now = set_now(&sh.lock().sets, index);
+                // A set that was replaced ended the wait on it.
+                if now == waited
+                {
+                    guard.on_failure(e);
+                }
+                waited = now;
                 continue;
             }
         };
         let mut d = sh.lock();
+        let renewed = {
+            let dispatch = &mut *d;
+            renew_set(&mut dispatch.sets, index, &dispatch.endpoints)
+        };
+        if !renewed
+        {
+            drop(d);
+            std::thread::sleep(RENEW_BACKOFF);
+            d = sh.lock();
+        }
+        waited = set_now(&d.sets, index);
         let found = u16::try_from(token).ok().and_then(|slot| {
             d.endpoints.get(slot).map(|(_, held)| Ep {
                 receive: held.receive,
@@ -796,6 +821,16 @@ fn set_loop(sh: &'static Shared, set: u64) -> !
             Ok(msg) => msg,
             // The caller left before the receive.
             Err(e) if e == syscall_abi::SyscallError::WouldBlock as i64 => continue,
+            // vfsd revoked the receive side, and its end is to come.
+            Err(e) if e == syscall_abi::SyscallError::InvalidCapability as i64 =>
+            {
+                guard.on_success();
+                if let Some(set) = d.sets.get_mut(index)
+                {
+                    set.mark_stray();
+                }
+                continue;
+            }
             Err(e) =>
             {
                 // With the lock free, as in the service loop: the guard
@@ -1136,6 +1171,91 @@ fn serve_service(
 
 // ── Per-session endpoints ──────────────────────────────────────────────────
 
+/// The wait sets of the per-session endpoints, each with the grant that gives its
+/// memory back, when it has one of its own.
+type EndpointSets = [WaitSet<Option<ObjectGrant>>; MAX_ENDPOINT_SETS];
+
+const _: () = assert!(ENDPOINTS_PER_SET <= ipc::wait_set::MAX_MEMBERS);
+
+/// How long a set's receive thread waits before it serves on from a stray set
+/// it could not replace, so the member it cannot take out does not spin it. A
+/// tuning value: it only spaces retries and bounds no capacity.
+const RENEW_BACKOFF: Duration = Duration::from_millis(100);
+
+/// The cap of the wait set of index `index`; zero, which names nothing, for one
+/// that is not made.
+fn set_now(sets: &EndpointSets, index: usize) -> u64
+{
+    sets.get(index).and_then(WaitSet::cap).unwrap_or(0)
+}
+
+/// A new wait set of [`ENDPOINTS_PER_SET`] members, and its grant.
+fn new_set() -> Option<(u64, Option<ObjectGrant>)>
+{
+    let members = u32::try_from(ENDPOINTS_PER_SET).ok()?;
+    std::os::seraph::object_slab_retype_reclaimable(
+        std::os::seraph::wait_set_retype_bytes(u64::from(members)),
+        |slab| syscall::wait_set_create(slab, members).ok(),
+    )
+}
+
+/// Give back the memory of a deleted wait set.
+fn release_set(grant: Option<ObjectGrant>)
+{
+    if let Some(grant) = grant
+    {
+        std::os::seraph::object_slab_release(grant);
+    }
+}
+
+/// Replace the wait set of index `index` when it is stray ([`WaitSet::renew`]):
+/// the receive side of each open endpoint in it moves to a new set, and the old
+/// one is deleted, which lets the member no cap takes out go. Made under the
+/// driver lock, so no thread reads the set meanwhile; its receive thread,
+/// waiting on the old one, is woken by that one's end and waits on the new one. A
+/// call queued on an endpoint is reported by the set it joins, so none is missed.
+/// `false` when a stray set could not be replaced, and stays.
+fn renew_set(sets: &mut EndpointSets, index: usize, endpoints: &Endpoints<SessionEndpoint>)
+-> bool
+{
+    let Some(set) = sets.get_mut(index).filter(|set| set.is_stray())
+    else
+    {
+        return true;
+    };
+    let Some((cap, grant)) = new_set()
+    else
+    {
+        std::os::seraph::log!(warn: "no memory to replace an endpoint wait set");
+        return false;
+    };
+    let old = set.renew(
+        cap,
+        grant,
+        |old, member| {
+            let carried = slot_at(index, member).is_some_and(|slot| {
+                endpoints.get(slot).is_some_and(|(_, held)| {
+                    syscall::wait_set_remove(old, held.receive)
+                        .and_then(|()| syscall::wait_set_add(cap, held.receive, u64::from(slot)))
+                        .is_ok()
+                })
+            });
+            if !carried
+            {
+                std::os::seraph::log!(
+                    warn: "a per-session endpoint's receive side is gone, it is served no more"
+                );
+            }
+            carried
+        },
+        |old| {
+            let _ = syscall::cap_delete(old);
+        },
+    );
+    release_set(old.flatten());
+    true
+}
+
 /// `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT`
 /// (services/fs/docs/fs-driver-protocol.md § Label 25, § Label 26), un-badged
 /// on the service endpoint: read by `fs_labels::decode_endpoint` and answered
@@ -1144,7 +1264,7 @@ fn handle_session_endpoint(
     op: EndpointOp,
     admitted: &Admitted<'_, DriverOp>,
     endpoints: &mut Endpoints<SessionEndpoint>,
-    sets: &mut [u64; MAX_ENDPOINT_SETS],
+    sets: &mut EndpointSets,
     sh: &'static Shared,
     reply: &mut Reply,
 )
@@ -1174,7 +1294,7 @@ fn add_session_endpoint(
     key: u64,
     added: SessionEndpoint,
     endpoints: &mut Endpoints<SessionEndpoint>,
-    sets: &mut [u64; MAX_ENDPOINT_SETS],
+    sets: &mut EndpointSets,
     sh: &'static Shared,
 ) -> u64
 {
@@ -1196,56 +1316,69 @@ fn add_session_endpoint(
         Err((_, EndpointRefusal::Full)) => return refuse(ipc::fs_errors::TOO_MANY_OPEN),
     };
     let slot = joining.slot();
-    let Some(set) = endpoint_set(sets, set_of(slot), sh)
+    let Some(set) = endpoint_set(sets, set_of(slot), endpoints, sh)
     else
     {
         let _ = endpoints.abandon(joining);
         return refuse(ipc::fs_errors::OUT_OF_MEMORY);
     };
     // A receive side in a wait set already cannot join this one.
-    if syscall::wait_set_add(set, receive, u64::from(slot)).is_err()
+    let added = set
+        .cap()
+        .is_some_and(|cap| syscall::wait_set_add(cap, receive, u64::from(slot)).is_ok());
+    if !added
     {
         let _ = endpoints.abandon(joining);
         return refuse(ipc::fs_errors::INVALID_ARGUMENT);
     }
+    set.joined(index_in_set(slot));
     let _ = endpoints.join(joining);
     ipc::fs_errors::SUCCESS
 }
 
-/// The wait set of the set `index` of per-session endpoints: made, with the
-/// receive thread that serves it ([`set_loop`]), when its first endpoint is
-/// added, and kept for the driver's life. `None` when the set or the
-/// thread cannot be made.
-fn endpoint_set(
-    sets: &mut [u64; MAX_ENDPOINT_SETS],
+/// The wait set of the set `index` of per-session endpoints, ready for one
+/// more: made, with the receive thread that serves it ([`set_loop`]), when its
+/// first endpoint is added, and kept for the driver's life, but replaced when it
+/// is stray, whose leftover member may hold the place the endpoint needs.
+/// `None` when the set, the thread or the replacement cannot be made.
+fn endpoint_set<'a>(
+    sets: &'a mut EndpointSets,
     index: usize,
+    endpoints: &Endpoints<SessionEndpoint>,
     sh: &'static Shared,
-) -> Option<u64>
+) -> Option<&'a mut WaitSet<Option<ObjectGrant>>>
 {
-    let held = sets.get_mut(index)?;
-    if *held != 0
+    if !renew_set(sets, index, endpoints)
     {
-        return Some(*held);
-    }
-    let members = u32::try_from(ENDPOINTS_PER_SET).ok()?;
-    let set = std::os::seraph::object_slab_retype(
-        std::os::seraph::wait_set_retype_bytes(u64::from(members)),
-        |slab| syscall::wait_set_create(slab, members).ok(),
-    )?;
-    let spawned = std::thread::Builder::new()
-        .name(std::format!("fatfs-endpoints-{index}"))
-        .spawn(move || set_loop(sh, set));
-    if spawned.is_err()
-    {
-        let _ = syscall::cap_delete(set);
         return None;
     }
-    *held = set;
+    let set = sets.get_mut(index)?;
+    if set.cap().is_some()
+    {
+        return Some(set);
+    }
+    let (cap, grant) = new_set()?;
+    // The thread reads the set once it takes the driver lock, which the caller
+    // holds.
+    set.make(cap, grant);
+    let spawned = std::thread::Builder::new()
+        .name(std::format!("fatfs-endpoints-{index}"))
+        .spawn(move || set_loop(sh, index));
+    if spawned.is_err()
+    {
+        if let Some((cap, grant)) = set.unmake()
+        {
+            let _ = syscall::cap_delete(cap);
+            release_set(grant);
+        }
+        return None;
+    }
     Some(set)
 }
 
 /// End the per-session endpoint of `key`: take its receive side out of its
-/// wait set, delete both caps, and end every filesystem session started on
+/// wait set, which is replaced when vfsd has revoked that side meanwhile
+/// ([`renew_set`]), delete both caps, and end every filesystem session started on
 /// it, with its opens. Under the driver lock no thread is in a request on the
 /// endpoint, and with its receive side gone none takes another, so no request
 /// reaches those sessions again, whatever caps on it are left. Returns the
@@ -1253,7 +1386,7 @@ fn endpoint_set(
 fn end_session_endpoint(
     key: u64,
     endpoints: &mut Endpoints<SessionEndpoint>,
-    sets: &[u64; MAX_ENDPOINT_SETS],
+    sets: &mut EndpointSets,
     sh: &Shared,
 ) -> u64
 {
@@ -1262,10 +1395,16 @@ fn end_session_endpoint(
     {
         return ipc::fs_errors::NOT_FOUND;
     };
-    if let Some(&set) = sets.get(set_of(slot))
+    let index = set_of(slot);
+    if let Some(set) = sets.get_mut(index)
     {
-        let _ = syscall::wait_set_remove(set, ended.receive);
+        set.leave(index_in_set(slot), |cap| {
+            syscall::wait_set_remove(cap, ended.receive).is_ok()
+        });
     }
+    // One that could not be replaced now is at the next add into it, or by its
+    // receive thread.
+    let _ = renew_set(sets, index, endpoints);
     drop_caps(&[ended.receive, ended.send]);
     sh.opens
         .lock()

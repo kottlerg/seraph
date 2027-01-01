@@ -159,11 +159,13 @@ sub-page capacity. A carve happens only once the bump cursor cannot serve the cl
 frontier is by then spent and the class's free list empty: without the carve, the sub-page request
 fails instead.
 
-A free zeroes every byte it returns before the bytes rejoin the allocator (`retype_free`, and
-`retype_free_runs` for the runs of a dead pool's donations). The bump cursor moves back below freed
-bytes when a free sits at the frontier and when the last retyped byte returns (the drain reset), and
-`SYS_MEM_MAP` maps any range at or above the cursor, so without the clear the holder of the Memory
-capability would read the dead object's state
+Every byte a free returns is zero before it rejoins the allocator. `retype_free` zeroes what it
+frees. The callers of `retype_free_runs` (a dead pool's donations) zero every byte before the call,
+and those of `retype_free_cleared` (an object's caller-sized storage) every byte past the first
+page, which it zeroes itself; they do it with `clear_freed`, at most 16 pages a step. The bump
+cursor moves back below freed bytes when a free sits at the frontier and when the last retyped byte
+returns (the drain reset), and `SYS_MEM_MAP` maps any range at or above the cursor, so without the
+clear the holder of the Memory capability would read the dead object's state
 ([cross-boundary-disclosure.md](cross-boundary-disclosure.md) § Kernel state in donated memory). The
 clear runs before the free takes the object's locks, in batches of 16 pages with the interrupts
 pending on the CPU taken between batches, so the clear masks interrupts for one batch at a time
@@ -442,12 +444,16 @@ A piece collects the old frames as runs of contiguous frames in a batch of `RELE
 the batch fills, the edit settles its invalidation there, lowers the counts, and goes on.
 
 An edit releases `pt_lock` before it waits for other CPUs, except where it reuses a table, which no
-CPU may still walk:
+CPU may still walk, and where its release batch fills within one hold:
 
 - **A span unmap that freed a table** settles under the lock. The frame is handed out again only
   under the lock, so no CPU reuses it before every CPU has dropped the entry that named it.
 - **A promotion** settles under the lock, since it then reads and keeps the tables it replaced
   (§ Large Leaves).
+- **An edit that clears a whole piece under one hold**, a span unmap (`Edit::unmap_span`) or the
+  withdrawal of an `Mmio` mapping (`Edit::unmap_if_phys`), settles under the lock each time its
+  release batch fills, for the leaves cleared so far: up to 31 times for a 2 MiB piece of scattered
+  frames. What it still owes at the end it settles after the release, unless it freed a table.
 
 The contended `pt_lock` path waits with interrupts enabled, so a CPU that waits for the lock still
 answers the shootdown.
@@ -917,14 +923,15 @@ entries on those CPUs may need invalidation. The leaf PTE is edited under the pe
 `pt_lock`, which is then **released before** any cross-CPU work: holding it across the IPI ack-wait
 would serialize every concurrent map/unmap on the address space behind cross-CPU latency. A span
 unmap that freed a table, and a promotion, hold it across the shootdown (§ Edits of an Address
-Space, which states why, what each edit owes and when it settles). A piece that writes its leaves
-one by one (§ Interrupt Windows of the Mapping Syscalls) makes the remote shootdowns its Replace
-rewrites owe as one, at the piece's end, and once more each time its release batch fills. The
-withdrawal of an `SYS_MMIO_MAP` mapping when its Mmio object is freed (`unmap_region_if_phys`)
-clears each 2 MiB piece's leaves under one `pt_lock` hold, skipping a page remapped to other
-memory, and invalidates the piece after releasing it, when it cleared no leaf only while an edit
-whose span meets it has its invalidation still to come; it frees no page table and the device frames
-are never reallocated, so no reuse waits on it (see
+Space, which states why, what each edit owes and when it settles), as does a span unmap or the
+withdrawal below each time the release batch fills. A piece that writes its leaves one by one
+(§ Interrupt Windows of the Mapping Syscalls) makes the remote shootdowns its Replace rewrites owe
+as one, at the piece's end, and once more each time its release batch fills. The withdrawal of an
+`SYS_MMIO_MAP` mapping when its Mmio object is freed (`unmap_region_if_phys`) clears each 2 MiB
+piece's leaves under one `pt_lock` hold, skipping a page remapped to other memory, and invalidates
+the piece after releasing it (and under it each time the release batch fills), when it cleared no
+leaf only while an edit whose span meets it has its invalidation still to come; it frees no page
+table and the device frames are never reallocated, so no reuse waits on it (see
 [capability-internals.md](capability-internals.md) § Mmio Mappings).
 
 The shootdown itself is lock-free — there is no global shootdown lock and no IPI

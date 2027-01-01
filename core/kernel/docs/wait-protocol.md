@@ -108,10 +108,11 @@ of the word, from waiting to ended. The one that makes it leaves the result and 
 - **An event from outside** (the deadline, an upcall, a change of fault handler, the thread's death)
   makes the exchange with no lock of the object. The timer makes it under its sleep list's lock, in
   the hold that takes the deadline off the list, and clears the thread's deadline after it, as its
-  last touch when the wait was over. Any other makes it under the thread's own lock and
-  marks the link as leaving in the same exchange, then takes the thread off the queue with no other
-  lock held. After a timeout the thread does so itself, before it takes its result, or whoever ends
-  the thread does it. The thread's death ends the wait and marks the thread exited in one hold.
+  last touch when the wait was over. Any other makes it under the thread's own lock, and for a
+  blocked thread marks the link as leaving in the same exchange, then takes the thread off the queue
+  with no other lock held. After a timeout the thread does so itself, before it takes its result, or
+  whoever ends the thread does it. The thread's death ends the wait and marks the thread exited in
+  one hold.
 - **A reply.** An event from outside takes the caller off its server's reply slot, under the
   caller's lock, and finds the server by the name the caller has for it. When the server has the
   caller in hand already, it finds the word changed. It takes its name off the caller under that
@@ -123,8 +124,10 @@ of the word, from waiting to ended. The one that makes it leaves the result and 
   sets the phase to idle as its last touch (`TouchLast`). Waiting, with an exit pending or an upcall
   that may end this wait: it makes the exchange itself and runs on, and leaves the queue before it
   takes its result. An upcall ends no call and no delivery (`UpcallSparesCalls`), so these block
-  with it pending. A change of the thread's fault handler is a mark it reads there as well. No
-  pending wake is recorded beside the word.
+  with it pending. A change of the thread's fault handler is a mark it reads there as well, and when
+  it names a wait before it commits it; one that comes once the wait has begun ends it at once in
+  the thread's place, with no wake owed, so that the old handler's reply is not taken. No pending
+  wake is recorded beside the word.
 
 ### No Number of the Wait
 
@@ -198,8 +201,12 @@ the kernel log's reader, which the timer's interrupt or the idle loop makes unde
 log's binding ([kernel-log.md](kernel-log.md) § Reader notification). Each makes one hold. When that
 leaves more to go past, it puts the notification on a list of its CPU, and the CPU finishes the
 event in the same bounded holds, with interrupts taken between them: at the end of an interrupt
-window of a long call, before it runs user code, or in the idle loop
-(`ipc/interrupt_signals.rs`).
+window of a long call, unless the call has preemption disabled there, before it runs user code, or
+in the idle loop (`ipc/interrupt_signals.rs`). A call that has preemption disabled is within one
+bounded step of its work, which another CPU may be waiting for
+([capability-internals.md](capability-internals.md) § What a Leaving Capability Owes), and how many
+threads a finish goes past is the clients' choice, so the finish is left to a later window or the
+return.
 
 - **Listed once.** A mark in the notification says that a CPU has it listed. It is written under the
   notification's lock: set by the hold that lists it, and cleared by the hold that finds nothing
@@ -237,8 +244,8 @@ window of a long call, before it runs user code, or in the idle loop
   upon, and then for the holds before it. With interrupts that keep coming, up to a tick longer. The
   kernel takes interrupts in three places: in the idle loop, in an interrupt window, and while it
   waits for another CPU, where it may hold a lock. So every call that works in batches has a point
-  between two of them, and a wait for another CPU ends at the next window or at the return to user
-  code.
+  between two of them, and a wait for another CPU, or a step with preemption disabled, ends at the
+  next window or at the return to user code.
 
 So a signal that is left needs nothing of what it came through. The log can be bound to another
 notification before the signal is finished, and the one it was sent to still has every waiter met
@@ -472,7 +479,8 @@ no run of the kernel took.
   delivery of an upcall, a change of a thread's fault handler before the thread has committed the
   wait of the delivery, and the replies to a fault that forward, redirect or decline it. The first
   has its place in the model of the slots and the receive queue (`ipc/recv_park/model.rs`). The
-  others are left to ktest.
+  third is tested on the kernel's code, one order at a time (`ipc/fault.rs`). The others are left to
+  ktest.
 - **How a lent turn moves, a member's add, remove and teardown, and the hold of several threads.**
   They have models of their own (`sched/turn.rs`, `ipc/wait_set_member_model.rs`, `sched/hold.rs`).
   The turns of the ready ring among many members are the host tests' of `ipc/wait_set.rs`.

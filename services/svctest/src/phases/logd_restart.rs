@@ -116,7 +116,10 @@
 //! cases the phase fails once the level has fallen. [`WAIT_BOUND`] after the
 //! kill ends a wait that nothing else ends, on a svcmgr that hangs or an
 //! instance that never serves. The phase reports the time from the kill to the
-//! next instance's creation and sets it no limit.
+//! next instance's creation and sets it no limit. crashd's bounds are times,
+//! though, so once the level has fallen the phase judges the report of logd's
+//! fault as `logd_restart` does (`super::crash_block`), and logs when a restart
+//! that outlasted them left it unchecked.
 //!
 //! The phase checks that order inside the window: as soon as procmgr lists the
 //! next instance ([`next_instance`]), the instance of the fixture that filled
@@ -299,16 +302,18 @@ pub fn logd_reserve_phase(caps: &Caps)
     let suspender = Suspender::new(phase);
     let memhog = super::oom::Hog::find(phase);
     let mut killed_us = 0;
+    let mut teardown = Teardown::of(threads.first().copied().unwrap_or(0));
     let mut next = None;
     let mut held = false;
-    let mut served = false;
+    let mut served = Served::default();
     super::oom::critical_window(caps, up, phase, || {
         creates.cold_walks();
         creates.creates();
         killed_us = super::oom::elapsed_us();
+        teardown.ran_us = killed_us;
         fault_main(&suspender, &threads, phase);
         creates.fault_worker(ms_left(killed_us));
-        next = next_instance(authority, killed, killed_us);
+        next = next_instance(authority, killed, killed_us, &mut teardown);
         if let Some(next) = &next
         {
             held = memhog.holds(ms_left(killed_us));
@@ -325,11 +330,21 @@ pub fn logd_reserve_phase(caps: &Caps)
     await_restart(caps.logd_query, authority, killed, phase);
     reject_waited_restart(caps.logd_query, killed_us, phase);
     assert!(
-        served,
+        served.restarted,
         "{phase}: logd was killed at {killed_us} us and, while memhog held memory critical, \
          svcmgr made no next instance, or the one it made ended or never served (first listed at \
          {:?} us, the level read fallen by {fallen_us} us)",
         next.map(|next| next.listed_us)
+    );
+    let report = super::crash_block::await_report(
+        caps.logd_query,
+        &super::crash_block::Killed {
+            badge: killed,
+            at_us: killed_us,
+            listed_for: teardown.listed_for,
+            answered_us: served.answered_us,
+        },
+        phase,
     );
     let created_us = await_open_line(caps.logd_query, killed_us, phase);
     let stopped_us =
@@ -361,6 +376,7 @@ pub fn logd_reserve_phase(caps: &Caps)
     std::os::seraph::log!(
         "logd_reserve: logd restarted at critical memory, took={took} ms lead={lead} ms"
     );
+    std::os::seraph::log!("logd_reserve: the report of logd's fault {report}");
     creates.finish(phase);
 }
 
@@ -416,8 +432,7 @@ pub fn logd_restart_phase(caps: &Caps)
         SESSION_LINES[0],
         "logd_restart",
     );
-    let killed_us = super::oom::elapsed_us();
-    let report = super::crash_block::kill_logd(caps, killed, "logd_restart");
+    let (killed_us, report) = super::crash_block::kill_logd(caps, killed, "logd_restart");
     await_restart(caps.logd_query, authority, killed, "logd_restart");
     let created_us = await_open_line(caps.logd_query, killed_us, "logd_restart");
     let took = created_us.saturating_sub(killed_us) / 1000;
@@ -962,6 +977,52 @@ fn ms_left(killed_us: u64) -> u32
     u32::try_from(left_ms.max(1)).unwrap_or(u32::MAX)
 }
 
+/// How long procmgr lists the killed logd once its main thread has ended, as
+/// [`next_instance`] sees it. Allocates nothing.
+struct Teardown
+{
+    /// The phase's cap of that thread.
+    main: u64,
+    /// When the thread was last seen not ended, or the kill when that is later,
+    /// in microseconds since boot.
+    ran_us: u64,
+    /// The time from there to the first walk that no longer listed the process,
+    /// no shorter than the time it was listed after the thread's end.
+    listed_for: Option<Duration>,
+}
+
+impl Teardown
+{
+    fn of(main: u64) -> Self
+    {
+        Self {
+            main,
+            ran_us: 0,
+            listed_for: None,
+        }
+    }
+
+    /// Look whether the thread has ended, before a walk.
+    fn look(&mut self)
+    {
+        let now = super::oom::elapsed_us();
+        if super::crash_block::runs(self.main)
+        {
+            self.ran_us = now;
+        }
+    }
+
+    /// Take what the walk after that look listed.
+    fn walked(&mut self, logds: Logds)
+    {
+        if !logds.killed && self.listed_for.is_none()
+        {
+            let for_us = super::oom::elapsed_us().saturating_sub(self.ran_us);
+            self.listed_for = Some(Duration::from_micros(for_us));
+        }
+    }
+}
+
 /// logd's next instance, as [`next_instance`] first saw it.
 struct Next
 {
@@ -979,9 +1040,14 @@ struct Next
 /// walk made after the last answer lists no next instance. The restart is then in the log sink's
 /// memory wait, or svcmgr has given it up. `None` too once
 /// [`window_deadline_us`] has passed. A walk or a query not answered within
-/// [`call_ms`] shows nothing. Allocates nothing and writes no log line, as
-/// [`serves`].
-fn next_instance(authority: u64, killed: u64, killed_us: u64) -> Option<Next>
+/// [`call_ms`] shows nothing. `teardown` takes what each walk shows of
+/// `killed`. Allocates nothing and writes no log line, as [`serves`].
+fn next_instance(
+    authority: u64,
+    killed: u64,
+    killed_us: u64,
+    teardown: &mut Teardown,
+) -> Option<Next>
 {
     // svcmgr's answers with `killed` torn down: how many, and when the first
     // and the last came.
@@ -989,7 +1055,12 @@ fn next_instance(authority: u64, killed: u64, killed_us: u64) -> Option<Next>
     let (mut first_us, mut last_us): (u64, u64) = (0, 0);
     loop
     {
+        teardown.look();
         let walk = walk_logds(authority, killed, killed_us);
+        if let Ok(logds) = walk
+        {
+            teardown.walked(logds);
+        }
         if let Ok(Logds {
             next: Some(badge), ..
         }) = walk
@@ -1082,20 +1153,32 @@ fn walk_logds(authority: u64, killed: u64, killed_us: u64) -> Result<Logds, Unan
     }
 }
 
+/// What [`serves`] saw of logd's next instance.
+#[derive(Default)]
+struct Served
+{
+    /// Whether its history came to hold svcmgr's lines about the restart.
+    restarted: bool,
+    /// When it first answered a read, in microseconds since boot.
+    answered_us: Option<u64>,
+}
+
 /// Whether logd's history, read through `query` every [`POLL_INTERVAL`],
 /// comes to hold every line of [`SVCMGR_LINES`] stamped at or after
 /// `killed_us` by the instance that retained it
 /// (`ipc::log_query::ORIGIN_LIVE`): svcmgr writes them only once it has
 /// restarted logd and read the new instance's gate bit, so they show that
-/// instance serving. A read that fails, one not answered within [`call_ms`]
+/// instance serving, and when that instance first answered a read. A read that
+/// fails, one not answered within [`call_ms`]
 /// included, is made again, until procmgr, asked through `authority` after
 /// each read, no longer lists `next`: that instance has ended, and the log
 /// sink's memory wait may be spending its retries. [`window_deadline_us`] ends
 /// the wait on an instance that runs and never serves. Allocates nothing and
 /// writes no log line, so the `logd_reserve` phase waits with it inside its
 /// critical window (`super::oom::critical_window`).
-fn serves(authority: u64, query: u64, (killed, killed_us): (u64, u64), next: &Next) -> bool
+fn serves(authority: u64, query: u64, (killed, killed_us): (u64, u64), next: &Next) -> Served
 {
+    let mut served = Served::default();
     loop
     {
         let mut held = [false; SVCMGR_LINES.len()];
@@ -1109,15 +1192,22 @@ fn serves(authority: u64, query: u64, (killed, killed_us): (u64, u64), next: &Ne
             }
             !held.iter().all(|&seen| seen)
         });
-        if read.is_ok() && held.iter().all(|&seen| seen)
+        if read.is_ok()
         {
-            return true;
+            served
+                .answered_us
+                .get_or_insert_with(super::oom::elapsed_us);
+            served.restarted = held.iter().all(|&seen| seen);
+        }
+        if served.restarted
+        {
+            return served;
         }
         let ended = walk_logds(authority, killed, killed_us)
             .is_ok_and(|logds| logds.next != Some(next.badge));
         if ended || super::oom::elapsed_us() >= window_deadline_us(killed_us)
         {
-            return false;
+            return served;
         }
         std::thread::sleep(POLL_INTERVAL);
     }

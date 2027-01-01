@@ -18,9 +18,10 @@
 //! reclaim the bytes back to the source cap. Init's bootstrap state (the root `CSpace`, which is
 //! init's `CSpace`, and init's `AddressSpace` and `Thread`) and the Phase-7 boot-time identity
 //! wrappers are retyped from the SEED reserve (`boot_retype_*`, `mint_phase7_body`) and carry the
-//! SEED ancestor. The bodies a Memory split or a `SYS_CAP_DERIVE` of a range capability creates at
-//! runtime are chunks of the receiving `CSpace`'s body arena ([`CSpaceKernelObject::alloc_body`])
-//! and carry the arena page that holds them ([`ArenaPage`]) as their ancestor.
+//! SEED ancestor. The bodies a Memory split, a `SYS_CAP_DERIVE` of a range capability or a
+//! `SYS_IRQ_MSG_ALLOC` creates at runtime are chunks of the receiving `CSpace`'s body arena
+//! ([`CSpaceKernelObject::alloc_body`]) and carry the arena page that holds them ([`ArenaPage`]) as
+//! their ancestor.
 //!
 //! Deallocation: read `header.obj_type` from the raw pointer, drop the
 //! object in place, and return its bytes to its ancestor: `retype_free`
@@ -231,18 +232,20 @@ impl KernelObjectHeader
     }
 
     /// Increment the reference count for an owner whose number is bounded
-    /// below the headroom above [`REF_COUNT_LIMIT`]: a syscall pin, a binding,
-    /// a thread's fault redirect (one per thread), a mapping record, a boot
+    /// below the headroom above [`REF_COUNT_LIMIT`]: a syscall pin, a fault
+    /// delivery's pin, a thread's fault redirect (one per thread), a boot
     /// mint's SEED lease, a chunk's reference on its [`ArenaPage`] (at most 31
     /// per page), a kept arena page's lease on its donation's Memory object
-    /// (one per page of that donation), a CPU's list of signals to finish (one per
-    /// notification, `ipc::interrupt_signals`), or the lease of a retype that
+    /// (one per page of that donation), or the lease of a retype that
     /// [`crate::cap::retype::retype_allocate`] admitted (see
     /// core/kernel/docs/capability-internals.md § Kernel Object Reference
     /// Counting), or an IPC transfer's move destination, whose message
     /// [`crate::cap::transfer::check_transfer_ref_limits`] checked first. Every
     /// other new capability slot, a `SYS_CAP_MOVE` destination included, takes
-    /// its reference through [`Self::try_inc_ref`] instead.
+    /// its reference through [`Self::try_inc_ref`] instead, and so do the other
+    /// owners that userspace can multiply. An owner that reaches the object
+    /// through a pointer no reference backs, as a CPU's list of signals to finish
+    /// does, takes its own through [`Self::inc_ref_if_live`].
     #[expect(
         clippy::pointer_format,
         reason = "the object address is printed only in an assertion message, which the panic \
@@ -1483,8 +1486,8 @@ pub(crate) use crate::host::arch::{interrupt_window, plain_window};
 /// keeps them enabled.
 ///
 /// An interrupt taken here can leave a signal for this CPU to finish, which it does
-/// before this returns ([`crate::ipc::interrupt_signals`]), in windows of the plain
-/// kind.
+/// before this returns, in windows of the plain kind, unless the caller has disabled
+/// preemption ([`crate::ipc::interrupt_signals::at_window_end`]).
 ///
 /// The running thread stays on its CPU across the window, but for the reaper,
 /// which gives the CPU up here to a thread that outranks it and may resume on
@@ -1494,8 +1497,10 @@ pub(crate) use crate::host::arch::{interrupt_window, plain_window};
 pub(crate) fn interrupt_window()
 {
     plain_window();
-    // SAFETY: no lock is held, and the caller runs where interrupts may be taken.
-    unsafe { crate::ipc::interrupt_signals::finish() };
+    crate::ipc::interrupt_signals::at_window_end(|| {
+        // SAFETY: no lock is held, and the caller runs where interrupts may be taken.
+        unsafe { crate::ipc::interrupt_signals::finish() };
+    });
     crate::sched::reaper_thread::yield_if_outranked();
 }
 
@@ -4586,20 +4591,12 @@ unsafe fn release_bound_client(tcb: *mut crate::sched::thread::ThreadControlBloc
     // would strand a `context_saved==0` client here (#351;
     // core/kernel/docs/thread-lifecycle-and-sleep.md
     // § `dealloc_object(Thread)` Drain Protocol). A peer dispatches it safely via
-    // the schedule() publication-barrier spin.
+    // the schedule() publication-barrier spin. Only a client whose hard affinity
+    // names this CPU, or that finds no other CPU online, is placed here.
     let this_cpu = crate::arch::current::cpu::current_cpu() as usize;
     // SAFETY: bound is kept by the wake it is owed; select_target_cpu_excluding is
     // lock-free.
     let bcpu = unsafe { crate::sched::select_target_cpu_excluding(bound, Some(this_cpu)) };
-    // The client is never placed on this CPU unless hard affinity names it or it is
-    // the only one.
-    debug_assert!(
-        bcpu != this_cpu
-            || crate::sched::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) == 1
-            // SAFETY: bound is kept by the wake it is owed.
-            || unsafe { (*bound).cpu_affinity } != crate::sched::AFFINITY_ANY,
-        "dealloc reply-wake self-pinned to dealloc cpu {this_cpu}",
-    );
     // SAFETY: bound is kept by the wake it is owed, which this is; no lock is held.
     unsafe { crate::sched::enqueue_and_wake(bound, bcpu) };
 }
@@ -4892,6 +4889,64 @@ unsafe fn free_thread(ptr: NonNull<KernelObjectHeader>, stack: &mut CascadeStack
 #[cfg(test)]
 pub(crate) mod tests
 {
+    // The client of a dying server is woken away from the CPU that tears the server
+    // down, and on it when no other CPU is online. The defect caught: a check of the
+    // placement that counts the CPUs of the boot, and stops the kernel once they are
+    // all stopped but this one.
+    #[test]
+    fn a_dying_servers_client_is_woken_here_only_with_no_other_cpu_online()
+    {
+        use crate::sched::thread::{
+            IpcThreadState, TCB_MAGIC, ThreadControlBlock, ThreadState, begin_wait,
+        };
+        use crate::sched::wait_word::Named;
+        use core::sync::atomic::Ordering;
+
+        let thread = || {
+            // SAFETY: an all-zero TCB is a thread on no queue whose wait is idle.
+            let mut tcb: Box<ThreadControlBlock> = Box::new(unsafe { core::mem::zeroed() });
+            tcb.magic = TCB_MAGIC;
+            tcb.state = ThreadState::Running;
+            tcb.cpu_affinity = crate::sched::AFFINITY_ANY;
+            tcb.queued_on = core::sync::atomic::AtomicI16::new(-1);
+            // Level 0 is the idle thread's, which counts as no queued thread.
+            tcb.priority = core::sync::atomic::AtomicU8::new(10);
+            Box::into_raw(tcb)
+        };
+        let _ = crate::host::World::enter(2);
+        for others in [1, 0]
+        {
+            if others == 0
+            {
+                crate::cpu_online::host::stop(&[1]);
+            }
+            let (server, client) = (thread(), thread());
+            // SAFETY: the client is this test's, and begins its first wait.
+            unsafe { begin_wait(client, Named::ByServer) };
+            // SAFETY: a TCB of this test.
+            unsafe { (*server).reply_tcb.store(client, Ordering::Release) };
+            let waits = IpcThreadState::BlockedOnReply;
+            // SAFETY: the client has begun the wait that this names, and no lock is held.
+            let _ = unsafe { crate::sched::commit_wait(client, waits, server.cast()) };
+            // SAFETY: a TCB of this test.
+            assert_eq!(unsafe { (*client).state }, ThreadState::Blocked);
+            // SAFETY: as above; its registers count as saved, so it is off its CPU.
+            unsafe { (*client).context_saved.store(1, Ordering::Release) };
+            // SAFETY: a TCB of this test.
+            unsafe { (*server).state = ThreadState::Exited };
+            // SAFETY: the server is Exited and off every CPU, and no lock is held.
+            unsafe { super::release_bound_client(server) };
+            // SAFETY: a TCB of this test.
+            assert_eq!(unsafe { (*client).state }, ThreadState::Ready);
+            // SAFETY: the world has two CPUs.
+            let queued = [0, 1].map(|cpu| unsafe { crate::sched::scheduler_for(cpu) });
+            assert_eq!(
+                queued.map(crate::sched::run_queue::PerCpuScheduler::has_queued_thread),
+                [others == 0, true]
+            );
+        }
+    }
+
     // A dying CSpace frees its threads' port-binding tables by a walk of every
     // live thread, and makes that walk only while it counts a table out of its
     // pool. The defects caught: a new CSpace that counts one, which walks for

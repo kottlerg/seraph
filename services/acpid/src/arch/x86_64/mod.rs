@@ -367,6 +367,14 @@ impl Power
         self.pm1a.is_some() || self.sleep_control.is_some()
     }
 
+    /// Whether the machine has the fixed hardware, of those that can sleep
+    /// ([`Self::can_sleep`]): it enters a sleep by `PM1a_CNT`, a
+    /// hardware-reduced platform by `SLEEP_CONTROL_REG`.
+    pub const fn has_fixed_hardware(&self) -> bool
+    {
+        self.pm1a.is_some()
+    }
+
     /// Enter the sleep state of `SLP_TYPa` `slp_typ`: write
     /// [`ipc::acpid_labels::pm1_control_writes`]'s two values to `PM1a_CNT`,
     /// or, on a hardware-reduced platform, [`acpid::power::reduced_writes`]

@@ -1176,11 +1176,11 @@ pub fn set_name(_name: &CStr) {
 
 pub fn sleep(dur: Duration) {
     // `thread_sleep` can end before `dur` elapses: an upcall to this thread
-    // returns `Interrupted`, and a park refused by
-    // a coalesced wake returns `Ok` without sleeping. `sleep` cannot report
-    // either and must never sleep less than `dur`, so every return, `Ok`
-    // included, retries for whatever remains; any other error yields first
-    // rather than spinning on the syscall. The loop returns only once `dur` has
+    // returns `Interrupted`. `sleep` cannot report that and must never sleep
+    // less than `dur`, so every return retries for whatever the clock says
+    // remains, which after an `Ok`, the end of the deadline, is nothing or the
+    // difference between the two clocks; any other error yields first rather
+    // than spinning on the syscall. The loop returns only once `dur` has
     // elapsed since the first call.
     let start = crate::time::Instant::now();
     let mut left = dur;

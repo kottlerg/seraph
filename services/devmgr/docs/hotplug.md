@@ -128,8 +128,12 @@ the flag, holding no other lock, so the save begins once the pass under way ends
 posted before that waits for the phase's end. The sleep clears the event latches. Before the poller
 goes on, the control thread compares the functions recorded behind each managed slot with what
 answers there (`firmware::hotplug::same_function`) and tells the poller each slot whose card is
-another one, which it then holds as replaced (`firmware::hotplug::after_sleep`). A card that left or
-arrived it finds by the slot's status.
+another one, or behind which the wake did not take a function back (`firmware::hotplug::Behind`),
+which it then holds as replaced (`firmware::hotplug::after_sleep`): its removal job runs, and the
+card present is then powered up and added anew. A slot already removing stays so, and a card that
+took the place of the one being removed is powered up after the completion, which the control thread
+tells the poller over the same channel, so after the word of the sleep. A card that left or arrived
+it finds by the slot's status.
 
 Every `HOTPLUG_POLL_MS` (1000) it reads each slot's Slot Status, clears the event latches it
 holds (Attention Button Pressed, Power Fault Detected, MRL Sensor Changed, Presence Detect
@@ -199,11 +203,13 @@ The job's reply carries the number of functions it recorded or removed. A remova
 its functions are removed, or `WITHDRAWING`, logged, when a driver behind the slot is still being
 withdrawn `WITHDRAWAL_WAIT` (10 s, [limits.md](../../../docs/limits.md)) after the job began: acpid
 then reports a failure through `_OST` and runs no `_EJ0`, the removal goes on, and a later eject
-request joins it or finds nothing left to remove. Once a removal's reply has arrived, acpid runs the
-slot's `_EJ0`, on which the firmware lets the card go (QEMU unplugs it and emits `DEVICE_DELETED`),
-so the driver is withdrawn and the records removed before the card leaves. acpid then runs the
-slot's `_OST`, where it has one, with the event and its outcome; QEMU's slots have none. The poller
-never watches such a slot, and devmgr writes none of its port's registers: the firmware powers it.
+request joins it or finds nothing left to remove. A system sleep's device phase that opens while an
+eject waits answers it `WITHDRAWING` at once, since the removal goes on only after the phase. Once a
+removal's reply has arrived, acpid runs the slot's `_EJ0`, on which the firmware lets the card go
+(QEMU unplugs it and emits `DEVICE_DELETED`), so the driver is withdrawn and the records removed
+before the card leaves. acpid then runs the slot's `_OST`, where it has one, with the event and its
+outcome; QEMU's slots have none. The poller never watches such a slot, and devmgr writes none of its
+port's registers: the firmware powers it.
 
 ---
 
@@ -324,10 +330,10 @@ slot, whose every live record, bound or not, is marked leaving.
 2. it quiesces each of those functions (`firmware::hotplug::quiesce`): memory decode and Bus
    Master Enable off, Interrupt Disable set, so a function with no driver answers at none of its
    BARs either;
-3. it moves every held BAR span that lies inside a BAR's page span of one of them back to the
-   apertures, whole (`firmware::hotplug::return_bars`), and joins it there with each adjacent
-   span of the same aperture: a span moves only out of the held BAR pages, so a page is returned
-   once;
+3. it moves every held BAR span that lies inside a BAR's page span of one of them, and holds no page
+   of a live function that stays, back to the apertures, whole (`firmware::hotplug::return_bars`),
+   and joins it there with each adjacent span of the same aperture: a span moves only out of the
+   held BAR pages, so a page is returned once;
 4. it marks their records removed (`PciRecords::remove`); the port's own record is on the bus
    above and stays;
 5. it returns the instance of each removed record bound to a driver with an instance limit
@@ -348,6 +354,14 @@ empty or off, so no add job for it runs before its previous occupant's DMA, IOMM
 interrupt routes are gone. A removal job posted while the slot's add job waits runs after it, and
 withdraws what the add bound; a second removal job of a slot finds no live record and returns
 nothing.
+
+A function a wake finds gone ([docs/device-management.md](../../../docs/device-management.md) § PCI
+Configuration Across a Sleep) is marked leaving and its driver withdrawn in the device phase. Behind
+a managed slot, or one whose removal job waits, that job removes it. Behind a slot the firmware
+drives, whose eject request may never come, the control thread removes the function alone once its
+driver's withdrawal is over (`Hotplug::remove_gone`), by steps 2 to 5 above, so the card that takes
+its place has the pages of its BARs. Behind no slot only its record is removed: nothing is added
+there, and its pages stay held for the boot.
 
 An IOMMU fault is counted for a requester ID only while a DMA grant of a live record tracks it
 (`firmware::dma::FaultCounts`): the grant tracks it from zero, the withdrawal stops counting it

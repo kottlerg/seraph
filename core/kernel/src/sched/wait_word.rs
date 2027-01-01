@@ -60,8 +60,8 @@ pub enum Ender
     /// Who ends the thread: no wake is owed, and the exchange marks a linked
     /// thread as leaving.
     Wakeless,
-    /// The thread itself at its commit: no wake is owed, and it leaves its queue
-    /// when it goes on.
+    /// The thread itself at its commit, or before it a change of its fault handler
+    /// in its place: no wake is owed, and it leaves its queue when it goes on.
     Itself,
 }
 

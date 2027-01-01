@@ -793,16 +793,18 @@ pub unsafe fn wait_for_ack(mut cond: impl FnMut() -> bool, ctx: &IpiWaitCtx<'_>)
     }
 }
 
-/// Start an AP using the INIT + 2×SIPI sequence (Intel SDM Vol. 3A §8.4.4.1).
+/// Start an AP, at boot or after its stop, using the INIT + 2×SIPI sequence (Intel
+/// SDM Vol. 3A §8.4.4.1).
 ///
 /// Waits ~10 ms after INIT and ~200 µs after each SIPI.
 /// `target_apic_id`: hardware LAPIC ID of the target AP.
 /// `trampoline_phys`: 4 KiB-aligned physical address < 1 MiB of the AP trampoline.
 ///
 /// # Safety
-/// Must be called from the BSP with the IDT loaded and `timer::init` run, so the
-/// TSC rate is known and `timer::delay_us` works. The trampoline page must have been set up via
-/// `ap_trampoline::setup_trampoline` and `setup_ap_params`.
+/// Ring 0 on any other online CPU, with its IDT loaded and its local APIC enabled,
+/// after `timer::init` found the TSC rate `timer::delay_us` needs. No other start is
+/// under way, and `ap_trampoline::prepare_start` wrote the target's parameters to the
+/// page, which `ap_trampoline::setup_trampoline` filled.
 #[cfg(not(test))]
 pub unsafe fn start_ap(target_apic_id: u32, trampoline_phys: u64)
 {
@@ -812,7 +814,8 @@ pub unsafe fn start_ap(target_apic_id: u32, trampoline_phys: u64)
         reason = "every call is a step of the one Intel SDM INIT-SIPI-SIPI sequence to \
                   `target_apic_id`"
     )]
-    // SAFETY: caller guarantees APIC is initialized, trampoline set up, and the TSC rate known; INIT+SIPI sequence follows Intel SDM.
+    // SAFETY: this CPU's local APIC is enabled, the page holds the target's start code
+    // and parameters, and the TSC rate is known (contract).
     unsafe {
         send_init_ipi(target_apic_id);
         super::timer::delay_us(10_000); // 10 ms after INIT (Intel SDM §8.4.4.1)

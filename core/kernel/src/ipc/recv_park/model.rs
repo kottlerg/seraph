@@ -1629,7 +1629,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                     .unwrap();
                 Pc::PEvict {
                     idx,
-                    stamp: ns.load_slot(a, cpu, idx).stamp,
+                    stamp: ns.load_slot(a, cpu, idx).stamp & !super::PARK_PINNING,
                 }
             }
         }
@@ -3241,6 +3241,24 @@ fn eviction_against_past() -> State
     [3, 4].into_iter().fold(start, |s, t| s.queued(t).over(t))
 }
 
+/// 7d: the eviction of 7, of a receiver that somebody is about to take off, against
+/// calls on E1 from CPU 1 and on E2 from CPU 2, which may have both records in hand
+/// when the parker chooses one.
+fn eviction_against_every_claimant() -> State
+{
+    State::new(
+        &[(0, E1), (1, E2), (2, E0)],
+        &[
+            (Role::Park { t: 2, ep: E0 }, C0, Start::Now),
+            (Role::Slow { ep: E1 }, C1, Start::Now),
+            (Role::Slow { ep: E2 }, C2, Start::Now),
+        ],
+    )
+    .parked(0, 0, 0)
+    .parked(1, 0, 1)
+    .leaving(0)
+}
+
 /// 9a: the eviction of 7 against the end by `by` of the wait of X from CPU 1, and the
 /// dealloc of E1 from CPU 2.
 fn eviction_against_end_and_dealloc(by: Ender) -> State
@@ -3758,6 +3776,12 @@ fn an_eviction_against_a_slow_call_loses_no_receiver()
         eviction_against(Role::Slow { ep: E1 }),
         "a receiver that waits linked past a queued sender",
     );
+}
+
+#[test]
+fn an_eviction_of_a_record_in_hand_moves_the_receiver_that_is_put_back()
+{
+    holds(Protocol::KERNEL, eviction_against_every_claimant());
 }
 
 #[test]

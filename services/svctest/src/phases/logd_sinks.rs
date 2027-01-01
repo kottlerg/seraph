@@ -276,7 +276,9 @@ fn framebuffer_cases(caps: &Caps)
         "logd_sinks: {FLOOD_LINES} lines taken after the framebuffer driver died"
     );
 
-    await_restarted(caps.framebuffer_deny_class);
+    // The restart of the killed driver, which was at ordinal 0.
+    let served = super::devmgr::await_restarted(caps.framebuffer_deny_class, 1, "logd_sinks");
+    let _ = syscall::cap_delete(served);
     // devmgr can restart the driver before the lines above are sent, so
     // whether the sink dropped any of them depends on that race. Stopping the
     // new instance while lines are sent makes the drops, and the notice that
@@ -690,26 +692,6 @@ fn flush_call(cap: u64, msg: &IpcMessage) -> Result<IpcMessage, String>
     // SAFETY: ipc_buf is this thread's registered IPC buffer page.
     unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, bound) }
         .map_err(|e| format!("logd_flush: call to logd not answered within {bound} ms ({e})"))
-}
-
-/// Wait until devmgr serves the framebuffer class's ordinal 1, the restart
-/// of the killed driver at ordinal 0, on `class`, a SEND on that class.
-/// devmgr counts the withdrawal in the hold that takes the dead driver out,
-/// and posts the restart in the hold that ends that count, so a query of the
-/// next ordinal received after the `WITHDRAWN` answer waits for the restart's
-/// settle and names the new instance, or `NO_DEVICE` when there is none.
-fn await_restarted(class: u64)
-{
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-    match unsafe { ipc::query_device(class, 1, ipc_buf) }
-    {
-        Ok(copy) =>
-        {
-            let _ = syscall::cap_delete(copy);
-        }
-        Err(e) => panic!("logd_sinks: devmgr did not restart the framebuffer driver ({e:?})"),
-    }
 }
 
 /// Attach to `process`, the driver named `what`, and check that it is

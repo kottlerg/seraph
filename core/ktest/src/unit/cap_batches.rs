@@ -22,6 +22,8 @@
 //! ([`latency::Bracket`]): only a probe acknowledged between the drain's first
 //! batch and its last passes it.
 
+use core::cell::RefCell;
+
 use syscall::{
     cap_copy, cap_create_aspace, cap_create_cspace, cap_create_notification, cap_derive, cap_info,
     cap_move, cap_revoke_all, mmio_map,
@@ -41,11 +43,16 @@ const CHILDREN: u32 = 16_384;
 /// (`latency::attempt_growing`).
 const MOST_CHILDREN: u64 = 8 * CHILDREN as u64;
 /// Notifications a copy of which marks one early slot of the dying `CSpace`
-/// each ([`DrainStart`]). One is spent by each read of the bracket between the
+/// each ([`DrainMarks`]). One is spent by each read of the bracket between the
 /// `CSpace`'s scan for device capabilities and the end of the drain's first
 /// batch, and a probe comes between two reads, which the worker's CPU answers
 /// only at a window: it opens one between those two points.
 const MARKS: usize = 8;
+/// Notifications a copy of which marks one of the last slots of the dying
+/// `CSpace` each ([`DrainMarks`]). A probe issued inside the drain is judged by the
+/// two reads of the drain's end around it, each of which spends one, and the
+/// first such probe decides the call.
+const END_MARKS: usize = 2;
 /// Pages of the address space the drain case maps its device capability into.
 const DEVICE_SPACE_PAGES: u64 = 8;
 /// The device mapping's address there, inside every paging mode's user range;
@@ -130,40 +137,148 @@ fn notification(ctx: &TestContext) -> Result<Owned, &'static str>
         .map_err(|_| "cap_batches: cap_create_notification failed")
 }
 
-/// Whether a dying `CSpace`'s drain has made its first batch, read from
-/// outside it.
+/// Whether a dying `CSpace`'s drain has made its first batch, and its last one
+/// that holds a slot, read from outside it.
 ///
 /// A drained slot is out of the derivation tree while its object keeps the
 /// reference until the release pass, which follows the whole drain. So the
 /// revoke of a notification whose copy lies in such a slot does not free the
 /// copy, and leaves the notification with a second reference; the revoke of one
-/// whose copy is not yet drained frees it, and spends that notification.
-struct DrainStart
+/// whose copy is not yet drained frees it, and spends that notification. The
+/// drain takes the slots in ascending order, so a mark in one of the first
+/// slots shows its first batch made, and one in the last slots its last, before
+/// any window the kernel opens after that batch.
+///
+/// The release pass takes the slots in ascending order too. Once it has dropped
+/// a last mark's copy, that mark reads as one whose copy is not yet drained; the
+/// first mark that showed the drain begun has lost its copy by then, which tells
+/// the two apart.
+struct DrainMarks
 {
     /// The address space the `CSpace`'s device capability is mapped into: sole
     /// once the scan before the drain has torn that capability's object down.
     /// Until then no mark is spent.
     device_space: Owned,
-    marks: [Owned; MARKS],
-    spent: usize,
+    first: Marks<MARKS>,
+    last: Marks<END_MARKS>,
+}
+
+impl DrainMarks
+{
+    /// Whether the drain has made its first batch.
+    fn begun(&mut self) -> Result<bool, &'static str>
+    {
+        if self.first.drained || !sole(self.device_space.0)?
+        {
+            return Ok(self.first.drained);
+        }
+        self.first.read()
+    }
+
+    /// Whether the drain has made the last batch that holds a slot. The rig
+    /// reads it after every probe, so no mark is spent until [`begun`] has
+    /// read true. Once every mark is spent nothing tells, and the drain counts
+    /// as ended: a later probe then shows nothing, and passes nothing.
+    ///
+    /// [`begun`]: Self::begun
+    fn ended(&mut self) -> Result<bool, &'static str>
+    {
+        if !self.first.drained
+        {
+            return Ok(false);
+        }
+        if self.last.spent()
+        {
+            return Ok(true);
+        }
+        // The first mark is read after the last one, so a copy the release pass
+        // dropped before that read is seen here as gone.
+        Ok(self.last.read()? || self.first.drained_copy_dropped()?)
+    }
+
+    /// Whether the release pass has dropped every mark's copy.
+    fn released(&self) -> Result<bool, &'static str>
+    {
+        Ok(self.first.all_sole()? && self.last.all_sole()?)
+    }
+}
+
+/// Notifications with one copy each in the dying `CSpace`, spent in order.
+struct Marks<const N: usize>
+{
+    notifications: [Owned; N],
+    /// How many a revoke has been made of.
+    read: usize,
+    /// A revoke has shown a copy drained; it stays so.
     drained: bool,
 }
 
-impl DrainStart
+impl<const N: usize> Marks<N>
 {
+    /// `N` fresh notifications, each copied into the `CSpace` `into`; `placed`
+    /// checks each copy's slot.
+    fn place(
+        ctx: &TestContext,
+        into: u64,
+        placed: &mut impl FnMut(Result<u64, i64>) -> TestResult,
+    ) -> Result<Self, &'static str>
+    {
+        let mut marks = [const { Owned(0) }; N];
+        for mark in &mut marks
+        {
+            *mark = notification(ctx)?;
+            placed(cap_copy(mark.0, into, RIGHTS_ALL))?;
+            if sole(mark.0)?
+            {
+                return Err("cap_batches::drain: a copy took no reference");
+            }
+        }
+        Ok(Self {
+            notifications: marks,
+            read: 0,
+            drained: false,
+        })
+    }
+
+    /// Whether the next mark's copy, or an earlier one's, is drained; spends
+    /// that mark.
     fn read(&mut self) -> Result<bool, &'static str>
     {
-        if self.drained || !sole(self.device_space.0)?
-        {
-            return Ok(self.drained);
-        }
-        if let Some(mark) = self.marks.get(self.spent)
+        if !self.drained
+            && let Some(mark) = self.notifications.get(self.read)
         {
             cap_revoke_all(mark.0).map_err(|_| "cap_batches::drain: revoke a mark failed")?;
             self.drained = !sole(mark.0)?;
-            self.spent = self.spent.saturating_add(1);
+            self.read = self.read.saturating_add(1);
         }
         Ok(self.drained)
+    }
+
+    /// Whether the release pass has dropped the copy a revoke showed drained;
+    /// false while none has.
+    fn drained_copy_dropped(&self) -> Result<bool, &'static str>
+    {
+        // The mark that showed it is the last one read.
+        let shown = self.read.checked_sub(1);
+        match shown.and_then(|at| self.notifications.get(at))
+        {
+            Some(mark) if self.drained => sole(mark.0),
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether no mark is left to read.
+    fn spent(&self) -> bool
+    {
+        self.read >= N
+    }
+
+    /// Whether each mark's notification has no reference but ktest's.
+    fn all_sole(&self) -> Result<bool, &'static str>
+    {
+        self.notifications
+            .iter()
+            .try_fold(true, |all, mark| Ok(all && sole(mark.0)?))
     }
 }
 
@@ -172,10 +287,7 @@ impl DrainStart
 struct Draining
 {
     dying: Owned,
-    start: DrainStart,
-    /// Its copy is in the first slot, whose release is the first step after
-    /// the drain, with no interrupt window between the two.
-    released: Owned,
+    marks: DrainMarks,
     root: Owned,
     /// A copy of the root's copy that was moved into the `CSpace`.
     survivor: Owned,
@@ -185,33 +297,28 @@ impl Draining
 {
     fn fill(ctx: &TestContext, count: u64) -> Result<Self, &'static str>
     {
-        // The copies of `released` and the marks, the root's children, the
-        // moved copy and the device capability.
-        let others = (MARKS as u64).saturating_add(3);
+        // The marks' copies, the moved copy and the device capability, beside
+        // the root's children.
+        let others = (MARKS as u64)
+            .saturating_add(END_MARKS as u64)
+            .saturating_add(2);
         let children = Children::with_room(ctx, count.saturating_add(others))?;
         let into = children.cspace.0;
-        let mut last = 0;
+        let mut previous = 0;
         // A fresh `CSpace` fills its slots in ascending order, on which the
         // bracket rests.
         let mut placed = |made: Result<u64, i64>| {
             let index = made
                 .map(cap_handle_index)
                 .map_err(|_| "cap_batches::drain: fill the CSpace failed")?;
-            if index <= last
+            if index <= previous
             {
                 return Err("cap_batches::drain: a capability landed below an earlier one");
             }
-            last = index;
+            previous = index;
             Ok(())
         };
-        let released = notification(ctx)?;
-        placed(cap_copy(released.0, into, RIGHTS_ALL))?;
-        let mut marks = [const { Owned(0) }; MARKS];
-        for mark in &mut marks
-        {
-            *mark = notification(ctx)?;
-            placed(cap_copy(mark.0, into, RIGHTS_ALL))?;
-        }
+        let first = Marks::place(ctx, into, &mut placed)?;
         let root = notification(ctx)?;
         for _ in 0..count
         {
@@ -242,19 +349,18 @@ impl Draining
             .map_err(|_| "cap_batches::drain: map the device capability failed")?;
         placed(cap_move(device.0, into))?;
         device.take();
-        if sole(released.0)? || sole(device_space.0)?
+        if sole(device_space.0)?
         {
-            return Err("cap_batches::drain: a copy or a mapping took no reference");
+            return Err("cap_batches::drain: a mapping took no reference");
         }
+        let last = Marks::place(ctx, into, &mut placed)?;
         Ok(Self {
             dying: children.cspace,
-            start: DrainStart {
+            marks: DrainMarks {
                 device_space,
-                marks,
-                spent: 0,
-                drained: false,
+                first,
+                last,
             },
-            released,
             root,
             survivor,
         })
@@ -266,9 +372,9 @@ impl Draining
 /// short for the probe's delay) drains it, taking interrupts between the
 /// drain's batches, and leaves a copy made of one of them in reach of the
 /// notification's revoke. The bracket begins once a revoke shows the drain's
-/// first batch made ([`DrainStart`]) and ends once the `CSpace`'s first slot is
-/// released. A call in which no mark's revoke fell after the first batch and
-/// before the drain's end begins no bracket, and is inconclusive.
+/// first batch made and ends once one shows its last made ([`DrainMarks`]). A
+/// call in which no mark's revoke fell after the first batch and before the
+/// drain's end begins no bracket, and is inconclusive.
 pub fn cspace_drain_takes_interrupts(ctx: &TestContext) -> TestResult
 {
     if !latency::cpus_present()
@@ -278,19 +384,19 @@ pub fn cspace_drain_takes_interrupts(ctx: &TestContext) -> TestResult
     let m = latency::attempt_growing(u64::from(CHILDREN), MOST_CHILDREN, |count| {
         let Draining {
             mut dying,
-            mut start,
-            released,
+            marks,
             root,
             mut survivor,
         } = Draining::fill(ctx, count)?;
+        let marks = RefCell::new(marks);
         let m = delete_bracketed(
             ctx,
             &mut dying,
-            || start.read(),
-            || sole(released.0),
+            || marks.borrow_mut().begun(),
+            || marks.borrow_mut().ended(),
             "cap_batches::drain: the worker's delete failed",
         )?;
-        if !sole(released.0)?
+        if !marks.borrow().released()?
         {
             return Err("cap_batches::drain: a copy outlived its CSpace");
         }

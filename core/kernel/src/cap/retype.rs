@@ -717,12 +717,27 @@ struct PageCursor
     corrupt: bool,
 }
 
-/// Where on a page free list the runs of an earlier [`retype_free_runs`] ended,
-/// for a later call that frees runs above them: while nobody else changed the
-/// list, the later call goes on from there, not from the list's head.
+/// Whether a pass of [`retype_free_runs`] goes on after a call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Runs
+{
+    /// A later call hands the runs above this one's.
+    More,
+    /// The call handed the pass's last run, or found none left.
+    Last,
+}
+
+/// Where a pass of [`retype_free_runs`] stands between two calls: where on the
+/// page free list the earlier call ended, from which the later one goes on while
+/// nobody else changed the list, not from the list's head, and the runs that
+/// have not gone back yet.
 #[derive(Clone, Copy)]
 pub struct FreePlace
 {
+    /// The span `[start, end)` of the contiguous runs the earlier calls ended
+    /// with, neither on the list nor credited: one that reaches the bump frontier
+    /// with the runs of a later call rolls it back as a whole.
+    held: Option<(u64, u64)>,
     /// [`RetypeAllocator::page_list_changes`] when the earlier call ended.
     changes: u64,
     /// The node the earlier call ended on; `FREE_LIST_END` when there is none.
@@ -731,10 +746,11 @@ pub struct FreePlace
 
 impl FreePlace
 {
-    /// No place: the next call starts at the list's head.
+    /// No place: the next call starts a pass, at the list's head.
     pub const fn new() -> Self
     {
         Self {
+            held: None,
             changes: 0,
             node: FREE_LIST_END,
         }
@@ -775,10 +791,12 @@ impl PageCursor
         }
     }
 
-    /// The place of this cursor, for [`Self::at`].
-    fn place(&self, alloc: &RetypeAllocator) -> FreePlace
+    /// The place of this cursor, for [`Self::at`], of a pass that holds the span
+    /// `held` back.
+    fn place(&self, alloc: &RetypeAllocator, held: Option<(u64, u64)>) -> FreePlace
     {
         FreePlace {
+            held,
             changes: alloc.page_list_changes.load(Ordering::Relaxed),
             node: match self.prev
             {
@@ -1348,20 +1366,23 @@ unsafe fn return_cleared(memory: &MemoryObject, offset: u64, need: u64)
 
 /// Return the parts of page-class allocations a caller frees to `memory` as
 /// ascending runs of whole, cleared pages: `produce` hands each run to the
-/// callback it receives as `(offset, bytes)`, lowest first, and the runs go back
-/// through one walk of the page free list for them all, in one hold of the
-/// allocator's lock. A dead pool returns each group of its donations that
-/// share a Memory object this way, a `CSpace`'s cut around the arena pages it
-/// keeps, a bounded number of runs a call (`cap::object`'s teardown), so `k`
-/// runs cost one pass over the Memory object's page free list and `k`
-/// insertions, not `k` walks from the list's head. `place` carries the pass
+/// callback it receives as `(offset, bytes)`, lowest first, and says whether
+/// more follow in a later call ([`Runs`]); the runs go back through one walk of
+/// the page free list for them all, in one hold of the allocator's lock. A dead
+/// pool returns each group of its donations that share a Memory object this
+/// way, a `CSpace`'s cut around the arena pages it keeps, a bounded number of
+/// runs a call (`cap::object`'s teardown), so `k` runs cost one pass over the
+/// Memory object's page free list and `k` insertions, not `k` walks from the
+/// list's head. `place` carries the pass
 /// from one call to the next, whose runs lie above the earlier ones'; it starts
-/// as [`FreePlace::new`]. A list that another thread changed between two calls
-/// is walked from its head again.
+/// as [`FreePlace::new`], and the call that ends the pass leaves it so. A list
+/// that another thread changed between two calls is walked from its head again.
 ///
-/// The runs end as [`retype_free`] of each, from the highest down, would leave
-/// them: the contiguous runs that end at the bump frontier roll it back to
-/// the lowest of them, and every other run goes onto the free list. As in
+/// The pass ends as [`retype_free`] of each run, from the highest down, would
+/// leave them: the contiguous runs that end at the bump frontier roll it back to
+/// the lowest of them, whichever calls handed them, and every other run goes onto
+/// the free list. So a call keeps back the contiguous runs it ends with, in
+/// `place`, until a later call shows a gap above them or the pass ends. As in
 /// [`retype_free`], the rollback stops at the first page the runs do not
 /// cover, so a block freed before the call stays on the free list.
 ///
@@ -1375,12 +1396,14 @@ unsafe fn return_cleared(memory: &MemoryObject, offset: u64, need: u64)
 /// exactly once and holding no live kernel object. The caller has zeroed them
 /// all ([`clear_freed`]; § Freed bytes in the module documentation). The runs
 /// ascend and do not overlap, and lie above those of every earlier call with
-/// `place`, which was made for `memory`. The caller holds no lock.
+/// `place`, which was made for `memory`. A pass that answered [`Runs::More`] goes
+/// on to a call that answers [`Runs::Last`], or the runs `place` holds are never
+/// returned. The caller holds no lock.
 #[track_caller]
 pub unsafe fn retype_free_runs(
     memory: &MemoryObject,
     place: &mut FreePlace,
-    produce: impl FnOnce(&mut dyn FnMut(u64, u64)),
+    produce: impl FnOnce(&mut dyn FnMut(u64, u64)) -> Runs,
 )
 {
     let p = PAGE_BYTES;
@@ -1391,12 +1414,12 @@ pub unsafe fn retype_free_runs(
     // SAFETY: lock held; `place` is this allocator's (contract).
     let mut cursor = unsafe { PageCursor::at(alloc, memory, *place) };
     let mut freed: u64 = 0;
-    let mut last_end = 0;
     // The span `[start, end)` of the contiguous runs since the last gap, held
     // off the list until a run past a gap shows it does not end at the bump
-    // frontier: only the span the last run closes can.
-    let mut held: Option<(u64, u64)> = None;
-    produce(&mut |offset, bytes| {
+    // frontier: only the span the pass's last run closes can.
+    let mut held = place.held;
+    let mut last_end = held.map_or(0, |(_, end)| end);
+    let runs = produce(&mut |offset, bytes| {
         // The contract keeps every run inside the region, so neither its end
         // nor the sum of the runs, at most the region's size, saturates.
         let run_end = offset.saturating_add(bytes);
@@ -1409,7 +1432,6 @@ pub unsafe fn retype_free_runs(
             "retype_free_runs: run 0x{offset:x}+0x{bytes:x} is not an ascending page run in range"
         );
         last_end = run_end;
-        freed = freed.saturating_add(bytes);
         match held
         {
             Some((start, end)) if end == offset => held = Some((start, run_end)),
@@ -1421,11 +1443,13 @@ pub unsafe fn retype_free_runs(
                     // page-aligned, ours (the contract above), and above every
                     // span inserted before.
                     unsafe { cursor.insert(alloc, memory, start, span_pages(start, end)) };
+                    freed = freed.saturating_add(end.saturating_sub(start));
                 }
             }
         }
     });
-    if let Some((start, end)) = held
+    if runs == Runs::Last
+        && let Some((start, end)) = held.take()
     {
         // As in retype_free: a span that ends at the bump frontier rolls it
         // back.
@@ -1438,9 +1462,14 @@ pub unsafe fn retype_free_runs(
             // SAFETY: as for the spans inserted above.
             unsafe { cursor.insert(alloc, memory, start, span_pages(start, end)) };
         }
+        freed = freed.saturating_add(end.saturating_sub(start));
     }
     // Before the credit: its drain reset empties the list.
-    *place = cursor.place(alloc);
+    *place = match runs
+    {
+        Runs::More => cursor.place(alloc, held),
+        Runs::Last => FreePlace::new(),
+    };
     credit_freed(memory, freed);
     alloc.unlock();
 }
@@ -1801,7 +1830,12 @@ mod tests
             }
         });
         // SAFETY: as for `free`; the tests hand ascending, disjoint runs.
-        unsafe { retype_free_runs(memory, &mut FreePlace::new(), produce) };
+        unsafe {
+            retype_free_runs(memory, &mut FreePlace::new(), |run| {
+                produce(run);
+                Runs::Last
+            });
+        }
     }
 
     #[test]
@@ -2519,6 +2553,61 @@ mod tests
         assert_eq!(memory.available_bytes.load(Ordering::Acquire), 7 * p);
     }
 
+    // Defect guarded: a pass whose contiguous tail is cut over two calls rolls the
+    // bump frontier back over the last call's runs only, and leaves the earlier
+    // ones a free block below the frontier.
+    #[test]
+    fn contiguous_runs_cut_over_two_calls_roll_the_frontier_back_as_one()
+    {
+        let p = PAGE_SIZE as u64;
+        let (_buf, memory) = host_region(8);
+        for page in 0..5
+        {
+            assert_eq!(retype_allocate(&memory, p), Ok(page * p));
+        }
+        assert_eq!(retype_allocate(&memory, 2 * p), Ok(5 * p));
+        // Pages 0 and 2 stay allocated.
+        let available = memory.available_bytes.load(Ordering::Acquire);
+        let mut place = FreePlace::new();
+        let mut call = |runs: &[(u64, u64)], more: Runs| {
+            for &(offset, bytes) in runs
+            {
+                // SAFETY: as for `free`; no run is longer than a clear may be.
+                unsafe { clear_freed(&memory, offset, bytes) };
+            }
+            // SAFETY: as for `free`; the runs ascend within and across the calls.
+            unsafe {
+                retype_free_runs(&memory, &mut place, |run| {
+                    for &(offset, bytes) in runs
+                    {
+                        run(offset, bytes);
+                    }
+                    more
+                });
+            }
+        };
+        call(&[(p, p), (3 * p, p)], Runs::More);
+        assert_eq!(
+            memory.available_bytes.load(Ordering::Acquire),
+            available + p,
+            "the runs the call ended with are not back yet"
+        );
+        call(&[(4 * p, p)], Runs::More);
+        call(&[(5 * p, 2 * p)], Runs::More);
+        call(&[], Runs::Last);
+        assert_eq!(memory.allocator.bump_offset.load(Ordering::Acquire), 3 * p);
+        assert_eq!(
+            memory.available_bytes.load(Ordering::Acquire),
+            available + 5 * p
+        );
+        assert_eq!(retype_allocate(&memory, p), Ok(p), "the run below the gap");
+        assert_eq!(
+            memory.allocator.page_free_head.load(Ordering::Acquire),
+            FREE_LIST_END,
+            "no other run went onto the free list"
+        );
+    }
+
     // Defect guarded: the rollback over a call's contiguous runs passes the
     // runs and swallows a block freed before the call, which the frontier
     // never covered (rollback does not cascade past the free lists), or a gap
@@ -2575,7 +2664,7 @@ mod tests
             let _guard = retype_allocate(&memory, p).unwrap();
             free(&memory, low, p);
             let mut place = FreePlace::new();
-            let mut part = |first: u64| {
+            let mut part = |first: u64, runs: Runs| {
                 for at in [first, first + 1]
                 {
                     // SAFETY: as for `free`.
@@ -2587,31 +2676,35 @@ mod tests
                     retype_free_runs(&memory, &mut place, |run| {
                         run(span + 2 * first * p, p);
                         run(span + 2 * (first + 1) * p, p);
+                        runs
                     });
                 }
                 place
             };
-            let place = part(0);
-            assert_eq!(place.node, span + 2 * p, "the pass ended on its last run");
+            let place = part(0, Runs::More);
+            assert_eq!(place.node, span, "the call ended on the last run it placed");
+            assert_eq!(place.held, Some((span + 2 * p, span + 3 * p)));
             // SAFETY: the test's own region; one thread.
             let resumed = unsafe { PageCursor::at(&memory.allocator, &memory, place) };
-            assert!(matches!(resumed.prev, PagePrev::InCap(node) if node == span + 2 * p));
+            assert!(matches!(resumed.prev, PagePrev::InCap(node) if node == span));
             if changed
             {
-                // Merges the run the pass ended on away, with the kept page
-                // between the two.
-                free(&memory, span + p, p);
+                // Merges the run the call ended on away, into the block below it.
+                free(&memory, gap, p);
                 // SAFETY: as above.
                 let restarted = unsafe { PageCursor::at(&memory.allocator, &memory, place) };
                 assert!(matches!(restarted.prev, PagePrev::Head));
             }
-            let _ = part(2);
+            let _ = part(2, Runs::Last);
             // Every page of the span back in one block, the gap below it too.
-            for kept in (if changed { 3..8 } else { 1..8 }).step_by(2)
+            for kept in (1..8).step_by(2)
             {
                 free(&memory, span + kept * p, p);
             }
-            free(&memory, gap, p);
+            if !changed
+            {
+                free(&memory, gap, p);
+            }
             assert_eq!(retype_allocate(&memory, 10 * p), Ok(low));
         }
     }

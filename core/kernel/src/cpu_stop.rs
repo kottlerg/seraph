@@ -330,11 +330,13 @@ mod live
     /// answers interrupts.
     ///
     /// # Safety
-    /// The idle thread of `cpu`, whose timer and detector run, with interrupts
-    /// disabled.
+    /// The idle thread of `cpu`, whose start began its timer and its detector, with
+    /// interrupts disabled. Both may be stopped already: the sleep entry calls it
+    /// again once it took a tick that armed the timer after the first call.
     pub unsafe fn silence(cpu: usize)
     {
-        // SAFETY: the timer runs, and interrupts are disabled (contract).
+        // SAFETY: this CPU's timer was initialised, and interrupts are disabled
+        // (contract).
         unsafe { arch::timer::stop_this_cpu() };
         // SAFETY: as above, on a CPU perfmon::arm_this_cpu ran on.
         unsafe { crate::perfmon::disarm_this_cpu() };
@@ -420,7 +422,10 @@ mod live
         unsafe { silence(cpu) };
         // SAFETY: silenced above, interrupts disabled until the halt or the rejoin.
         unsafe { leave(cpu) };
-        // Last, since a start may follow it at once.
+        // The sleep entry that may follow on the boot CPU reaches that CPU's caches
+        // alone.
+        arch::cpu::write_back_caches();
+        // Last, since a start, or the sleep entry, may follow it at once.
         WORD.report(Phase::Left, index);
         // SAFETY: ring 0 / S-mode with interrupts disabled; the CPU is out of the
         // online set, and nothing waits for it.

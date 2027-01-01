@@ -232,8 +232,9 @@ serves one at a time, and gives one up only after 50 s.
   their queues, and goes on answering its service endpoint, on which vfsd bounds its wait ([its
   README](../services/drivers/virtio/blk/README.md) § System Sleep).
 - **`RESUME`** sets the device up from nothing and serves again. After a `SUSPEND` that was refused
-  it only serves, and without a `SUSPEND` before it, it does nothing and succeeds, so devmgr can
-  send it whatever became of the `SUSPEND`.
+  it only serves, unless the refused request left the device down, which it then sets up too, and
+  without a `SUSPEND` before it, it does nothing and succeeds, so devmgr can send it whatever became
+  of the `SUSPEND`.
 
 ### Before the sleep
 
@@ -504,7 +505,8 @@ control method therefore gives no interrupt: acpid logs a warning that names it,
 its device events neither reach pwrmgr nor wake the machine.
 
 **When the firmware offers less.** acpid and the RTC's driver each answer with what they armed.
-pwrmgr refuses a request that asks for a delay when no alarm was set, and a request without one
+pwrmgr refuses a request that asks for a delay when no alarm was set, or when acpid refuses the
+alarm since it holds no event of the fixed hardware the alarm needs, and a request without one
 when neither a button nor a device event was armed, on both architectures: a machine that nothing
 can wake is not put to sleep. The kernel arms no timer of its own as a substitute.
 

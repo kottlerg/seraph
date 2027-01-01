@@ -112,10 +112,10 @@ pub struct EndpointState
     /// The number of cuts that have ended this endpoint's receives
     /// ([`cut_receives`]), modulo 2^32: each receiver that joins the receive
     /// queue records it, so a queued receiver of an earlier round is one whose
-    /// receive has ended, which no call takes and [`wake_ended`] wakes. A receiver
-    /// stays queued through no more of them than there are threads that wake ended
-    /// receivers at work, since each takes every receiver of a round before the one
-    /// it read. Guarded by `lock`.
+    /// receive has ended, which no call takes and [`wake_ended`] wakes. A wake takes a
+    /// batch and may leave the rest to the reaper, so a receiver's round can trail this
+    /// one by many cuts, though by far less than half of the count
+    /// ([`RecvQueue::take_ended`] gives the bound). Guarded by `lock`.
     pub recv_round: u32,
     /// The round for the events that go past threads whose waits are over
     /// ([`pass`](super::pass)), of both queues. Guarded by `lock`.
@@ -364,7 +364,7 @@ unsafe fn let_caller_go(server: *mut ThreadControlBlock, caller: *mut ThreadCont
 /// # Safety
 /// `caller` is a valid TCB whose `sched_lock` is held and whose wait is over. Its
 /// binding is that wait's: it is `Blocked`, or the caller of this is the thread
-/// itself, whose commit wrote it.
+/// itself, which named or committed the wait and so wrote it.
 #[expect(
     clippy::cast_ptr_alignment,
     reason = "the binding of a thread a server has names the server's ThreadControlBlock, which \
@@ -849,7 +849,8 @@ impl QueuedCall
     /// Give the call to `server`, whose wait it has ended: the caller leaves the
     /// send queue, and its wait there, for one at the server. When the timer has
     /// ended the first wait in this same hold, the call goes to the server all the
-    /// same, and its deadline, which has passed, ends the second.
+    /// same, and its deadline, which has passed, ends the second. When a change of
+    /// the thread's fault handler has, its mark ends the second at the commit.
     ///
     /// # Safety
     /// As for [`Self::go_on`], with `state` the endpoint's.

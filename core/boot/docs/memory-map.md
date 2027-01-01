@@ -99,8 +99,9 @@ init (see [process-lifecycle.md](../../../docs/process-lifecycle.md) §"Init rea
 Every other `Loaded` page is permanent: the bootloader's own loaded image
 (firmware-allocated as `EfiLoaderCode` / `EfiLoaderData`; it contains the
 handoff trampoline), the kernel image, the kernel handoff stack with its guard page
-(the stack is kept as the BSP boot stack), and the persistent-store region, which the kernel
-hands init as one Memory capability.
+(the stack is kept as the BSP boot stack), the AP trampoline page, which the kernel keeps to
+start a stopped CPU again and to wake the boot CPU, and which no capability covers, and the
+persistent-store region, which the kernel hands init as one Memory capability.
 
 The scratch allocations the bootloader returns with `FreePages` before
 `ExitBootServices` never reach the final map
@@ -203,7 +204,10 @@ kernel-MMIO regions above it form the direct-map ceiling
 present and the `nokaslr` knob is absent, the base is drawn 1 GiB-aligned in
 the gap between the mode's kernel-half floor and the kernel image (less the
 ceiling and `DIRECT_MAP_GUARD`); otherwise, or when that gap holds fewer than
-two slots, the base is the kernel-half floor. The kernel re-derives the same
+two slots, the base is the kernel-half floor. The draw leaves room as well for the x86-64 sleep
+registers that lie in memory, which the ceiling does not count, when two slots remain with it
+(`boot_protocol::layout::draw_direct_map_base`); past that the kernel drops the sleep record and
+the machine has no sleep. The kernel re-derives the same
 ceiling from the same helper at Phase 3 to guard the mapping, so bootloader
 and kernel cannot disagree. See
 [boot-flow.md](boot-flow.md) step 9 and [initialization.md](../../kernel/docs/initialization.md)

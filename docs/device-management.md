@@ -56,7 +56,7 @@ binding in a running system.
 devmgr receives from init a platform capability set sufficient for
 enumeration and per-driver delegation (MMIO apertures, firmware-table
 Memory caps, the IRQ range, and a full-rights derivation of the root `IoPort` on x86-64 or an
-`SbiControl` derivation narrowed to Reset on RISC-V, the roots staying with init); its
+`SbiControl` derivation narrowed to Reset and Suspend on RISC-V, the roots staying with init); its
 SchedControl band arrives from procmgr via `ProcessInfo`.
 Init exits after bootstrap; devmgr is `restart = never`, `critical = yes`,
 so its death triggers a graceful shutdown rather than re-delegation. The
@@ -561,25 +561,28 @@ for the rest of the boot. While the driver restarts, the DMA thread's `DMA_MAP` 
 until an instance serves again or the driver has failed, and the fault-log thread's take fails. That
 wait has no bound of its own: the control thread, which may first finish a bind pass and its settle,
 waits for no call of the DMA thread's, and each of its steps (a file read, a driver's bootstrap
-rounds, a settle, the replay) ends at a bound. A DMA-thread call that fails
-with `HARDWARE_TIMEOUT` while its instance still reads as serving waits up to `DEATH_REPORT_WAIT` (1
-s) for the watch to report that instance's death, since the call can end before the watch receives
-the death post, and only then decides whether the failure is the call's outcome or the call is made
-again on the restarted instance. An instance that does not answer a call within the answer bound
-(`iommu_labels::IOMMU_ANSWER_TIMEOUT_MS`, 30 s, above every command wait of a request, so a driver
-whose unit stalls answers `HARDWARE_TIMEOUT` first) is destroyed by the thread that made the call,
-as is one whose reply is none the protocol allows: what the call did to the tables is not known, and
-a restart rebuilds them from devmgr's records. A destroy posts no death, so that thread marks the
-client restarting, posts the end to the instance's death watch, and hands it to the control thread,
-which restarts the driver as after a kill. No device but one whose replay is refused loses a mapping
-by it, since the units go on translating through the destroyed instance's tables until the commit.
-An instance that dies after its commit but before devmgr serves it is marked so by its watch, and
-devmgr then marks the client restarting rather than serving it. A boot instance that dies after its
-ready report, before or after its settle ends, is a serving instance that died: devmgr restarts the
-driver before it sets up interrupt remapping or binds a device. A death by a fault or a kill (the
-process's exit reason, as procmgr gives it on devmgr's process handle for the driver,
-`EXIT_FAULT_BASE` and above) is restarted; an exit of its own is the driver's decision to stop
-serving, and devmgr fails closed (below).
+rounds, a settle, the replay) ends at a bound. A DMA-thread call that fails with `HARDWARE_TIMEOUT`
+while its instance still reads as serving waits up to `DEATH_REPORT_WAIT` (1 s) for the watch to
+report that instance's death, since the call can end before the watch receives the death post, and
+only then decides whether the failure is the call's outcome or the call is made again on the
+restarted instance. While a system sleep holds the units that wait has no bound, since the sleep can
+have cost the call its answer: after an aborted sleep the failure is judged as above, and after a
+wake the call is made again on the new instance. An answer that comes meanwhile holds, and is
+recorded as at any other time, so the wake's instance is given what it says. An instance that does
+not answer a call within the answer bound (`iommu_labels::IOMMU_ANSWER_TIMEOUT_MS`, 30 s, above
+every command wait of a request, so a driver whose unit stalls answers `HARDWARE_TIMEOUT` first) is
+destroyed by the thread that made the call, as is one whose reply is none the protocol allows: what
+the call did to the tables is not known, and a restart rebuilds them from devmgr's records. A
+destroy posts no death, so that thread marks the client restarting, posts the end to the instance's
+death watch, and hands it to the control thread, which restarts the driver as after a kill. No
+device but one whose replay is refused loses a mapping by it, since the units go on translating
+through the destroyed instance's tables until the commit. An instance that dies after its commit but
+before devmgr serves it is marked so by its watch, and devmgr then marks the client restarting
+rather than serving it. A boot instance that dies after its ready report, before or after its settle
+ends, is a serving instance that died: devmgr restarts the driver before it sets up interrupt
+remapping or binds a device. A death by a fault or a kill (the process's exit reason, as procmgr
+gives it on devmgr's process handle for the driver, `EXIT_FAULT_BASE` and above) is restarted; an
+exit of its own is the driver's decision to stop serving, and devmgr fails closed (below).
 
 **Attempt.** The control thread restarts the driver in a settle batch of its own. Each attempt is
 charged to the driver's restart budget (`RESTART_BURST` in `RESTART_WINDOW_NS`,
@@ -725,7 +728,10 @@ saved clear, and no status register is written.
 4. **The IOMMU.** Turn on the bus mastering of a RISC-V IOMMU's function and of the bridges above
    it, and start the IOMMU driver. Once it has committed, or there is no IOMMU, or devmgr has failed
    closed and withdrawn every confined device, the drivers of the removed functions are withdrawn,
-   and then the bridges get their saved bus mastering back.
+   and then the bridges get their saved bus mastering back. No start of a driver of a removed
+   function that was pending is made. Its record is removed once the withdrawal is over, and behind
+   a hotplug slot the pages of its BARs return to the slot's windows
+   ([services/devmgr/docs/hotplug.md](../services/devmgr/docs/hotplug.md#removal) § Removal).
 5. **The kept drivers.** A function gets its saved bus mastering back before its driver is resumed.
    One that was confined before the sleep and is not confined again is refused, under either value
    of `dma-confinement`.

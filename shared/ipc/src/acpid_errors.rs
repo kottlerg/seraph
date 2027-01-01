@@ -19,3 +19,7 @@ pub const SUPERSEDED: u64 = 5;
 /// A [`super::acpid_labels::SLEEP_PREPARE`] refused since an event wants the
 /// machine awake.
 pub const EVENT_PENDING: u64 = 6;
+/// A [`super::acpid_labels::SLEEP_PREPARE`] whose sources name the clock's
+/// alarm, refused since the alarm wakes the machine through the fixed
+/// hardware's RTC event, and acpid holds no such event.
+pub const ALARM_NOT_ARMED: u64 = 7;

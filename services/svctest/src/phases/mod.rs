@@ -50,12 +50,16 @@
 //! 12. [`swap`] after every phase that uses the `memhog` fixture ([`svcmgr`],
 //!     [`oom`], [`timed`], [`logd_restart`]): it holds the level at `CRITICAL` while it
 //!     restores chunks from the restore headroom, which on a slow host outlasts
-//!     oomd's grace. oomd then stops memhog, and svcmgr's restart of it, made
-//!     while the level still reads `CRITICAL`, fails, which leaves memhog down
-//!     with its endpoint still published.
+//!     oomd's grace. oomd then stops memhog, which charges memhog's restart
+//!     budget, and svcmgr's restart of it, refused while the level reads
+//!     `CRITICAL`, waits for memory and is retried
+//!     (services/svcmgr/docs/restart-protocol.md § Decision tree): a phase that
+//!     used memhog next could find no instance yet, or the budget spent.
 //! 13. [`swapd`] after [`swap`], [`swap_client`] and [`swap_raw`]: it reuses
-//!     their fixture and hog, and kills swapd, which no phase after it needs
-//!     for a restore.
+//!     their fixture and hog, and kills swapd. It waits until swapd's next
+//!     instance has registered its slots, since [`swap_commit`], [`swap_sleep`]
+//!     and [`system_sleep`] after it need a swap service that writes chunks to
+//!     disk and restores them.
 //! 14. [`swap_commit`] after [`swapd`]: its allowance is derived from the
 //!     slots the swap service registered, and its write parts, in its two
 //!     phases, need a swap service that writes chunks to disk.
@@ -64,8 +68,8 @@
 //!     the run before any of them when the image disagrees with it.
 //! 16. [`crashd_hold`] after [`swap_commit`]: two of its phases
 //!     fill memory until memmgr declines a fault crashd holds, so oomd stops
-//!     the `memhog` fixture, whose restart while the level reads `CRITICAL`
-//!     fails, as in item 12.
+//!     the `memhog` fixture, whose restart waits for memory and is charged to
+//!     its budget, as in item 12.
 //! 17. [`memory_objects::early`] right after [`memmgr`]'s phases: it seals
 //!     one contiguous grant of 32,768 pages, a run the pool holds at the
 //!     default memory size only before the later phases leave its free

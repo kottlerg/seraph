@@ -396,6 +396,10 @@ pub enum SyscallError
     /// asked for is undone).
     /// `SYS_CAP_REVOKE` also returns it while it has more to do, and the caller
     /// makes the call again.
+    /// `SYS_SYSTEM_SLEEP` also returns it when the machine did not sleep because
+    /// a CPU did not stop in time, or because a device interrupt is pending or
+    /// owes its acknowledgement; the caller lets that be served before it asks
+    /// again.
     Interrupted = -16,
     /// A structural per-object ceiling was reached (e.g. a `CSpace`'s
     /// directory is full, or the object a new capability or a retype would
@@ -2457,7 +2461,9 @@ takes effect immediately:
 - A **Blocked / Stopped / Created** thread observes the new affinity on
   its next enqueue (a wake, its `SYS_THREAD_START`, or the release of a hold).
 
-If `cpu_id` names an offline CPU, the call fails with `InvalidArgument`.
+If `cpu_id` is at or past the CPU count, and is not `AFFINITY_ANY`, the call fails with
+`InvalidArgument`. A CPU that is stopped (§ `SYS_SYSTEM_INFO`, `CpuStop`) is accepted: a thread
+pinned to one runs when that CPU is started again ([cpu-stop.md](cpu-stop.md)).
 
 The call writes `cpu_affinity`, reads the target's `resident_cpu` and `state`, and performs the
 migration under the target's `sched_lock`, so the decision cannot race another CPU's scheduler
@@ -2469,7 +2475,7 @@ returns.
 **Capability requirement:** `thread_cap` MUST have Control rights.
 
 **Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Control),
-`InvalidArgument` (CPU offline or out of range).
+`InvalidArgument` (`cpu_id` at or past the CPU count).
 
 ---
 
@@ -2805,17 +2811,18 @@ thread's `sched_lock`; fault delivery reads them once under the same lock and pi
 until the faulting thread parks, so a concurrent rebind or unbind neither pairs one binding's
 endpoint with another's badge nor frees the endpoint mid-delivery, and a delivery that finds the
 binding cleared leaves the fault unhandled (the thread is killed, or a restartable syscall's copy
-fault fails the syscall with `InvalidAddress`, § Restartable Syscalls, or, for the upcall class,
-the upcall is dropped and the thread continues)
+fault fails the syscall with `InvalidAddress`, § Restartable Syscalls, or, for the upcall class, the
+upcall is dropped and the thread continues)
 ([capability-internals.md](capability-internals.md#kernel-object-reference-counting) § Kernel Object
-Reference Counting). A change of a class's binding (an unbind, or a bind to another
-endpoint or with another badge) cancels the fault delivery of that class in flight through the
-binding it replaces, unless a
-reply or another cancellation claimed it first: a queued fault message is withdrawn, a handler that
-received it finds no pending reply (`SYS_IPC_REPLY` fails with `InvalidCapability`), and the
-faulting thread delivers the fault again under the binding current when it next runs, the fault
-being unhandled when none is bound. The call returns once the delivery is cancelled, waiting, with
-interrupts enabled, for a faulting thread that read the old binding to commit its park. A bind to
+Reference Counting). A change of a class's binding (an unbind, or a bind to another endpoint or with
+another badge) cancels the fault delivery of that class in flight through the binding it replaces,
+unless a reply or another cancellation claimed it first: a queued fault message is withdrawn, a
+handler that received it finds no pending reply (`SYS_IPC_REPLY` fails with `InvalidCapability`),
+and the faulting thread delivers the fault again under the binding current when it next runs, the
+fault being unhandled when none is bound. The call does not wait for the faulting thread. A delivery
+that waits for its handler is cancelled before the call returns. One whose thread has read the old
+binding and not yet blocked is cancelled before the old handler can answer it: that handler may
+still receive the message after the call returns, and its reply too finds nothing pending. A bind to
 the same endpoint with the same badge cancels nothing (see
 [fault-handling.md](../../../docs/fault-handling.md) § Delivery, Resume, and Kill). Binding requires
 only a valid `Endpoint` cap — `Control` on the thread is the authority; the endpoint cap names where
@@ -2923,11 +2930,8 @@ Block the calling thread for a bounded duration. The timer wakes it at the deadl
 |---|---|---|
 | 0 | `ms` | Sleep duration in milliseconds; `0` returns immediately |
 
-**Return:** `rax`/`a0`: 0 on wake, and also 0 at once, without sleeping, when a
-pending coalesced wake refuses the park (see
-[thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § `sys_thread_sleep` and the
-Plain-Sleep Path), so a caller that needs the full duration re-checks elapsed time;
-`SyscallError` on failure.
+**Return:** `rax`/`a0`: 0 when the timer ended the sleep at its deadline, or at once when `ms` is 0;
+`SyscallError` on failure. A sleep that ends early returns `Interrupted`.
 
 No capability is required — this syscall acts on the calling thread implicitly.
 

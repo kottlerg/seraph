@@ -478,12 +478,12 @@ responsibilities are:
   owner of the phase ([docs/power-management.md](../../../docs/power-management.md#devices) §
   Devices). `PHASE_QUERY` (right 7 of the registry's client kind) gates that label and no other:
   init mints it for vfsd and procmgr, and svcmgr for itself and for the seed-only name
-  `devmgr.phase`, which sessiond and crashd seed. The control thread
-  records the opening before the phase's first step acts on a driver, and the end with its last, in
-  the registry's state (`firmware::phase::Record`), and a worker answers from that record, so the
-  answer comes during the phase too and waits for nothing, and takes no slot of devmgr's `CSpace`
-  (`firmware::headroom::registry_takes_slots`). vfsd asks it before it takes a silent filesystem
-  driver for a failed one
+  `devmgr.phase`, which sessiond and crashd seed. The control thread records the opening before the
+  phase's first step acts on a driver, and the end with its last, or, when the root disk was lost,
+  once the disks still suspended are resumed, in the registry's state (`firmware::phase::Record`),
+  and a worker answers from that record, so the answer comes during the phase too and waits for
+  nothing, and takes no slot of devmgr's `CSpace` (`firmware::headroom::registry_takes_slots`). vfsd
+  asks it before it takes a silent filesystem driver for a failed one
   ([namespace-composition.md](../../vfsd/docs/namespace-composition.md#a-held-disk) § A held disk).
   The handler logs nothing.
 
@@ -912,13 +912,14 @@ table cannot record the range ([`docs/hotplug.md`](hotplug.md#removal) § Remova
 over the driver is held in `firmware::withdrawal::Withdrawals`, and nothing else acts on its
 device:
 
-- the record stays bound, so no pass binds it, and the driver's restart waits for the end
-  (§ Driver Restart);
-- the removal of a hotplug slot's functions, and a step of a system sleep that suspends a kept
-  driver or confirms the devices quiet, take a proof from that type that no withdrawal they concern
-  is under way (`Clear`). acpid's eject and the sleep's step wait for it for at most
-  `WITHDRAWAL_WAIT` ([docs/limits.md](../../../docs/limits.md)); past it the request is refused and
-  the withdrawal goes on.
+- the record stays bound, or leaving when its slot is being emptied or its function is gone, so no
+  pass binds it, and the driver's restart waits for the end (§ Driver Restart);
+- the removal of a hotplug slot's functions, or of one a wake found gone, and a step of a system
+  sleep that suspends a kept driver or confirms the devices quiet, take a proof from that type that
+  no withdrawal they concern is under way (`Clear`). acpid's eject and the sleep's step wait for it
+  for at most `WITHDRAWAL_WAIT` ([docs/limits.md](../../../docs/limits.md)); past it the request is
+  refused and the withdrawal goes on. A device phase that opens while an eject waits refuses it at
+  once, since no removal goes on in the phase.
 
 Nothing waits for the ends of a driver's endpoints: a holder of a SEND reaches no device through it,
 and the driver that received on it is gone.
@@ -1139,8 +1140,9 @@ retried is `read_retryable` in `services/devmgr/src/decls.rs`.
   driver waits for its settle, and its instance is served at the class's next ordinal.
 - **The record.** A start's record is bound at its first refused create, so no drivers-directory,
   `BIND_DRIVERS` or hotplug pass takes it while its retry is pending; a restart's is bound
-  throughout. A retry whose record was removed meanwhile (a hotplug removal) is not made, its read
-  of the index included, and its caps are released. Once the retries are given up the record stays
+  throughout. A retry whose record was removed meanwhile, or is leaving (a hotplug removal, or a
+  function a wake found gone), is not made, its read of the index included, and its caps are
+  released. Once the retries are given up the record stays
   bound with no driver. A pass whose read of the index was refused leaves its records unbound
   meanwhile, for it or any pass to bind, and once its retries are given up no driver of the
   directory is read. An entry whose walk, or whose read by procmgr, a pass could not complete for

@@ -94,16 +94,9 @@ pub fn register_regions(
     dm_base: u64,
 ) -> impl Iterator<Item = (u64, u64)> + Clone + use<>
 {
-    let usable = record.is_present() && record.check(map, core::iter::empty()).is_ok();
-    let width = record.control_width();
-    [record.control, record.control_b, record.status]
-        .into_iter()
-        .filter(move |register| {
-            usable
-                && register.space == SLEEP_SPACE_MEMORY
-                && fits_direct_map(register.address, dm_base)
-        })
-        .map(move |register| (register.address, width))
+    record
+        .memory_registers(map)
+        .filter(move |&(address, _)| fits_direct_map(address, dm_base))
 }
 
 /// Phase 6: accept `record` when `SleepRegisters::check` passes it against the
@@ -336,15 +329,6 @@ unsafe fn set_waking_vector(vector: u32)
     }
 }
 
-/// Write every dirty cache line back to memory, which alone keeps its contents
-/// over the sleep.
-#[cfg(not(test))]
-fn write_back_caches()
-{
-    // SAFETY: ring 0; `wbinvd` changes no memory another agent sees.
-    unsafe { core::arch::asm!("wbinvd", options(nostack, preserves_flags)) };
-}
-
 /// Read the 16-bit register at port `port`.
 ///
 /// # Safety
@@ -472,7 +456,7 @@ unsafe fn enter_fixed(operand: Operand) -> SyscallError
         // SAFETY: an accepted PM1x_CNT register; SLP_EN is clear.
         unsafe { write_pm1(port, selected) };
     }
-    write_back_caches();
+    super::cpu::write_back_caches();
     let error = if super::interrupts::device_interrupt_pending()
     {
         SyscallError::Interrupted
@@ -506,7 +490,7 @@ unsafe fn enter_reduced(operand: Operand) -> SyscallError
     let registers = registers();
     // SAFETY: the accepted status register (contract).
     unsafe { write_reduced(registers.status, REDUCED_WAKE_STATUS) };
-    write_back_caches();
+    super::cpu::write_back_caches();
     if super::interrupts::device_interrupt_pending()
     {
         return SyscallError::Interrupted;

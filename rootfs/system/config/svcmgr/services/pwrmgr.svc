@@ -26,9 +26,11 @@
 #     before pwrmgr because of this seed.
 #   * logd.flush — the LOG_FLUSH_AUTHORITY-tokened SEND on the master log
 #     endpoint, which svcmgr mints itself; pwrmgr waits on logd's flush
-#     barrier before every power-off and reset, so the lines logged before it
-#     reach the serial console (services/logd/docs/ipc-interface.md § Flush
-#     barrier). acpid's and crashd's recipes seed it too.
+#     barrier before every sleep, power-off and reset, so the lines logged
+#     before it reach the serial console (services/logd/docs/ipc-interface.md
+#     § Flush barrier), except before the power-off after devices that do not
+#     come back from a sleep, which is made without the flush since the
+#     console can be down. acpid's and crashd's recipes seed it too.
 #   * sessiond.shutdown — the SEND on sessiond's shutdown endpoint carrying
 #     SHUTDOWN_AUTHORITY; before a requested power-off or reset pwrmgr calls
 #     END_SESSIONS through it, so every operator session ends, within
@@ -44,7 +46,8 @@
 #   * devmgr.sleep — the SEND on devmgr's registry carrying SLEEP_AUTHORITY
 #     alone, through which pwrmgr takes every driver and device into a sleep
 #     and back out of it, one step at a time (docs/power-management.md
-#     § Devices). No other recipe but svctest's seeds it.
+#     § Devices). Beside pwrmgr's recipes, svctest's and that of its
+#     device-sleep role (tests/device-sleep.svc) seed it, and no other.
 # x86-64 uses no devmgr.shutdown and deletes it. devmgr is the hardware
 # authority and acpid holds the ACPI registers; on x86-64 pwrmgr also holds a
 # derivation from acpid's QUERY_SLEEP of its capability over PM1a_CNT, or

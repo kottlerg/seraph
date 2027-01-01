@@ -23,13 +23,15 @@
 //! may lack as many lines as there are torn ones between its markers
 //! ([`take_torn_lines`]). A line that is absent beyond those, or torn anywhere
 //! else, leaves its block incomplete, and so does a marker torn within its own
-//! bytes.
+//! bytes. The kernel's own lines are read the same way ([`KernelLines`]): a value
+//! of its decline line or register dump that lies in such a span, or that a torn
+//! line there may have held, is held against no block.
 //!
 //! A block may be incomplete when svctest's own log line says that it did not
 //! check it (`crash_report::UNCHECKED_TAG`), since logd's restart took so long
 //! that crashd's bounds passed (services/svctest/README.md). The phase that wrote
 //! the line had measured the times, and the block then holds what crashd sent
-//! until it gave up. Two phases write the line ([`UNCHECKED_PHASES`]), each once
+//! until it gave up. Three phases write the line ([`UNCHECKED_PHASES`]), each once
 //! at the most, and a log with another of them fails. crashd sends a block's
 //! lines in order and stops at the first the log does not take, so such a block
 //! is excused its last lines and nothing else
@@ -65,7 +67,7 @@ const SVCTEST: &str = "svctest";
 
 /// The svctest phases that write that line, each about the one report it reads
 /// (`services/svctest/src/phases/crash_block.rs`).
-const UNCHECKED_PHASES: [&str; 2] = ["logd_restart", "logd_crash_block"];
+const UNCHECKED_PHASES: [&str; 3] = ["logd_reserve", "logd_restart", "logd_crash_block"];
 
 /// The kernel's decline line, up to its reason
 /// (`report_user_kill` in `core/kernel/src/ipc/fault.rs`).
@@ -115,20 +117,6 @@ fn unchecked_reports(log: &str) -> Result<BTreeMap<&'static str, Option<u64>>>
     Ok(reports)
 }
 
-/// The tid of each of the kernel's `fault unhandled` decline lines, by the
-/// decline reason it prints.
-fn declined_tids(log: &str) -> HashMap<u64, u64>
-{
-    log.lines()
-        .filter_map(|line| {
-            let (_, after) = line.split_once(DECLINE_TAG)?;
-            let hex: String = after.chars().take_while(char::is_ascii_hexdigit).collect();
-            let reason = u64::from_str_radix(&hex, 16).ok()?;
-            Some((reason, number_after(line, "tid=")?))
-        })
-        .collect()
-}
-
 /// The decimal number directly after `tag` in `line`.
 fn number_after(line: &str, tag: &str) -> Option<u64>
 {
@@ -137,24 +125,100 @@ fn number_after(line: &str, tag: &str) -> Option<u64>
     digits.parse().ok()
 }
 
-/// The register `name` of the kernel's `USERSPACE FAULT` dump of thread
-/// `tid`: the first `<name>=0x…` word in the lines after the dump's header,
-/// up to the next header (`report_user_kill`'s register dump, printed for a
-/// thread the kernel kills on a declined fault).
-fn dumped_register(log: &str, tid: u64, name: &str) -> Option<u64>
+/// What the kernel's lines say of a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Said
 {
-    let token = format!(" {name}=0x");
-    let mut lines = log.lines();
-    lines.find(|line| number_after(line, DUMP_TAG) == Some(tid))?;
-    for line in lines.take_while(|line| !line.contains(DUMP_TAG))
+    /// The value they hold, if one is read.
+    value: Option<u64>,
+    /// Whether the value, or that there is none, is known: no line it was read
+    /// from, or may be missing from, lies in a closed stall span.
+    sure: bool,
+}
+
+/// The lines of a log, as the kernel's facts are read from them.
+struct KernelLines<'a>
+{
+    /// Each line, and what it is when it lies in a closed stall span.
+    lines: Vec<(&'a str, Option<StallLine>)>,
+    /// Whether a line of such a span is torn, so that one of the kernel's may be
+    /// in none whole.
+    torn: bool,
+}
+
+impl<'a> KernelLines<'a>
+{
+    fn of(log: &'a str) -> Self
     {
-        if let Some((_, after)) = line.split_once(token.as_str())
-        {
-            let hex: String = after.chars().take_while(char::is_ascii_hexdigit).collect();
-            return u64::from_str_radix(&hex, 16).ok();
+        let stalled = stall_lines(log);
+        Self {
+            lines: (1usize..)
+                .zip(log.lines())
+                .map(|(number, line)| (line, stalled.get(&number).copied()))
+                .collect(),
+            torn: stalled.values().any(|kind| *kind == StallLine::Broken),
         }
     }
-    None
+
+    /// The best of what was read: a sure value, else a doubtful one, else none,
+    /// which is sure only where no torn line can have held it.
+    fn best(&self, mut read: impl Iterator<Item = Said>) -> Said
+    {
+        let mut doubtful = None;
+        read.find(|said| {
+            doubtful = doubtful.or(Some(*said).filter(|said| !said.sure));
+            said.sure
+        })
+        .or(doubtful)
+        .unwrap_or(Said {
+            value: None,
+            sure: !self.torn,
+        })
+    }
+
+    /// The tid the kernel's `fault unhandled` decline line of `reason` names.
+    fn declined_tid(&self, reason: u64) -> Said
+    {
+        self.best(self.lines.iter().filter_map(|(line, stalled)| {
+            let (_, after) = line.split_once(DECLINE_TAG)?;
+            let hex: String = after.chars().take_while(char::is_ascii_hexdigit).collect();
+            let own = u64::from_str_radix(&hex, 16).ok()? == reason;
+            Some(Said {
+                value: Some(number_after(line, "tid=").filter(|_| own)?),
+                sure: stalled.is_none(),
+            })
+        }))
+    }
+
+    /// The register `name` of the kernel's `USERSPACE FAULT` dump of thread
+    /// `tid`: the first `<name>=0x…` word in the lines after the dump's
+    /// header, up to the next header (`report_user_kill`'s register dump,
+    /// printed for a thread the kernel kills on a declined fault). It is sure
+    /// when no line from the header to the word lies in a closed stall span.
+    fn dumped_register(&self, tid: u64, name: &str) -> Said
+    {
+        let token = format!(" {name}=0x");
+        let headers = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, (line, _))| number_after(line, DUMP_TAG) == Some(tid));
+        self.best(headers.map(|(at, (_, stalled))| {
+            let mut sure = stalled.is_none();
+            let after = self.lines.iter().skip(at.saturating_add(1));
+            for (line, stalled) in after.take_while(|(line, _)| !line.contains(DUMP_TAG))
+            {
+                sure &= stalled.is_none();
+                if let Some((_, after)) = line.split_once(token.as_str())
+                {
+                    let hex: String = after.chars().take_while(char::is_ascii_hexdigit).collect();
+                    let value = u64::from_str_radix(&hex, 16).ok();
+                    return Said { value, sure };
+                }
+            }
+            Said { value: None, sure }
+        }))
+    }
 }
 
 /// How far the field `key` of `block` is `wanted`.
@@ -236,9 +300,9 @@ fn matches_fixture(
 /// prints, so the block read the thread that faulted. A `vm` block's `addr`,
 /// the fault message's address, must also be the faulting address that dump
 /// prints (`cr2` on x86-64, `stval` on RISC-V), so the dump names the access
-/// that faulted. A value that is in no
-/// whole line, for a tear, is not compared.
-fn check_fixture_block(block: &Block, thread: &str, log: &str) -> Result<()>
+/// that faulted. A value that is in no whole line, for a tear, of the block's or
+/// of the kernel's, is not compared.
+fn check_fixture_block(block: &Block, thread: &str, kernel: &KernelLines<'_>) -> Result<()>
 {
     let id = block.id;
     // A value the kernel's bytes may have changed says nothing.
@@ -247,6 +311,9 @@ fn check_fixture_block(block: &Block, thread: &str, log: &str) -> Result<()>
     let differ = |ours: Option<u64>, other: Option<u64>| {
         (ours.is_some() || block.may_lack() == 0) && (ours.is_none() || ours != other)
     };
+    // Whether the kernel's value says that the block's is wrong.
+    let refutes =
+        |said: Said, ours: Option<u64>| differ(ours, said.value) && (said.sure || ours.is_none());
     let status = matches(
         block,
         "status",
@@ -262,16 +329,29 @@ fn check_fixture_block(block: &Block, thread: &str, log: &str) -> Result<()>
     {
         bail!("{FIXTURE}'s block {id:016x}: the walk does not start at the instruction pointer");
     }
-    let Some(&tid) = declined_tids(log).get(&id)
+    let declined = kernel.declined_tid(id);
+    let Some(tid) = declined.value
     else
     {
-        bail!("no kernel decline line carries {FIXTURE}'s block id {id:016x}");
+        if declined.sure
+        {
+            bail!("no kernel decline line carries {FIXTURE}'s block id {id:016x}");
+        }
+        // A torn line may have held it, and nothing else names the dump.
+        return Ok(());
+    };
+    let dumped_register = |name: &str| {
+        let said = kernel.dumped_register(tid, name);
+        Said {
+            sure: said.sure && declined.sure,
+            ..said
+        }
     };
     // The kernel's dump tells the architecture when no sure value does.
     let riscv = match block.get("arch").filter(|_| !block.is_doubtful("arch"))
     {
         Some(arch) => arch == "riscv64",
-        None => dumped_register(log, tid, "stval").is_some(),
+        None => dumped_register("stval").value.is_some(),
     };
     let (sp, fault_addr) = if riscv
     {
@@ -282,9 +362,10 @@ fn check_fixture_block(block: &Block, thread: &str, log: &str) -> Result<()>
         ("rsp", "cr2")
     };
     let reported = sure(&format!("reg.{sp}"));
-    let dumped = dumped_register(log, tid, sp);
-    if differ(reported, dumped)
+    let dumped = dumped_register(sp);
+    if refutes(dumped, reported)
     {
+        let dumped = dumped.value;
         bail!(
             "{FIXTURE}'s block {id:016x}: its {sp} {reported:x?} is not the {dumped:x?} the \
              kernel dumped for the declined thread {tid}"
@@ -293,9 +374,10 @@ fn check_fixture_block(block: &Block, thread: &str, log: &str) -> Result<()>
     if block.get("kind") == Some("vm")
     {
         let reported = sure("addr");
-        let dumped = dumped_register(log, tid, fault_addr);
-        if differ(reported, dumped)
+        let dumped = dumped_register(fault_addr);
+        if refutes(dumped, reported)
         {
+            let dumped = dumped.value;
             bail!(
                 "{FIXTURE}'s block {id:016x}: its addr {reported:x?} is not the \
                  {fault_addr} {dumped:x?} the kernel dumped for the declined thread {tid}"
@@ -660,6 +742,7 @@ pub(crate) fn check_log(log: &str, expect: CrashReportExpect) -> Result<Summary>
         CrashReportExpect::Reports =>
         {
             let names = &reclaimed_names(log);
+            let kernel = &KernelLines::of(log);
             let mut found: Vec<u64> = Vec::new();
             for (kind, thread) in FIXTURE_BLOCKS
             {
@@ -673,13 +756,13 @@ pub(crate) fn check_log(log: &str, expect: CrashReportExpect) -> Result<Summary>
                 };
                 if let Some(block) = matching(Match::Is).next()
                 {
-                    check_fixture_block(block, thread, log)?;
+                    check_fixture_block(block, thread, kernel)?;
                     found.push(block.id);
                     continue;
                 }
                 let block = matching(Match::MayBe)
                     .filter(|b| !found.contains(&b.id))
-                    .find(|b| check_fixture_block(b, thread, log).is_ok())
+                    .find(|b| check_fixture_block(b, thread, kernel).is_ok())
                     .with_context(|| {
                         format!("no `{kind}` report block of a `{thread}` thread of {FIXTURE}")
                     })?;
@@ -959,14 +1042,22 @@ mod tests
     }
 
     // Defect caught: a report crashd gave up partway within a slow restart of
-    // logd, which the svctest phase accepts, failing the boot as incomplete.
+    // logd, which the svctest phase accepts, failing the boot as incomplete: each
+    // phase that ends logd with a report under way may leave one.
     #[test]
     fn an_incomplete_block_svctest_did_not_check_passes_and_is_noted()
     {
-        let log = log_cut_after(12, &unchecked_line("svctest", 0xdd));
-        let summary = check_log(&log, CrashReportExpect::Reports).unwrap();
-        assert_eq!(summary.blocks, 4);
-        assert!(summary.note().unwrap().contains("00000000000000dd"));
+        for phase in ["logd_reserve", "logd_restart", "logd_crash_block"]
+        {
+            let said = unchecked_line_of("svctest", phase, "00000000000000dd");
+            let summary = check_log(&log_cut_after(12, &said), CrashReportExpect::Reports).unwrap();
+            assert_eq!(summary.blocks, 4);
+            let note = summary.note().unwrap();
+            assert!(
+                note.contains(&format!("00000000000000dd ({phase})")),
+                "{note}"
+            );
+        }
     }
 
     // Defect caught: a line the kernel's direct write tore within a report crashd
@@ -1524,6 +1615,63 @@ mod tests
                     check_log(&log, CrashReportExpect::Reports)
                         .unwrap_or_else(|e| panic!("{arch:?} round {round}: {e}\n{log}"));
                 }
+            }
+        }
+    }
+
+    // Defect caught: a fixture's whole block refused for how userspace's bytes
+    // fell among the kernel's decline line and register dump of its thread. The
+    // orders are drawn from a fixed seed; only the block's markers stay whole.
+    #[test]
+    fn no_order_of_the_writers_bytes_in_the_kernels_lines_fails_a_whole_block()
+    {
+        let mut draw = drawing();
+        for arch in [Arch::X86_64, Arch::Riscv64]
+        {
+            let regs = vec![7; arch.register_names().len()];
+            let log = fixture_reports_of(arch, &regs).replace("[2.5]", "[  366.185738] NOTICE");
+            let (begin, rest) = log.split_once("\r\n").unwrap();
+            let (fields, rest) = rest.split_at(
+                rest.find("[  366.185738] NOTICE [crashd] CRASH-END")
+                    .unwrap(),
+            );
+            let (end, rest) = rest.split_once("\r\n").unwrap();
+            let (kernels, rest) = rest.split_at(rest.find("[2.6] [logd] reclaim").unwrap());
+            for round in 0..2000
+            {
+                let (torn, left) = merged(fields, kernels, &mut draw);
+                let log = format!(
+                    "{}{rest}",
+                    spanned(&format!("{begin}\r\n{torn}{end}\r\n{left}\r\n"))
+                );
+                check_log(&log, CrashReportExpect::Reports)
+                    .unwrap_or_else(|e| panic!("{arch:?} round {round}: {e}\n{log}"));
+            }
+        }
+    }
+
+    // Defect caught: the exemption of the kernel's lines taken outside a stall
+    // span, or where no tear touched a line.
+    #[test]
+    fn the_kernels_lines_outside_a_stall_span_are_held_against_the_block()
+    {
+        let mut regs = [0u64; 21];
+        regs[RSP] = 0x7fff_f000;
+        let log = fixture_reports(&regs);
+        let wrong = log.replace("  rsp=0x000000007fff", "  rsp=0x000000006fff");
+        let undeclined = log.replace("handler declined", "no handler");
+        assert_ne!(wrong, log);
+        assert_ne!(undeclined, log);
+        let whole = spanned("[  369.200000] INFO   [svctest] a line\r\n");
+        for (log, why) in [
+            (wrong, "is not the"),
+            (undeclined, "no kernel decline line"),
+        ]
+        {
+            for log in [log.clone(), format!("{log}{whole}")]
+            {
+                let err = check_log(&log, CrashReportExpect::Reports).unwrap_err();
+                assert!(format!("{err}").contains(why), "{err}");
             }
         }
     }

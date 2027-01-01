@@ -256,7 +256,8 @@ pub fn same_driver(
 /// made: the record is still bound, by `pci` for a PCI record and by
 /// `platform`, the platform records' states in record order, for a platform
 /// record. A record removed while its start was pending (a hotplug removal), or
-/// whose slot is being emptied, is not, nor one another function has taken over
+/// whose slot is being emptied or whose function a wake found gone
+/// ([`RecordState::Leaving`]), is not, nor one another function has taken over
 /// since, so no step of the start, the read of the drivers directory's index
 /// first, is made for it.
 #[must_use]

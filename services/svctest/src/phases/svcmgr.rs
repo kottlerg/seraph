@@ -547,10 +547,12 @@ pub(super) fn probe_restarted(fixture: u64, phase: &str, what: &str) -> u64
     let progress = Progress::start();
     loop
     {
-        let left = progress.left_ms();
-        assert!(left > 0, "{phase}: {what}: no instance answered");
+        assert!(
+            Instant::now() < progress.deadline(),
+            "{phase}: {what}: no instance answered"
+        );
         // SAFETY: ipc_buf is the registered IPC buffer.
-        match unsafe { ipc::ipc_call_timeout(fixture, &msg, ipc_buf, left) }
+        match unsafe { ipc::ipc_call_timeout(fixture, &msg, ipc_buf, progress.left_ms()) }
         {
             Ok(reply) =>
             {

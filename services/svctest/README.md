@@ -379,8 +379,9 @@ services/svctest/
         │                      #   holds the read has it read again; a timed started
         │                      #   after the RTC driver's restart serves the wall clock; the
         │                      #   RTC driver's create refused under memory pressure, retried
-        ├── fair_load.rs       # timed and logd calls with no load, then under seven CPU-bound
-        │                      #   fair threads of svctest (nine timed calls in ten within
+        ├── fair_load.rs       # timed and logd calls with no load, then timed's alone, no log
+        │                      #   line between them, under seven CPU-bound fair threads of
+        │                      #   svctest (nine timed calls in ten within
         │                      #   2 ms, each the kernel delayed holding at most a turn and
         │                      #   a quarter of each spinner beside the probe in spinner
         │                      #   time, 25 ms at 2 CPUs or more, the median within 10
@@ -572,17 +573,17 @@ The wait fails once none has come for 30 s, or once 300 s have passed whatever t
 which ends a wait beside a component that logs without end. Work that may log nothing for longer has
 a longer silence: 60 s for oomd's stops and the boot servers' starts, for logdisk's writes and
 restart, and for a round of `devmgr_sleep`'s files, 60 s to 120 s for what memmgr, swapd or a
-filesystem driver gives back, evicts or writes, and 90 s for devmgr's retries of a driver's create.
-A wait that is one call to a service, such as that of `timed_rtc_restart` for the restarted timed,
-ends only at the 300 s when the service stays down. In the critical window of `logd_reserve` svctest
-reads no progress: the wait ends on what svcmgr and procmgr do ([Capabilities](#capabilities),
-`caps[6]`), and after the 300 s when they do nothing. A phase that compares memmgr's totals, which
-other processes move too, runs several windows, and one ends without a match once the runs it gave
-back have left memmgr's deferred list and the totals still differ. A child of svctest that waits for
-a count has no history to read, and only the count's steps. A wait on one step of a child has a
-bound of its own, and so have a time a phase judges and each wait this document gives a time for. A
-process whose recipe seeds no `logd.query`, or that has not armed it (`progress::arm`), would see no
-step, so such a wait fails there at once and says so.
+filesystem driver gives back, evicts or writes, and 90 s for devmgr's restart of a driver, with its
+retries. A wait that is one call to a service, such as that of `timed_rtc_restart` for the restarted
+timed, ends only at the 300 s when the service stays down. In the critical window of `logd_reserve`
+svctest reads no progress: the wait ends on what svcmgr and procmgr do
+([Capabilities](#capabilities), `caps[6]`), and after the 300 s when they do nothing. A phase that
+compares memmgr's totals, which other processes move too, runs several windows, and one ends without
+a match once the runs it gave back have left memmgr's deferred list and the totals still differ. A
+child of svctest that waits for a count has no history to read, and only the count's steps. A wait
+on one step of a child has a bound of its own, and so have a time a phase judges and each wait this
+document gives a time for. A process whose recipe seeds no `logd.query`, or that has not armed it
+(`progress::arm`), would see no step, so such a wait fails there at once and says so.
 
 ---
 
@@ -731,18 +732,18 @@ uses no seed: it starts three instances of timed's binary of its own, one after 
 its bootstrap round, a service endpoint and an `rtc` class SEND of the phase's, and answers its
 `QUERY_DEVICE` with a SEND on an endpoint the phase serves as the RTC driver. One driver answers
 timed's `RTC_GET_EPOCH_TIME` with a capability beside the time, which timed must take as no answer;
-one with the time alone, which timed must serve; and one holds the read for 6 s, as a kept driver
-does through a device phase, and answers each read after it at once: timed must read the clock again
-and serve its time. The `timed_rtc_silent_start` phase starts a fourth in the same way, whose driver
-never receives the read, and the `timed_rtc_silent` phase asks it for the time: timed must answer
-`GET_WALL_TIME` `WALL_CLOCK_UNAVAILABLE`, once its wait for the clock (60 s) has passed. The
-`vfsd_held_disk` phase, which holds the disks for 65 s, runs between the two, so that wait adds
-nothing to the boot. The `timed_rtc_restart` phase kills the RTC driver (`cmos-rtc` on
-x86-64, `goldfish-rtc` on riscv64) through `caps[37]` and waits for devmgr's restart of it, then
-kills timed (its recipe's `argv = timed` names it), and requires `SystemTime::now()` to give a time
-between 2024 and 2100 again: the restarted timed resolves the RTC past the withdrawn ordinal
-([services/timed/README.md](../timed/README.md)). Both waits are bounded as
-[Waits on the system](#waits-on-the-system) says.
+one with the time alone at each read, which timed must serve; and one holds the read for 6 s, as a
+kept driver does through a device phase, and answers each read after it at once: timed must read the
+clock again and serve its time. The `timed_rtc_silent_start` phase starts a fourth in the same way,
+whose driver never receives the read, and the `timed_rtc_silent` phase asks it for the time: timed
+must answer `GET_WALL_TIME` `WALL_CLOCK_UNAVAILABLE`, once its wait for the clock (60 s) has passed.
+The `vfsd_held_disk` phase, which holds the disks for 65 s, runs between the two, so that wait adds
+nothing to the boot. The `timed_rtc_restart` phase kills the RTC driver (`cmos-rtc` on x86-64,
+`goldfish-rtc` on riscv64) through `caps[37]` and waits for devmgr's restart of it, then kills timed
+(its recipe's `argv = timed` names it), and requires `SystemTime::now()` to give a time between 2024
+and 2100 again: the restarted timed resolves the RTC past the withdrawn ordinal
+([services/timed/README.md](../timed/README.md)). Both waits are bounded as [Waits on the
+system](#waits-on-the-system) says.
 
 The `logd_handover` phase ([`logd_handover.rs`](src/phases/logd_handover.rs)) runs first of the
 phases after the fixture check, while logd's history still holds the boot's start, and skips when
@@ -755,11 +756,12 @@ the flood ran until init-logd stopped serving and init-logd held it to that budg
 a call of its own, so a handover whose calls waited behind the flood ends with fewer ([logd handover
 protocol](../logd/docs/handover-protocol.md#waiting-for-real-logd)).
 
-The `logd_sinks` phase's framebuffer-restarted case queries the framebuffer class's ordinal 1
-through `caps[13]`, finds, attaches to, and stops the instance devmgr restarted through `caps[37]`,
-sends as many lines at critical as the stopped case, each answered within half logd's stall bound,
-starts the instance, and requires through `caps[6]` a notice of the framebuffer's drops that logd's
-history did not hold before the stop: a new one, or one logd updated in place with a new count.
+The `logd_sinks` phase's framebuffer-restarted case waits until devmgr serves the framebuffer
+class's ordinal 1 through `caps[13]`, finds, attaches to, and stops the instance devmgr restarted
+through `caps[37]`, sends as many lines at critical as the stopped case, each answered within half
+logd's stall bound, starts the instance, and requires through `caps[6]` a notice of the
+framebuffer's drops that logd's history did not hold before the stop: a new one, or one logd updated
+in place with a new count.
 
 The `logd_follow`, `logd_gate` and `logd_control` phases
 ([`logd_follow.rs`](src/phases/logd_follow.rs) states their cases) run right after `logd_sinks`'s
@@ -928,22 +930,26 @@ must read, once logd's ask is answered, the leader's app and entry, so a session
 arrive after a restart, under their origin and app. Last, it runs the `logd_death_forward` check
 again, against the new instance's fresh table and the death queue it registered.
 
-On an image that stages crashd both ways a crash report can lose its logd are made, and the report
-must be whole in the history the next instance took itself (`ORIGIN_LIVE`), since crashd sends a
-report again whole to the next logd once the first has ended ([crashd block
-format](../crashd/docs/block-format.md#delivery) § Delivery). In the `logd_restart` phase it is
-logd's own report. The phase stops the serial driver before the kill and lets it run once procmgr no
-longer lists the killed logd, so nothing of the report reaches serial from the instance that took
-it, and logd's flush answers that the log is written because the sink is stalled; and a child
-process named `logd` runs from before the kill until the report is found, so a process of that name
-does not pass for the instance that ended. The `logd_crash_block` phase, after it, has a child fault
-while logd's serial writer thread is suspended with nothing to write, so logd takes the head of the
-child's report, up to its hold window, writes none of it and refuses the rest. Once the history
-shows that head, the phase ends logd with no report of crashd's own: it has bound the exception
-class of logd's main thread to an endpoint of svctest's, points the thread at an unmapped address,
-and declines its fault itself. svcmgr allows three restarts of logd within its restart window, and
-`logd_reserve`, `logd_restart` and `logd_crash_block` use them. Without crashd on the image
-`logd_restart` kills logd alone and `logd_crash_block` logs its skip.
+On an image that stages crashd three phases end a logd that took lines of a crash report, and the
+report must be whole in the history the next instance took itself (`ORIGIN_LIVE`), since crashd
+sends a report again whole to the next logd once the first has ended ([crashd block
+format](../crashd/docs/block-format.md#delivery) § Delivery). In the `logd_reserve` phase it is the
+report of logd's own fault while memory is critical; the phase asks for it once the level has
+fallen, and never takes the report of the worker it faults after logd for it. In the `logd_restart`
+phase it is logd's own report too. The phase stops the serial driver before the kill and lets it run
+once procmgr no longer lists the killed logd, so nothing of the report reaches serial from the
+instance that took it, and logd's flush answers that the log is written because the sink is stalled;
+and a child process named `logd` runs from before the kill until the report is found, so a process
+of that name does not pass for the instance that ended. The `logd_crash_block` phase, after it, has
+a child fault while logd's serial writer thread is suspended with nothing to write, so logd takes
+the head of the child's report, up to its hold window, writes none of it and refuses the rest. Once
+the history shows that head, the phase ends logd with no report of crashd's own: it has bound the
+exception class of logd's main thread to an endpoint of svctest's, points the thread at an unmapped
+address, and declines its fault itself. When that head has not come 2.5 s after the fault, the phase
+lets the writer run, waits until logd has the whole report of that child, and begins again with
+another. svcmgr allows three restarts of logd within its restart window, and `logd_reserve`,
+`logd_restart` and `logd_crash_block` use them. Without crashd on the image `logd_reserve` and
+`logd_restart` kill logd alone and `logd_crash_block` logs its skip.
 
 crashd's bounds are times, 5 s after the decline on a logd that serves and 10 s on a report sent
 again, logd's restart included ([crashd operation](../crashd/docs/operation.md#bounds) § Bounds), so
@@ -951,12 +957,15 @@ on a slow host it may give a report up. Each phase then logs that the report is 
 the time, and goes on, in these cases alone: the next instance first answered later than 5 s after
 the fault and holds crashd's line that the report is cut, stamped 10 s or more after the fault; it
 first answered later than 10 s after the fault; or, in `logd_crash_block`, logd was dead only 5 s or
-more after the child's fault; or, in `logd_restart`, procmgr listed the killed logd for 0.5 s or
-more after its main thread ended and the log holds no cut line: crashd waits 1 s for that
-teardown, after which a logd that still answers may tell it that the report is written. The last
-three are taken only once crashd can send no line any more, 13 s after the fault, and only when the
-next instance holds no line of the report, since a line there shows that crashd did send it again. A
-report found whole until then is the check made. Any other missing report fails the phase.
+more after the child's fault; or, in `logd_reserve` and `logd_restart`, procmgr listed the killed
+logd for 0.5 s or more after its main thread ended and the log holds no cut line: crashd waits 1 s
+for that teardown, after which a logd that still answers may tell it that the report is written. The
+last three are taken only once crashd can send no line any more, 13 s after the fault, and only when
+the next instance holds no line of the report, since a line there shows that crashd did send it
+again. A report found whole until then is the check made. In `logd_crash_block` there is one case
+more: a child's head came too late, and crashd cut its report, with the line stamped 5 s or more
+after the fault; the phase then ends there, without ending logd. Any other missing report fails the
+phase.
 
 The line names the report's id, or says that it is unknown (`crash_report::UNCHECKED_TAG`). `cargo
 xtask run --crash-reports` reads it, accepts that report without its last lines, which it lacks when
@@ -2043,12 +2052,13 @@ through pwrmgr's `SUSPEND` and has the clock's alarm wake it 20 s later
 xtask run --suspend`); without one the phase fails, naming the flag. A second `SUSPEND`, sent once
 the device phase is open, must be answered `BUSY`. That the machine slept is read from its clocks:
 the time of day the RTC driver reads must have moved on by at least 3 s more than the monotonic
-clock, which stands in a sleep. acpid's and the RTC driver's lines in logd's history must come in
-one order, the alarm set, the events held, the driver back, the events handled again, and no line of
-a power button press may be among them. Every driver devmgr withdrew must be served again and none
-may have crashed, the block and RTC capabilities from before must still reach drivers that serve,
-and a thread that writes, syncs and reads files as in `devmgr_sleep` must lose no byte. The wall
-clock must be read again ([`wall_clock.rs`](src/phases/wall_clock.rs)): `SystemTime::now()` must lie
+clock, which stands in a sleep. logd's history must hold the RTC driver's lines, the alarm set and
+then the driver back, and acpid's, the events held and then handled again, each in that order; the
+order between the two is not checked, since the driver's log sender does not keep it. No line of a
+power button press may be among them. Every driver devmgr withdrew must be served again and none may
+have crashed, the block and RTC capabilities from before must still reach drivers that serve, and a
+thread that writes, syncs and reads files as in `devmgr_sleep` must lose no byte. The wall clock
+must be read again ([`wall_clock.rs`](src/phases/wall_clock.rs)): `SystemTime::now()` must lie
 within 2 s of two reads of the RTC around it, and logd's history must hold a notice of the wall
 clock since the sleep. The next IOMMU driver must log that it set its units up anew, and on x86_64
 their interrupt remapping table too, and no interrupt may be refused for want of a remapping entry.

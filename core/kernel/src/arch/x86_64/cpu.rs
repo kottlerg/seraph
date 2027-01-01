@@ -668,7 +668,7 @@ pub unsafe fn set_user_msr_controls()
 ///
 /// # Safety
 /// Must execute at ring 0, after the IDT is loaded, with the kernel root in
-/// CR3 (low 12 bits zero). Must be called at most once per CPU and before any
+/// CR3 (low 12 bits zero), once in each start of the CPU, before its first
 /// PCID-tagged CR3 load.
 #[cfg(not(test))]
 pub unsafe fn enable_pcid() -> bool
@@ -905,6 +905,16 @@ pub unsafe fn establish_memory_types(cpu: u32)
 /// Test-build stub: `IA32_PAT` is a privileged register.
 #[cfg(test)]
 pub unsafe fn establish_memory_types(_cpu: u32) {}
+
+/// Write every dirty line of this CPU's caches back to memory, which alone keeps
+/// its contents over a sleep of the machine. `wbinvd` reaches this CPU's own caches
+/// and those it shares, so each CPU writes its own back before it halts for a sleep.
+#[cfg(not(test))]
+pub fn write_back_caches()
+{
+    // SAFETY: ring 0; `wbinvd` changes no memory another agent sees.
+    unsafe { core::arch::asm!("wbinvd", options(nostack, preserves_flags)) };
+}
 
 /// Make instruction fetch on every CPU see the stores made before the call
 /// (`mm::icache::sync_user_code`). Nothing to do on x86-64: instruction fetch

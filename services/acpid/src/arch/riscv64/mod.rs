@@ -54,6 +54,16 @@ impl Power
         false
     }
 
+    /// False: a RISC-V platform's ACPI is hardware-reduced.
+    #[expect(
+        clippy::unused_self,
+        reason = "mirrors the x86-64 `Power`, whose methods read its blocks"
+    )]
+    pub const fn has_fixed_hardware(&self) -> bool
+    {
+        false
+    }
+
     /// False, with no write: no sleep register.
     #[expect(
         clippy::unused_self,

@@ -76,9 +76,9 @@ read it to find the document a task needs.
 
 - Validate a change beyond successful compilation. Host-side compilation, unit tests, and
   `cargo check` alone are not validation.
-- At minimum, on both `x86_64` and `riscv64`: `cargo xtask build` succeeds, and a boot of ktest
-  or the userspace services under QEMU (`cargo xtask run`, which does not build) shows the
-  chosen mode's terminal pass marker.
+- CI makes the builds and the 4-CPU boots on both `x86_64` and `riscv64`, of the cells the change
+  owes, and its green run is that part of the validation. A PR runs locally only what CI does not
+  ([docs/testing.md](../docs/testing.md) § Coverage tiers, What a PR runs locally).
 - A change whose own diff makes a non-inert change to the CPU-count surface, the memory surface,
   or a device surface that [docs/testing.md](../docs/testing.md) § Coverage tiers names, or
   whose PR states a concurrency-fix purpose as that section defines it, also runs the local host

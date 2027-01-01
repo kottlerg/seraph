@@ -342,12 +342,10 @@ Orchestrated:
 - Sync onto `master` only when the orchestrator says `master quiet`, right before the validation
   runs. A sync is a merge of `master`, never a rebase; its subject is
   `<scope>: merge master into the <kind> branch`, `<kind>` being the branch's prefix.
-  docs/conventions.md § Syncing with `master` says what a sync owes: green CI on the synced head
-  always, and the validation set and a run with the reviewer again only when the incoming diff
-  restricted to your PR's files is not comment-only (docs/testing.md § Coverage tiers), or the merge
-  has a conflict. Otherwise the sync owes an auditor-only run, the validated head stands, and the
-  body says that the incoming diff touches none of the PR's files, or that its change to them is
-  comment-only. A PR whose files `master` has not changed since its merge base, apart from Markdown
+  docs/conventions.md § Syncing with `master` says what a sync owes: green CI and a `delta` run with
+  the reviewer at the synced head, always, and the validation set and an audit again only when the
+  merge resolved a conflict in code. Otherwise the validated head and the audit stand, and the body
+  needs no edit. A PR whose files `master` has not changed since its merge base, apart from Markdown
   that may merge without a sync, merges without a sync when the other conditions of
   docs/conventions.md § Syncing with `master` hold too: one merge base, GitHub's `MERGEABLE`, and a
   `master` tip that admits the merge (a green CI run, or a batch with room, docs/conventions.md § CI
@@ -361,14 +359,13 @@ Orchestrated:
 Standalone, there is no grant: the commands' launch rules are the whole protocol, and you sync
 yourself before the validation runs.
 
-The validation set is `cargo xtask test`, `cargo xtask lint-docs`, then on both architectures
-`cargo xtask build` and the boots the change sits on: ktest for `core/` and `shared/`, svctest
-and usertest for services and runtimes (recipes: docs/testing.md § Gating, `xtask/README.md`).
+The validation set is what docs/testing.md § Coverage tiers, What a PR runs locally, says: no build
+or boot that CI makes is in it.
 Run the three coverage screens of § Coverage tiers on your own diff and state which local host
 runs they owe, each at `--runs 1`. An owed run that fails or hangs blocks: report it with the
 log before any re-run, apart from the one re-run alone above. A PR that states a performance
 purpose (docs/testing.md § Benchmarks) owes that section's host-mode runs too, under a timing
-grant. A documentation-only or comment-only PR owes `cargo xtask lint-docs` only.
+grant.
 
 ## Review
 
@@ -396,12 +393,16 @@ After every run:
 - `git status -sb`: a reviewer can leave the worktree on a detached HEAD, and a push from there
   moves nothing.
 - `BLOCKING ISSUES`: fix every defect on the surface in one batch. A batch that changes
-  non-comment code re-owes the validation set, so batch before the host runs. The next run is
-  a `delta` run that judges only the fixes and the fix diff (docs/conventions.md § Rounds).
+  non-comment code re-owes the validation set, each local host run under its own rule
+  (docs/testing.md § Coverage tiers, When the runs are owed), so batch before the host runs. The
+  next run is a `delta` run that judges only the fixes and the fix diff (docs/conventions.md
+  § Rounds).
 - Record every out-of-bound defect the run lists (docs/conventions.md § Recording findings) in
   the same pass. A fix round ticks the recorded items it fixes.
 - `AUDIT FAIL`: fix each item (`gh pr edit`, `cargo xtask issue-edit`, or a commit) and re-run
   the audit.
+- A `Body wording` item of an audit that passed: correct the words it names and no fact the body
+  states, before the gate. It owes no new audit (docs/conventions.md § Pre-merge review).
 - A contested finding goes to the orchestrator, which decides it, a major change waiting for the
   maintainer's approval (docs/conventions.md § Contested findings). Do not waive or rule on a
   finding yourself.
@@ -425,23 +426,23 @@ use them.
 
 You are at the gate when `cargo xtask pr-check <N> --gate` passes: CI green, the head includes
 `master` at a tip that admits its merge (docs/conventions.md § CI Gating) or meets the conditions
-to merge without it (§ Syncing with `master`), and a run record for the head
-has `AUDIT PASS`, no failed agent, and a verdict of `READY TO MERGE` (docs/conventions.md §
-Pre-merge review). When the gate fails only because `master`'s batch is full (`gate-base-green`
-names the run to wait for), or the orchestrator sends `master pending <run id>`, await that run
-inside one script
-(`gh run watch <run id>`, which ends whatever the run concludes), run the gate again, and hand back
-the gate report with its result line, passing or failing: a red or cancelled run is the
-orchestrator's to act on. A passing gate report carries the merge command
-`gh pr merge <N> --merge --delete-branch`. The merge is the orchestrator's, on a gate it has
-verified; standalone, it is made on the maintainer's instruction.
+to merge without it (§ Syncing with `master`), and a run record for the head has no failed agent, a
+verdict of `READY TO MERGE`, and `AUDIT PASS`, its own or that of an earlier audit that stands over
+the syncs since (docs/conventions.md § Pre-merge review). When the gate fails only because
+`master`'s batch is full (`gate-base-green` names the run to wait for), or the orchestrator sends
+`master pending <run id>`, await that run inside one script (`gh run watch <run id>`, which ends
+whatever the run concludes), run the gate again, and hand back the gate report with its result
+line, passing or failing: a red or cancelled run is the orchestrator's to act on. A passing gate
+report carries the merge command `gh pr merge <N> --merge --delete-branch`. The merge is the
+orchestrator's, on a gate it has verified; standalone, it is made on the maintainer's instruction.
 
 ## Composition check
 
 After your PR merges, the orchestrator sends you `composition check <merge>` when the merge
-shares a file with another merge since the previous release tag: run one
+is not Markdown-only and shares a file with another merge since the previous release tag: run one
 `pr-reviewer` as docs/conventions.md § Composition check describes, giving it the merge, the
 previous release tag, and that it is a composition check, and save its prose as
 `target/xtask/review/pr<N>/composition-<merge>.md`. Hand back its verdict line. A
 defect it reports is fixed in a new PR on a new branch cut from `master`, which you drive as
-this file describes; a defect in work an open Issue names is recorded there.
+this file describes, or recorded for a collecting PR when its correction is Markdown-only
+(docs/conventions.md § Recording findings); a defect in work an open Issue names is recorded there.

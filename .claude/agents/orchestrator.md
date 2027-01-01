@@ -187,10 +187,9 @@ Keep your own reads out of your context the same way:
 2. Size the wave at four to six PRs in flight, on scopes whose files do not overlap. A merge makes
    an open PR sync only when it changes a file that PR changes, apart from Markdown that may merge
    without a sync: a PR whose other files `master` has not changed since its merge base merges
-   without one (docs/conventions.md § Syncing with `master`). A sync owes green CI and an
-   auditor-only run, and it re-owes a PR's validation set and a reviewer run instead only when the
-   incoming diff restricted to that PR's files is not comment-only, or the merge resolves a
-   conflict, so two PRs on the same files cost more in parallel than in sequence.
+   without one (docs/conventions.md § Syncing with `master`). A sync owes green CI and a `delta` run
+   with the reviewer, and it re-owes a PR's validation set and audit only when the merge resolves a
+   conflict in code, so two PRs on the same files cost more in parallel than in sequence.
 3. Start the record with `cargo xtask orch start --goal "<the batch's goal>"`; a goal the
    maintainer gave in more than one line of 300 characters goes into `--goal` as a one-line
    summary and whole into the answers file described below. The record is the files under
@@ -420,7 +419,9 @@ A worker's gate report is a claim. Verify the gate yourself before a merge:
    that `master`'s tip admits the merge: its run green, or a batch of fewer than four merges
    with no failed run (docs/conventions.md § CI Gating; it prints which case held and the
    batch), and the run record for the head.
-3. Read what the command cannot decide: when it prints `gate-defects-recorded`, that each
+3. Read what the command cannot decide: when it prints `gate-body-wording`, that each wording
+   finding is corrected and no edit of the body since the audit changed a fact
+   (docs/conventions.md § Pre-merge review); when it prints `gate-defects-recorded`, that each
    defect a run recorded off the surface is on its Issue (docs/conventions.md § Findings); for
    records of the earlier form, when it prints `gate-findings-recorded`, that each finding it
    counts is recorded and none is contested; for the release PR, which the command names with
@@ -443,11 +444,14 @@ suspect, fixed before anything else merges (docs/conventions.md § CI Gating): p
 and until it lands merge only a PR whose head contains `master` and whose CI selected its cells
 after the run of `master`'s tip ended, as the gate requires.
 
-After each merge that shares a file with another merge since the previous release tag, send the
-merged PR's worker `composition check <merge>` (docs/conventions.md § Composition check;
-`.claude/agents/worker.md` § Composition check), its worktree parked first; a worker already
-retired is respawned for it. A merge that shares no file owes no check. A defect the check
-finds is the worker's next PR, which you schedule like any other; a defect in work an open Issue
+After each merge that is not Markdown-only and shares a file with another merge since the previous
+release tag, send the merged PR's worker `composition check <merge>` (docs/conventions.md
+§ Composition check; `.claude/agents/worker.md` § Composition check), its worktree parked first; a
+worker already retired is respawned for it. A Markdown-only merge, or one that shares no file, owes
+no check. A
+defect the check finds is the worker's next PR, which you schedule like any other, unless its
+correction is Markdown-only, which is recorded and collected (docs/conventions.md § Recording
+findings); a defect in work an open Issue
 names is recorded there and leads to no PR. Once a check hands back and leaves the worker no PR,
 nothing is left for it: remove its parked worktree (§ Worktree removal). A defect PR's own merge
 owes a check on the same terms as any other, and the worktree then waits for that check.
@@ -458,10 +462,9 @@ passes, never held at its gate for them, since the PRs stacked on it cannot merg
 cost is that each open PR sharing its files pays a sync onto it, with what that sync owes
 (docs/conventions.md § Syncing with `master`). Of the other PRs, one whose merge touches no file
 another open PR touches, or touches them only in Markdown that may merge without a sync, costs the
-others nothing, and one that touches their files only in comments costs those a sync and a CI run,
-so merge it as soon as its gate passes. Hold a PR at its gate only when its merge touches files
-another open PR touches and merging it later would force fewer re-validations; among such PRs, merge
-first the one whose later syncs the others have not validated yet.
+others nothing, so merge it as soon as its gate passes. Hold a PR at its gate only when its merge
+touches files another open PR touches and merging it later would force fewer re-validations; among
+such PRs, merge first the one whose later syncs the others have not validated yet.
 
 `--delete-branch` removes the remote branch, and a worker whose worktree sits on it may not be
 resumable afterwards. Before merging a worker's last PR, make sure nothing is left for it. If a

@@ -270,13 +270,24 @@ result. A fix round is pushed, and its run started, without waiting for the CI o
 replaces. A red CI is read and fixed as before, and what its fix owes follows § Rounds and
 § Auditor-only run. The merge condition still needs green CI at the head.
 
-A run MAY be made with the reviewer alone while the PR body's `## Validation` section reports
-a build, a boot, or an owed local host run as pending, since an audit of that head would fail
-on that report alone. Its record is a `full` or `delta` record that states the audit as not
-run (`audit_verdict` `NOT RUN`, `audit` `null`). The audit that run leaves owed is made once
-the runs are reported: with the next run when a fix round has moved the head, and otherwise
-alone at the same head, as an `audit` record there that completes the run and carries its
-verdict and findings.
+A run MAY be made with the reviewer alone in two cases. Its record is a `full` or `delta` record
+that states the audit as not run (`audit_verdict` `NOT RUN`, `audit` `null`).
+
+- The PR body's `## Validation` section reports a local run as pending, since an audit of that
+  head would fail on that report alone. The audit that run leaves owed is made once the runs are
+  reported: with the next run when a fix round has moved the head, and otherwise alone at the same
+  head, as an `audit` record there that completes the run and carries its verdict and findings.
+- Only syncs moved the head since a run whose audit passed, and that audit stands
+  (§ Syncing with `master`).
+
+An audit finding is a wording finding when correcting it changes the words of the PR body and none
+of the facts the audit checks: a box, an Issue reference or closure, a commit, a head, a command, a
+count, an outcome, which runs are owed, and what the change does. The auditor decides which a
+finding is, never the PR's author, and lists the wording findings in a section of their own that
+does not fail the audit. Each MUST be corrected in the body before the merge, and the correction
+owes no new audit run. An edit of the body that changes one of those facts after the audit owes the
+audit again. What this gives up: nobody but the gate's reader reads the corrected words before the
+merge. A runs report that a command generates from the run records is not audited as prose.
 
 The reviewer verdict is:
 
@@ -285,10 +296,10 @@ The reviewer verdict is:
 
 A PR meets the merge condition when its CI is green, its head contains `master` at a tip that
 admits its merge (§ CI Gating) or meets the conditions to merge without it (§ Syncing with
-`master`), and the last
-run at its head is a completed run (one with the reviewer and the auditor, a run of the
-reviewer alone that its audit has completed, or the auditor-only run of § Auditor-only run)
-with no failed agent, `AUDIT PASS`, and the reviewer verdict `READY TO MERGE`.
+`master`), and the last run at its head is a completed run (one with the reviewer and the auditor, a
+run of the reviewer alone that its audit has completed or over which an earlier audit stands, or the
+auditor-only run of § Auditor-only run) with no failed agent, `AUDIT PASS`, and the reviewer verdict
+`READY TO MERGE`.
 
 A PR MUST NOT merge before it meets the merge condition. `cargo xtask pr-check <N> --gate`
 checks the part of the condition a script can decide and names the rest for its reader, the
@@ -333,9 +344,8 @@ A fix round MAY be followed by an auditor-only run, the closure audit alone, whe
 
 - the last run with the reviewer completed with no failed agent;
 - the round's delta (from the head that run reviewed to the new head) is documentation or
-  comments only, as [testing.md](testing.md#coverage-tiers) § Coverage tiers defines it, apart
-  from the incoming diff of a sync that owes no run with the reviewer (§ Syncing with
-  `master`).
+  comments only, as [testing.md](testing.md#coverage-tiers) § Coverage tiers defines it, and holds
+  no sync, which owes a run with the reviewer (§ Syncing with `master`).
 
 The audit checks the PR body's claims, the recording of findings, the validated head, and the
 closing conditions at the new head. Since no code read covers a changed comment or document in
@@ -349,8 +359,8 @@ The audit states the reviewer verdict: that of the last run with the reviewer, r
 delta's fixes. It is `READY TO MERGE` when the delta fixes every defect that run left on the
 surface, and `BLOCKING ISSUES` otherwise.
 
-Any later delta that changes anything but documentation or comments, or that holds a sync
-owing a run with the reviewer, takes a run with the reviewer.
+Any later delta that changes anything but documentation or comments, or that holds a sync, takes a
+run with the reviewer.
 
 The auditor applies the checks of this run, and those of the audit that completes a run of the
 reviewer alone (§ Pre-merge review), only when its invocation names that run kind in the fixed
@@ -367,49 +377,45 @@ A PR's head MUST contain `master` when it merges, unless all of these hold at th
   master`, so a rename names both its paths) names no file that the PR's own change from it
   names, apart from Markdown files that no build embeds;
 - GitHub reports the PR mergeable without conflict, and, when the two changes share such a
-  Markdown file, `master` changed it only since its previous release tag and a trial merge of
-  the PR's head into `master`'s tip (`git merge-tree --write-tree`) is clean;
+  Markdown file, a trial merge of the PR's head into `master`'s tip (`git merge-tree
+  --write-tree`) is clean and, unless the PR changes only such Markdown, `master` changed the
+  file only since its previous release tag;
 - `master`'s tip admits a merge (§ CI Gating): its CI run has finished green, or the PR joins
   the batch above the newest green run.
 
 The PR's green CI at its head and its run record for the head are owed as for any merge. When
 `master`'s change names a file the PR changes other than Markdown that no build embeds, comment-only
-or not, or when a shared Markdown file does not merge clean or was changed by `master` before its
-previous release tag, the PR syncs before it merges, under the rules below; the gate's
-`gate-includes-master` refusal names which. A Markdown file that both changed and that merges clean
-owes no sync: the merge combines the two edits without anyone reading them together, so two edits
-that contradict each other in one document are caught by the composition check after the merge
-(§ Composition check), which reads the files two merges since the previous release tag share. A
-shared Markdown file that `master` changed before that tag is outside its reach, so it owes a sync.
+or not, or when a shared Markdown file fails the third condition, the PR syncs before it merges,
+under the rules below; the gate's `gate-includes-master` refusal names which. A Markdown file that
+both changed and that merges clean owes no sync: the merge combines the two edits without anyone
+reading them together, so two edits that contradict each other in one document are caught by the
+composition check after the merge (§ Composition check), which reads the files two merges since the
+previous release tag share, or, after a Markdown-only merge, which owes no such check, by the
+release review. A shared Markdown file that `master` changed before that tag is outside the check's
+reach, so it owes a sync when the PR's merge owes the check.
 `master`'s change holds every merge of the batch that the PR's head does not contain, so a PR joins
 a batch only when no merge of it before the PR's own shares a file with it under these rules, apart
 from a merge the head contains, which a sync built the head with; two PRs that share only Markdown
 may both join a batch when the second still merges clean onto the tip that holds the first.
 `cargo xtask pr-check <N> --gate` checks these conditions and prints which case held.
 
-A sync is a merge of `master` into the PR's branch, and its incoming diff is what that merge
-brings in: the diff from the PR's merge base with `master` before the sync to its merge base
-after it.
+A sync is a merge of `master` into the PR's branch. Whatever it brings in, it owes two things at
+the synced head:
 
-- Every sync owes a passing CI run on the synced head, which boots the cells the PR's change
-  owes there (§ CI Gating).
-- What else a sync owes is judged on its incoming diff restricted to the files the PR's own
-  diff touches (`git diff <merge base before> <merge base after> -- <the PR's files>`); the rest
-  of the incoming diff, in files the PR does not touch, does not count. When that restricted
-  diff alters, Markdown aside, anything but comment lines, or a file a build embeds (it is not
-  comment-only as [testing.md](testing.md#coverage-tiers) § Coverage tiers defines a
-  comment-only change), or when the merge resolves a conflict, the sync owes the PR's own
-  validation again at the synced head (the builds and boots its `## Test plan` reports) and a
-  run with the reviewer over the sync.
-- Any other sync, whose restricted incoming diff is empty or changes only Markdown or comment
-  lines and no file a build embeds, owes an auditor-only run (§ Auditor-only run) beside its CI
-  run. The validated head before it stands, and the PR body's `## Validation` section states
-  that the incoming diff touches none of the PR's files, or that its change to them is
-  comment-only.
+- a passing CI run, which boots the cells the PR's change owes there (§ CI Gating);
+- a `delta` run with the reviewer, which judges the sync as § Rounds says.
 
-The local host runs of [testing.md](testing.md#coverage-tiers) § Coverage tiers keep their own
-rule (When the runs are owed): a sync that leaves the PR's own changes to a run's surface as
-they were owes no such run again.
+The validated head before the sync stands, and so does an audit that passed at an earlier head when
+only syncs lie between that head and the synced one, so the run MAY be of the reviewer alone
+(§ Pre-merge review). Neither stands over a sync whose merge resolved a conflict in code: that sync
+owes the PR's validation set ([testing.md](testing.md#coverage-tiers) § Coverage tiers, What a PR
+runs locally) again at the synced head, each local host run under its own rule (When the runs are
+owed), and an audit of the new report. A conflict is in code when git's merge of the sync's two
+parents (`git merge-tree --write-tree`) reports it in any file but Markdown that no build embeds.
+
+What this gives up: a failure that the PR's change and the incoming one cause together, and that no
+CI cell shows, is found at the release host runs and not at the PR; and a claim of the PR body that
+the incoming change makes stale is not audited again.
 
 ### Findings
 
@@ -461,7 +467,7 @@ A delta run raises no new finding on code an earlier round passed: a defect outs
 own change that an earlier run did not report does not affect the verdict, whatever its anchor.
 The reviewer reports it as out of bound, and it is recorded (§ Recording findings).
 
-A run with the reviewer that a sync owes (§ Syncing with `master`) also judges the sync: how
+The run with the reviewer that a sync owes (§ Syncing with `master`) also judges the sync: how
 the incoming change composes with the PR's own change in the files both touch, and any conflict
 the merge resolved.
 
@@ -517,6 +523,11 @@ records a finding is the first of these that applies:
 A defect the release review found and the release ships is recorded as step 3 of § Release
 Production says.
 
+A correction to a PR that has just merged, when it changes only Markdown that no build embeds, MUST
+NOT get a PR of its own: it is recorded as an unticked item on the rolling Issue of its scope, and
+one PR collects that scope's items and ticks them, as any drain does (§ Follow-up Issues). What this
+gives up: the wrong statement stands on `master` until that PR merges.
+
 ### Ledger
 
 A later run of the same PR, delta or full, MUST NOT re-raise a finding an earlier run recorded
@@ -528,15 +539,20 @@ is listed, not counted.
 
 ### Composition check
 
-Each PR passed its own review just before it merged, so the merge is not reviewed again. After
-each merge, one `pr-reviewer` run checks its composition with the other merges since the
-previous release tag: the files the merge's own change (`git diff <merge>^1 <merge>`) shares
-with the change of another first-parent merge since that tag, and in them only whether one
-change breaks an assumption, an invariant, a lock or ordering rule, or a documented contract
-that another relies on. It reports no other defect, and none on code only one PR touched. A
-defect it finds goes to the worker of the merged PR while it still holds the context, and is
-fixed in a new PR; a defect in work an open Issue names is recorded there. The run's report
-is saved as `target/xtask/review/pr<N>/composition-<merge>.md`.
+Each PR passed its own review just before it merged, so the merge is not reviewed again. After each
+merge but a Markdown-only one, one `pr-reviewer` run checks its composition with the other merges
+since the previous release tag: the files the merge's own change (`git diff <merge>^1 <merge>`)
+shares with the change of another first-parent merge since that tag, and in them only whether one
+change breaks an assumption, an invariant, a lock or ordering rule, or a documented contract that
+another relies on. It reports no other defect, and none on code only one PR touched. A defect it
+finds goes to the worker of the merged PR while it still holds the context, and is fixed in a new
+PR, or collected when its correction is Markdown-only (§ Recording findings); a defect in work an
+open Issue names is recorded there. The run's report is saved as
+`target/xtask/review/pr<N>/composition-<merge>.md`.
+
+A Markdown-only merge, one whose own change names only Markdown files that no build embeds, owes no
+composition check. What this gives up: a contradiction it brings into a document another merge
+changed is found at the release review (§ Release Production, step 2), not after the merge.
 
 ### Threat audit
 
@@ -590,12 +606,10 @@ gives the PR-level linear view.
   acceptance rule under "Backlog Tracking" above.
 - Edit via `gh pr edit <N> --body-file <file>` or the web UI.
 - Every PR body MUST state the validated head in its `## Validation`
-  section; for a documentation-only or comment-only delta since that head,
-  it MUST say so (see [testing.md](testing.md#coverage-tiers)), and for a
-  sync since that head that leaves it standing, it MUST say that the
-  incoming diff touches none of the PR's files, or that its change to
-  them is comment-only
-  (§ Syncing with `master`).
+  section: the head at which its validation set ([testing.md](testing.md#coverage-tiers)
+  § Coverage tiers, What a PR runs locally) last passed. For a documentation-only or comment-only
+  delta since that head, it MUST say so. A sync since that head needs no statement; § Syncing with
+  `master` says whether the head stands.
 - Every PR body MUST report, in its `## Validation` section, each local host
   run [testing.md](testing.md#coverage-tiers) § Coverage tiers owes (each
   boundary run, the memory variation, and each device cell: the storage cells,
@@ -674,8 +688,8 @@ The batch rule compares files, not behaviour. Two PRs that change different file
 break each other, as a change to a contract in one file breaks its caller in another, and the run
 of neither sees the other's change. The batch's next run is the first to build them together: it
 finds such a defect as a red run of the batch, under the rule above. The composition check of
-§ Composition check still runs after each merge, but it reads only the files two merges share,
-so it does not cover two merges that share none.
+§ Composition check reads only the files two merges share, so it does not cover two merges that
+share none.
 
 A CI run boots the cells its change owes, not every cell. The `select` job of `build-test.yml`
 places each file the change touches by the layer record (`cargo xtask cells`,

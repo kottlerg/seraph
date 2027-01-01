@@ -44,8 +44,9 @@ const BIND_SLOTS: u64 = 7;
 const SPAWN_SLOTS: u64 = END_SLOTS as u64 + 6;
 
 /// Slots the registry's workers and the DMA thread take while one thread
-/// tops up: a few each, for four workers and the DMA thread. Each may be a
-/// body: on x86-64 a worker derives the `IoPort` cap a
+/// tops up: a few each, for
+/// [`REGISTRY_WORKERS`](crate::waits::REGISTRY_WORKERS) workers and the DMA
+/// thread. Each may be a body: on x86-64 a worker derives the `IoPort` cap a
 /// `QUERY_ACPI_RESOURCES` of a fixed register block answers with.
 const CONCURRENT_SLOTS: u64 = 16;
 

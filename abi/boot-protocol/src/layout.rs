@@ -10,7 +10,11 @@
 //! agree bitwise on two derived quantities — the highest RAM address the
 //! direct map covers and the full ceiling of everything Phase 3 maps at
 //! `direct_map_base + phys` — so the arithmetic lives here, in the one
-//! crate both link against, instead of being duplicated and drifting.
+//! crate both link against, instead of being duplicated and drifting. The sleep
+//! registers of x86-64 that lie in memory are mapped there too and are in no
+//! ceiling: the bootloader leaves room for them where it can
+//! ([`draw_direct_map_base`]), and the kernel drops the sleep record of a boot
+//! whose direct map does not reach them.
 
 use crate::{AplicDomains, FramebufferInfo, ImsicLayout, KernelMmio, MemoryMapEntry, MemoryType};
 
@@ -158,6 +162,38 @@ pub fn direct_map_base(rand: u64, floor: u64, image_base: u64, ceiling: u64) -> 
     }
 }
 
+/// The bootloader's draw: [`direct_map_base`], with room left for
+/// `sleep_registers`, the `(base, size)` of each sleep register in memory
+/// ([`crate::SleepRegisters::memory_registers`]), none of which `ceiling` counts.
+///
+/// The kernel maps a register only where the direct map reaches it below
+/// [`KERNEL_LINK_BASE`], so with one in the record the base is drawn against that
+/// and not against the slid `image_base`. When that leaves fewer than two slots, as
+/// for a register far above memory, the registers are passed over: a machine
+/// that cannot sleep still boots, at a random base where RAM allows one.
+#[must_use]
+pub fn draw_direct_map_base(
+    rand: u64,
+    floor: u64,
+    image_base: u64,
+    ceiling: u64,
+    sleep_registers: impl Iterator<Item = (u64, u64)>,
+) -> (u64, bool)
+{
+    let registers_end = sleep_registers
+        .map(|(base, size)| align_up_2m(base.saturating_add(size)))
+        .max();
+    if let Some(end) = registers_end
+    {
+        let drawn = direct_map_base(rand, floor, KERNEL_LINK_BASE, ceiling.max(end));
+        if !drawn.1
+        {
+            return drawn;
+        }
+    }
+    direct_map_base(rand, floor, image_base, ceiling)
+}
+
 /// Round `value` up to the next [`DIRECT_MAP_ALIGN`] boundary.
 ///
 /// Returns `u64::MAX` when that boundary is `2^64` or past it: as a ceiling
@@ -199,10 +235,12 @@ pub fn max_ram_address(entries: &[MemoryMapEntry]) -> u64
         .unwrap_or(0)
 }
 
-/// Exclusive upper bound of everything Phase 3 maps at
+/// Exclusive upper bound of everything Phase 3 must map at
 /// `direct_map_base + phys`, rounded to [`DIRECT_MAP_ALIGN`]: RAM
 /// ([`max_ram_address`]), the framebuffer when it lies above RAM, and the
-/// kernel-internal MMIO regions ([`mmio_direct_map_regions`]).
+/// kernel-internal MMIO regions ([`mmio_direct_map_regions`]). Not the x86-64
+/// sleep registers that lie in memory, which the kernel maps where they fit
+/// ([`draw_direct_map_base`]).
 ///
 /// `direct_map_base + direct_map_ceiling(..) <= kernel_virtual_base` is the
 /// no-overlap invariant between the direct map and the kernel image window;
@@ -653,6 +691,58 @@ mod tests
             assert!(base >= floor);
             assert!(base + ceiling + DIRECT_MAP_GUARD <= image);
             assert!(!limited);
+        }
+    }
+
+    // Defect caught: a base drawn with no room for a sleep register in memory,
+    // so that whether the machine can sleep depends on the draw.
+    #[test]
+    fn a_drawn_base_reaches_the_sleep_registers_in_memory()
+    {
+        let floor = 0xFFFF_8000_0000_0000;
+        let ceiling = 0x1_0000_0000;
+        // The highest image, above the link base.
+        let image = KERNEL_LINK_BASE + (IMAGE_WINDOW_SIZE - 2 * DIRECT_MAP_ALIGN);
+        // One under the ceiling, one above it, and one that leaves two slots.
+        for register in [0xFED8_0004, 0x38_0000_0000, 0x7FFE_BFFF_F000]
+        {
+            for rand in [0u64, 1, 12345, u64::MAX]
+            {
+                let registers = [(0xFED8_0000, 1), (register, 1)];
+                let (base, limited) =
+                    draw_direct_map_base(rand, floor, image, ceiling, registers.into_iter());
+                assert!(!limited && base >= floor);
+                assert_eq!(base % DIRECT_MAP_BASE_ALIGN, 0);
+                assert!(base + ceiling + DIRECT_MAP_GUARD <= image);
+                assert!(base + register + 0x1000 <= KERNEL_LINK_BASE);
+            }
+        }
+    }
+
+    // Defect caught: a register the direct map cannot hold that takes the
+    // randomization, or the window, from the rest of the direct map.
+    #[test]
+    fn a_register_past_every_direct_map_leaves_the_draw_as_it_is()
+    {
+        let floor = 0xFFFF_8000_0000_0000;
+        let ceiling = 0x1_0000_0000;
+        let plain = direct_map_base(12345, floor, KERNEL_LINK_BASE, ceiling);
+        assert!(!plain.1);
+        for registers in [
+            &[][..],
+            &[(0x7FFF_0000_0000, 1)],
+            &[(0x8000_0000_0000, 1)],
+            &[(0xFED8_0000, 1), (u64::MAX, 1)],
+        ]
+        {
+            let drawn = draw_direct_map_base(
+                12345,
+                floor,
+                KERNEL_LINK_BASE,
+                ceiling,
+                registers.iter().copied(),
+            );
+            assert_eq!(drawn, plain, "{registers:x?}");
         }
     }
 

@@ -246,7 +246,8 @@ pub enum MemoryType
     /// Subsumes `EfiLoaderCode` and `EfiLoaderData` for the regions the
     /// bootloader deliberately staged for kernel consumption.
     Loaded = 1,
-    /// Reserved by firmware or hardware; must not be used.
+    /// Reserved by firmware or hardware; must not be used, but for what the
+    /// kernel writes there itself ([`MemoryMapSlice`]).
     ///
     /// Subsumes every UEFI variant that is not safely writable by the
     /// kernel after exit: `EfiRuntimeServicesCode`, `EfiRuntimeServicesData`,
@@ -283,9 +284,14 @@ pub struct MemoryMapEntry
 ///
 /// Entries are sorted by `physical_base` in ascending order and do not
 /// overlap — the kernel may rely on both invariants without
-/// re-validating. The kernel must not write to `Reserved` regions;
-/// `Loaded` regions containing boot modules may be reclaimed once the
-/// kernel has consumed them.
+/// re-validating. `Loaded` regions containing boot modules may be
+/// reclaimed once the kernel has consumed them.
+///
+/// The kernel must not write to `Reserved` regions, with two exceptions: the
+/// waking vectors of the FACS that `BootInfo.sleep` names
+/// ([`SleepRegisters`]), and the device registers the handover names for the
+/// kernel's own use. So the kernel's direct map keeps `Reserved` ranges below
+/// the highest RAM address mapped, and writable.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct MemoryMapSlice
@@ -1580,6 +1586,22 @@ impl SleepRegisters
         if self.kind == SLEEP_KIND_FIXED { 2 } else { 1 }
     }
 
+    /// The registers that lie in memory, as `(base, size)`: those of a present
+    /// record that passes [`check`](Self::check) against the memory map `map`,
+    /// the minted ranges apart. None for any other record.
+    pub fn memory_registers(
+        &self,
+        map: &[MemoryMapEntry],
+    ) -> impl Iterator<Item = (u64, u64)> + Clone + use<>
+    {
+        let usable = self.is_present() && self.check(map, core::iter::empty()).is_ok();
+        let width = self.control_width();
+        [self.control, self.control_b, self.status]
+            .into_iter()
+            .filter(move |register| usable && register.space == SLEEP_SPACE_MEMORY)
+            .map(move |register| (register.address, width))
+    }
+
     /// Check a present record against the memory map `map` and `minted`, the
     /// physical ranges `(base, size)` the kernel mints boot capabilities over
     /// apart from the map: the MMIO apertures, the RSDP's page and the device
@@ -1835,7 +1857,9 @@ pub struct BootInfo
     /// direct-map ceiling]` when KASLR entropy is available and the
     /// `nokaslr` knob is absent ([`KASLR_DM_RANDOMIZED`]; the kernel-half
     /// base with [`KASLR_DM_WINDOW_LIMITED`] when that window holds fewer
-    /// than two slots). The kernel validates the value against
+    /// than two slots). A drawn base also leaves room for the registers of
+    /// `sleep` that lie in memory, where the window allows it
+    /// ([`layout::draw_direct_map_base`]). The kernel validates the value against
     /// the active mode and [`direct_map_ceiling`] before publishing it;
     /// like `kernel_virtual_base` it is a KASLR secret, scrubbed from this
     /// donated page once the kernel has consumed it (Phase 5).
@@ -2113,6 +2137,26 @@ mod tests
         assert_eq!(single.check(&map, core::iter::empty()), Ok(()));
         assert_eq!((FIXED.control_width(), REDUCED.control_width()), (2, 1));
         assert!(FIXED.is_present() && !SleepRegisters::NONE.is_present());
+    }
+
+    // Defect caught: a register in memory that the bootloader leaves no room for
+    // or the kernel does not map, or one of a record the kernel refuses.
+    #[test]
+    fn the_registers_in_memory_are_those_of_an_accepted_record()
+    {
+        let map = sleep_map();
+        let of = |record: SleepRegisters| -> std::vec::Vec<(u64, u64)> {
+            record.memory_registers(&map).collect()
+        };
+        assert_eq!(of(REDUCED), [(0xFEA0_0201, 1)]);
+        let both = SleepRegisters {
+            status: SleepRegister::memory(0xFEA0_0202),
+            ..REDUCED
+        };
+        assert_eq!(of(both), [(0xFEA0_0201, 1), (0xFEA0_0202, 1)]);
+        assert_eq!(of(FIXED), []);
+        assert_eq!(of(SleepRegisters::NONE), []);
+        assert_eq!(of(SleepRegisters { facs: 0, ..both }), []);
     }
 
     // Defect caught: a register the kernel would write in RAM, past the I/O

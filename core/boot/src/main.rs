@@ -3688,7 +3688,8 @@ unsafe fn step9_populate_boot_info(
     // 1 GiB-aligned random base below the (already-biased) kernel image when
     // step 5d set `randomize_dm` (entropy present, no nokaslr knob). Uses the
     // same shared ceiling the kernel's Phase-3 guard and Phase-0 validator use,
-    // over the translated map produced above.
+    // over the translated map produced above, and leaves room for the sleep
+    // registers in memory, which the kernel maps only where they fit.
     let floor = arch::current::default_direct_map_base();
     let image_base = kernel.info.virtual_base;
     let (direct_map_base, kaslr_flags) = if kaslr.randomize_dm
@@ -3696,8 +3697,13 @@ unsafe fn step9_populate_boot_info(
         // SAFETY: entry_out[..entry_count] were written and sorted above.
         let entries = unsafe { core::slice::from_raw_parts(entry_out, entry_count) };
         let ceiling = boot_protocol::direct_map_ceiling(entries, framebuffer, &kernel_mmio);
-        let (base, limited) =
-            boot_protocol::layout::direct_map_base(kaslr.dm_rand, floor, image_base, ceiling);
+        let (base, limited) = boot_protocol::layout::draw_direct_map_base(
+            kaslr.dm_rand,
+            floor,
+            image_base,
+            ceiling,
+            sleep.memory_registers(entries),
+        );
         let f = if limited
         {
             kaslr.flags | boot_protocol::KASLR_DM_WINDOW_LIMITED

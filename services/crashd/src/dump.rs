@@ -20,7 +20,9 @@
 //! and those the runtime makes for it (a file's write, its close as it is
 //! dropped), carries the time left as its timeout, and none is sent once the
 //! deadline has passed, so the dump ends within the bound whatever the
-//! process or the storage path does.
+//! process or the storage path does. The device phase of a system sleep, during
+//! which no disk is written, is not counted: a core that one cut off is written
+//! again from its start once the phase is over ([`written`]).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -31,6 +33,7 @@ use core_file::layout::{self, Core, LayoutError, Run};
 use core_file::notes::{self, Auxv, Cause, Process, Thread};
 use core_file::policy::Policy;
 use core_file::store::{self, Kind, Owner, StoreError};
+use held_disk::Wait;
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, svcmgr_labels};
 use syscall_abi::{MAX_PAGE_RUNS, MAX_THREAD_MEM_COPY, PAGE_SIZE, PageRun, SyscallError};
 
@@ -39,8 +42,9 @@ use crate::{
 };
 
 /// How long one dump may take: the call deadline it runs under, which ends
-/// the request it waits in. The faulting thread stays held for its length, so the bound
-/// is the most a dump delays the process's teardown. It covers a core of
+/// the request it waits in. The faulting thread stays held for its length, so the
+/// bound, from the end of the last device phase that overlapped the dump, is the
+/// most a dump delays the process's teardown. It covers a core of
 /// [`CORE_BYTES_MAX`] written at half the slowest rate measured through the
 /// FAT driver, about 75 KB/s under QEMU, one page per write
 /// (services/crashd/docs/operation.md § Bounds).
@@ -118,31 +122,77 @@ pub enum Outcome
 /// [`DUMP_BOUND`], or [`FAULT_BOUND`] when no core may be written, since the
 /// dump then only asks procmgr for the process's name, and crashd may hold a
 /// fault of procmgr's. A dump that fails because the deadline passed ends
-/// [`Outcome::Cancelled`].
+/// [`Outcome::Cancelled`]. The process is stopped once; its core is written as
+/// often as a device phase cuts it off ([`written`]).
 pub fn dump(policy: &Policy, target: &Target, authority: u64, ipc_buf: *mut u64) -> Outcome
 {
     let mut held = Vec::new();
-    let bound = match target.dump
+    let wait = crate::sleeps::wait(match target.dump
     {
         crate::Dump::Allowed => DUMP_BOUND,
         crate::Dump::MemoryShort => FAULT_BOUND,
-    };
-    let (outcome, cancelled) = std::os::seraph::with_call_deadline(deadline_in(bound), || {
-        let outcome = capture(policy, target, authority, ipc_buf, &mut held);
-        (outcome, expired())
     });
+    let stopped = within(&wait, || {
+        stop(policy, target, authority, ipc_buf, &mut held).map_err(in_time)
+    });
+    let outcome = match stopped
+    {
+        Ok(name) =>
+        {
+            let mut seq = None;
+            written(&wait, || {
+                capture(target, &name, &held, authority, ipc_buf, &mut seq)
+            })
+        }
+        Err(outcome) => outcome,
+    };
     for thread in &held
     {
         let _ = syscall::cap_delete(thread.cap);
     }
-    match outcome
-    {
-        Outcome::Failed(_) | Outcome::Cancelled if cancelled => Outcome::Cancelled,
-        Outcome::Written { .. } | Outcome::NotNamed | Outcome::Failed(_) | Outcome::Cancelled =>
+    outcome
+}
+
+/// `steps`, those of a dump that are taken once, under the time `wait` has left.
+pub fn within<T>(wait: &Wait<'_>, steps: impl FnOnce() -> T) -> T
+{
+    std::os::seraph::with_call_deadline(deadline_in(wait.left()), steps)
+}
+
+/// The end of `write`, which writes a core whole, under the time `wait` has left:
+/// made again, with the whole bound from the phase's end, when it failed and a
+/// device phase overlapped it. Any failure counts, since what a held disk made
+/// fail is not told apart. Each phase makes it once more at most
+/// (`held_disk::judge`), devmgr bounds each phase, and only a holder of
+/// `SLEEP_AUTHORITY` opens one, so the dump ends [`DUMP_BOUND`] after the last.
+pub fn written(wait: &Wait<'_>, mut write: impl FnMut() -> Outcome) -> Outcome
+{
+    let ended = wait.run(
+        |_| true,
+        || match write()
         {
-            outcome
-        }
+            done @ Outcome::Written { .. } => Ok(done),
+            failed @ (Outcome::NotNamed | Outcome::Failed(_) | Outcome::Cancelled) =>
+            {
+                Err(in_time(failed))
+            }
+        },
+    );
+    match ended
+    {
+        Ok(outcome) | Err(outcome) => outcome,
     }
+}
+
+/// `outcome`, or [`Outcome::Cancelled`] for a failure once the calling thread's
+/// call deadline has passed, which is what failed it.
+fn in_time(outcome: Outcome) -> Outcome
+{
+    if matches!(outcome, Outcome::Failed(_)) && expired()
+    {
+        return Outcome::Cancelled;
+    }
+    outcome
 }
 
 /// One thread the core records.
@@ -153,43 +203,50 @@ struct Held
     ext: Vec<u8>,
 }
 
-/// The dump's steps, in order; the caps of the threads it holds are left in
-/// `held` for the caller to delete.
-fn capture(
+/// The dump's first steps, in order: the name of the process, once `policy` names
+/// it and a core of it may be written, with the process held and its listed
+/// threads read into `held`, at least one. The caller deletes their caps.
+fn stop(
     policy: &Policy,
     target: &Target,
     authority: u64,
     ipc_buf: *mut u64,
     held: &mut Vec<Held>,
-) -> Outcome
+) -> Result<Vec<u8>, Outcome>
 {
-    let name = match process_name(target.process, authority, ipc_buf)
-    {
-        Ok(name) => name,
-        Err(outcome) => return outcome,
-    };
+    let name = process_name(target.process, authority, ipc_buf)?;
     if !policy.dumps(&name)
     {
-        return Outcome::NotNamed;
+        return Err(Outcome::NotNamed);
     }
     if target.no_core
     {
-        return Outcome::Failed("the process is on the core path");
+        return Err(Outcome::Failed("the process is on the core path"));
     }
     if target.dump == crate::Dump::MemoryShort
     {
-        return Outcome::Failed("memory is short");
+        return Err(Outcome::Failed("memory is short"));
     }
-    if let Err(outcome) = hold_process(target.fault_badge, authority, ipc_buf)
+    hold_process(target.fault_badge, authority, ipc_buf)?;
+    if !read_threads(target, authority, ipc_buf, held)?
     {
-        return outcome;
+        return Err(NOT_LISTED);
     }
-    match read_threads(target, authority, ipc_buf, held)
-    {
-        Ok(true) => (),
-        Ok(false) => return NOT_LISTED,
-        Err(outcome) => return outcome,
-    }
+    Ok(name)
+}
+
+/// Read the pages of the held process `target`, named `name`, whose threads are
+/// `held`, and write its core, numbered `seq` once it has a number
+/// ([`write_core`]).
+fn capture(
+    target: &Target,
+    name: &[u8],
+    held: &[Held],
+    authority: u64,
+    ipc_buf: *mut u64,
+    seq: &mut Option<u64>,
+) -> Outcome
+{
     let Some(reader) = held.first().map(|t| t.cap)
     else
     {
@@ -203,8 +260,8 @@ fn capture(
                 .map(|t| word_at(&t.regs, arch::current::SP_OFFSET)),
         )
         .collect();
-    // One bound for every resident request of the dump: a swap service that
-    // is down costs the dump one bound's pauses, about a second, each request
+    // One bound for every resident request of one writing: a swap service that
+    // is down costs it one bound's pauses, about a second, each request
     // carries the time left of the dump's deadline, and none is sent once it
     // has passed.
     let mut bound = ipc::ResidentBound::new(&std::os::seraph::call_time_left);
@@ -245,7 +302,7 @@ fn capture(
         .collect();
     let process = Process {
         pid: u32::try_from(target.process & u64::from(u32::MAX)).unwrap_or(0),
-        name: &name,
+        name,
         cause: target.cause,
         auxv,
     };
@@ -260,7 +317,7 @@ fn capture(
         authority,
         ipc_buf,
     };
-    write_core(&core, &name, target.owner, |file| {
+    write_core(&core, name, target.owner, seq, |file| {
         write_loads(file, &core, &source, &mut bound)
     })
 }
@@ -553,20 +610,33 @@ fn list_runs(reader: u64, first: &[u64]) -> Result<Vec<Run>, Outcome>
 
 /// Write `core` for the process named `name`, filed under `owner`, its
 /// loads' bytes written by `write_loads` after the head: make room for it,
-/// write it under its `.part` name, and rename it once complete.
+/// write it under its `.part` name, and rename it once complete. `numbered` is
+/// its sequence number once one is taken: a core written again keeps it, so it is
+/// written under the same names, and one whose rename was carried out with the
+/// answer lost is found written.
 pub fn write_core(
     core: &layout::Core,
     name: &[u8],
     owner: Owner,
+    numbered: &mut Option<u64>,
     write_loads: impl FnOnce(&mut File) -> Result<(), Outcome>,
 ) -> Outcome
 {
-    let seq = match make_room(core.size, owner)
+    let (seq, renamed) = match make_room(core.size, owner, *numbered)
     {
-        Ok(seq) => seq,
+        Ok(Room::Made { next }) => (*numbered.get_or_insert(next), false),
+        Ok(Room::Written { seq }) => (seq, true),
         Err(outcome) => return outcome,
     };
     let (core_name, partial_name) = store::names(seq, owner, name);
+    if renamed
+    {
+        return Outcome::Written {
+            name: core_name,
+            seq,
+            bytes: core.size,
+        };
+    }
     let partial = format!("{CORE_DIR}{partial_name}");
     if expired()
     {
@@ -604,10 +674,26 @@ pub fn write_core(
     }
 }
 
-/// Delete the `.part` files earlier dumps left, and the cores
-/// [`store::evict`] chooses, until a core of `size` bytes of `owner` fits
-/// [`CORE_DIR_BYTES`]; the new core's sequence number.
-fn make_room(size: u64, owner: Owner) -> Result<u64, Outcome>
+/// What [`make_room`] found.
+enum Room
+{
+    /// The core fits; `next` is the next free sequence number.
+    Made
+    {
+        next: u64
+    },
+    /// The core is there whole: an earlier try renamed it.
+    Written
+    {
+        seq: u64
+    },
+}
+
+/// Delete the `.part` files earlier dumps left, and an earlier try of this one,
+/// and the cores [`store::evict`] chooses, until a core of `size` bytes of
+/// `owner` fits [`CORE_DIR_BYTES`]. A core of that size numbered `numbered`,
+/// which an earlier try took, is this one.
+fn make_room(size: u64, owner: Owner, numbered: Option<u64>) -> Result<Room, Outcome>
 {
     if expired()
     {
@@ -648,6 +734,10 @@ fn make_room(size: u64, owner: Owner) -> Result<u64, Outcome>
             Kind::Core =>
             {
                 let bytes = item.metadata().map_or(0, |m| m.len());
+                if numbered == Some(entry.seq) && bytes == size
+                {
+                    return Ok(Room::Written { seq: entry.seq });
+                }
                 cores.push((
                     store::Held {
                         seq: entry.seq,
@@ -680,7 +770,9 @@ fn make_room(size: u64, owner: Owner) -> Result<u64, Outcome>
             return Err(Outcome::Failed("an older core was not deleted"));
         }
     }
-    Ok(store::next_seq(&entries))
+    Ok(Room::Made {
+        next: store::next_seq(&entries),
+    })
 }
 
 /// Write the file bytes of each load of `core` to `file`, reading them from

@@ -113,3 +113,7 @@ pub const EXEC_AMBIGUOUS: u64 = 32;
 /// `LIMIT`, which no repeat of the request passes while the view service holds
 /// what it holds.
 pub const CWD_BUSY: u64 = 33;
+/// As [`CWD_BUSY`], while a system sleep holds the disks that the walks in
+/// flight wait for (`docs/power-management.md` § What a client sees): the bound
+/// on the request's repeats counts again from this answer.
+pub const CWD_HELD: u64 = 34;

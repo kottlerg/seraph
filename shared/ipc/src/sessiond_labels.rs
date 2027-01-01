@@ -311,8 +311,8 @@ pub const HOLD_NONCE: u64 = 0x686f_6c64_6e6f_6e63;
 pub const HOLD_ARG: &str = "hold";
 
 /// sessiond's `argv[1]` in the usertest image, whose recipe seeds it, after
-/// `vfsd.sessions`, `logd.sessions` and `timed`, with [`TEST_SEEDS`] in
-/// that order: sessiond then takes those seeds under their names, a profile's
+/// `vfsd.sessions`, `logd.sessions`, `timed` and `devmgr.phase`, with
+/// [`TEST_SEEDS`] in that order: sessiond then takes those seeds under their names, a profile's
 /// `seeds` key names those its sessions' view service receives and grants to a
 /// launch whose image grant names them ([`TEST_SEEDS`]; no leader receives
 /// one), and its `on_exit = shutdown` powers the system off with
@@ -323,7 +323,7 @@ pub const TEST_SEEDS_ARG: &str = "test-seeds";
 
 /// The seeds sessiond takes under [`TEST_SEEDS_ARG`], by name, in the order
 /// its usertest-image recipe's `seed` key lists them after its two session
-/// minters and `timed`. The first is the authority sessiond powers off with,
+/// minters, `timed` and `devmgr.phase`. The first is the authority sessiond powers off with,
 /// which no session receives; a profile's `seeds` key names any of the others
 /// for its sessions' view service, which takes them in
 /// `viewd_labels::NAMED_CAPS`.

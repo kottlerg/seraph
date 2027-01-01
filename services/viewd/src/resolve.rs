@@ -22,6 +22,7 @@ use viewd_compose::App;
 use viewd_compose::resolve::{ByExec, Resolvable};
 
 use crate::apps::{Unread, read_bounded};
+use crate::bound::{Bound, CALL_TIMEOUT_MS};
 use crate::tree::Viewd;
 use crate::walk::{self, Unreached};
 
@@ -44,7 +45,7 @@ const fn walk_error(unreached: Unreached) -> u64
     match unreached
     {
         Unreached::Absent => viewd_errors::NOT_FOUND,
-        Unreached::Busy | Unreached::Failed => viewd_errors::IO_ERROR,
+        Unreached::Busy | Unreached::Held | Unreached::Failed => viewd_errors::IO_ERROR,
     }
 }
 
@@ -122,7 +123,8 @@ fn directory(viewd: &Viewd, asker: &Asker, index: usize, ipc_buf: *mut u64) -> R
         return viewd.bundle(index).ok_or(viewd_errors::OUT_OF_MEMORY);
     }
     let path = viewd.app_directory(index).ok_or(viewd_errors::NOT_FOUND)?;
-    walk::directory(root_dir_cap(), &path, DIRECTORY_RIGHTS, ipc_buf).map_err(walk_error)
+    let bound = Bound::start(CALL_TIMEOUT_MS);
+    walk::directory(&bound, root_dir_cap(), &path, DIRECTORY_RIGHTS, ipc_buf).map_err(walk_error)
 }
 
 /// Resolve the command `name` for `asker`: the reply carrying its app's
@@ -202,11 +204,13 @@ pub(crate) fn seal_object(viewd: &Viewd, index: usize) -> Result<Vec<u8>, u64>
         .get(index)
         .ok_or(viewd_errors::NOT_FOUND)?;
     let directory = viewd.app_directory(index).ok_or(viewd_errors::NOT_FOUND)?;
-    let object = read_bounded(&directory, store::SEAL, SEAL_OBJECT_MAX).map_err(|why| match why
-    {
-        Unread::Failed => viewd_errors::IO_ERROR,
-        Unread::TooLong => viewd_errors::SEAL_MISMATCH,
-    })?;
+    let bound = Bound::start(CALL_TIMEOUT_MS);
+    let object =
+        read_bounded(&bound, &directory, store::SEAL, SEAL_OBJECT_MAX).map_err(|why| match why
+        {
+            Unread::Failed => viewd_errors::IO_ERROR,
+            Unread::TooLong => viewd_errors::SEAL_MISMATCH,
+        })?;
     let signed = objsig::trailer::split(&object).map_err(|_| viewd_errors::SEAL_MISMATCH)?;
     if crypto::sha512(signed.body()) != app.seal_hash
     {

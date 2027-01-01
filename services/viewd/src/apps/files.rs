@@ -55,6 +55,7 @@ use viewd_apps::{
 };
 
 use super::{Apps, Request, Undo, reply_keeping_none};
+use crate::bound::Bound;
 
 /// Bytes of a block, the unit a read checks.
 const BLOCK: u64 = BLOCK_LEN as u64;
@@ -237,6 +238,14 @@ fn open_code(error: &std::io::Error) -> u64
     }
 }
 
+/// Whether a read of the store that ended with `code` may have failed for a held
+/// disk: a call unanswered, a walk its server would not admit for a sleep until
+/// the time was up, or a storage error.
+const fn undone(code: u64) -> bool
+{
+    code == ipc::fs_errors::IO_ERROR
+}
+
 /// Read `file` from `offset` into the whole of `out`.
 fn read_at(file: &mut File, offset: u64, out: &mut [u8]) -> std::io::Result<()>
 {
@@ -300,10 +309,10 @@ impl Apps
     /// The kind of the node `node` of an app tree: `INVALID_BADGE` for a
     /// node of no app or no node, `IO_ERROR` for an app whose tree cannot be
     /// had.
-    fn node_kind(&self, node: NodeId) -> Result<Kind, u64>
+    fn node_kind(&self, node: NodeId, bound: &Bound) -> Result<Kind, u64>
     {
         let node = app_node(node)?;
-        let tree = self.tree(node.app).ok_or(ipc::fs_errors::IO_ERROR)?;
+        let tree = self.tree(node.app, bound).ok_or(ipc::fs_errors::IO_ERROR)?;
         tree.kind(node.node).ok_or(ipc::fs_errors::INVALID_BADGE)
     }
 
@@ -311,13 +320,13 @@ impl Apps
     /// `reader` holds for it, or by its tree. `INVALID_BADGE` for a node of no
     /// app or no node and for a directory, `IO_ERROR` for an app whose tree
     /// cannot be had.
-    fn served(&self, reader: &Reader, node: AppNode) -> Result<Served, u64>
+    fn served(&self, reader: &Reader, node: AppNode, bound: &Bound) -> Result<Served, u64>
     {
         if let Some(file) = reader.files.held(node)
         {
             return copy_of(&file.line).map(Served::Line);
         }
-        let tree = self.tree(node.app).ok_or(ipc::fs_errors::IO_ERROR)?;
+        let tree = self.tree(node.app, bound).ok_or(ipc::fs_errors::IO_ERROR)?;
         match tree.kind(node.node)
         {
             None | Some(Kind::Dir) => Err(ipc::fs_errors::INVALID_BADGE),
@@ -452,7 +461,7 @@ impl Apps
         reply: &mut Reply,
     ) -> Option<Undo>
     {
-        if let Err(code) = self.node_kind(request.node)
+        if let Err(code) = self.node_kind(request.node, request.bound)
         {
             reply_keeping_none(request.admitted, code, reply);
             return None;
@@ -503,7 +512,8 @@ impl Apps
         reply: &mut Reply,
     ) -> Option<Undo>
     {
-        let file = app_node(request.node).and_then(|node| Ok((node, self.served(reader, node)?)));
+        let file = app_node(request.node)
+            .and_then(|node| Ok((node, self.served(reader, node, request.bound)?)));
         let file = match file
         {
             Ok(file) => file,
@@ -527,7 +537,7 @@ impl Apps
             rights: request.rights,
             service: self.endpoint,
         };
-        match self.open_file(reader, session, file, open)
+        match self.open_file((reader, request.bound), session, file, open)
         {
             Ok((id, cap)) =>
             {
@@ -550,7 +560,7 @@ impl Apps
     /// answer, nothing of the open kept.
     fn open_file(
         &self,
-        reader: &mut Reader,
+        (reader, bound): (&mut Reader, &Bound),
         session: u64,
         (node, served): (AppNode, Served),
         open: OpenRequest,
@@ -566,8 +576,16 @@ impl Apps
         // is made: its close is a call on its own store's server.
         let _replaced = match served
         {
-            Served::Line(line) => self.open_afresh(reader, node, line),
-            Served::Seal(seal) => self.seal_store_file(node.app, &seal).map(|_| None),
+            Served::Line(line) => bound.run(
+                |code| undone(*code),
+                || self.open_afresh(reader, node, copy_of(&line)?),
+            ),
+            Served::Seal(seal) => bound
+                .run(
+                    |code| undone(*code),
+                    || self.seal_store_file(node.app, &seal),
+                )
+                .map(|_| None),
         }?;
         let id = record_open(session, open, &self.sessions, self)?;
         let Some(cap) = open.mint(id)
@@ -684,7 +702,7 @@ impl Apps
         let out_len = max.min(driver::READ_MAX);
         let read = app_node(request.node).and_then(|node| {
             self.read_range(
-                reader,
+                (reader, request.bound),
                 node,
                 offset,
                 out.get_mut(..out_len).unwrap_or_default(),
@@ -706,13 +724,13 @@ impl Apps
     /// read and checked by its path: how many.
     fn read_range(
         &self,
-        reader: &mut Reader,
+        (reader, bound): (&mut Reader, &Bound),
         node: AppNode,
         offset: u64,
         out: &mut [u8],
     ) -> Result<usize, u64>
     {
-        let served = self.served(reader, node)?;
+        let served = self.served(reader, node, bound)?;
         let end = offset.saturating_add(out.len() as u64).min(served.length());
         if offset >= end
         {
@@ -720,10 +738,18 @@ impl Apps
         }
         match served
         {
-            Served::Seal(seal) => self.read_seal(node.app, &seal, offset, out),
-            Served::Line(line) => self.read_line(reader, node, line, |file, nodes, buffers| {
-                file.copy_range(nodes, (offset, end), buffers, out)
-            }),
+            Served::Seal(seal) => bound.run(
+                |code| undone(*code),
+                || self.read_seal(node.app, &seal, offset, out),
+            ),
+            Served::Line(line) => bound.run(
+                |code| undone(*code),
+                || {
+                    self.read_line(reader, node, copy_of(&line)?, |file, nodes, buffers| {
+                        file.copy_range(nodes, (offset, end), buffers, out)
+                    })
+                },
+            ),
         }
     }
 
@@ -752,7 +778,8 @@ impl Apps
                 return None;
             }
         };
-        let file = app_node(request.node).and_then(|node| Ok((node, self.served(reader, node)?)));
+        let file = app_node(request.node)
+            .and_then(|node| Ok((node, self.served(reader, node, request.bound)?)));
         let file = match file
         {
             Ok(file) => file,
@@ -767,7 +794,7 @@ impl Apps
             reply.set(lent::reply(cookie, None));
             return None;
         }
-        match self.lend(reader, file, open, (offset, cookie))
+        match self.lend((reader, request.bound), file, open, (offset, cookie))
         {
             Ok(page) =>
             {
@@ -791,35 +818,44 @@ impl Apps
     /// and checked before the page is taken.
     fn lend(
         &self,
-        reader: &mut Reader,
+        (reader, bound): (&mut Reader, &Bound),
         (node, served): (AppNode, Served),
         open: OpenRef,
         (offset, cookie): (u64, u64),
     ) -> Result<Option<Lent>, u64>
     {
         let index = offset / BLOCK;
+        // The client's node refusing the page is no failure of the read, which
+        // would put the file out of the cache and be made again.
         match served
         {
-            Served::Seal(seal) =>
-            {
-                let mut whole = Vec::new();
-                let checked = self.seal_bytes(node.app, &seal, &mut whole)?;
-                let from = usize::try_from(index.saturating_mul(BLOCK))
-                    .map_err(|_| ipc::fs_errors::IO_ERROR)?;
-                let bytes = checked.bytes().get(from..).unwrap_or_default();
-                let block = bytes.get(..BLOCK_LEN).unwrap_or(bytes);
-                self.lend_block(open, (offset, cookie), block)
-            }
-            // The client's node refusing the page is no failure of the read,
-            // which would put the file out of the cache.
-            Served::Line(line) =>
-            {
-                self.read_line(reader, node, line, |file, nodes, (block, scratch)| {
-                    let checked = file.checked_block(nodes, index, block, scratch)?;
-                    Ok(self.lend_block(open, (offset, cookie), checked.bytes()))
-                })?
-            }
-        }
+            Served::Seal(seal) => bound.run(
+                |code| undone(*code),
+                || {
+                    let mut whole = Vec::new();
+                    let checked = self.seal_bytes(node.app, &seal, &mut whole)?;
+                    let from = usize::try_from(index.saturating_mul(BLOCK))
+                        .map_err(|_| ipc::fs_errors::IO_ERROR)?;
+                    let bytes = checked.bytes().get(from..).unwrap_or_default();
+                    let block = bytes.get(..BLOCK_LEN).unwrap_or(bytes);
+                    Ok(self.lend_block(open, (offset, cookie), block))
+                },
+            ),
+            Served::Line(line) => bound.run(
+                |code| undone(*code),
+                || {
+                    self.read_line(
+                        reader,
+                        node,
+                        copy_of(&line)?,
+                        |file, nodes, (block, scratch)| {
+                            let checked = file.checked_block(nodes, index, block, scratch)?;
+                            Ok(self.lend_block(open, (offset, cookie), checked.bytes()))
+                        },
+                    )
+                },
+            ),
+        }?
     }
 
     /// Lend a page that holds `block`, the checked block the offset lies in,

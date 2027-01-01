@@ -169,6 +169,7 @@ pub mod fs_opens;
 pub mod fs_sessions;
 pub mod fs_std;
 pub mod heap_commit;
+mod held_clients;
 pub mod image_sharing;
 pub mod interrupt;
 pub mod iommu_gate;

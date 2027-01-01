@@ -28,6 +28,7 @@ mod arch;
 mod dump;
 mod hold;
 mod live;
+mod sleeps;
 
 use std::os::seraph::call_time_left;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -189,15 +190,17 @@ fn main() -> !
     let _ = unsafe { ipc::declare_no_debug(info.procmgr_endpoint, ipc_buf) };
 
     // The recipe's `provides` delivers the live-core endpoint's RECV in slot
-    // 0, its seeds, `logd.flush` and `memmgr.hold`, in slots 1 and 2, and its
-    // `debug_authority = yes` the authority cap in the slot after the seeds.
+    // 0, its seeds, `logd.flush`, `memmgr.hold` and `devmgr.phase`, in slots 1 to
+    // 3, and its `debug_authority = yes` the authority cap in the slot after the
+    // seeds.
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let (live, hold, authority) =
-        match unsafe { ipc::bootstrap::request_slots::<4>(info.creator_endpoint, ipc_buf) }
+        match unsafe { ipc::bootstrap::request_slots::<5>(info.creator_endpoint, ipc_buf) }
         {
-            Ok([live, flush, hold, authority]) if authority != 0 =>
+            Ok([live, flush, hold, phase, authority]) if authority != 0 =>
             {
                 LOG_FLUSH.store(flush, Ordering::Relaxed);
+                sleeps::learn(phase);
                 (live, hold, authority)
             }
             _ =>

@@ -20,17 +20,25 @@
 //! been carried out with its answer lost. [`send`] tells an attempt whether it is
 //! such a second one.
 //!
-//! `no_std`, no allocation, no syscall.
+//! [`Sleeps`] is a client's question, shared by its threads, and [`Wait`] the wait
+//! of a request that no other waits behind. The rule itself allocates nothing and
+//! makes no call.
 
-#![cfg_attr(not(test), no_std)]
+mod sleeps;
 
 use core::time::Duration;
 
 use ipc::devmgr_labels::DevicePhase;
 
+pub use sleeps::{Ask, Sleeps, Wait, pause};
+
 /// The pause between two questions while a phase is open, and the age of an
 /// answer another thread may still use then.
 pub const POLL: Duration = Duration::from_millis(100);
+
+/// The age of an answer that still tells a thread which does not ask that a phase
+/// is open ([`Asking::is_open`]): a few questions of one that waits.
+pub const FRESH: Duration = Duration::from_millis(500);
 
 /// Bound on devmgr's answer to one question. A registry worker answers from a
 /// record, whatever the phase is at, so only a devmgr that serves nothing passes
@@ -142,13 +150,20 @@ pub enum Next
 /// It returns `GiveUp` within one question of the bound's end when no phase
 /// overlapped the wait. Each `Again` moves `began` to the end of a later phase,
 /// so a driver that never answers holds its caller past the last phase for the
-/// bound alone.
+/// bound alone. A phase seen open here is a later one however soon after `began`
+/// it ends, which [`judge`] could not tell from the end alone.
 pub fn expired(waiter: &impl Waiter, began: Duration, bound: Duration) -> Next
 {
     let mut since = waiter.now();
+    let mut seen_open = false;
     loop
     {
         let phase = waiter.phase(since);
+        if seen_open && let Phase::Ended { at } = phase
+        {
+            return Next::Again { began: at };
+        }
+        seen_open = phase == Phase::Open;
         match judge(began, bound, waiter.now(), phase)
         {
             Verdict::GiveUp => return Next::GiveUp,
@@ -163,6 +178,26 @@ pub fn expired(waiter: &impl Waiter, began: Duration, bound: Duration) -> Next
     }
 }
 
+/// Decide whether a request is sent again that its server answered `Held`: nothing
+/// of it was done, since a phase was open and the server kept its last free thread.
+/// An open phase is waited out, as by [`expired`]. When none is, the phase ended
+/// before the question or the server's word is stale, and the request is sent
+/// again after a pause, for as long as the wait of `bound` from `began` lasts. A
+/// server that answers so without end is thus given up at the bound, as one that
+/// does not answer is.
+pub fn held_off(waiter: &impl Waiter, began: Duration, bound: Duration) -> Next
+{
+    match expired(waiter, began, bound)
+    {
+        Next::GiveUp if waiter.now().saturating_sub(began) < bound =>
+        {
+            waiter.pause();
+            Next::Again { began }
+        }
+        next @ (Next::GiveUp | Next::Again { .. } | Next::NoPlace) => next,
+    }
+}
+
 /// The question to devmgr that every waiting thread shares.
 #[derive(Debug)]
 pub struct Asking
@@ -170,6 +205,8 @@ pub struct Asking
     under_way: bool,
     /// The last answer, and when its question was asked.
     last: Option<(Duration, Phase)>,
+    /// The latest end of a phase an answer stated.
+    ended: Option<Duration>,
 }
 
 /// What a thread that needs an answer does.
@@ -192,6 +229,7 @@ impl Asking
         Self {
             under_way: false,
             last: None,
+            ended: None,
         }
     }
 
@@ -216,6 +254,25 @@ impl Asking
     {
         self.under_way = false;
         self.last = Some((asked, phase));
+        if let Phase::Ended { at } = phase
+        {
+            self.ended = self.ended.max(Some(at));
+        }
+    }
+
+    /// The latest end of a phase an answer stated.
+    #[must_use]
+    pub const fn ended(&self) -> Option<Duration>
+    {
+        self.ended
+    }
+
+    /// Whether a phase is open by an answer to a question asked no longer than
+    /// [`FRESH`] before `now`, as threads that wait one out ask.
+    #[must_use]
+    pub fn is_open(&self, now: Duration) -> bool
+    {
+        matches!(self.last, Some((asked, Phase::Open)) if now.saturating_sub(asked) <= FRESH)
     }
 }
 
@@ -431,6 +488,79 @@ mod tests
         }
     }
 
+    // Defect caught: a request given up although the phase that refused it ended
+    // while its thread waited, because it was sent less than a poll before the
+    // end; or one phase that was seen open counted without end.
+    #[test]
+    fn a_phase_seen_open_counts_however_late_the_request_came()
+    {
+        let end = secs(8);
+        let world = World::new(&[(3, 8)]);
+        for before in [1, 40, 99]
+        {
+            let began = end.saturating_sub(Duration::from_millis(before));
+            world.now.set(began);
+            assert_eq!(
+                expired(&world, began, BOUND),
+                Next::Again { began: end },
+                "{before} ms before the end"
+            );
+            assert_eq!(expired(&world, end, BOUND), Next::GiveUp);
+        }
+    }
+
+    /// How long a request that its server answers `Held` at once is sent again,
+    /// and how often it is sent; until `admits`, when it has one.
+    fn held_off_until(world: &World, admits: Option<Duration>) -> (Duration, u32)
+    {
+        let start = world.now.get();
+        let (mut began, mut sent) = (start, 0);
+        loop
+        {
+            sent += 1;
+            world.now.set(world.now.get() + Duration::from_millis(1));
+            if admits.is_some_and(|admits| world.now.get() >= admits)
+            {
+                return (world.now.get(), sent);
+            }
+            match held_off(world, began, BOUND)
+            {
+                Next::Again { began: later } => began = later,
+                Next::GiveUp | Next::NoPlace => return (world.now.get(), sent),
+            }
+        }
+    }
+
+    // Defect caught: a request refused `Held` given up although its server asked
+    // for it again, the phase over by the first question; or one repeated past
+    // its bound, or with no pause, for a server that always answers so.
+    #[test]
+    fn a_request_answered_held_is_sent_again_within_its_bound()
+    {
+        let ms = Duration::from_millis;
+        for before in [0, 1, 40, 99, 2_000]
+        {
+            let world = World::new(&[(3, 8)]);
+            world.now.set(secs(8).saturating_sub(ms(before)));
+            let (at, sent) = held_off_until(&world, Some(secs(8)));
+            assert!(at < secs(8) + POLL + ms(10), "{before}: {at:?}");
+            assert!(sent <= 2, "{before}: {sent}");
+        }
+        // The server's word is up to `FRESH` old.
+        let world = World::new(&[(3, 8)]);
+        world.now.set(secs(8) + ms(1));
+        let (at, _) = held_off_until(&world, Some(secs(8) + FRESH));
+        assert!(at < secs(9), "{at:?}");
+        for phases in [&[][..], &[(3, 8)][..]]
+        {
+            let world = World::new(phases);
+            world.now.set(secs(20));
+            let (at, sent) = held_off_until(&world, None);
+            assert!(at >= secs(30) && at < secs(30) + POLL + ms(10), "{at:?}");
+            assert!(sent <= 101, "{sent}");
+        }
+    }
+
     // Defect caught: a thread that waits a phase out though it is the last its
     // endpoint has, and a question for each moment of a phase.
     #[test]
@@ -461,6 +591,22 @@ mod tests
         // One that came after the question under way needs the next one.
         asking.answered(secs(6), Phase::Unknown);
         assert_eq!(asking.turn(secs(7)), Turn::Ask);
+    }
+
+    // Defect caught: a client told that a sleep holds the disks from an answer
+    // that no thread waits on any more, or after the phase's end.
+    #[test]
+    fn a_phase_is_open_while_a_thread_that_waits_has_heard_so()
+    {
+        let mut asking = Asking::new();
+        assert!(!asking.is_open(secs(5)));
+        asking.answered(secs(5), Phase::Open);
+        assert!(asking.is_open(secs(5)));
+        assert!(asking.is_open(secs(5) + FRESH));
+        assert!(!asking.is_open(secs(5) + FRESH + POLL));
+        asking.answered(secs(6), Phase::Open);
+        asking.answered(secs(7), Phase::Ended { at: secs(7) });
+        assert!(!asking.is_open(secs(7)));
     }
 
     // Defect caught: a request sent once more after it was given up, or a second

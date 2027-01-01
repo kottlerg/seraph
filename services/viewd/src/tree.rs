@@ -66,10 +66,11 @@ use viewd_compose::spaces::Table as SpacesTable;
 use viewd_compose::{SETTINGS_COMMON, View};
 
 use crate::apps::Apps;
+use crate::bound::{Bound, CALL_TIMEOUT_MS};
 use crate::launch::{Launches, Owned, Served};
 use crate::tmpfs::Tmpfs;
 use crate::tmpfs::pages::{JobScratch, RUNTIME, SCRATCH, TEMP};
-use crate::walk::{self, CALL_TIMEOUT_MS, Unreached};
+use crate::walk::{self, Unreached};
 
 /// The rights of `/commands`, whose entries are viewd's own: walked and
 /// listed.
@@ -822,7 +823,7 @@ impl Viewd
     /// minted on the tmpfs endpoint, and an app's the root of its app tree, a
     /// node cap minted on the apps endpoint. A volume is not walked to: its
     /// root is the one placed ([`Tree::forwarded`]).
-    fn walk_to(&self, target: Target, ipc_buf: *mut u64) -> Result<u64, Unreached>
+    fn walk_to(&self, bound: &Bound, target: Target, ipc_buf: *mut u64) -> Result<u64, Unreached>
     {
         let tree = |id| self.tmpfs.root(id, READ_WRITE).ok_or(Unreached::Failed);
         match target
@@ -841,24 +842,24 @@ impl Viewd
             Target::Space(index) =>
             {
                 let (_, root) = self.spaces.get(index).ok_or(Unreached::Absent)?;
-                walk::directory(root, FILES_PATH, READ_WRITE, ipc_buf)
+                walk::directory(bound, root, FILES_PATH, READ_WRITE, ipc_buf)
             }
             Target::Files =>
             {
                 let owner = self.owner.ok_or(Unreached::Absent)?;
-                walk::directory(owner, FILES_PATH, READ_WRITE, ipc_buf)
+                walk::directory(bound, owner, FILES_PATH, READ_WRITE, ipc_buf)
             }
             Target::SettingsCommon =>
             {
                 let owner = self.owner.ok_or(Unreached::Absent)?;
-                walk::made_directory(owner, SETTINGS_COMMON, ipc_buf)
+                walk::made_directory(bound, owner, SETTINGS_COMMON, ipc_buf)
             }
             Target::Settings(index) =>
             {
                 let owner = self.owner.ok_or(Unreached::Absent)?;
                 let app = self.view.apps().get(index).ok_or(Unreached::Absent)?;
                 let path = viewd_compose::settings_path(&app.pin, &app.identifier);
-                walk::made_directory(owner, &path, ipc_buf)
+                walk::made_directory(bound, owner, &path, ipc_buf)
             }
             Target::Container(index) =>
             {
@@ -869,13 +870,14 @@ impl Viewd
                 for part in [b"state".as_slice(), b"cache"]
                 {
                     let made = walk::made_directory(
+                        bound,
                         owner,
                         &[&path, b"/".as_slice(), part].concat(),
                         ipc_buf,
                     )?;
                     let _ = syscall::cap_delete(made);
                 }
-                walk::made_directory(owner, &path, ipc_buf)
+                walk::made_directory(bound, owner, &path, ipc_buf)
             }
             Target::State(index) | Target::Cache(index) =>
             {
@@ -889,13 +891,18 @@ impl Viewd
                 {
                     b"/cache"
                 };
-                walk::made_directory(owner, &[path.as_slice(), part].concat(), ipc_buf)
+                walk::made_directory(bound, owner, &[path.as_slice(), part].concat(), ipc_buf)
             }
             Target::Group(index) =>
             {
                 let owner = self.owner.ok_or(Unreached::Absent)?;
                 let (pin, group) = self.launches.group(index).ok_or(Unreached::Absent)?;
-                walk::made_directory(owner, &viewd_compose::group_path(&pin, &group), ipc_buf)
+                walk::made_directory(
+                    bound,
+                    owner,
+                    &viewd_compose::group_path(&pin, &group),
+                    ipc_buf,
+                )
             }
         }
     }
@@ -918,23 +925,18 @@ impl Viewd
     /// `reply`. A walk forwarded to an entry whose cap
     /// is stale (`InvalidCapability`, `NoReceiver`) is walked again once,
     /// to the entry's cap walked to anew. The walks and the forwards the
-    /// request makes end within one [`CALL_TIMEOUT_MS`], so a server holds the
-    /// thread no longer for one request.
+    /// request makes end within one [`Bound`] of [`CALL_TIMEOUT_MS`], so a server
+    /// holds the thread no longer for one request, and a held disk until the
+    /// sleep's device phase is over. The request keeps its admission while it
+    /// waits.
     fn serve_node(&self, request: &NodeRequest<'_>, ipc_buf: *mut u64, reply: &mut Reply)
     {
-        walk::within(CALL_TIMEOUT_MS, || {
-            self.answer_node(request, ipc_buf, reply);
-        });
-    }
-
-    /// The body of [`Self::serve_node`], its calls under the request's
-    /// deadline.
-    fn answer_node(&self, request: &NodeRequest<'_>, ipc_buf: *mut u64, reply: &mut Reply)
-    {
+        let bound = Bound::start(CALL_TIMEOUT_MS);
         for pass in 0..2
         {
             let mut tree = Tree {
                 viewd: self,
+                bound: &bound,
                 ipc_buf,
                 forwarded: None,
                 job: None,
@@ -950,16 +952,7 @@ impl Viewd
             {
                 return;
             };
-            // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-            let upstream = unsafe {
-                ipc::ipc_call_within(
-                    walk.cap(),
-                    &walk.request(),
-                    ipc_buf,
-                    Some(walk::call_left()),
-                )
-            };
-            match upstream
+            match bound.lookup(walk.cap(), &walk.request(), ipc_buf)
             {
                 Err(e) if is_stale(e) =>
                 {
@@ -990,6 +983,8 @@ fn is_stale(error: i64) -> bool
 struct Tree<'v>
 {
     viewd: &'v Viewd,
+    /// The bound of the request's walks and forwards.
+    bound: &'v Bound,
     ipc_buf: *mut u64,
     forwarded: Option<Arc<Held>>,
     /// The job of the launch view the request's node is of; `None` for
@@ -1040,7 +1035,7 @@ impl Tree<'_>
         {
             let cap = self
                 .viewd
-                .walk_to(target, self.ipc_buf)
+                .walk_to(self.bound, target, self.ipc_buf)
                 .map_err(Unreached::ns_error)?;
             self.viewd.hold(target, cap)
         };
@@ -1063,8 +1058,9 @@ impl Tree<'_>
     /// # Errors
     ///
     /// `Busy` when the job's calls, or every launch view's, are at their bound
-    /// (`viewd_compose::forwards`): the walk is answered at once, and its
-    /// client may send it again.
+    /// (`viewd_compose::forwards`), or `Held` when calls it waits behind wait
+    /// for disks a sleep holds: the walk is answered at once, and its client may
+    /// send it again.
     fn admit(&mut self, target: Target) -> Result<(), NsError>
     {
         let Some(job) = self.job
@@ -1082,7 +1078,16 @@ impl Tree<'_>
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .admit(job)
-            .map_err(|_| NsError::Busy)?;
+            .map_err(|_| {
+                if crate::bound::is_held()
+                {
+                    NsError::Held
+                }
+                else
+                {
+                    NsError::Busy
+                }
+            })?;
         self.admission = Some(Admission {
             viewd: self.viewd,
             admitted: Some(admitted),

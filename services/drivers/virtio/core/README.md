@@ -39,8 +39,9 @@ A driver that keeps its device through a system sleep takes it down and sets it 
 it already has. `SplitVirtqueue::restart` puts a queue whose device is reset back to its first state
 in the same ring memory: the rings zeroed, every descriptor free, both indices 0.
 `isr::serve_until_paused` is the interrupt loop that a signal of the driver's own (`isr::PAUSE`)
-ends: it acknowledges the delivery that came with the pause first and nothing after, so the line
-owes nothing when it returns, and the driver's thread calls it again once the device is set up.
+ends: it acknowledges the delivery that came with the pause first and nothing after. The driver then
+unbinds a wired line, so that another device's interrupt on it leaves nothing owed, and its thread
+calls the loop again once the device is set up and the line bound.
 
 ---
 

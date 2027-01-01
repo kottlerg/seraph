@@ -22,6 +22,8 @@ virtio/blk/
     │                          #   bound), sweep queues, outcome-to-reply mapping, request timing
     │                          #   (host-tested)
     ├── jobs.rs                # The queue of the devmgr thread's work (host-tested)
+    ├── line.rs                # The binding of a wired line, given up for a system sleep
+    │                          #   (host-tested)
     ├── sleep.rs               # The hold of a system sleep, and the control thread's side of it
     │                          #   (host-tested)
     ├── main.rs                # Driver entry, IPC service loop, region handlers, sweeper, reaper
@@ -590,7 +592,13 @@ is answered `BUSY`, which aborts the sleep, and the loop goes on serving. In the
 
 1. resets the device and waits for the reset to be acknowledged, after which the device reaches no
    memory and raises no interrupt;
-2. has the interrupt-service thread acknowledge what was delivered so far and stop.
+2. has the interrupt-service thread acknowledge what was delivered so far and stop;
+3. unbinds a wired line. Another disk on it is suspended later, and each of its interrupts until
+   then would leave a binding of this driver owing an acknowledgement, upon which the kernel refuses
+   the sleep. A binding goes with its `Interrupt` capability, so the driver binds a derivation of
+   the one devmgr gave it, and deletes that here. It first derives the one it binds next, and
+   answers `FAILED` if it cannot, so that it needs no memory for it after the wake. An MSI-X vector
+   is the device's alone and stays bound.
 
 A device that does not acknowledge the reset is answered `FAILED`, and serves nothing until a
 `RESUME`.
@@ -608,11 +616,11 @@ neither verb waiting.
 and the queue over the rings it has, which it zeroes once the reset is acknowledged. The rings' and
 the regions' device addresses stand, since devmgr keeps the mappings. A device that accepts other
 features, or reports another geometry or a smaller queue, is not the one the clients hold, and the
-answer is `FAILED`, as for one that does not come back. The interrupt-service thread starts again
-last. A `RESUME` to a loop whose device serves changes nothing and succeeds. The control thread
-passes every one on, because the loop can have taken a `SUSPEND` just as its bound passed: it is
-then down although devmgr was answered `BUSY`, and the `RESUME` that follows every refusal brings it
-back.
+answer is `FAILED`, as for one that does not come back. A wired line is bound again after that, and
+the interrupt-service thread starts again last. A `RESUME` to a loop whose device serves changes
+nothing and succeeds. The control thread passes every one on, because the loop can have taken a
+`SUSPEND` just as its bound passed: it is then down although devmgr was answered `BUSY`, and the
+`RESUME` that follows every refusal brings it back.
 
 A driver that lost a request before the sleep (§ DMA Discipline) resets the device again and stays
 failed: its clients go on being answered `DEVICE_FAULT`, and both verbs succeed.
@@ -624,10 +632,11 @@ failed: its clients go on being answered `DEVICE_FAULT`, and both verbs succeed.
 The driver keeps three capabilities for each region, the liveness Notification's until the region
 is settled, and one for each partition grant, so its
 `CSpace`'s slots grow with its clients. The service loop holds its headroom above a low-water mark
-before each registration, of a region or of a partition, through `std::os::seraph::CSpaceHeadroom`,
-whose rule [runtime/ruststd/README.md](../../../../runtime/ruststd/README.md) § CSpace slot headroom
-states: below `CSPACE_LOW_WATER`, the slots one registration takes, it funds the slot-page pool from
-memmgr for `CSPACE_TOPUP_SLOTS` ([`headroom.rs`](src/headroom.rs); values:
+before each registration, of a region or of a partition, and before it unbinds a wired line
+(§ System Sleep), through `std::os::seraph::CSpaceHeadroom`, whose rule
+[runtime/ruststd/README.md](../../../../runtime/ruststd/README.md) § CSpace slot headroom states:
+below `CSPACE_LOW_WATER`, the slots one registration takes, it funds the slot-page pool from memmgr
+for `CSPACE_TOPUP_SLOTS` ([`headroom.rs`](src/headroom.rs); values:
 [docs/limits.md](../../../../docs/limits.md)). When memmgr refuses the top-up and the free slots do
 not cover the registration, it is refused with nothing taken, a region's with `REGION_LIMIT` and a
 partition's with `REGISTER_REJECTED`, and every transfer goes on being served, since none takes a

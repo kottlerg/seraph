@@ -34,7 +34,8 @@ const CSPACE_TOPUP_SLOTS: u64 = 112;
 static HEADROOM: CSpaceHeadroom = CSpaceHeadroom::new(CSPACE_LOW_WATER, CSPACE_TOPUP_SLOTS);
 
 /// Hold the driver's `CSpace` above [`CSPACE_LOW_WATER`] for one registration,
-/// of a region or of a partition. A run of refused top-ups is logged once.
+/// of a region or of a partition, or for the unbinding of the device's line,
+/// which takes one slot. A run of refused top-ups is logged once.
 ///
 /// Returns `false` when a top-up was refused and the slots free do not cover
 /// the registration, which is then refused with nothing taken.

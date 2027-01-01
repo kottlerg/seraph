@@ -222,11 +222,14 @@ serves one at a time, and gives one up only after 50 s.
 
 - **`SUSPEND`** lets no further request reach the device, waits at most 10 s for the one in flight,
   leaves the device quiet and every interrupt line acknowledged, and replies; past the 10 s it
-  refuses. From then on the driver acknowledges no line. A client's request for the device waits.
-  The `tpm` and `rtc` drivers hold it at a gate that their service loop passes before it touches the
-  device. `virtio-blk` passes the verb to its service loop, which takes the device down between two
-  requests, leaves its filesystem and swap clients' requests in their queues, and goes on answering
-  its service endpoint, on which vfsd bounds its wait ([its
+  refuses. From then on the driver acknowledges no line, so one whose line devmgr may share unbinds
+  it: every delivery on a line leaves each binding owing an acknowledgement, and another disk on it,
+  suspended later, still interrupts (§ An event that arrives before the sleep). `virtio-blk` does
+  so; the `rtc` drivers' lines are their devices' alone, and the `tpm` driver has none. A client's
+  request for the device waits. The `tpm` and `rtc` drivers hold it at a gate that their service
+  loop passes before it touches the device. `virtio-blk` passes the verb to its service loop, which
+  takes the device down between two requests, leaves its filesystem and swap clients' requests in
+  their queues, and goes on answering its service endpoint, on which vfsd bounds its wait ([its
   README](../services/drivers/virtio/blk/README.md) § System Sleep).
 - **`RESUME`** sets the device up from nothing and serves again. After a `SUSPEND` that was refused
   it only serves, and without a `SUSPEND` before it, it does nothing and succeeds, so devmgr can

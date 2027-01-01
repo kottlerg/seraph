@@ -52,8 +52,8 @@ const DEVICE_SPACE_PAGES: u64 = 8;
 /// no thread runs in the space.
 const DEVICE_VA: u64 = 0x8_0000_0000;
 
-/// A `CSpace` that holds copies of one capability, each a child of it; deleted
-/// on drop.
+/// A `CSpace` that holds copies of capabilities, each a child of what it
+/// copies; deleted on drop.
 pub(crate) struct Children
 {
     cspace: Owned,
@@ -82,7 +82,7 @@ impl Children
     /// A fresh `CSpace` whose pool holds its wrapper's page and the slot pages
     /// that cover `slots` capabilities and the receive reserve an insert
     /// leaves free.
-    fn with_room(ctx: &TestContext, slots: u64) -> Result<Self, &'static str>
+    pub(crate) fn with_room(ctx: &TestContext, slots: u64) -> Result<Self, &'static str>
     {
         let covered = slots.saturating_add(CSPACE_IPC_RECV_RESERVE);
         let pages = crate::cspace_geometry::pages_to_cover(covered).saturating_add(1);
@@ -94,6 +94,12 @@ impl Children
         };
         children.empty = children.used()?;
         Ok(children)
+    }
+
+    /// The handle of the children's `CSpace`.
+    pub(crate) fn cspace(&self) -> u64
+    {
+        self.cspace.0
     }
 
     /// The slots the children's `CSpace` holds.

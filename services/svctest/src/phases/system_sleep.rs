@@ -171,7 +171,8 @@ pub(super) enum Units
 
 /// Assert, from logd's history after `since`, that an IOMMU driver set its units
 /// up as `units` says, and that no interrupt was refused for want of a remapping
-/// entry. Nothing on a machine that runs no such driver.
+/// entry. Nothing on a machine that runs no such driver. The driver's log sender
+/// sends its lines, so they are waited for.
 pub(super) fn assert_iommu(caps: &Caps, since: u64, units: Units, phase: &str)
 {
     if super::crash::badge_named(caps.debug_authority, IOMMU_NAME.as_bytes()).is_none()
@@ -185,15 +186,19 @@ pub(super) fn assert_iommu(caps: &Caps, since: u64, units: Units, phase: &str)
         Units::SetUpAnew => told,
         Units::Kept => &[],
     };
-    let mut lines: Vec<String> = logd_history_with(caps.logd_query, None, |entry| {
-        let line = String::from_utf8_lossy(entry.bytes);
-        let of_units = told.iter().any(|what| line.contains(what));
-        let refused = line.contains("IOMMU fault: ") && line.contains("remapping handle");
-        (entry.seq > since && (of_units || refused)).then(|| line.into_owned())
-    })
-    .into_iter()
-    .flatten()
-    .collect();
+    let mut lines: Vec<String> = Vec::new();
+    let waited = Progress::new(caps.logd_query).until(Duration::from_millis(50), |_| {
+        lines = logd_history_with(caps.logd_query, None, |entry| {
+            let line = String::from_utf8_lossy(entry.bytes);
+            let of_units = told.iter().any(|what| line.contains(what));
+            let refused = line.contains("IOMMU fault: ") && line.contains("remapping handle");
+            (entry.seq > since && (of_units || refused)).then(|| line.into_owned())
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        (lines.len() >= expected.len()).then_some(())
+    });
     lines.reverse();
     assert!(
         lines.len() == expected.len()
@@ -201,7 +206,7 @@ pub(super) fn assert_iommu(caps: &Caps, since: u64, units: Units, phase: &str)
                 .iter()
                 .zip(expected)
                 .all(|(line, what)| line.contains(what)),
-        "{phase}: the IOMMU driver logged {lines:?}, not {expected:?}"
+        "{phase}: the IOMMU driver logged {lines:?}, not {expected:?} ({waited:?})"
     );
 }
 

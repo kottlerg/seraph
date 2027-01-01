@@ -1775,6 +1775,9 @@ fn iommu_no_answer_phase(caps: &Caps)
     // once its answer bound has passed.
     const RESTART_BOUND: Duration = Duration::from_secs(30);
     const PHASE: &str = "devmgr_iommu_no_answer";
+    // The receive loop's, the log sender's (runtime/ruststd/README.md § Runtime
+    // threads) and the fault poll's.
+    const IOMMU_DRIVER_THREADS: usize = 3;
     let answer_bound = Duration::from_millis(ipc::iommu_labels::IOMMU_ANSWER_TIMEOUT_MS);
 
     let authority = caps.debug_authority;
@@ -1788,9 +1791,14 @@ fn iommu_no_answer_phase(caps: &Caps)
     let stopped = super::crash::badge_named(authority, name)
         .unwrap_or_else(|| panic!("{PHASE}: LIST_PROCESSES lists no IOMMU driver"));
     let threads = super::vfsd_sessions::threads_of(authority, stopped, PHASE);
-    assert!(
-        !threads.is_empty(),
-        "{PHASE}: ATTACH_PROCESS lists no thread of the IOMMU driver"
+    // Its receive loop logs under its lock and before its reply, so a driver
+    // without a log sender would wait on logd there.
+    assert_eq!(
+        threads.len(),
+        IOMMU_DRIVER_THREADS,
+        "{PHASE}: ATTACH_PROCESS lists {} threads of the IOMMU driver, not its receive loop, its \
+         log sender and its fault poll",
+        threads.len()
     );
     let begun = Instant::now();
     let suspended = Suspended::new(&threads, PHASE);

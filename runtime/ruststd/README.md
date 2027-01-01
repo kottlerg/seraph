@@ -1382,6 +1382,10 @@ virtio-blk while logd is down failed so. A hold keeps a lock's holders off the l
 - **A server that logs on a thread other processes' requests wait on, as many lines as one of its
   clients causes,** opts in too: devmgr, whose one DMA thread logs the IOMMU faults a driver's
   device raises ([devmgr § Log Sender](../../services/devmgr/docs/responsibilities.md#log-sender)).
+- **A server that logs before a reply its caller bounds, under the lock that serves every device,**
+  opts in too, since a hold sends its lines before the reply: the IOMMU drivers, whose one receive
+  loop answers every mapping devmgr makes
+  ([iommu/core](../../services/drivers/iommu/core/README.md)).
 - **Any other process** sends its lines as it logs them.
 
 `std::os::seraph::log::hold()` returns a `LogHold`. While it is alive, every log message the

@@ -140,9 +140,40 @@ fn log_started(start: Start, units: u64)
     }
 }
 
+/// Declare the driver on the core path before it serves
+/// (`procmgr_labels::DECLARE_NO_CORE`): devmgr maps a filesystem driver's
+/// transfer buffers through it, and the mount waits for that, so a core written
+/// while it is held can wait on it. A refusal leaves its core to the crash
+/// service's dump bound. `ipc_buf` is the calling thread's registered IPC
+/// buffer.
+fn declare_no_core(procmgr: u64, ipc_buf: *mut u64)
+{
+    // SAFETY: the caller passes this thread's registered IPC buffer.
+    let _ = unsafe {
+        ipc::ipc_call(
+            procmgr,
+            &ipc::IpcMessage::new(ipc::procmgr_labels::DECLARE_NO_CORE),
+            ipc_buf,
+        )
+    };
+}
+
+/// End the driver for a setup failure the caller has logged, with
+/// `EXIT_SETUP_FAILED` (docs/supervision.md § Setup Failure): through
+/// `std::process::exit`, since the log sender still holds the line, which an
+/// exit by system call would lose.
+fn setup_failed() -> !
+{
+    std::process::exit(ipc::setup_failure::EXIT_SETUP_FAILED.cast_signed())
+}
+
 fn main() -> !
 {
     std::os::seraph::log::register_name(b"iommu-vtd");
+    // devmgr waits on every reply, within a bound, and a line can come before
+    // one, so no log call of the driver may wait on logd: its log sender sends
+    // its lines (runtime/ruststd/README.md § Held log lines).
+    std::os::seraph::log::send_from_thread();
     let info = startup_info();
     #[expect(
         clippy::cast_ptr_alignment,
@@ -150,19 +181,7 @@ fn main() -> !
     )]
     let ipc_buf = info.ipc_buffer.cast::<u64>();
 
-    // devmgr maps a filesystem driver's transfer buffers through this driver,
-    // and the mount waits for that, so a core written while it is held can
-    // wait on it: declare it on the core path before it serves
-    // (`procmgr_labels::DECLARE_NO_CORE`). A refusal leaves its core to the
-    // crash service's dump bound.
-    // SAFETY: ipc_buf is this thread's registered IPC buffer.
-    let _ = unsafe {
-        ipc::ipc_call(
-            info.procmgr_endpoint,
-            &ipc::IpcMessage::new(ipc::procmgr_labels::DECLARE_NO_CORE),
-            ipc_buf,
-        )
-    };
+    declare_no_core(info.procmgr_endpoint, ipc_buf);
 
     // SAFETY: ipc_buf is this thread's registered IPC buffer.
     let list = match unsafe { driver_binding::resources::receive(info.creator_endpoint, ipc_buf) }
@@ -171,7 +190,7 @@ fn main() -> !
         Err(e) =>
         {
             std::os::seraph::log!(error: "bootstrap failed, {:?}", e);
-            syscall::thread_exit();
+            setup_failed();
         }
     };
     let mut boot = match Delivery::from_list(&list)
@@ -180,7 +199,7 @@ fn main() -> !
         Err(e) =>
         {
             std::os::seraph::log!(error: "resource list refused, {:?}", e);
-            syscall::thread_exit();
+            setup_failed();
         }
     };
     let mut mapped = Vec::new();
@@ -189,7 +208,7 @@ fn main() -> !
         let Some(va) = map_registers(info.self_aspace, r)
         else
         {
-            syscall::thread_exit();
+            setup_failed();
         };
         mapped.push(va);
     }
@@ -201,7 +220,7 @@ fn main() -> !
         else
         {
             std::os::seraph::log!(error: "anchor not mapped");
-            syscall::thread_exit();
+            setup_failed();
         };
         // The delivery bounds `pages` to `MAX_UNIT_REGISTER_PAGES`, so the
         // product does not saturate.
@@ -214,13 +233,13 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(error: "no physical-address credential");
-        syscall::thread_exit();
+        setup_failed();
     };
     let Some(mut svc) = Service::new(Vtd::new(units, store, start), caps, boot.units)
     else
     {
         std::os::seraph::log!(error: "no memory for the service");
-        syscall::thread_exit();
+        setup_failed();
     };
     if let Err((unit, e)) = svc.init()
     {
@@ -233,7 +252,7 @@ fn main() -> !
                 "unit {} not adopted, {:?}", unit, e
             ),
         }
-        syscall::thread_exit();
+        setup_failed();
     }
     log_started(start, mapped.len() as u64);
 
@@ -254,7 +273,7 @@ fn main() -> !
     {
         std::os::seraph::log!(error: "DRIVER_READY failed, {}", e);
         shared.with(Service::disable);
-        syscall::thread_exit();
+        setup_failed();
     }
     // SAFETY: ipc_buf is this thread's registered IPC buffer.
     unsafe { service::serve(boot.service_ep, ipc_buf, &*shared, log_recv_failure) }

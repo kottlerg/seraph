@@ -191,7 +191,10 @@
 //!   it, by [`mask`] and [`unmask`], which write the kept word, and by a pin EOI on an
 //!   I/O APIC with no EOI register, which writes the entry masked and edge-triggered and
 //!   then the kept word ([`pin_eoi`]): a new writer of the low dword keeps the word in
-//!   step under `IOAPIC_LOCK` (§ Kept entries).
+//!   step under `IOAPIC_LOCK` (§ Kept entries). The wake from a system sleep writes it
+//!   too. [`resume`] masks every entry and leaves the kept words, so the two differ until
+//!   [`restore`] has programmed the entry of a routed line and kept its word again, and no
+//!   [`mask`] or [`unmask`] may run between the two.
 
 #![expect(
     clippy::cast_possible_truncation,

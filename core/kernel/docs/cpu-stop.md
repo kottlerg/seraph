@@ -60,12 +60,16 @@ operation under way, and is its lock: a second one is refused, not queued.
    continue; or unless the kernel log's reader is owed a signal. Then it runs on, and tests again on
    a later pass.
 3. **Quiet.** With interrupts disabled from here on, the CPU stops its timer, disarms its hardlockup
-   detector, clears its heartbeat and its late-tick state, and leaves the idle-CPU set.
+   detector, clears its heartbeat and its late-tick state, and leaves the idle-CPU set. A tick
+   already accepted is not taken before the halt.
 4. **Offline.** The CPU leaves the online set, then answers every shootdown request that names it
    with a flush of its whole TLB. A request published later does not wait for it. It then flushes
    its branch predictions, which the next start must not take
    ([transient-execution.md](transient-execution.md) § Branch target injection).
-5. **Halt.** The CPU reports that it left and halts: `hlt` with interrupts disabled on x86-64, SBI
+5. **Halt.** On x86-64 the CPU writes its caches back (`wbinvd`): the machine may sleep once every
+   application processor has stopped, and the boot CPU's own write-back reaches no cache that is
+   private to another CPU. On riscv64 the firmware that stops the hart sees to it. The CPU then
+   reports that it left and halts: `hlt` with interrupts disabled on x86-64, SBI
    HSM `hart_stop` on riscv64. The requester waits for the report, and on riscv64 also until the
    firmware gives the hart as stopped, since it refuses to start one that is not.
 
@@ -168,10 +172,12 @@ application processor would commit its stop (`system_sleep::attempt`):
    stopped, can start one that is. The boot CPU therefore looks at the online set after the last
    stop, and gives the sleep up with `Interrupted` when a processor is in it. With none in it no
    thread is left that could start one. Then it stops its own timer and hardlockup detector.
-2. It takes every interrupt that is pending, then checks that no bound line owes an acknowledgement,
-   that no bound line is routed to another CPU, and that it has no interrupt's signal still to
-   finish ([docs/power-management.md](../../../docs/power-management.md) § An event that arrives
-   before the sleep). Interrupts stay disabled from the check to the entry.
+2. It takes every interrupt that is pending, and silences itself again as step 1 did: a tick
+   accepted before its timer stopped is taken here, and arms the timer again. It then checks that no
+   bound line owes an acknowledgement, that no bound line is routed to another CPU, and that it has
+   no interrupt's signal still to finish
+   ([docs/power-management.md](../../../docs/power-management.md) § An event that arrives before the
+   sleep). Interrupts stay disabled from the check to the entry.
 3. It maps the startup page and writes its own start parameters to it, leaves the online set as in
    step 4 of a stop, keeps the value of the monotonic clock, and enters the sleep. The firmware is
    given the startup page as the place to resume at.

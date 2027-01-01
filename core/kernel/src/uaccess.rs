@@ -254,15 +254,14 @@ fn caller_aspace() -> Result<&'static crate::mm::address_space::AddressSpace, Sy
 /// Nothing is written on an error.
 ///
 /// # Safety
-/// Syscall context. The caller holds no `pt_lock` and no lock a shootdown IPI's
-/// handler takes.
+/// Syscall context. The caller holds no lock: a wait for the space's `pt_lock` takes
+/// this CPU's pending interrupts, whatever locks their handlers take.
 #[cfg(not(test))]
 pub unsafe fn copy_to_caller(dst: UserSpan<Caller>, src: &[u8]) -> Result<(), RestartableError>
 {
     use crate::mm::address_space::CallerCopy;
 
-    // SAFETY: the space is the caller's; no pt_lock or shootdown lock is held
-    // (contract).
+    // SAFETY: the space is the caller's; no lock is held (contract).
     unsafe { caller_aspace()?.copy_caller_memory(dst, CallerCopy::To(src)) }
 }
 

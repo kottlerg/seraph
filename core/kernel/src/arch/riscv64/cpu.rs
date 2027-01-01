@@ -243,6 +243,13 @@ pub unsafe fn verify_baseline()
 /// No preconditions; `unsafe` only for signature parity with the x86-64 item.
 pub unsafe fn establish_memory_types(_cpu: u32) {}
 
+/// Write this hart's caches back before it stops for a sleep of the machine. A no-op
+/// on RISC-V: S-mode has no instruction that writes back a whole cache, and the
+/// firmware, which `hart_stop` and the system suspend hand the harts to, keeps memory
+/// whole over what it powers off.
+#[cfg(not(test))]
+pub fn write_back_caches() {}
+
 /// SBI RFENCE extension ID — ASCII "RFNC".
 const SBI_EXT_RFENCE: u64 = 0x5246_4E43;
 
@@ -626,7 +633,8 @@ pub unsafe fn install_percpu(addr: u64)
 /// Reads `PerCpuData::cpu_id` (u32 at offset 0) via the `tp` register
 /// which was set by [`install_percpu`].
 ///
-/// On non-test builds this dereferences `tp`; in test builds returns 0.
+/// On non-test builds this dereferences `tp`; in test builds it is the CPU of
+/// the host world the calling thread runs on, 0 with no world.
 pub fn current_cpu() -> u32
 {
     #[cfg(not(test))]

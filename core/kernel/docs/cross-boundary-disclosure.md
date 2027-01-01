@@ -400,16 +400,17 @@ then move below them: when the freed bytes sit at the top of the retyped span, t
 cursor rolls back over them, and when the last retyped byte returns, the region resets to virgin.
 Either way the bytes lie at or above the cursor, where `SYS_MEM_MAP` lets the holder of the Memory
 capability map them. The kernel therefore zeroes every byte a free returns before it rejoins the
-retype allocator (`cap::retype::retype_free` and `retype_free_runs`;
-[memory-internals.md](memory-internals.md) § Kernel Object Memory), so no dead object's state
-reaches the holder: not a thread slab's kernel
-stack, with its saved kernel pointers and return addresses, nor the pointers of another object this
-section lists. The only kernel-written bytes left in free space are the retype allocator's free-list
-links above, offsets and page counts within the region. Across processes, a frame reclaimed from a
-process can hold what the process wrote, and memmgr zeroes every run before it hands the run to
-another process, as a grant or as a demand fault's backing
-([services/memmgr/docs/memory-pool.md](../../../services/memmgr/docs/memory-pool.md) § Frame
-contents), so it does not reach the next owner.
+retype allocator: `cap::retype::retype_free` zeroes what it frees, and the callers of
+`retype_free_runs` (every byte) and `retype_free_cleared` (every byte past the first page) zero it
+before the call with `clear_freed`, at most 16 pages a step
+([memory-internals.md](memory-internals.md) § Kernel Object Memory). So no dead object's state
+reaches the holder: not a thread slab's kernel stack, with its saved kernel pointers and return
+addresses, nor the pointers of another object this section lists. The only kernel-written bytes left
+in free space are the retype allocator's free-list links above, offsets and page counts within the
+region. Across processes, a frame reclaimed from a process can hold what the process wrote, and
+memmgr zeroes every run before it hands the run to another process, as a grant or as a demand
+fault's backing ([services/memmgr/docs/memory-pool.md](../../../services/memmgr/docs/memory-pool.md)
+§ Frame contents), so it does not reach the next owner.
 
 ## Kernel console diagnostics
 

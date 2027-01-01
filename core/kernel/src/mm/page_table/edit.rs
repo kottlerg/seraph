@@ -936,7 +936,8 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
     /// reuses one before every CPU has dropped the entry that named it. A CPU
     /// that waits for the lock still answers the shootdown ([`Edited::lock`]
     /// waits with interrupts enabled), so the two cannot deadlock. Otherwise the
-    /// lock goes first, as in every edit of leaves alone.
+    /// lock goes before the last invalidation, and only those of a full release
+    /// batch are made under it.
     pub fn unmap_span(mut self, tables: EmptyTables) -> usize
     {
         let locked = self.lock();

@@ -27,7 +27,7 @@
 
 use std::os::seraph::startup_info;
 use std::os::seraph::thread::BuilderExt;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 
@@ -75,19 +75,14 @@ const FIRST_PAGES: u32 = 4;
 /// Pages of each other charged grant.
 const GRANT_PAGES: u32 = 2;
 /// Copies between two that the phase reads of the [`LARGE_TREE`] it derives from
-/// the one the holder lends it. A `PROCESS_DIED` call makes one revoke that the
-/// kernel cuts short, after at most 256 capabilities
-/// (core/kernel/docs/syscalls.md § `SYS_CAP_REVOKE`), so the teardown takes four
-/// calls for each copy read.
-const LENT_STEP: usize = 1024;
+/// the one the holder lends it: half of the 256 capabilities one
+/// `SYS_CAP_REVOKE` ends (core/kernel/docs/syscalls.md § `SYS_CAP_REVOKE`). A
+/// `PROCESS_DIED` call makes one that the kernel cuts short, so each call, the
+/// first too, ends some of those read.
+const LENT_STEP: usize = 128;
 /// The pause between two looks of the reading thread above the fair class: each
 /// timer tick, so that the child and procmgr's calls below it have the CPU.
 const LOOK_PAUSE: Duration = Duration::from_millis(1);
-/// How long the copies' end must have taken for the fair thread's count to be
-/// judged: ten of the turns after which procmgr's teardown thread yields
-/// (`process_table::teardowns::TEARDOWN_TURN_NS`, 20 ms). A shorter end may fit
-/// into one turn, and the fair class then waits for all of it, as it may.
-const TEN_TURNS: Duration = Duration::from_millis(200);
 /// The bits the phase registers for the donation-end event.
 const DONATION_END_BIT: u64 = 1 << 6;
 /// How long the phase waits for an event or for the holder's call. A test
@@ -496,9 +491,11 @@ fn holder_death(top: u64, query: u64)
 ///
 /// - One at [`MEASURE_LEVEL`], above the fair class, looks on each timer tick, and
 ///   goes ahead of the call after it.
-/// - One at svctest's own level, in the fair class, looks without a pause. It
-///   waits for the teardown's turn, so its count is judged only where the end
-///   took [`TEN_TURNS`].
+/// - One at svctest's own level, in the fair class, looks without a pause.
+///   procmgr's teardown thread last yielded longer ago than its turn lasts
+///   (`process_table::teardowns::TEARDOWN_TURN_NS`, 20 ms), since the phase makes
+///   and starts the child and derives the copies in between, so it yields before
+///   its second call.
 #[inline(never)]
 fn end_holder(process: u64, thread: u64, lent: u64, what: &'static str)
 {
@@ -510,10 +507,7 @@ fn end_holder(process: u64, thread: u64, lent: u64, what: &'static str)
     let looked = sample.clone();
     let above = std::thread::Builder::new()
         .spawn_at_priority(MEASURE_LEVEL, move || {
-            let standing = left_at_first_end(&looked, Some(LOOK_PAUSE), what);
-            let begun = Instant::now();
-            assert_copies_end(&looked, what);
-            (standing, begun.elapsed())
+            left_at_first_end(&looked, Some(LOOK_PAUSE), what)
         })
         .unwrap_or_else(|e| panic!("{what}: spawning the reading thread ({e})"));
     let fair = std::thread::spawn(move || left_at_first_end(&sample, None, what));
@@ -530,22 +524,14 @@ fn end_holder(process: u64, thread: u64, lent: u64, what: &'static str)
          {HOLDER_NO_HANDLE}=no handle in the reply, {HOLDER_REFUSED}=the charged grant refused, \
          {HOLDER_REPORT_FAILED}=the copy or the report failed, a fault reason=the child was killed"
     );
-    let (standing, took) = above
+    let standing = above
         .join()
         .unwrap_or_else(|_| panic!("{what}: the reading thread panicked"));
     let fair_standing = fair
         .join()
         .unwrap_or_else(|_| panic!("{what}: the fair reading thread panicked"));
-    std::os::seraph::log!(
-        "{what}: its copies ended {} us after the first was seen gone; a fair thread saw \
-         {fair_standing} of {read} left",
-        took.as_micros()
-    );
     assert_end_shared_the_cpu(standing, read, "procmgr", what);
-    if took >= TEN_TURNS
-    {
-        assert_end_shared_the_cpu(fair_standing, read, "the strict-priority class", what);
-    }
+    assert_end_shared_the_cpu(fair_standing, read, "the strict-priority class", what);
     assert_copies_end(&copies, what);
 }
 

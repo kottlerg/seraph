@@ -2052,12 +2052,13 @@ through pwrmgr's `SUSPEND` and has the clock's alarm wake it 20 s later
 xtask run --suspend`); without one the phase fails, naming the flag. A second `SUSPEND`, sent once
 the device phase is open, must be answered `BUSY`. That the machine slept is read from its clocks:
 the time of day the RTC driver reads must have moved on by at least 3 s more than the monotonic
-clock, which stands in a sleep. acpid's and the RTC driver's lines in logd's history must come in
-one order, the alarm set, the events held, the driver back, the events handled again, and no line of
-a power button press may be among them. Every driver devmgr withdrew must be served again and none
-may have crashed, the block and RTC capabilities from before must still reach drivers that serve,
-and a thread that writes, syncs and reads files as in `devmgr_sleep` must lose no byte. The wall
-clock must be read again ([`wall_clock.rs`](src/phases/wall_clock.rs)): `SystemTime::now()` must lie
+clock, which stands in a sleep. logd's history must hold the RTC driver's lines, the alarm set and
+then the driver back, and acpid's, the events held and then handled again, each in that order; the
+order between the two is not checked, since their log senders do not keep it. No line of a power
+button press may be among them. Every driver devmgr withdrew must be served again and none may have
+crashed, the block and RTC capabilities from before must still reach drivers that serve, and a
+thread that writes, syncs and reads files as in `devmgr_sleep` must lose no byte. The wall clock
+must be read again ([`wall_clock.rs`](src/phases/wall_clock.rs)): `SystemTime::now()` must lie
 within 2 s of two reads of the RTC around it, and logd's history must hold a notice of the wall
 clock since the sleep. The next IOMMU driver must log that it set its units up anew, and on x86_64
 their interrupt remapping table too, and no interrupt may be refused for want of a remapping entry.

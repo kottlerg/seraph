@@ -14,8 +14,9 @@
 //! * the clock moved on by more than the monotonic clock did, which stands
 //!   while the machine sleeps, so the machine did sleep;
 //! * a second `SUSPEND` sent once the device phase is open is answered `BUSY`;
-//! * the RTC driver set its alarm before acpid held the events, and acpid
-//!   handled them again only after that driver, a device of the phase, was back;
+//! * the RTC driver set its alarm and then came back, and acpid held the events
+//!   and then handled them again, each side's lines judged alone, since logd's
+//!   history does not keep the order of two senders' lines;
 //! * pwrmgr took no wake for a press of the power button;
 //! * the next IOMMU driver set its units up anew, the interrupt remapping table
 //!   of a VT-d unit included, and no interrupt was refused for want of a

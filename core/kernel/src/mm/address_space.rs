@@ -64,7 +64,7 @@ use crate::mm::kernel_pt_pool::KernelPtPool;
 use crate::mm::page_table::SpansInFlight;
 #[cfg(not(test))]
 use crate::mm::page_table::{
-    Cpus, Edit, Edited, Flush, PROMOTE_BATCH, Root, UserTables, WarmLargeLeaf,
+    Cpus, DirectMapped, Edit, Edited, Flush, PROMOTE_BATCH, Root, UserTables, WarmLargeLeaf,
 };
 use crate::mm::paging::phys_to_virt;
 #[cfg(not(test))]
@@ -789,9 +789,9 @@ impl AddressSpace
         self.lock();
         LockedTables {
             space: self,
-            // SAFETY: root_virt is this space's live root, and the lock is held
-            // for as long as the result lives.
-            tables: unsafe { UserTables::new(self.root_virt, &KernelPtPool) },
+            // SAFETY: root_virt is this space's live root, whose tables are RAM,
+            // and the lock is held for as long as the result lives.
+            tables: unsafe { UserTables::new(self.root_virt) },
         }
     }
 
@@ -1280,9 +1280,9 @@ impl AddressSpace
     #[cfg(not(test))]
     pub unsafe fn release_frames_step(&self, from: &mut u64) -> bool
     {
-        // SAFETY: root_virt is this space's root, and nothing else reaches the
-        // tree any more (contract).
-        let tables = unsafe { UserTables::new(self.root_virt, &KernelPtPool) };
+        // SAFETY: root_virt is this space's root, whose tables are RAM, and
+        // nothing else reaches the tree any more (contract).
+        let tables = unsafe { UserTables::new(self.root_virt) };
         let next = tables.next_leaves(*from, crate::mm::frame_map::lower);
         *from = next.unwrap_or(0);
         next.is_some()
@@ -1412,7 +1412,8 @@ impl AddressSpace
     ///
     /// # Safety
     /// `start` must be page-aligned and `[start, hi)` must lie in the user
-    /// half. The caller holds no `pt_lock`.
+    /// half. The caller holds no lock: a wait for `pt_lock` takes this CPU's
+    /// pending interrupts, whatever locks their handlers take.
     #[cfg(not(test))]
     pub unsafe fn list_pages(&self, start: u64, hi: u64, runs: &mut PageRuns<'_>) -> u64
     {
@@ -1451,8 +1452,8 @@ impl AddressSpace
     ///
     /// # Safety
     /// The address space must stay allocated for the call (the caller holds
-    /// a reference on its object). The caller holds no `pt_lock` and no lock a
-    /// shootdown IPI's handler takes.
+    /// a reference on its object). The caller holds no lock: a wait for `pt_lock`
+    /// takes this CPU's pending interrupts, whatever locks their handlers take.
     #[cfg(not(test))]
     pub unsafe fn copy_user_bytes(
         &self,
@@ -1569,8 +1570,8 @@ impl AddressSpace
     ///
     /// # Safety
     /// The address space must be the calling thread's, which keeps it
-    /// allocated for the call. The caller holds no `pt_lock` and no lock a
-    /// shootdown IPI's handler takes.
+    /// allocated for the call. The caller holds no lock: a wait for `pt_lock`
+    /// takes this CPU's pending interrupts, whatever locks their handlers take.
     #[cfg(not(test))]
     pub unsafe fn copy_caller_memory(
         &self,
@@ -1685,8 +1686,9 @@ impl AddressSpace
     ///
     /// # Safety
     /// The address space must be the calling thread's and stay allocated for the
-    /// call. The caller holds no `pt_lock` and no lock a shootdown IPI's handler
-    /// takes. `pin` must not block or take a lock.
+    /// call. The caller holds no lock: a wait for `pt_lock` takes this CPU's
+    /// pending interrupts, whatever locks their handlers take. `pin` must not
+    /// block or take a lock.
     #[cfg(not(test))]
     pub unsafe fn pin_source_frames(
         &self,
@@ -2020,13 +2022,13 @@ impl AddressSpace
 struct LockedTables<'a>
 {
     space: &'a AddressSpace,
-    tables: UserTables<'a, KernelPtPool>,
+    tables: UserTables<'a, DirectMapped>,
 }
 
 #[cfg(not(test))]
 impl<'a> core::ops::Deref for LockedTables<'a>
 {
-    type Target = UserTables<'a, KernelPtPool>;
+    type Target = UserTables<'a, DirectMapped>;
 
     #[inline]
     fn deref(&self) -> &Self::Target

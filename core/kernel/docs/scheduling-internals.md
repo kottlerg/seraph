@@ -1369,8 +1369,9 @@ The return points and the bits they handle:
   run-limit fault, the interrupt delivery point and the preemption decision. `STOPPED` and
   `UPCALL_SYSCALL` stay set for the thread's next syscall.
 - The return from an exception taken in user mode (`sched::exception_return_work`): `PMU_GRANT`,
-  `LEVEL` and `PREEMPT` (`AT_EXCEPTION`): the counter-read grant, the running thread's changed
-  priority and the preemption decision, and the interrupt return's work after a reschedule.
+  `LEVEL`, `PREEMPT` and `SIGNAL` (`AT_EXCEPTION`): the counter-read grant, the running thread's
+  changed priority, the signals to finish and the preemption decision, and the interrupt return's
+  work after a reschedule.
 - A user thread's first entry to user mode (`sched::user_thread_trampoline`): the interrupt return's
   bits and checks, with the frame its first registers were written to. A thread can be posted an
   upcall, or change its priority, between its start and its first dispatch, whose dispatch posts the

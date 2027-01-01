@@ -289,10 +289,10 @@ pub fn work_pending() -> bool
 
 /// Finish the signals this CPU has listed: one load and a branch when there is none.
 ///
-/// Called at the end of an interrupt window, by the return work of a system call and
-/// of an interrupt, and by the idle loop. What came meanwhile stays for the CPU's next
-/// such point: a CPU that runs a thread has its tick for the latest, and an idle one
-/// asks [`work_pending`] before it halts.
+/// Called at the end of an interrupt window, by the return work of a system call, of
+/// an interrupt and of an exception, and by the idle loop. What came meanwhile stays for
+/// the CPU's next such point: a CPU that runs a thread has its tick for the latest, and
+/// an idle one asks [`work_pending`] before it halts.
 ///
 /// # Safety
 /// No lock is held, and the caller runs in kernel context where interrupts may be

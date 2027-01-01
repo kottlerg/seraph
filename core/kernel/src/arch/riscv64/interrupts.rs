@@ -577,8 +577,8 @@ fn end_halt_from_s_mode(sstatus_at_entry: u64)
 /// then, for a trap taken from U-mode, the return to U-mode's work: for an
 /// interrupt, a sole-reference drain pass, its upcall delivery point and the
 /// wake-preemption decision (`sched::interrupt_return_work`), for an exception
-/// the decision alone (`sched::exception_return_work`), each behind one test
-/// of this hart's return-work word.
+/// the signals to finish and the decision (`sched::exception_return_work`), each
+/// behind one test of this hart's return-work word.
 ///
 /// Returns the landing pad a trap from S-mode resumes at in place of the
 /// interrupted pc ([`kernel_exception`]), or 0. It is returned rather than

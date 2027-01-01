@@ -1,28 +1,34 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// services/vfsd/session/src/sets.rs
+// shared/ipc/src/wait_set.rs
 
-//! One wait set of the sessions' receive sides ([`WaitSet`]), apart from the
-//! syscalls that make it and change its members
-//! (`services/vfsd/docs/namespace-composition.md` § Session endpoints).
+//! One wait set of receive sides another process made and can revoke
+//! ([`WaitSet`]), apart from the syscalls that make it and change its members:
+//! vfsd's, of the sessions' endpoints
+//! (`services/vfsd/docs/namespace-composition.md` § Session endpoints), and a
+//! filesystem driver's, of the endpoints vfsd adds
+//! (`services/fs/docs/fs-driver-protocol.md` § Label 26).
 //!
 //! The kernel takes a member out of a wait set by a live cap on it, and the
-//! receive side vfsd holds derives from an endpoint its minter keeps, which can
-//! revoke it. The endpoint then stays in the set with no cap of vfsd's to take
-//! it out by, holds a place there, and is reported for as long as a call is
-//! queued on it. Such a set is *stray*. It is replaced whole
+//! receive side the server holds derives from a cap the endpoint's maker keeps,
+//! which can revoke it. The endpoint then stays in the set with no cap of the
+//! server's to take it out by, holds a place there, and is reported for as long
+//! as a call is queued on it. Such a set is *stray*. It is replaced whole
 //! ([`WaitSet::renew`]): each receive side that is still live moves to the new
 //! one, and the old set's end lets the rest go.
 
-use crate::SESSIONS_PER_SET;
+// Under `rustc-dep-of-std` the crate is `no_core`, so this module imports the
+// prelude the crate root imports.
+#[cfg(feature = "rustc-dep-of-std")]
+use core::prelude::rust_2024::*;
 
-// A set's members are the bits of one word.
-const _: () = assert!(SESSIONS_PER_SET <= u64::BITS as usize);
+/// The most members one [`WaitSet`] counts: they are the bits of one word.
+pub const MAX_MEMBERS: usize = u64::BITS as usize;
 
-/// One wait set: its cap, what gives its memory back (`G`), and which of its
-/// sessions' receive sides are in it. A session is named by its index in the
-/// set, below [`SESSIONS_PER_SET`].
+/// One wait set: its cap, what gives its memory back (`G`), and which receive
+/// sides are in it. A member is named by its index in the set, below
+/// [`MAX_MEMBERS`].
 #[derive(Debug)]
 pub struct WaitSet<G>
 {
@@ -43,7 +49,7 @@ impl<G> Default for WaitSet<G>
     }
 }
 
-/// The bit of the session at `index`; none for an index past the set.
+/// The bit of the member at `index`; none for an index past the set.
 fn bit(index: usize) -> u64
 {
     u32::try_from(index)
@@ -78,23 +84,22 @@ impl<G> WaitSet<G>
         };
     }
 
-    /// Forget the set, which no session joined: its cap and grant, for the
+    /// Forget the set, which nothing joined: its cap and grant, for the
     /// caller to end.
     pub fn unmake(&mut self) -> Option<(u64, G)>
     {
         core::mem::take(self).made
     }
 
-    /// The receive side of the session at `index` was added to the set.
+    /// The receive side at `index` was added to the set.
     pub fn joined(&mut self, index: usize)
     {
         self.members |= bit(index);
     }
 
-    /// The receive side of the session at `index` leaves the set, taken out by
-    /// `remove`, given the set's cap, which says whether it was. One that is no
-    /// member is not taken out. One `remove` could not take out leaves the set
-    /// stray.
+    /// The receive side at `index` leaves the set, taken out by `remove`, which
+    /// gets the set's cap and says whether it was. One that is no member is not
+    /// taken out. One `remove` could not take out leaves the set stray.
     pub fn leave(&mut self, index: usize, remove: impl FnOnce(u64) -> bool)
     {
         let member = self.members & bit(index) != 0;
@@ -129,7 +134,7 @@ impl<G> WaitSet<G>
     ) -> Option<G>
     {
         let (old, old_grant) = self.made.replace((cap, grant))?;
-        for index in 0..SESSIONS_PER_SET
+        for index in 0..MAX_MEMBERS
         {
             if self.members & bit(index) != 0 && !carry(old, index)
             {
@@ -145,6 +150,10 @@ impl<G> WaitSet<G>
 #[cfg(test)]
 mod tests
 {
+    extern crate std;
+
+    use std::vec::Vec;
+
     use super::*;
 
     fn made() -> WaitSet<&'static str>
@@ -166,9 +175,9 @@ mod tests
         assert!(!set.is_stray());
     }
 
-    // Defect caught: a member whose receive side was revoked left in the set by
-    // its session's end, holding a place there and reported to the set's thread
-    // for good.
+    // Defect caught: a member whose receive side was revoked before its end left in
+    // the set, holding a place there and reported to the set's thread for as long
+    // as a call is queued on it.
     #[test]
     fn a_member_no_cap_takes_out_makes_the_set_stray_until_it_is_renewed()
     {
@@ -189,14 +198,14 @@ mod tests
             |_| {},
         );
         assert_eq!(old, Some("first"));
-        assert_eq!(carried, [0], "the ended session's place is free");
+        assert_eq!(carried, [0], "the ended member's place is free");
         assert_eq!(set.cap(), Some(20));
         assert!(!set.is_stray());
     }
 
     // Defect caught: the old set deleted before its members are taken out of it.
     // A wait under way keeps the set past its delete, so the new set refuses
-    // each of them, and every session of the set is served no more.
+    // each of them, and every endpoint of the set is served no more.
     #[test]
     fn a_member_leaves_the_old_set_before_the_set_is_deleted()
     {
@@ -220,7 +229,7 @@ mod tests
         assert_eq!(ended.get(), Some(10));
     }
 
-    // Defect caught: a session whose receive side is gone counted a member of
+    // Defect caught: an endpoint whose receive side is gone counted a member of
     // the new set, so its end finds the set stray again.
     #[test]
     fn a_member_the_new_set_refuses_is_a_member_no_more()
@@ -260,7 +269,7 @@ mod tests
     }
 
     #[test]
-    fn a_set_no_session_joined_is_given_back()
+    fn a_set_nothing_joined_is_given_back()
     {
         let mut set = made();
         assert_eq!(set.unmake(), Some((10, "first")));

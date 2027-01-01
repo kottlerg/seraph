@@ -524,11 +524,13 @@ which vfsd then deletes, so that neither is in the other's subtree:
 To end an endpoint, vfsd revokes the receive half itself, one call that reaches
 the driver's one cap: a receive the driver waits in ends, and it can start no
 other, so from then on it takes no request on the endpoint, whatever caps on it
-still stand. One it took before may still finish. It hands both halves to its
-reaper ([`shared/cap-reaper`](../../../shared/cap-reaper/README.md)), one thread
-that carries the revoke of each on in turns and deletes it. A call that waits on
-the endpoint fails when the receive half is deleted, and a cap a client holds is
-gone when the revoke of the clients' half has reached it. A client that derived
+still stand. One it took before may still finish. It then deletes that half, on
+the same thread, and every call that waits on the endpoint fails. Of a driver that
+derived more from its cap than the one call covers, it hands the half to its
+reaper ([`shared/cap-reaper`](../../../shared/cap-reaper/README.md)) instead, and the
+calls fail when that has deleted it. The reaper, one thread that carries each
+revoke on in turns, always gets the clients' half, and a cap a client holds is
+gone when its revoke has reached it. A client that derived
 a large tree so delays the other ends by one turn each time, and no request. The
 reaper makes those revokes in the fair class, below vfsd's level, so a tree
 keeps no service from a CPU for longer than one call ([shared/cap-reaper § The
@@ -627,7 +629,7 @@ waits up to the bound for each.
 `OPEN_SESSION` takes as the receive side only an endpoint cap with `RECEIVE`. The minter can still
 revoke it, at any time, and the kernel takes a member out of a wait set only by a live cap on it:
 the endpoint then stays in the set, with a place there, and is reported for as long as a call is
-queued on it. Such a set is *stray* (`session::sets::WaitSet`), and vfsd replaces it: the set's
+queued on it. Such a set is *stray* (`ipc::wait_set::WaitSet`), and vfsd replaces it: the set's
 receive thread before its next wait, when a receive finds the receive side gone, and an
 `OPEN_SESSION` before a session joins the set, when an ended session's receive side could not be
 taken out. The receive side of each open session that still has one moves from the old set to a new
@@ -683,17 +685,19 @@ request served for an ended session reaches no row.
   or its reaper has no room for the endpoint's end (§ Revocation), is answered
   `NsError::OutOfResources`, and `PATH_ROOT` and `OWNER_ROOT` `TABLE_FULL`; any other failure to
   make the endpoint is answered `IoError`.
-- **End.** The session's end (`END_SESSION`, `RESET_SESSIONS`) hands each clients' half to
-  the reaper, which ends every capability minted for the session wherever it went, then calls each
+- **End.** The session's end (`END_SESSION`, `RESET_SESSIONS`) hands each clients' half to the
+  reaper, which ends every capability minted for the session wherever it went, then calls each
   driver (`FS_END_SESSION_ENDPOINT`), a request's calls to one driver within one bound together, and
   none again in the request after one failed, then ends the receive half of each endpoint
-  ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Bounds). The reply so says that no driver takes
-  a request of the session any more, not that every capability of it is gone, nor that a driver
-  which did not answer has finished the request it holds. The end of each half holds the
-  session's run, and the thread that ends the last of them gives it back, so the run stays charged
-  to the session's node until the reaper is done. An endpoint a driver was not told of leaves the
-  driver's wait set as it dies, but keeps its slot of the driver's `MAX_SESSION_ENDPOINTS` until
-  that driver dies.
+  ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Bounds). A driver that takes the request up only
+  after that finds its receive side revoked, and replaces the wait set it was in
+  ([fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md) § Label 26). The reply so says that
+  no driver takes a request of the session any more, not that every capability of it is gone, nor
+  that a driver which did not answer has finished the request it holds. The end of each half holds
+  the session's run, and the thread that ends the last of them gives it back, so the run stays
+  charged to the session's node until the reaper is done. An endpoint a driver was not told of
+  leaves the driver's wait set as it dies, but keeps its slot of the driver's
+  `MAX_SESSION_ENDPOINTS` until that driver dies.
 - **Teardown.** A driver's teardown (an unmount, a death, a restart) ends every session's endpoint
   to its instance after the driver's service endpoint: vfsd frees its record and ends both its
   halves (§ Revocation), telling no one. An endpoint being made for the instance meanwhile fails its

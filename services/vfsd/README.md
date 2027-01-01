@@ -29,10 +29,9 @@ vfsd/
 │                            # answered with, and which names may spell one FAT entry
 ├── session/                 # `vfsd-session` crate: pure host-tested records of the session
 │                            # minters' sessions: the session table, anchors, owners watches,
-│                            # each session's endpoints to the fs drivers it reaches, the wait
-│                            # sets of the sessions' receive sides, what a session's end
-│                            # waits for each driver, and how many threads of an endpoint
-│                            # may wait for a disk that a sleep holds
+│                            # each session's endpoints to the fs drivers it reaches, what a
+│                            # session's end waits for each driver, and how many threads of
+│                            # an endpoint may wait for a disk that a sleep holds
 ├── swap/                    # `vfsd-swap` crate: pure host-tested swap-partition hand-out
 ├── src/
 │   ├── main.rs              # Entry, root self-mount, service + namespace loops, MOUNT,

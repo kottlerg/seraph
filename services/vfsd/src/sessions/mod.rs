@@ -60,6 +60,7 @@ use ipc::vfsd_labels::{
     self, MAX_ANCHORS, Minter, MinterOp, MinterRequest, OWNERS_LOST, OWNERS_RETURNED, OwnerId,
     RootPath, SessionId, VfsdOp,
 };
+use ipc::wait_set::WaitSet;
 use ipc::{IpcMessage, fs_errors, fs_labels, memmgr_errors, memmgr_labels, ns_labels, vfsd_errors};
 use namespace_protocol::client::remint_reply;
 use namespace_protocol::driver::{self as fs_driver, DriverOp, Holder};
@@ -70,7 +71,6 @@ use namespace_protocol::{
 use root_backend::{Mount, SessionRoot, SessionTree, VfsdRootBackend, WalkStart};
 use session::drivers::Drivers;
 use session::refusal::{directory_refusal, refusal_label};
-use session::sets::WaitSet;
 use session::waits::Waits;
 use session::{
     Anchor, Anchors, MAX_SESSIONS, MAX_SETS, Owners, PAGE_BYTES, SESSIONS_PER_SET, Serving, Table,

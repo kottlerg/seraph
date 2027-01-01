@@ -783,10 +783,17 @@ fn watch(
             // what fired, so a level-triggered SCI is no longer asserted.
             let _ = syscall::irq_ack(events.sci());
         });
-        if let Err(e) = syscall::notification_wait(notification)
+        match syscall::notification_wait(notification)
         {
-            std::os::seraph::log!(error: "waiting for the SCI failed, err={e}");
-            return;
+            // An upcall or a stop of this thread ended the wait: one more
+            // scan finds nothing, or what came meanwhile.
+            Err(e) if e != syscall_abi::SyscallError::Interrupted as i64 =>
+            {
+                std::os::seraph::log!(error: "waiting for the SCI failed, err={e}");
+                return;
+            }
+            Ok(_) | Err(_) =>
+            {}
         }
     }
 }

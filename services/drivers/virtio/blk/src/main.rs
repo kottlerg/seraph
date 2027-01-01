@@ -50,7 +50,7 @@ use virtio_core::pci::PciTransport;
 use virtio_core::virtqueue::{self, SplitVirtqueue};
 use virtio_core::{RegisterLayout, VirtioPciStartupInfo};
 
-use crate::device::{BringUpError, IsrThread, Setup};
+use crate::device::{BoundInterrupt, BringUpError, IsrThread, Setup};
 use crate::dma::Dma;
 use crate::io::IoLayout;
 
@@ -577,20 +577,22 @@ pub struct BlkRuntime<'a>
     /// The interrupt-service thread, which stands still while the device is
     /// down.
     isr: IsrThread,
+    /// The device's interrupt, which is unbound while the device is down.
+    interrupt: BoundInterrupt,
     /// Whether a system sleep holds the device.
     hold: Hold,
 }
 
 /// Start the interrupt-service thread, which runs
 /// [`virtio_core::isr::serve_until_paused`] over `irq_notification`, the
-/// notification bound to the device's `interrupt`: it acknowledges every
-/// delivery of a wired line at once, a request in flight or not, and signals
-/// `completion` for the request path, recording each signal's time in
-/// `relays` first. Each time the service loop pauses it, it says so and waits to
-/// be started again. `None` when the thread did not start.
+/// notification `interrupt` is bound to: it acknowledges every delivery of a
+/// wired line at once, a request in flight or not, and signals `completion` for
+/// the request path, recording each signal's time in `relays` first. Each time
+/// the service loop pauses it, it says so and waits to be started again, with
+/// the interrupt as it is bound then. `None` when the thread did not start.
 fn start_isr_thread(
     transport: PciTransport,
-    interrupt: DeviceInterrupt,
+    mut interrupt: DeviceInterrupt,
     irq_notification: u64,
     completion: u64,
     relays: Arc<io::Relays>,
@@ -614,10 +616,16 @@ fn start_isr_thread(
                     isr_diag,
                 );
                 // The other ends are the service loop's, which never returns.
-                if say_stopped.send(()).is_err() || started.recv().is_err()
+                if say_stopped.send(()).is_err()
                 {
                     return;
                 }
+                let Ok(bound) = started.recv()
+                else
+                {
+                    return;
+                };
+                interrupt = bound;
             }
         })
         .ok()?;
@@ -1905,22 +1913,24 @@ fn start_dma(dma_ep: u64, service_ep: u64, reaper: Arc<Reaper>) -> Arc<Dma>
 /// interrupt-service thread over it, with a copy of the register window at
 /// `window_va` laid out as `layout` says; returns the completion notification
 /// the thread signals, the record of its signals, and the service loop's hold on
-/// the thread. Exits on any failure,
-/// since the driver cannot wait for its device without it.
+/// the thread and on the binding. Exits on any failure, since the driver cannot
+/// wait for its device without it.
 fn start_interrupts(
     interrupt: DeviceInterrupt,
     window_va: u64,
     layout: &RegisterLayout,
-) -> (u64, Arc<io::Relays>, IsrThread)
+) -> (u64, Arc<io::Relays>, IsrThread, BoundInterrupt)
 {
     let relays = Arc::new(io::Relays::new());
     let irq_notification = create_notification("IRQ notification");
     let completion = create_notification("completion notification");
-    if let Err(e) = syscall::irq_register(interrupt.cap(), irq_notification, interrupt.mode())
+    let mut bound = BoundInterrupt::new(interrupt, irq_notification);
+    let Ok(interrupt) = bound.bind()
+    else
     {
-        std::os::seraph::log!(error: "irq_register failed, err={e}");
+        std::os::seraph::log!(error: "interrupt not bound");
         setup_failed();
-    }
+    };
     // The interrupt-service thread acknowledges every delivery of a wired
     // line from here on, a request in flight or not, so this driver never
     // holds a shared line masked. Its transport is a copy over the same
@@ -1938,14 +1948,7 @@ fn start_interrupts(
         std::os::seraph::log!(error: "interrupt-service thread not started");
         setup_failed();
     };
-    // Unmask a wired line at the controller (I/O APIC / APLIC): irq_register
-    // leaves the entry masked, and the first irq_ack unmasks it. An MSI-X
-    // target is never masked.
-    if let DeviceInterrupt::Wired { cap, .. } = interrupt
-    {
-        let _ = syscall::irq_ack(cap);
-    }
-    (completion, relays, isr)
+    (completion, relays, isr, bound)
 }
 
 /// Start the control thread, which passes devmgr's `SUSPEND` and `RESUME` on
@@ -2114,7 +2117,7 @@ fn main() -> !
     device::go(&transport);
 
     // Set up interrupt-driven completion.
-    let (completion, relays, isr) = start_interrupts(interrupt, window_va, &layout);
+    let (completion, relays, isr, bound) = start_interrupts(interrupt, window_va, &layout);
 
     // Set up I/O buffer (driver-owned page hosting request header at offset
     // 0 and status byte at offset 1024). Data segments live in the regions
@@ -2153,6 +2156,7 @@ fn main() -> !
             interrupt,
         },
         isr,
+        interrupt: bound,
         hold: Hold::default(),
     };
     start_power(caps.control_ep, caps.service_ep);

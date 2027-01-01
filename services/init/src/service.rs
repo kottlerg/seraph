@@ -1031,9 +1031,9 @@ pub fn create_devmgr_with_caps(
     // root `IoPort` on x86-64 (devmgr derives narrow per-driver IoPort caps
     // from it for ISA peripherals like the CMOS RTC and the FADT register
     // blocks acpid drives) and an `SbiControl` derivation narrowed to
-    // Reset on RISC-V (devmgr serves a Reset-only derivation of it to pwrmgr
-    // for SBI SRST). devmgr is the hardware authority; pwrmgr
-    // acquires its shutdown caps from devmgr, not from init.
+    // Reset and Suspend on RISC-V (devmgr serves a derivation of it to pwrmgr
+    // for SBI SRST and the kernel's sleep call). devmgr is the hardware
+    // authority; pwrmgr acquires its shutdown caps from devmgr, not from init.
     // SVCMGR_BUNDLE is unconditionally the terminal round. On any
     // preparation failure init MUST still emit a `done=true` round so
     // devmgr's bootstrap_rounds loop in `services/devmgr/src/caps.rs`
@@ -1096,12 +1096,13 @@ pub fn create_devmgr_with_caps(
     {
         // RISC-V: devmgr is the steady-state holder of the platform firmware
         // authority (init is reaped, so its root cap becomes unreachable).
-        // Transfer only system reset, which devmgr serves to pwrmgr on
-        // QUERY_SHUTDOWN_DEVICE. The other sanctioned SBI rights are carried
-        // into no surviving cap: the root cap stays in init's CSpace and is
-        // released when the reap frees it (`docs/process-lifecycle.md`
+        // Transfer only system reset and the sleep call, which devmgr serves to
+        // pwrmgr on QUERY_SHUTDOWN_DEVICE. The other sanctioned SBI right is
+        // carried into no surviving cap: the root cap stays in init's CSpace
+        // and is released when the reap frees it (`docs/process-lifecycle.md`
         // § Init reap).
-        syscall::cap_derive(info.sbi_control_cap, syscall::RIGHTS_SBI_RESET).unwrap_or(0)
+        let rights = syscall::RIGHTS_SBI_RESET | syscall::RIGHTS_SBI_SUSPEND;
+        syscall::cap_derive(info.sbi_control_cap, rights).unwrap_or(0)
     }
     else
     {

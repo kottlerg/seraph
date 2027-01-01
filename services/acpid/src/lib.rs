@@ -10,8 +10,9 @@
 //! decoding and evaluation of the power requests acpid serves ([`power`]);
 //! the fixed and general-purpose events it dispatches ([`events`]); the
 //! interrupt lines of the Generic Event Devices and the control-method power
-//! buttons ([`event_device`]); and the PCI hotplug events of the firmware's
-//! `Notify` ([`hotplug`]).
+//! buttons ([`event_device`]); the PCI hotplug events of the firmware's
+//! `Notify` ([`hotplug`]); and the sequence around a sleep the machine wakes
+//! from ([`sleep`]).
 //!
 //! The binary (`main.rs`) gives the evaluator a host that reaches the
 //! hardware through the grants devmgr makes, logs the failures this library
@@ -22,6 +23,7 @@ pub mod event_device;
 pub mod events;
 pub mod hotplug;
 pub mod power;
+pub mod sleep;
 pub mod table;
 pub mod walk;
 

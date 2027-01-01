@@ -287,6 +287,8 @@ fn acpid_gate_phase(caps: &Caps)
         acpid_labels::SLEEP,
         acpid_labels::RESET,
         acpid_labels::QUERY_SLEEP,
+        acpid_labels::SLEEP_PREPARE,
+        acpid_labels::SLEEP_LEFT,
     ]
     {
         power.refuses_too_few_words(label);

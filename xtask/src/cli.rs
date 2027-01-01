@@ -112,8 +112,8 @@ subcommands! {
 
         /// Print the CI cells a change owes: each file the change from a base
         /// commit touches, the class the layer record places it in and why, and
-        /// the validate cells and bench boots of its most demanding file; every
-        /// cell without a base. Fails on a file no row places. With
+        /// the validate cells, one-CPU cells and bench boots of its most
+        /// demanding file; every cell without a base. Fails on a file no row places. With
         /// `--github-output`, append the matrices build-test.yml runs (see
         /// xtask/README.md).
         Cells(CellsArgs),
@@ -1475,8 +1475,8 @@ args! {
         pub since_covered: Option<String>,
 
         /// Append the workflow's outputs to FILE (`$GITHUB_OUTPUT`): the
-        /// validate and bench matrices, whether each is owed, and which bench
-        /// boots are.
+        /// validate, one-cpu, build and bench matrices, whether each is owed,
+        /// and which bench boots are.
         #[arg(long, value_name = "FILE")]
         pub github_output: Option<PathBuf>,
     }
@@ -1696,8 +1696,13 @@ value_enum! {
         /// pwrmgr's `REBOOT`, which the `reboot` fixture sends: QMP's reason
         /// `guest-reset`.
         Reboot,
-        /// The ACPI power button, pressed over QMP (`x86_64` only).
+        /// The ACPI power button, pressed over QMP (`x86_64` only): a press
+        /// that aborts a sleep, one that wakes the machine, and one that powers
+        /// it off.
         PowerButton,
+        /// devmgr wedged in its first step after a wake, which leaves the
+        /// devices down, until pwrmgr's bound on the step ends the machine.
+        WakeDevmgr,
         /// The death of a memmgr receive thread other than the main one, in an
         /// allocation.
         Memmgr,

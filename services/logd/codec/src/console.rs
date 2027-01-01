@@ -50,8 +50,8 @@ pub struct Entry<'a>
     /// When the entry was retained, microseconds since boot.
     pub us: u64,
     /// The same instant as wall time, microseconds since
-    /// 1970-01-01T00:00:00Z: `us` plus the boot wall offset, `None` while
-    /// the offset is not known ([sinks.md](../../docs/sinks.md) § Wall time).
+    /// 1970-01-01T00:00:00Z: `us` plus the wall offset of its time, `None`
+    /// while that is not known ([sinks.md](../../docs/sinks.md) § Wall time).
     pub wall: Option<u64>,
     /// Its level, an `ipc::stream_labels::LEVEL_*` code.
     pub level: u64,

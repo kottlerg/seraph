@@ -439,8 +439,8 @@ pub fn frame(body: &[u8]) -> Result<Vec<u8>>
 /// bytes over the one-byte `hlt` and covers the byte after it too, which is
 /// harmless only because execution never falls through the spin, and the case
 /// refuses a halt whose patch would run past `halt_loop`'s end. The
-/// `shutdown` case's `memmgr-loop` cause writes it at a stopped thread's
-/// program counter.
+/// `shutdown` case's `memmgr-loop` and `wake-devmgr` causes write it at a
+/// stopped thread's program counter.
 pub fn spin_instruction(arch: Arch) -> &'static [u8]
 {
     match arch

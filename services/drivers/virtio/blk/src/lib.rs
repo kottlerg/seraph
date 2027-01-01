@@ -23,15 +23,18 @@
 //! ([`RequestTiming`]), from which the driver logs a request slower than
 //! [`SLOW_REQUEST`] with the reading of where its time went ([`SlowCause`]); and
 //! the hold of a system sleep on the device ([`Hold`]), with the control
-//! thread's side of it ([`Relay`]).
+//! thread's side of it ([`Relay`]), and the binding of the device's wired line,
+//! which the driver gives up for one ([`LineBinding`]).
 
 mod jobs;
+mod line;
 mod sleep;
 
 use core::fmt;
 use core::time::Duration;
 
 pub use jobs::{JobQueue, Work};
+pub use line::{LineBinding, LineCalls};
 pub use sleep::{Hold, Relay, Relayed};
 
 use ipc::badge::{Badge, IDENTITY_MASK, Rights};

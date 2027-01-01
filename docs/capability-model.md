@@ -441,24 +441,25 @@ A capability to a contiguous range of x86 I/O port numbers. Rights:
   the register ([power-management.md](power-management.md) § Authority)
 
 The kernel mints one root IoPort capability over the full 64K port space at boot (x86-64 only);
-IoPort capabilities are not creatable at runtime. Init keeps the root and hands devmgr a
-full-rights derivation, and devmgr derives from it for each driver only its assigned port range
-(see [services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md)).
-devmgr's `QUERY_SHUTDOWN_DEVICE` serves a Reset-only `SbiControl` derivation on RISC-V (it replies
-`NO_DEVICE` on x86-64, where pwrmgr reaches the sleep and reset registers through acpid), only to a
-caller whose badge carries `SHUTDOWN_DEVICE_AUTHORITY`: the seed-only `devmgr.shutdown` cap, which
-pwrmgr alone seeds and svcmgr's `QUERY_ENDPOINT` refuses. The `ACPI_AUTHORITY` badge bit, carried
-only by the seed-only `devmgr.acpi` cap that acpid's recipe alone seeds, gates the labels acpid
-calls. The `SLEEP_AUTHORITY` badge bit, carried only by the seed-only `devmgr.sleep` cap that
-svctest's test recipes alone seed, gates the steps of a system sleep's device phase, with which a
-holder stops every device of the machine. The `PHASE_QUERY` badge bit gates the question whether
-such a phase is open, and nothing else: vfsd and procmgr hold it on a SEND init mints, svcmgr on
-one it derives from its registry source, and the seed-only `devmgr.phase` cap carries it, which the
-recipes of sessiond and crashd and svctest's seed. sessiond gives each session's view service a
-copy. acpid's `IoPort` and `Mmio` region grants, its `Interrupt` caps on the lines of a Generic
-Event Device, and on x86-64 the one on the SCI's line, are derivations devmgr makes of caps it
-holds ([services/acpid/docs/devmgr.md](../services/acpid/docs/devmgr.md) § Capabilities, § Event
-lines and § Region grants).
+IoPort capabilities are not creatable at runtime. Init keeps the root and hands devmgr a full-rights
+derivation, and devmgr derives from it for each driver only its assigned port range (see
+[services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md)). devmgr's
+`QUERY_SHUTDOWN_DEVICE` serves an `SbiControl` derivation with the Reset and Suspend rights on
+RISC-V (it replies `NO_DEVICE` on x86-64, where pwrmgr reaches the sleep and reset registers through
+acpid), only to a caller whose badge carries `SHUTDOWN_DEVICE_AUTHORITY`: the seed-only
+`devmgr.shutdown` cap, which pwrmgr alone seeds and svcmgr's `QUERY_ENDPOINT` refuses. The
+`ACPI_AUTHORITY` badge bit, carried only by the seed-only `devmgr.acpi` cap that acpid's recipe
+alone seeds, gates the labels acpid calls. The `SLEEP_AUTHORITY` badge bit, carried only by the
+seed-only `devmgr.sleep` cap that pwrmgr's recipe and svctest's test recipes alone seed, gates the
+steps of a system sleep's device phase, with which a holder stops every device of the machine. The
+`PHASE_QUERY` badge bit gates the question whether such a phase is open, and nothing else: vfsd and
+procmgr hold it on a SEND init mints, svcmgr on one it derives from its registry source, and the
+seed-only `devmgr.phase` cap carries it, which the recipes of sessiond and crashd and svctest's
+seed. sessiond gives each session's view service a copy. acpid's `IoPort` and `Mmio` region grants,
+its `Interrupt` caps on the lines of a Generic Event Device, and on x86-64 the one on the SCI's
+line, are derivations devmgr makes of caps it holds
+([services/acpid/docs/devmgr.md](../services/acpid/docs/devmgr.md) § Capabilities, § Event lines and
+§ Region grants).
 
 Every IoPort capability references an object of its own, as for [Mmio](#mmio): a derivation
 references a fresh object over the same range or part of it, funded the same way. Each thread
@@ -546,18 +547,17 @@ The kernel mints the root cap once at boot, carrying every sanctioned right, int
 reap is unforwardable until the next boot: the cap stays in init's CSpace and is released when the
 reap frees that CSpace (see [process-lifecycle.md § Init reap](process-lifecycle.md#init-reap)).
 This, not a kernel wall, is what bounds the live extension set.** init transfers a cap narrowed to
-**Reset** to devmgr, the steady-state holder of platform firmware authority (it sits alongside the
-ACPI / MMIO / IRQ resources devmgr already brokers). The remaining rights are carried into no
-surviving cap and are unreachable after init's reap: **Base** is needed by no current service, and
-**Suspend** by none until pwrmgr asks for a sleep
-([#1941](https://github.com/kottlerg/seraph/issues/1941)). devmgr
-serves pwrmgr a **Reset** derivation of its cap (system reset / reboot), gated on the
-`SHUTDOWN_DEVICE_AUTHORITY` badge bit that only pwrmgr's seed-only `devmgr.shutdown` cap carries.
-See [services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md).
+**Reset** and **Suspend** to devmgr, the steady-state holder of platform firmware authority (it sits
+alongside the ACPI / MMIO / IRQ resources devmgr already brokers). **Base**, which no current
+service needs, is carried into no surviving cap and is unreachable after init's reap. devmgr serves
+pwrmgr a derivation of its cap with both rights (system reset and reboot, and the system sleep),
+gated on the `SHUTDOWN_DEVICE_AUTHORITY` badge bit that only pwrmgr's seed-only `devmgr.shutdown`
+cap carries. See
+[services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md).
 
 **Gating-granularity decision.** Per-cap authority is encoded as rights bits, not
 an EID set carried by `SbiControlObject`, because the extension set is small and
-non-numeric and only one actuating consumer exists (pwrmgr, SRST-only).
+non-numeric and only one actuating consumer exists (pwrmgr, which forwards SRST alone).
 `SbiControlObject` carries no fields, and its init descriptor has `aux0 = aux1 = 0`.
 The floor, not the rights, is per function: a right forwards only the calls of its extension that
 the floor's table names. Rights are scoped

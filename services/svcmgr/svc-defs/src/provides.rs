@@ -147,10 +147,10 @@ pub const PROVIDERS: &[Provider] = &[
     },
     Provider {
         service: "pwrmgr",
-        kinds: &[client(&[right(
-            "shutdown",
-            ipc::pwrmgr_labels::SHUTDOWN_AUTHORITY,
-        )])],
+        kinds: &[client(&[
+            right("shutdown", ipc::pwrmgr_labels::SHUTDOWN_AUTHORITY),
+            right("suspend", ipc::pwrmgr_labels::SUSPEND_AUTHORITY),
+        ])],
     },
     Provider {
         service: "sessiond",
@@ -508,6 +508,11 @@ mod tests
                 "pwrmgr",
                 "p:client+shutdown",
                 ipc::pwrmgr_labels::SHUTDOWN_AUTHORITY,
+            ),
+            (
+                "pwrmgr",
+                "p:client+suspend",
+                ipc::pwrmgr_labels::SUSPEND_AUTHORITY,
             ),
             (
                 "sessiond",

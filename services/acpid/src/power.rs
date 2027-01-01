@@ -13,6 +13,7 @@
 //! Only `PM1a_CNT` is written: devmgr serves no `PM1b` block, and no
 //! platform acpid runs on declares one.
 
+use aml::namespace::NodeId;
 use aml::{Data, Evaluator, Fault};
 use ipc::acpid_labels::Op;
 use ipc::gate::Admitted;
@@ -20,6 +21,7 @@ use ipc::log_flush::Flush;
 use ipc::{acpid_errors, acpid_labels, devmgr_labels};
 
 use crate::Why;
+use crate::sleep::End;
 
 /// A request acpid serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,16 +36,23 @@ pub enum Request
     Reset(Flush),
     /// `WAIT_EVENT`.
     WaitEvent,
+    /// `SLEEP_PREPARE`, with the wake sources the drivers set.
+    SleepPrepare(u64),
+    /// `SLEEP_LEFT`, and how the sleep call ended.
+    SleepLeft(End),
+    /// `SLEEP_DONE`.
+    SleepDone,
 }
 
 /// Decode the request `req` the gate admitted (`acpid_labels::TABLE`), whose
-/// words are the sleep state, the end, or both, as its label says.
+/// words are what its label says.
 ///
 /// # Errors
 ///
 /// `acpid_errors::INVALID_REQUEST` for a sleep state other than S5
-/// (`SLEEP` and `QUERY_SLEEP`) or an end other than `END_ORDERLY` and
-/// `END_ABRUPT` (`SLEEP` and `RESET`).
+/// (`SLEEP` and `QUERY_SLEEP`), an end other than `END_ORDERLY` and
+/// `END_ABRUPT` (`SLEEP` and `RESET`), or a `SLEEP_LEFT` whose word is
+/// neither 0 nor 1.
 pub fn decode(req: &Admitted<'_, Op>) -> Result<Request, u64>
 {
     match req.op()
@@ -55,6 +64,14 @@ pub fn decode(req: &Admitted<'_, Op>) -> Result<Request, u64>
         Op::Reset => Ok(Request::Reset(flush_of(req.word(0))?)),
         Op::WaitEvent => Ok(Request::WaitEvent),
         Op::QuerySleep => Ok(Request::QuerySleep(state_of(req.word(0))?)),
+        Op::SleepPrepare => Ok(Request::SleepPrepare(req.word(0))),
+        Op::SleepLeft => match req.word(0)
+        {
+            0 => Ok(Request::SleepLeft(End::NoSleep)),
+            1 => Ok(Request::SleepLeft(End::Woke)),
+            _ => Err(acpid_errors::INVALID_REQUEST),
+        },
+        Op::SleepDone => Ok(Request::SleepDone),
     }
 }
 
@@ -175,22 +192,54 @@ fn package_path(state: u8) -> String
 /// [`acpid_labels::SLP_TYP_MAX`].
 pub fn sleep_type(ev: &mut Evaluator<'_>, state: u8) -> Result<Option<u16>, Why>
 {
+    let Some(elements) = package(ev, state)?
+    else
+    {
+        return Ok(None);
+    };
+    typ(elements.first()).map(|a| Some(u16::from(a)))
+}
+
+/// The `SLP_TYPa` and `SLP_TYPb` of sleep state `state`: elements 0 and 1 of
+/// its `\_Sx_` package; `Ok(None)` when the tables define no such package.
+///
+/// # Errors
+///
+/// As [`sleep_type`], of either element.
+pub fn sleep_types(ev: &mut Evaluator<'_>, state: u8) -> Result<Option<(u8, u8)>, Why>
+{
+    let Some(elements) = package(ev, state)?
+    else
+    {
+        return Ok(None);
+    };
+    Ok(Some((typ(elements.first())?, typ(elements.get(1))?)))
+}
+
+/// The elements of sleep state `state`'s package, when the tables define it.
+fn package(ev: &mut Evaluator<'_>, state: u8) -> Result<Option<Vec<Data>>, Why>
+{
     let Some(node) = ev.namespace().find(&package_path(state))
     else
     {
         return Ok(None);
     };
-    let elements = match ev.evaluate(node, Vec::new())
+    match ev.evaluate(node, Vec::new())
     {
-        Ok(Data::Package(elements)) => elements,
-        Ok(_) => return Err(Why::Shape),
-        Err(fault) => return Err(Why::Fault(fault)),
-    };
-    match elements.first()
+        Ok(Data::Package(elements)) => Ok(Some(elements)),
+        Ok(_) => Err(Why::Shape),
+        Err(fault) => Err(Why::Fault(fault)),
+    }
+}
+
+/// The `SLP_TYP` the element `element` of a sleep state's package holds.
+fn typ(element: Option<&Data>) -> Result<u8, Why>
+{
+    match element
     {
         Some(&Data::Integer(v)) if v <= acpid_labels::SLP_TYP_MAX =>
         {
-            u16::try_from(v).map(Some).map_err(|_| Why::Shape)
+            u8::try_from(v).map_err(|_| Why::Shape)
         }
         _ => Err(Why::Shape),
     }
@@ -201,6 +250,13 @@ pub fn sleep_type(ev: &mut Evaluator<'_>, state: u8) -> Result<Option<u16>, Why>
 pub fn prepare(ev: &mut Evaluator<'_>, state: u8) -> Option<Fault>
 {
     let node = ev.namespace().find("\\_PTS")?;
+    run_with_state(ev, node, state)
+}
+
+/// Run the method `node` with the sleep state `state` as its one argument;
+/// the fault when it faults.
+pub(crate) fn run_with_state(ev: &mut Evaluator<'_>, node: NodeId, state: u8) -> Option<Fault>
+{
     ev.evaluate(node, vec![Data::Integer(u64::from(state))])
         .err()
 }
@@ -281,6 +337,51 @@ mod tests
                 Err(acpid_errors::INVALID_REQUEST)
             );
         }
+    }
+
+    // Defect caught: the word of a sleep's end taken for a wake whatever it
+    // holds, which clears the status of the event that ended the attempt.
+    #[test]
+    fn the_steps_of_a_suspend_decode_their_word()
+    {
+        assert_eq!(
+            decoded(acpid_labels::SLEEP_PREPARE, &[1]),
+            Ok(Request::SleepPrepare(1))
+        );
+        for (word, left) in [
+            (0, Ok(Request::SleepLeft(End::NoSleep))),
+            (1, Ok(Request::SleepLeft(End::Woke))),
+            (2, Err(acpid_errors::INVALID_REQUEST)),
+        ]
+        {
+            assert_eq!(decoded(acpid_labels::SLEEP_LEFT, &[word]), left);
+        }
+        assert_eq!(
+            decoded(acpid_labels::SLEEP_DONE, &[]),
+            Ok(Request::SleepDone)
+        );
+    }
+
+    // Defect caught: the second type dropped or taken from the first element,
+    // which a platform with a `PM1b` block would sleep by.
+    #[test]
+    fn sleep_types_are_elements_zero_and_one()
+    {
+        let of = |elements: &[Vec<u8>]| {
+            let body = name(b"\\_S3_", &package(elements));
+            let mut ns = sim::namespace(&[sim::table(&body)]);
+            let mut host = Sim::new();
+            sleep_types(&mut Evaluator::new(&mut ns, &mut host), 3)
+        };
+        assert_eq!(of(&[byte(5), byte(2), vec![ZERO]]), Ok(Some((5, 2))));
+        assert_eq!(of(&[byte(5)]), Err(Why::Shape));
+        assert_eq!(of(&[byte(5), byte(8)]), Err(Why::Shape));
+        let mut ns = sim::namespace(&[]);
+        let mut host = Sim::new();
+        assert_eq!(
+            sleep_types(&mut Evaluator::new(&mut ns, &mut host), 3),
+            Ok(None)
+        );
     }
 
     // Defect caught: an orderly power-off or reset whose flush is a plain

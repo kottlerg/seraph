@@ -140,8 +140,8 @@ pub enum Time
 {
     /// The uptime, `[sec.usfrac]`.
     Uptime,
-    /// The wall time, an RFC 3339 UTC time with microseconds, once the boot
-    /// wall offset is known; the uptime before it.
+    /// The wall time, an RFC 3339 UTC time with microseconds, once the
+    /// wall offset of its time is known; the uptime before it.
     Wall,
 }
 

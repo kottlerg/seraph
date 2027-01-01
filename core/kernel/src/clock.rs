@@ -30,6 +30,9 @@ pub struct MonotonicClock
     /// Added to the counter, wrapping: a restarted counter lies below the
     /// clock and a counter that ran since power-on lies above it.
     offset: AtomicU64,
+    /// The clock value it was last set to, under the same rule: 0 from the
+    /// timer's initialisation, and after a sleep the value it went on from.
+    went_on: AtomicU64,
 }
 
 impl MonotonicClock
@@ -39,6 +42,7 @@ impl MonotonicClock
     {
         Self {
             offset: AtomicU64::new(0),
+            went_on: AtomicU64::new(0),
         }
     }
 
@@ -50,6 +54,15 @@ impl MonotonicClock
     {
         self.offset
             .store(clock.wrapping_sub(counter), Ordering::Relaxed);
+        self.went_on.store(clock, Ordering::Relaxed);
+    }
+
+    /// The clock value from which the clock went on at the wake from the last
+    /// sleep, 0 while there has been none.
+    #[inline]
+    pub fn went_on_at(&self) -> u64
+    {
+        self.went_on.load(Ordering::Relaxed)
     }
 
     /// The clock's value when the counter reads `counter`.
@@ -194,6 +207,27 @@ mod tests
                 clock.set(again, second);
                 assert_eq!(us(clock.at(second)), 100_500, "wakes {first}, {second}");
             }
+        }
+    }
+
+    // Defect guarded: a last wake named before there was one, or named by the
+    // counter's value, which a reader compares with the clock's.
+    #[test]
+    fn the_last_wake_is_named_by_the_clock_value_it_went_on_from()
+    {
+        for wake in WAKES
+        {
+            let (clock, held) = slept();
+            assert_eq!(clock.went_on_at(), 0);
+            clock.set(held, wake);
+            assert_eq!(clock.went_on_at(), held, "counter {wake} at the wake");
+            let again = clock.at(wake + 10 * PERIOD);
+            clock.set(again, 0);
+            assert_eq!(
+                clock.went_on_at(),
+                again,
+                "counter {wake} at the first wake"
+            );
         }
     }
 

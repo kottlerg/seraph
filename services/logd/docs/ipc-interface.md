@@ -54,11 +54,12 @@ framebuffer driver's, on its main thread, which resolves a driver again only whe
 that class's watch; `cap[1]` is deleted after the handover release. logd keeps `cap[5]` for its
 lifetime and reads the kernel log through it. A helper thread calls `timed_labels::GET_WALL_TIME`
 through `cap[6]`, again a minute after each `WALL_CLOCK_UNAVAILABLE` and at most
-`WALL_CLOCK_RETRIES` (10) times, and deletes it after the last answer. logd signals `cap[7]` at each
-step of its start: `OWNER_STARTED` once its owner thread has started, `CONSOLE_WRITERS_OPEN` once
-its console writers are open (after the handover, or at once on a restart with no handover source),
-and `GATE_OPEN` once its owner's gate is open. It deletes the cap after `GATE_OPEN`. logd maps the
-region of `cap[8]` at its start and keeps the mapping and the cap for its lifetime.
+`WALL_CLOCK_RETRIES` (10) times, and does so again after each system sleep ([`sinks.md`](sinks.md) §
+Wall time), so logd keeps it for its lifetime. logd signals `cap[7]` at each step of its start:
+`OWNER_STARTED` once its owner thread has started, `CONSOLE_WRITERS_OPEN` once its console writers
+are open (after the handover, or at once on a restart with no handover source), and `GATE_OPEN` once
+its owner's gate is open. It deletes the cap after `GATE_OPEN`. logd maps the region of `cap[8]` at
+its start and keeps the mapping and the cap for its lifetime.
 
 ## Endpoint
 

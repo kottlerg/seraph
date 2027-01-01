@@ -21,3 +21,4 @@ critical  = no
 namespace = none
 provides  = acpid.power:client+power acpid.deny:client acpid.power.test:client+power:grant
 seed      = devmgr.acpi logd.flush
+reserve   = yes

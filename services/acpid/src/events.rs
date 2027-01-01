@@ -23,6 +23,11 @@
 //! sleep first takes, as [`scan`] does, each event latched that the event
 //! thread has not taken yet, so none is cleared before it is handed on.
 //!
+//! A sleep the kernel enters, from which the machine wakes, is
+//! [`crate::sleep`]'s: it quiesces the events as S5 does, enables those that
+//! wake the machine ([`arm_wake`]), and sets the events up as a start does
+//! ([`arm`]) once the devices are back.
+//!
 //! The registers are reached through [`Registers`], which the binary
 //! implements with port I/O and the tests with a simulated register file.
 
@@ -43,6 +48,14 @@ pub const FIXED_STATUS: u16 = 1 | (1 << 4) | (1 << 5) | PWRBTN | (1 << 9) | (1 <
 /// `PWRBTN_EN` (8), `SLPBTN_EN` (9) and `RTC_EN` (10). Every other bit is
 /// kept as it reads.
 pub const FIXED_ENABLE: u16 = 1 | (1 << 5) | PWRBTN | (1 << 9) | (1 << 10);
+
+/// `PM1_EN` bit 10, `RTC_EN`: the real-time clock's alarm, which wakes the
+/// machine through the fixed hardware while the clock's own interrupt line is
+/// off.
+const RTC: u16 = 1 << 10;
+
+/// `PM1_STS` bit 15, `WAK_STS`: the machine woke from a sleep state.
+const WAK_STS: u16 = 1 << 15;
 
 /// FADT `Flags` (offset 112) bit 4, `PWR_BUTTON`: set when the power
 /// button is a control-method device, clear when it is the fixed one.
@@ -354,7 +367,7 @@ impl Presses
     }
 }
 
-/// Before the `PM1a_CNT` writes that enter a sleep state (ACPI 6.5
+/// Before a sleep state is entered (ACPI 6.5
 /// § 16.1.6): disable every GPE and every fixed event but the power button,
 /// S5's wake event, whose enable is left as it reads, and clear every
 /// status, `WAK_STS` among them, so that no event acpid armed stays a wake
@@ -363,14 +376,13 @@ impl Presses
 /// registers), is taken, as [`scan`] takes it, from the same read of its
 /// status whose bits are then cleared, and returned to be handed on, its
 /// enable cleared; a bit that latches after that read is not cleared, and
-/// is found by the event thread's scan or by [`resume`]. acpid enables no GPE for wake: it
-/// evaluates no `_PRW`. The status of an event acpid took and has not yet
-/// handled (a press not yet delivered, a GPE whose method has not run, those
-/// taken here among them) is cleared too: the specification leaves no
-/// status set on entry, and the event stays queued in acpid, though a
-/// restart no longer finds it latched. The GPE enables it found once the
-/// events were taken are returned, for [`resume`] to enable the GPEs again
-/// when the platform keeps running.
+/// is found by the event thread's scan or by [`resume`]. The status of an event
+/// acpid took and has not yet handled (a press not yet delivered, a GPE whose
+/// method has not run, those taken here among them) is cleared too: the
+/// specification leaves no status set on entry, and the event stays queued in
+/// acpid, though a restart no longer finds it latched. The GPE enables it found
+/// once the events were taken are returned, for [`resume`] to enable the GPEs
+/// again when the platform keeps running.
 pub fn quiesce(regs: &mut impl Registers, layout: &Layout) -> (Fired, Quiesced)
 {
     let (taken, gpe_enables) = disable_and_clear(regs, layout, PWRBTN);
@@ -500,6 +512,62 @@ pub fn resume(
         regs.write8(en, enabled & !pending);
     }
     fired
+}
+
+/// The events that wake the machine from a sleep the kernel enters
+/// ([`arm_wake`]), beside the fixed power button.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WakeEvents
+{
+    /// The real-time clock's alarm, when its driver has set one.
+    pub alarm: bool,
+    /// The GPEs of the `GPE0` block that the devices' `_PRW` name.
+    pub gpes: Vec<u16>,
+}
+
+/// Whether an event of `handled` has fired and is not finished with: its
+/// enable reads clear, from the [`scan`] that took it until its method has run
+/// ([`gpe_end`]) or its press is delivered ([`rearm_power_button`]).
+pub fn unfinished(regs: &mut impl Registers, layout: &Layout, handled: &Handled) -> bool
+{
+    let button = handled.power_button && regs.read16(layout.pm1_enable()) & PWRBTN == 0;
+    button
+        || (0..layout.gpe_count() / 8)
+            .filter_map(|index| Some((index, layout.gpe_ports(index)?.1)))
+            .any(|(index, en)| gpe_mask(&handled.gpes, index) & !regs.read8(en) != 0)
+}
+
+/// After [`quiesce`], which cleared every status: enable the events that wake
+/// the machine, the power button when `handled` holds it and those of `wake`,
+/// and no other. It clears no status, so an event that latches from here on
+/// raises the SCI.
+pub fn arm_wake(regs: &mut impl Registers, layout: &Layout, handled: &Handled, wake: &WakeEvents)
+{
+    let mut enable = regs.read16(layout.pm1_enable()) & !FIXED_ENABLE;
+    if handled.power_button
+    {
+        enable |= PWRBTN;
+    }
+    if wake.alarm
+    {
+        enable |= RTC;
+    }
+    regs.write16(layout.pm1_enable(), enable);
+    for index in 0..layout.gpe_count() / 8
+    {
+        if let Some((_, en)) = layout.gpe_ports(index)
+        {
+            regs.write8(en, gpe_mask(&wake.gpes, index));
+        }
+    }
+}
+
+/// After a wake: clear the wake status, and the status of the power button and
+/// of the alarm, either of which may have made it. A GPE's status stays, for
+/// [`arm`] to hand the GPE on.
+pub fn woke(regs: &mut impl Registers, layout: &Layout)
+{
+    regs.write16(layout.pm1_status(), WAK_STS | PWRBTN | RTC);
 }
 
 /// Clear the status of every fixed event but the power button when
@@ -638,7 +706,7 @@ fn bits(byte: u8, index: u16) -> impl Iterator<Item = u16>
 }
 
 #[cfg(test)]
-mod tests
+pub(crate) mod tests
 {
     use std::collections::BTreeMap;
 
@@ -647,7 +715,7 @@ mod tests
 
     /// QEMU q35's event blocks: `PM1a` events at 0x600 (4 ports), `GPE0`
     /// at 0x620 (16 ports, 64 GPEs).
-    fn q35() -> Layout
+    pub(crate) fn q35() -> Layout
     {
         Layout::new(0x600, 4, Some((0x620, 16))).unwrap()
     }
@@ -655,7 +723,7 @@ mod tests
     /// A register file: the status registers clear the bits written as 1,
     /// every other port keeps what is written; ports read 0 at first.
     #[derive(Default)]
-    struct Regs
+    pub(crate) struct Regs
     {
         bytes: BTreeMap<u16, u8>,
         /// The hardware raising `.2` at port `.1` once, right after the
@@ -670,7 +738,7 @@ mod tests
             (0x600..0x602).contains(&port) || (0x620..0x628).contains(&port)
         }
 
-        fn get(&self, port: u16) -> u8
+        pub(crate) fn get(&self, port: u16) -> u8
         {
             self.bytes.get(&port).copied().unwrap_or(0)
         }
@@ -689,13 +757,13 @@ mod tests
         }
 
         /// The hardware raising `bits` at `port`.
-        fn raise(&mut self, port: u16, bits: u8)
+        pub(crate) fn raise(&mut self, port: u16, bits: u8)
         {
             let v = self.get(port) | bits;
             self.bytes.insert(port, v);
         }
 
-        fn word(&self, port: u16) -> u16
+        pub(crate) fn word(&self, port: u16) -> u16
         {
             u16::from_le_bytes([self.get(port), self.get(port + 1)])
         }
@@ -748,7 +816,7 @@ mod tests
         clippy::fn_params_excessive_bools,
         reason = "power_button is data: the value of `Handled::power_button`"
     )]
-    fn handled(power_button: bool, gpes: &[u16]) -> Handled
+    pub(crate) fn handled(power_button: bool, gpes: &[u16]) -> Handled
     {
         Handled {
             power_button,
@@ -932,6 +1000,57 @@ mod tests
         rearm_power_button(&mut r, &l);
         assert_eq!((r.get(0x628), r.get(0x629)), (0b110, 0b10));
         assert_eq!(r.word(0x602) & PWRBTN, PWRBTN);
+    }
+
+    // Defect caught: an event whose method or delivery still waits taken as
+    // done, over which the machine would sleep.
+    #[test]
+    fn an_event_is_unfinished_until_its_enable_is_back()
+    {
+        let l = q35();
+        let mut r = Regs::default();
+        let armed = handled(true, &[1, 9]);
+        arm(&mut r, &l, &armed);
+        assert!(!unfinished(&mut r, &l, &armed));
+        r.raise(0x621, 0b10);
+        scan(&mut r, &l);
+        assert!(unfinished(&mut r, &l, &armed));
+        gpe_end(&mut r, &l, 9, Trigger::Level);
+        assert!(!unfinished(&mut r, &l, &armed));
+        r.raise(0x601, PWRBTN_HI);
+        scan(&mut r, &l);
+        assert!(unfinished(&mut r, &l, &armed));
+        rearm_power_button(&mut r, &l);
+        assert!(!unfinished(&mut r, &l, &armed));
+        // A machine without the button does not wait for one.
+        r.bytes.insert(0x603, 0);
+        assert!(!unfinished(&mut r, &l, &handled(false, &[1, 9])));
+    }
+
+    // Defect caught: the button's status cleared with nothing pressed in the
+    // wake's place, or an enable that is no event's dropped.
+    #[test]
+    fn arm_wake_enables_the_wake_events_alone_and_clears_no_status()
+    {
+        let l = q35();
+        let mut r = Regs::default();
+        let armed = handled(false, &[1]);
+        arm(&mut r, &l, &armed);
+        r.bytes.insert(0x603, 0x40);
+        let _ = quiesce(&mut r, &l);
+        r.raise(0x601, 0x04);
+        r.raise(0x621, 0b10);
+        let wake = WakeEvents {
+            alarm: false,
+            gpes: vec![9, 13],
+        };
+        arm_wake(&mut r, &l, &armed, &wake);
+        assert_eq!(r.word(0x602), 0x4000);
+        assert_eq!((r.get(0x628), r.get(0x629)), (0, 0b10_0010));
+        assert_eq!((r.word(0x600), r.get(0x621)), (0x0400, 0b10));
+        // The wake then clears the fixed events' status, and no GPE's.
+        woke(&mut r, &l);
+        assert_eq!((r.word(0x600), r.get(0x621)), (0, 0b10));
     }
 
     // Defect caught: the delivery of a control-method button's press clearing

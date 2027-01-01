@@ -32,7 +32,8 @@
 //!
 //! A driver that is kept through a system sleep stops the loop while its
 //! device is down: it sends [`PAUSE`] on the loop's notification, and
-//! [`serve_until_paused`] returns once it has acknowledged what it owes.
+//! [`serve_until_paused`] returns once it has acknowledged what it owes. The
+//! driver then unbinds a wired line.
 
 use ipc::recv_guard::{RecvFailureStage, RecvGuard};
 
@@ -271,10 +272,11 @@ pub fn serve_interrupts(
 /// § 4.1.4.5): wait with no bound and call `signal` per delivery.
 ///
 /// On [`PAUSE`] it returns, having acknowledged and signalled each delivery
-/// that came before it. One that comes later stays pending on the notification,
-/// its acknowledgement owed, for the next call, which begins with a line that
-/// has delivered nothing. A driver resets its device first, so its device sends
-/// none later.
+/// that came before it. A driver resets its device first, so its device sends
+/// none later. Another device on a wired line still can, which would leave the
+/// binding owing an acknowledgement, so the driver then unbinds the line, and
+/// passes the next call the capability it is bound through again. That call
+/// begins with a line that has delivered nothing.
 ///
 /// A failed wait goes through a [`RecvGuard`] with `diag` as its hook: the
 /// backoff, the log at the start of a failure streak, and the exit once a

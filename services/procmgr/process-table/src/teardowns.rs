@@ -32,8 +32,14 @@
 //! teardown of a process outside every session waits for no session's.
 //!
 //! The entries of the table are the queue, so marking allocates nothing.
+//!
+//! memmgr gives a process's memory back over as many calls as its client made
+//! that take. [`Turn`] is how long a teardown thread makes them before it
+//! yields to the fair class.
 
 use alloc::vec::Vec;
+
+use ipc::sched_policy::RELEASE_PRIORITY;
 
 use crate::client_waits::WAITS_MAX;
 use crate::dma_holds::HeldReclaim;
@@ -48,6 +54,45 @@ pub const TEARDOWN_THREADS: usize = 3;
 /// The teardowns of session trees that may run at once: one place of
 /// [`TEARDOWN_THREADS`] is kept for the processes outside every session.
 pub const SESSION_PLACES: usize = TEARDOWN_THREADS - 1;
+
+/// How long a teardown thread goes on with its calls to memmgr before it yields
+/// in the fair class: the slice the scheduler gives a thread of
+/// [`RELEASE_PRIORITY`], the level it yields at, which is that level in timer
+/// ticks (`quantum_ticks`, core/kernel/src/sched/mod.rs) of 1 ms. Beside a
+/// fair thread the teardown so has the share of one of that level. The kernel
+/// exports neither number: were one changed there, only that share would change.
+pub const TEARDOWN_TURN_NS: u64 = RELEASE_PRIORITY as u64 * 1_000_000;
+
+/// A teardown thread's turn: when it last yielded in the fair class, or started.
+/// Only a yield puts it behind every fair thread that is ready, so nothing else
+/// begins a turn: after a wait for a teardown the thread may run again before any
+/// of them, and a client that ends one process after another would else keep
+/// them waiting. A thread that waited for longer than a turn yields before the
+/// second call it makes.
+#[derive(Clone, Copy, Debug)]
+pub struct Turn
+{
+    begun_ns: u64,
+}
+
+impl Turn
+{
+    /// A turn that begins at `now_ns`.
+    #[must_use]
+    pub const fn begun(now_ns: u64) -> Self
+    {
+        Self { begun_ns: now_ns }
+    }
+
+    /// Whether the turn has lasted [`TEARDOWN_TURN_NS`] at `now_ns`. All the
+    /// time since it began counts: the thread's own, memmgr's for its calls, and
+    /// that of any thread that ran while it waited.
+    #[must_use]
+    pub const fn is_over(self, now_ns: u64) -> bool
+    {
+        now_ns.saturating_sub(self.begun_ns) >= TEARDOWN_TURN_NS
+    }
+}
 
 /// The creates that may be refused at once after their child's insert, one per
 /// request worker (`WAITS_MAX` + 1, which procmgr's worker count is checked
@@ -534,6 +579,18 @@ mod tests
             Teardown::Process(entry) => entry.badge,
             Teardown::Reclaim(_) => panic!("no reclaim is held"),
         })
+    }
+
+    #[test]
+    fn a_turn_ends_after_the_slice_of_the_release_level()
+    {
+        assert_eq!(TEARDOWN_TURN_NS, 20_000_000);
+        let turn = Turn::begun(5);
+        assert!(!turn.is_over(5));
+        assert!(!turn.is_over(4 + TEARDOWN_TURN_NS));
+        assert!(turn.is_over(5 + TEARDOWN_TURN_NS));
+        assert!(turn.is_over(u64::MAX));
+        assert!(!turn.is_over(0), "a clock read out of order ends no turn");
     }
 
     fn stop_all(table: &mut ProcessTable) -> Vec<u64>

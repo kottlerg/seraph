@@ -12,8 +12,8 @@
 #     master log endpoint: the history and slot reads, and a subscription
 #     from the external sinks' pool (services/logd/docs/ipc-interface.md
 #     § Subscriptions). Without it logdisk writes nothing and exits.
-#   * timed — the wall clock, read once at start for the lines' wall time
-#     (services/logd/docs/sinks.md § Wall time). Without it, or while timed
+#   * timed — the wall clock, read at start and after each system sleep for
+#     the lines' wall time (services/logd/docs/sinks.md § Wall time). Without it, or while timed
 #     knows no wall time, a line carries the uptime.
 #
 # `restart = on_failure`: the restarted logdisk starts a new file and writes

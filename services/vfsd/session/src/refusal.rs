@@ -4,9 +4,10 @@
 // services/vfsd/session/src/refusal.rs
 
 //! The reply label of a request on an anchor that vfsd refuses itself,
-//! rather than relay the driver's answer.
+//! rather than relay the driver's answer, and of an `OWNER_ROOT` whose
+//! directory was not reached.
 
-use ipc::{fs_errors, ns_labels};
+use ipc::{fs_errors, ns_labels, vfsd_errors};
 use namespace_protocol::NsError;
 
 /// The reply label that tells the sender of a request labelled `request`
@@ -40,7 +41,34 @@ pub const fn refusal_label(request: u64, error: NsError) -> u64
         | NsError::InvalidCookie
         | NsError::Evicted
         | NsError::NotSupported
-        | NsError::Busy => fs_errors::IO_ERROR,
+        | NsError::Busy
+        | NsError::Held => fs_errors::IO_ERROR,
+    }
+}
+
+/// The code of an `OWNER_ROOT` for which a step in the owner's directories
+/// ended with `error`: `BUSY`, on which the minter sends it again, for one given
+/// up to keep a thread free while a sleep holds the disks, and `IO_ERROR` for
+/// any other.
+#[must_use]
+pub const fn directory_refusal(error: NsError) -> u64
+{
+    match error
+    {
+        NsError::Held => vfsd_errors::BUSY,
+        NsError::NotFound
+        | NsError::PermissionDenied
+        | NsError::OutOfResources
+        | NsError::IoError
+        | NsError::NotADirectory
+        | NsError::IsADirectory
+        | NsError::InvalidName
+        | NsError::InvalidOffset
+        | NsError::InvalidMemoryCap
+        | NsError::InvalidCookie
+        | NsError::Evicted
+        | NsError::NotSupported
+        | NsError::Busy => vfsd_errors::IO_ERROR,
     }
 }
 
@@ -65,7 +93,7 @@ mod tests
             (NsError::PermissionDenied, fs_errors::PERMISSION_DENIED),
             (NsError::OutOfResources, fs_errors::TOO_MANY_OPEN),
             (NsError::IoError, fs_errors::IO_ERROR),
-            (NsError::Busy, fs_errors::IO_ERROR),
+            (NsError::Held, fs_errors::IO_ERROR),
         ]
         {
             assert_eq!(refusal_label(lookup, error), error.as_label());
@@ -81,6 +109,19 @@ mod tests
                 refusal_label(label, NsError::IoError),
                 NsError::IoError.as_label()
             );
+        }
+    }
+
+    // Defect caught: an owner's root given up for a sleep that reads as a failed
+    // driver, which ends the open of the owner's session, or a failed driver that
+    // reads as a sleep, which the minter asks again without end.
+    #[test]
+    fn only_a_request_given_up_for_a_sleep_is_to_be_sent_again()
+    {
+        assert_eq!(directory_refusal(NsError::Held), vfsd_errors::BUSY);
+        for error in [NsError::IoError, NsError::Busy, NsError::OutOfResources]
+        {
+            assert_eq!(directory_refusal(error), vfsd_errors::IO_ERROR);
         }
     }
 }

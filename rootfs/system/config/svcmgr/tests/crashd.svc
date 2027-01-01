@@ -38,7 +38,7 @@ priority        = 20
 restart         = on_failure
 critical        = no
 provides        = crashd.core:client+live-core:grant crashd.deny:client
-seed            = logd.flush memmgr.hold
+seed            = logd.flush memmgr.hold devmgr.phase
 env             = CORE_DUMP=crashme CORE_DIR_BYTES=4194304 CRASHD_OOM_STALL_MS=5000
 namespace       = subtree:/data/machine/crash:LOOKUP+READDIR+STAT+WRITE+MUTATE_DIR
 debug_authority = yes

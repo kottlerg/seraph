@@ -8,7 +8,10 @@
 //! kernel can prove was the host's (core/kernel/docs/scheduler.md § Late
 //! Ticks).
 //!
-//! Each tick compares its entry time with the deadline the previous tick armed.
+//! Each tick compares its entry time with the deadline the previous tick armed,
+//! or the one an idle CPU armed since in its place ([`set_due`]). A dispatch that
+//! starts a stopped tick again past such a deadline records it as the tick would
+//! have ([`restart`]), in kernel mode.
 //! A tick a period or more late is classified by what it interrupted:
 //!
 //! - **User mode**, at a PC other than the one this CPU's last return to user
@@ -22,16 +25,19 @@
 //! - **The idle halt**, which the idle loop stamps with the clock right before
 //!   it halts ([`note_halt`]) and which any other interrupt ends
 //!   ([`end_halt`]): the lateness from the later of the deadline and the stamp
-//!   is the host's, the rest the guest's.
-//! - **Kernel mode** anywhere else: all of it is the guest's.
+//!   is the host's, the rest the guest's. A wait that returned with no
+//!   interrupt and no wake leaves the stamp suspended ([`suspend_halt`]) until
+//!   the next wait, which goes on with the same halt ([`halt_goes_on`]).
+//! - **Kernel mode** anywhere else, between two such waits included: all of it
+//!   is the guest's.
 //!
 //! So the host part holds no guest time with interrupts masked, apart from the
 //! handler of an NMI (x86-64) or SSE event (riscv64) taken in the idle halt,
 //! which leaves the stamp in place (core/kernel/docs/scheduler.md § Late
 //! Ticks). The record is
 //! a ring of [`LATE_TICK_RING`] entries in the CPU's `CpuDiag`, written by
-//! the CPU's own tick and read by `SYS_SYSTEM_INFO(LateTicks)` on the same CPU
-//! ([`query`]), both with interrupts masked, so neither interleaves with the
+//! the CPU's own tick and [`restart`] and read by `SYS_SYSTEM_INFO(LateTicks)` on
+//! the same CPU ([`query`]), all with interrupts masked, so neither interleaves with the
 //! other. Each thread reads through its own cursor ([`LateTickCursor`]),
 //! which a call on another CPU resets, so it reads only records written after
 //! its first call on the CPU.
@@ -92,6 +98,25 @@ pub enum Interrupted
     },
     /// Kernel mode, outside the idle halt.
     Kernel,
+}
+
+/// The value of a CPU's halt stamp between two waits of one idle halt: the first
+/// returned with no interrupt and no wake, as `mwait` and `wrs.nto` may for any
+/// reason, and the idle loop is on its way to the next. No clock reads it.
+const SUSPENDED: u64 = u64::MAX;
+
+impl Interrupted
+{
+    /// What a tick taken in kernel mode interrupted, from the CPU's halt stamp:
+    /// the idle halt only while the CPU waits in it, not between two waits.
+    const fn in_kernel(stamp: u64) -> Self
+    {
+        match stamp
+        {
+            0 | SUSPENDED => Self::Kernel,
+            _ => Self::Halt { stamp },
+        }
+    }
 }
 
 /// A tick's lateness and its host part, in clock units, for a tick that
@@ -311,20 +336,23 @@ pub struct LateTickSlot
 /// One CPU's late-tick state, a field of its `CpuDiag`: the deadline its
 /// timer is armed for, the idle halt's stamp, and the ring. Every field is
 /// written by this CPU alone (its tick, its idle loop, its other interrupts'
-/// entry), with interrupts masked apart from the idle loop's clear of the
-/// stamp once its halt returns, which a tick can interrupt: both writers then
-/// store 0. The ring is read only by a syscall on this CPU, with interrupts
+/// entry), with interrupts masked apart from the idle loop's two writes of the
+/// stamp once its wait returns, which an interrupt can precede: [`end_halt`]
+/// stores the 0 the interrupt does, and [`suspend_halt`]'s compare-exchange
+/// keeps the interrupt's 0. The ring is read only by a syscall on this CPU, with interrupts
 /// masked, so Relaxed loads and stores suffice. Zero
 /// is every field's initial value: no deadline armed, no halt, no record.
 pub struct LateTicks
 {
-    /// The clock value the next tick is due at, the previous tick's entry plus
-    /// a period; 0 before the first tick. It is no register's value: the TSC
+    /// The clock value the next tick is due at: the previous tick's entry plus
+    /// a period, or what an idle CPU armed since in its place ([`set_due`]); 0
+    /// before the first tick. It is no register's value: the TSC
     /// deadline or `stimecmp` holds the counter value it converts to.
     armed: AtomicU64,
     /// The clock value at which the idle loop last halted this CPU, 0 when it
-    /// is not halted: set by [`note_halt`], cleared by [`end_halt`] and by
-    /// every tick.
+    /// is not halted, and [`SUSPENDED`] between two waits of one halt: set by
+    /// [`note_halt`] and [`suspend_halt`], cleared by [`end_halt`] and by every
+    /// tick.
     halt_stamp: AtomicU64,
     /// Records written since boot; record `n` is in slot `slot(n)` until
     /// record `n + LATE_TICK_RING` overwrites it.
@@ -416,14 +444,15 @@ pub fn on_tick(entry: u64, next_due: u64, period: u64, user_pc: Option<u64>) -> 
     state.armed.store(next_due, Relaxed);
     let stamp = state.halt_stamp.load(Relaxed);
     state.halt_stamp.store(0, Relaxed);
-    if due != 0 && entry >= due.saturating_add(period)
+    if overdue(entry, due, period)
     {
         record(state, entry, due, period, stamp, user_pc);
     }
     TickTimes { entry, due, period }
 }
 
-/// Classify a late tick and write its record (`on_tick`'s slow path).
+/// Classify a late tick and write its record (the slow path of [`on_tick`] and
+/// [`restart`]).
 #[cfg(not(test))]
 #[cold]
 #[inline(never)]
@@ -443,8 +472,7 @@ fn record(state: &LateTicks, entry: u64, due: u64, period: u64, stamp: u64, user
                 resume: percpu.user_resume_pc.load(Relaxed),
             }
         }
-        None if stamp != 0 => Interrupted::Halt { stamp },
-        None => Interrupted::Kernel,
+        None => Interrupted::in_kernel(stamp),
     };
     let Some((_, host)) = classify(entry, due, period, interrupted)
     else
@@ -466,6 +494,32 @@ fn record(state: &LateTicks, entry: u64, due: u64, period: u64, stamp: u64, user
     state.written.store(seq.wrapping_add(1), Relaxed);
 }
 
+/// Whether the halt the idle loop is about to take goes on from its last one,
+/// which ended with no interrupt and no wake ([`suspend_halt`]) and which none
+/// has ended since. Called with interrupts masked, before [`note_halt`].
+#[cfg(not(test))]
+#[inline]
+pub fn halt_goes_on() -> bool
+{
+    super::this_cpu_diag().late_ticks.halt_stamp.load(Relaxed) == SUSPENDED
+}
+
+/// Mark this CPU's idle halt as one that may go on: called by the idle loop,
+/// with interrupts enabled, when its wait returned and no waker ended it. An
+/// interrupt that ended the halt cleared the stamp and leaves nothing to mark;
+/// the compare-exchange keeps the clear of one taken here.
+#[cfg(not(test))]
+#[inline]
+pub fn suspend_halt()
+{
+    let stamp = &super::this_cpu_diag().late_ticks.halt_stamp;
+    let halted = stamp.load(Relaxed);
+    if halted != 0
+    {
+        let _ = stamp.compare_exchange(halted, SUSPENDED, Relaxed, Relaxed);
+    }
+}
+
 /// Stamp this CPU's idle halt with the clock: called by the idle loop with
 /// interrupts masked, right before it halts.
 #[cfg(not(test))]
@@ -479,10 +533,10 @@ pub fn note_halt()
         .store(now, Relaxed);
 }
 
-/// End this CPU's idle-halt stamp: called by the idle loop once the halt
-/// returns, and by every interrupt other than the tick taken in kernel mode,
-/// whose handler runs with interrupts masked, so that a tick it delays is
-/// classified as kernel mode, not as the halt.
+/// End this CPU's idle halt: called by the idle loop when a waker ended its
+/// wait and before it dispatches a thread, and by every interrupt other than
+/// the tick taken in kernel mode, whose handler runs with interrupts masked, so
+/// that a tick it delays is classified as kernel mode, not as the halt.
 #[cfg(not(test))]
 #[inline]
 pub fn end_halt()
@@ -491,6 +545,42 @@ pub fn end_halt()
         .late_ticks
         .halt_stamp
         .store(0, Relaxed);
+}
+
+/// Record that this CPU's timer is armed for `due` instead of the deadline
+/// [`on_tick`] recorded, so its next tick is measured against that. Called with
+/// interrupts masked, beside the write of the timer that stops the tick
+/// (`sched::idle_tick`).
+#[cfg(not(test))]
+pub fn set_due(due: u64)
+{
+    super::this_cpu_diag().late_ticks.armed.store(due, Relaxed);
+}
+
+/// Record that this CPU's tick started again at clock `now` and is due next at
+/// `next`, a period on. Another interrupt can bring the CPU here with the
+/// stopped tick's deadline already past, and the write of the timer took that
+/// deadline away: when it is a period or more past, the restart records it as the
+/// tick would have, in kernel mode. Called as [`set_due`] is.
+#[cfg(not(test))]
+pub fn restart(now: u64, next: u64)
+{
+    let state = &super::this_cpu_diag().late_ticks;
+    let due = state.armed.load(Relaxed);
+    state.armed.store(next, Relaxed);
+    let period = next.saturating_sub(now);
+    if overdue(now, due, period)
+    {
+        record(state, now, due, period, 0, None);
+    }
+}
+
+/// Whether a tick at clock `entry` that was due at `due`, 0 when none was, comes a
+/// whole `period` or more late.
+#[inline]
+const fn overdue(entry: u64, due: u64, period: u64) -> bool
+{
+    due != 0 && entry >= due.saturating_add(period)
 }
 
 /// Forget the deadline and the halt this CPU's next tick is measured against:
@@ -606,6 +696,30 @@ mod tests
         assert_eq!(
             classify(15_000, 10_000, PERIOD, Interrupted::Kernel),
             Some((5000, 0))
+        );
+    }
+
+    // Defect guarded: a restart that records a deadline still to come, or one a
+    // CPU without a tick never had, and one that drops a deadline long past.
+    #[test]
+    fn a_deadline_is_overdue_from_a_period_past_it()
+    {
+        assert!(!overdue(5_000, 0, 1_000));
+        assert!(!overdue(5_000, 9_000, 1_000));
+        assert!(!overdue(5_999, 5_000, 1_000));
+        assert!(overdue(6_000, 5_000, 1_000));
+    }
+
+    // Defect guarded: a tick taken between two waits of one idle halt, where the
+    // stamp holds no clock value, classified as the halt.
+    #[test]
+    fn a_tick_between_two_waits_of_a_halt_is_in_the_kernel()
+    {
+        assert_eq!(Interrupted::in_kernel(SUSPENDED), Interrupted::Kernel);
+        assert_eq!(Interrupted::in_kernel(0), Interrupted::Kernel);
+        assert_eq!(
+            Interrupted::in_kernel(8_000),
+            Interrupted::Halt { stamp: 8_000 }
         );
     }
 

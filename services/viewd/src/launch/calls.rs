@@ -11,7 +11,7 @@
 //! procmgr's before any call on it, as it confirms that the view installer
 //! sessiond handed over is ([`check_adoption`]), and every round names the child by a
 //! handle of the view service's own ([`Child`]). A call on either is bounded
-//! by `walk::CALL_TIMEOUT_MS` (`walk::call_left`). Under the call deadline of
+//! by `bound::CALL_TIMEOUT_MS` (`bound::call_left`). Under the call deadline of
 //! an `ADOPT_LEADER`'s answer every call of these is bounded by what remains
 //! of it as well.
 
@@ -19,6 +19,7 @@ use ipc::{IpcMessage, procmgr_errors, procmgr_labels, viewd_errors};
 use objsig::app::store;
 use std::os::seraph::{root_dir_cap, startup_info};
 
+use crate::bound::{self, Bound, CALL_TIMEOUT_MS};
 use crate::resolve::DIRECTORY_RIGHTS;
 use crate::walk;
 
@@ -119,7 +120,7 @@ impl Child
             .build();
         // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
         let reply =
-            unsafe { ipc::ipc_call_within(launcher, &msg, ipc_buf, Some(walk::call_left())) }
+            unsafe { ipc::ipc_call_within(launcher, &msg, ipc_buf, Some(bound::call_left())) }
                 .map_err(|_| viewd_errors::NOT_ADMITTED)?;
         match (reply.label, reply.caps())
         {
@@ -220,7 +221,7 @@ pub(super) fn identity(handle: u64, of: u64, ipc_buf: *mut u64) -> Result<Option
         .word(0, of)
         .build();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call_within(handle, &msg, ipc_buf, Some(walk::call_left())) }
+    let reply = unsafe { ipc::ipc_call_within(handle, &msg, ipc_buf, Some(bound::call_left())) }
         .map_err(|_| viewd_errors::NOT_ADMITTED)?;
     delete_all(reply.caps());
     if reply.label != procmgr_errors::SUCCESS
@@ -263,7 +264,9 @@ pub(super) enum Order
 /// when the directory is not reached, a call fails, or the run does not
 /// map. A `BUSY` refusal is sent again for `viewd_apps::PROCMGR_BUSY_WAIT_MS`
 /// at most, or to the thread's call deadline when it comes first, and one
-/// still standing then is refused `MANIFEST_REFUSED`, logged as `BUSY`.
+/// still standing then is refused `MANIFEST_REFUSED`, logged as `BUSY`. The
+/// requests that wait out a sleep's device phase keep procmgr's places taken,
+/// so a refusal a phase overlapped is waited for again after it.
 /// A read of `order` [`Order::Yields`] is held back while any other of
 /// the view service's requests to procmgr waits; one of [`Order::First`]
 /// holds those back for its whole wait.
@@ -274,8 +277,39 @@ pub(super) fn read_manifest(
     ipc_buf: *mut u64,
 ) -> Result<Vec<u8>, u64>
 {
-    let cap = walk::directory(root_dir_cap(), directory, DIRECTORY_RIGHTS, ipc_buf)
-        .map_err(|_| viewd_errors::IO_ERROR)?;
+    let bound = Bound::start(CALL_TIMEOUT_MS);
+    loop
+    {
+        if let Some(read) = manifest_read(directory, identity, order, ipc_buf)
+        {
+            return read;
+        }
+        if !bound.goes_on()
+        {
+            std::os::seraph::log!(
+                warn: "launch: the manifest's read was refused BUSY for {} ms or to the call deadline",
+                viewd_apps::PROCMGR_BUSY_WAIT_MS
+            );
+            return Err(viewd_errors::MANIFEST_REFUSED);
+        }
+    }
+}
+
+/// [`read_manifest`]'s read, once; `None` when procmgr still refused it `BUSY`
+/// at the end of its wait.
+fn manifest_read(
+    directory: &[u8],
+    identity: &Identity,
+    order: Order,
+    ipc_buf: *mut u64,
+) -> Option<Result<Vec<u8>, u64>>
+{
+    let bound = Bound::start(CALL_TIMEOUT_MS);
+    let Ok(cap) = walk::directory(&bound, root_dir_cap(), directory, DIRECTORY_RIGHTS, ipc_buf)
+    else
+    {
+        return Some(Err(viewd_errors::IO_ERROR));
+    };
     let request = procmgr_labels::ReadAppFileRequest {
         pin: identity.pin,
         seal_hash: identity.seal_hash,
@@ -286,7 +320,7 @@ pub(super) fn read_manifest(
     else
     {
         let _ = syscall::cap_delete(cap);
-        return Err(viewd_errors::IO_ERROR);
+        return Some(Err(viewd_errors::IO_ERROR));
     };
     let mut msg = IpcMessage::builder(procmgr_labels::READ_APP_FILE)
         .words(0, words.get(..count).unwrap_or_default())
@@ -327,15 +361,8 @@ pub(super) fn read_manifest(
     let reply = match reply
     {
         Ok(reply) => reply,
-        Err(viewd_apps::Unadmitted::Busy) =>
-        {
-            std::os::seraph::log!(
-                warn: "launch: the manifest's read was refused BUSY for {} ms or to the call deadline",
-                viewd_apps::PROCMGR_BUSY_WAIT_MS
-            );
-            return Err(viewd_errors::MANIFEST_REFUSED);
-        }
-        Err(viewd_apps::Unadmitted::Failed(_)) => return Err(viewd_errors::IO_ERROR),
+        Err(viewd_apps::Unadmitted::Busy) => return None,
+        Err(viewd_apps::Unadmitted::Failed(_)) => return Some(Err(viewd_errors::IO_ERROR)),
     };
     let answer = procmgr_labels::ReadVerifiedReply::decode(reply.words());
     let (procmgr_errors::SUCCESS, Some(answer), &[run]) = (reply.label, answer, reply.caps())
@@ -343,7 +370,7 @@ pub(super) fn read_manifest(
     {
         delete_all(reply.caps());
         std::os::seraph::log!(warn: "launch: the manifest's read was refused, code {:#x}", reply.label);
-        return Err(viewd_errors::MANIFEST_REFUSED);
+        return Some(Err(viewd_errors::MANIFEST_REFUSED));
     };
     let (body, unmapped) = copy_run(run, &answer);
     let _ = syscall::cap_delete(run);
@@ -362,7 +389,7 @@ pub(super) fn read_manifest(
     {
         std::os::seraph::log!(warn: "launch: a manifest's run was not given back");
     }
-    body
+    Some(body)
 }
 
 /// The bytes of the run `run` a `READ_APP_FILE` reply `answer` describes,
@@ -429,7 +456,7 @@ enum Failure
 fn call_moving(ep: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Result<(), Failure>
 {
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call_within(ep, msg, ipc_buf, Some(walk::call_left())) };
+    let reply = unsafe { ipc::ipc_call_within(ep, msg, ipc_buf, Some(bound::call_left())) };
     delete_all(msg.caps());
     let reply = reply.map_err(|_| Failure::Failed)?;
     delete_all(reply.caps());
@@ -634,7 +661,7 @@ fn refused(what: &str, failure: Failure) -> u64
 /// or for want of its cap, do not.
 fn observe(handle: u64, queue: u64, correlator: u64, ipc_buf: *mut u64) -> Result<(), (u64, bool)>
 {
-    let left = walk::call_left();
+    let left = bound::call_left();
     if left.is_zero()
     {
         return Err((refused("the observer", Failure::Failed), false));

@@ -2183,7 +2183,7 @@ impl SlotTable
     /// entry of the matching slot, under the bounds a line logd receives
     /// takes.
     /// Creates the slot if absent (some history lines may have originated
-    /// from senders whose slot was evicted from init-logd's small ring; the
+    /// from senders whose slot was evicted from init-logd's small table; the
     /// line itself still attributes to its badge).
     pub fn install_history_line(&mut self, badge: u64, us: u64, level: u64, bytes: &[u8])
     {

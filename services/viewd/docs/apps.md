@@ -24,9 +24,9 @@ the store holds.
 
 At a tree's first reach, by any request on a node of it, the view service has procmgr verify the
 seal: a `READ_APP_FILE` of the app's directory under the row's pin and seal hash for the path
-`seal`, a name no seal a store holds lists (`objsig::app::store::is_reserved`). procmgr looks a path
-up in the seal only once the directory's seal verifies in the app role under the pin and its body's
-SHA-512 is the seal hash
+`seal`, a name no seal a store holds lists (`objsig::app::store::is_reserved`). procmgr looks a
+path up in the seal only once the directory's seal verifies in the app role under the pin and its
+body's SHA-512 is the seal hash
 ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § `READ_APP_FILE`,
 steps 5 and 6), so its `NOT_IN_SEAL` answers that the seal verified, with no file read; any refusal
 before the lookup leaves the app with no tree. The request is one procmgr bounds among those that
@@ -34,20 +34,20 @@ wait on a sender's server, made by the view service's own process tree, so procm
 `BUSY` while that tree has no free place
 ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Requests that wait
 on a sender's server). The view service then sends it again after `ipc::procmgr_busy`'s pause, for
-`PROCMGR_BUSY_WAIT_MS` (5 s) at most from the first attempt (`viewd_apps::wait_admitted`); a
-`BUSY` past it leaves the app with no tree for that request, logged with `BUSY` as the cause, and
-the next request on the app tries again. procmgr's own read of an app from the tree makes the
-verification at the tree's first reach while its request holds one of the places, and bounds its
-call on the tree at `FILE_CAP_CALL_TIMEOUT_MS` (10 s), so the view service answers every request on
-a tree, the verification and its wait included, within `REQUEST_DEADLINE_MS` (8 s)
-(§ Threads and locks). The verification is kept for the view's life. The
-view service then reads `seal` and its sub-listings from the store itself, checks the body's SHA-512
-against the seal hash, the identifier the seal states against the row's, and each sub-listing
-against its reference (`objsig::app::Listing::open`), so the lines it builds the tree from are those
-procmgr verified, and builds the tree (`viewd_apps::Index`). It refuses a seal object longer than
-`objsig::app::SEAL_OBJECT_MAX` (about 160 KiB), which no verifier admits, and a sub-listing longer
-than `objsig::app::LISTING_MAX` (64 KiB), before it reads them; the resolve labels' read of a seal
-is bounded the same way (`SEAL_MISMATCH`).
+`PROCMGR_BUSY_WAIT_MS` (5 s) at most from the first attempt (`viewd_apps::wait_admitted`); a `BUSY`
+past it leaves the app with no tree for that request, logged with `BUSY` as the cause, and the next
+request on the app tries again. procmgr's own read of an app from the tree makes the verification
+at the tree's first reach while its request holds one of the places, and bounds its call on the
+tree at `FILE_CAP_CALL_TIMEOUT_MS` (10 s), so the view service answers every request on a tree, the
+verification and its wait included, within `REQUEST_DEADLINE_MS` (8 s), the device phase of a
+system sleep not counted (§ Threads and locks). The verification is kept for the view's life. The
+view service then reads `seal` and its sub-listings from the store itself, checks the body's
+SHA-512 against the seal hash, the identifier the seal states against the row's, and each
+sub-listing against its reference (`objsig::app::Listing::open`), so the lines it builds the tree
+from are those procmgr verified, and builds the tree (`viewd_apps::Index`). It refuses a seal
+object longer than `objsig::app::SEAL_OBJECT_MAX` (about 160 KiB), which no verifier admits, and a
+sub-listing longer than `objsig::app::LISTING_MAX` (64 KiB), before it reads them; the resolve
+labels' read of a seal is bounded the same way (`SEAL_MISMATCH`).
 
 A tree refuses a seal that lists more than `LINES_MAX` (1024) lines, or whose directories and
 files make more than `NODES_MAX` (4096) nodes, a seal whose paths put a file where a directory is,
@@ -240,14 +240,15 @@ ended, the page released.
 
 ## Threads and locks
 
-One thread receives on the apps endpoint, so the trees see one request at a time, and an app's store
-read never holds a walk of the view or a request on the tmpfs endpoint. That thread serves nothing
-while a seal's verification waits out procmgr's `BUSY` (§ Trees): every request on the apps endpoint
-waits behind it, up to `PROCMGR_BUSY_WAIT_MS`. The wait is no guarantee of admission. When both of
-procmgr's places for the senders other than the fatal services are held by requests that wait on
-this endpoint, the request the reach serves among them, neither ends while the thread waits, so the
-verification cannot be admitted: the wait ends at its bound, not earlier, and the app has no tree
-for that request.
+One thread receives on the apps endpoint, so the trees see one request at a time, and an app's
+store read never holds a walk of the view or a request on the tmpfs endpoint. That thread serves
+nothing while a seal's verification waits out procmgr's `BUSY` (§ Trees): every request on the apps
+endpoint waits behind it, up to `PROCMGR_BUSY_WAIT_MS`, or until a system sleep's device phase that
+overlapped the wait is over, after which the verification is asked for again. The wait is no
+guarantee of admission. When both of procmgr's places for the senders other than the fatal services
+are held by requests that wait on this endpoint, the request the reach serves among them, neither
+ends while the thread waits, so the verification cannot be admitted: the wait ends at its bound,
+not earlier, and the app has no tree for that request.
 
 After a turn's reply the thread sweeps the sessions when a donation has ended, as the tmpfs thread
 does, on the mark the same donation-end thread leaves ([tmpfs.md](tmpfs.md) § Threads and locks).
@@ -256,7 +257,9 @@ The store's file server is another process, which can take a request and never a
 request on the apps endpoint has one deadline, `REQUEST_DEADLINE_MS` (8 s) from its receipt: each
 call it makes, on the store or on procmgr, is given what remains of it
 (`std::os::seraph::with_call_deadline`), and one it ends fails that request with `IO_ERROR`, logged,
-and gives the thread to the next, on an app of another store as on the same. A client that goes on
+and gives the thread to the next, on an app of another store as on the same. The deadline does not
+count a system sleep's device phase: a read of the store that one held is made again after it
+([view.md](view.md) § A held disk). A client that goes on
 asking for an app on such a store holds the thread for that time at each request, and the others'
 requests wait behind it. The deadline ends before the caller's own bound on its call, 10 s for
 procmgr and for a walk of the view, so the caller is there for the answer.

@@ -1162,10 +1162,10 @@ fn request_block_class(registry_ep: u64, ipc_buf: *mut u64) -> Option<u64>
     block_class.ok().map(|send| send.cap)
 }
 
-/// vfsd's SEND on devmgr's registry that carries `PHASE_QUERY` alone, on which
-/// it asks whether a system sleep holds the disks, derived from `registry_ep`,
-/// init's own badge-0 registry source.
-fn derive_phase_query(registry_ep: u64) -> Option<u64>
+/// A SEND on devmgr's registry that carries `PHASE_QUERY` alone, on which
+/// its holder asks whether a system sleep holds the disks, derived from
+/// `registry_ep`, init's own badge-0 registry source.
+pub(crate) fn derive_phase_query(registry_ep: u64) -> Option<u64>
 {
     let derived = syscall::cap_derive_badge(
         registry_ep,
@@ -1174,7 +1174,7 @@ fn derive_phase_query(registry_ep: u64) -> Option<u64>
     );
     if derived.is_err()
     {
-        log(LEVEL_WARN, "vfsd: phase query SEND derive failed");
+        log(LEVEL_WARN, "phase query SEND derive failed");
     }
     derived.ok()
 }

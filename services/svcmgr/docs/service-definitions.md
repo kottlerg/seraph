@@ -292,7 +292,7 @@ through `QUERY_ENDPOINT`, which refuses a seed-only name and never yields `GRANT
 | `devmgr.bind` | svcmgr (minted from the endowed devmgr-registry source) | client-kind `SEND\|GRANT` on devmgr's registry endpoint carrying `REGISTRY_QUERY_AUTHORITY` and `BIND_AUTHORITY`, gating `BIND_DRIVERS`, which moves a directory cap (seeded by svctest only) | no |
 | `devmgr.acpi` | svcmgr (minted from the endowed devmgr-registry source) | client-kind SEND on devmgr's registry endpoint carrying `REGISTRY_QUERY_AUTHORITY` and `ACPI_AUTHORITY`, gating the labels acpid calls (seeded by acpid only) | no |
 | `devmgr.sleep` | svcmgr (minted from the endowed devmgr-registry source) | client-kind SEND on devmgr's registry endpoint carrying `SLEEP_AUTHORITY` alone, gating the steps of a system sleep's device phase ([power-management.md](../../../docs/power-management.md) § Devices) (seeded by pwrmgr's recipe and svctest's only) | no |
-| `devmgr.phase` | svcmgr (minted from the endowed devmgr-registry source) | client-kind SEND on devmgr's registry endpoint carrying `PHASE_QUERY` alone, gating the question whether a system sleep's device phase is open ([power-management.md](../../../docs/power-management.md) § What a client sees) (seeded by svctest only) | no |
+| `devmgr.phase` | svcmgr (minted from the endowed devmgr-registry source) | client-kind SEND on devmgr's registry endpoint carrying `PHASE_QUERY` alone, gating the question whether a system sleep's device phase is open ([power-management.md](../../../docs/power-management.md) § What a client sees) (seeded by sessiond, crashd and svctest) | no |
 | `devmgr.class.<stem>` | svcmgr (from the endowed devmgr-registry source, with the badge of a `MINT_CLASS_SEND` reply, one per class file; `<stem>` is the class file's name without `.class`) | class SEND on devmgr's registry endpoint: a badge of its class kind carrying the class file's rights over the class's slot and a holder number of the seed's own ([Device class files](service-definitions.md#device-class-files)) | no |
 | `vfsd.mount` | svcmgr (endowed `MOUNT_AUTHORITY` SEND) | client-kind SEND on vfsd's service endpoint carrying the mount right (`vfsd_labels::authority_badge`) over identity 0 (seeded by svctest and the hotplug-check disk mode) | no |
 | `vfsd.deny` | svcmgr (endowed `DENY_BADGE` SEND) | no-rights (`DENY_BADGE`: client kind, identity 1) SEND on vfsd's service endpoint, the negative-test twin (seeded by svctest only) | no |
@@ -339,7 +339,7 @@ such a right publishes its SEND on that endpoint; the recipe needs no key for it
 the right on the service endpoint. svcmgr creates the shutdown endpoint and holds its original as it
 does the service endpoint's, and on every launch serves the instance a derivation of it carrying the
 receive right alone in the last bootstrap slot, after the [`stop_endpoint`](#stop_endpoint) slot
-(`cap[6]` for sessiond, after its three seeds, its session creator and its stop endpoint). The
+(`cap[7]` for sessiond, after its four seeds, its session creator and its stop endpoint). The
 parser refuses an entry whose rights are served on two endpoints, as
 `sessiond.shutdown:client+operator+shutdown`.
 
@@ -625,7 +625,7 @@ instance's own create, and one that starts an app's hidden entry is admitted wha
 instance's identity. svcmgr delivers it in the bootstrap slot after the `seed` caps, after any
 debug-, stop-, entropy- and PMU-authority slots and the shutdown actuator's core-death slot, and
 before the [`stop_endpoint`](#stop_endpoint) slot and the shutdown endpoint's
-([`provides`](#provides)) (`cap[4]` for sessiond, after its three seeds). A launch that fails after
+([`provides`](#provides)) (`cap[5]` for sessiond, after its four seeds). A launch that fails after
 the create deletes it with the rest of the round; svcmgr keeps no copy, so a restart's create mints
 the next instance its own, and the old one names a process that is gone.
 
@@ -689,7 +689,7 @@ the service's first launch and holds its original for the service's life, as it 
 endpoint, so a SEND on it that is still held reaches the next instance. On every launch it serves
 the instance a derivation of it carrying the receive right alone, in the bootstrap slot after the
 `seed` caps, any authority slots and the session creator, before the shutdown endpoint's when it has
-one (`cap[5]` for sessiond, after its three seeds and its session creator), and `LIST_STOP_SOURCES`
+one (`cap[6]` for sessiond, after its four seeds and its session creator), and `LIST_STOP_SOURCES`
 hands a stop-authority holder the stop-badged SEND on this endpoint in place of one on the service
 endpoint. svcmgr publishes no name on it, so the only SENDs on it are those the stop-source list
 hands out. A create or derive that fails fails the launch.

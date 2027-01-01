@@ -52,6 +52,7 @@ use std::time::{Duration, Instant};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 use syscall_abi::PAGE_SIZE;
 
+use super::progress::Progress;
 use super::session_servers::ServersUp;
 use super::swap::{
     CHUNK_LEN, CHUNK_PAGES, Fill, Fixture, HOG_TICK, Hog, MAIN_XOR, Ready, attach, detach,
@@ -79,15 +80,17 @@ const PHASE: &str = "memmgr_swap_raw";
 /// the fixture's read faults back raw.
 const RAW_CHUNKS: u64 = 4;
 /// How long the phase waits, with the hog holding the level, for memmgr to
-/// evict [`RAW_CHUNKS`] chunks of the main region. A test wait bound.
-const RAW_BOUND: Duration = Duration::from_secs(90);
+/// evict [`RAW_CHUNKS`] chunks of the main region, with no step of the wait
+/// seen ([`Progress`]). A test wait bound.
+const RAW_STALL: Duration = Duration::from_secs(90);
 /// How often the phase looks at the main region while it waits.
 const RAW_POLL: Duration = Duration::from_millis(50);
 /// Raw chunks swapd writes at `CRITICAL` that the phase awaits.
 const WRITTEN_CHUNKS: u64 = 2;
 /// How long the phase waits for swapd to write chunks out at `CRITICAL`, and
-/// for a write it began to end. A test wait bound.
-const WRITE_BOUND: Duration = Duration::from_secs(60);
+/// for a write it began to end, with no step of the wait seen
+/// ([`Progress`]). A test wait bound.
+const WRITE_STALL: Duration = Duration::from_secs(60);
 /// Bytes of a page, as an array length.
 const PAGE_LEN: usize = 4096;
 const _: () = assert!(PAGE_LEN as u64 == PAGE_SIZE);
@@ -144,10 +147,11 @@ fn chunk_reads_noise(thread: u64, va: u64, ready: &Ready) -> bool
 }
 
 /// With the hog holding the level, wait until at least [`RAW_CHUNKS`] chunks
-/// of the main region read as not present through `thread`.
+/// of the main region read as not present through `thread`, more of them than
+/// before a step of the wait ([`Progress`]).
 fn await_raw(hog: &mut Hog, thread: u64, ready: &Ready)
 {
-    let start = Instant::now();
+    let mut progress = Progress::start().stalled_after(RAW_STALL);
     loop
     {
         let polled = Instant::now();
@@ -157,17 +161,20 @@ fn await_raw(hog: &mut Hog, thread: u64, ready: &Ready)
             std::thread::sleep(HOG_TICK);
         }
         let absent = u64::try_from(absent_chunks(thread, ready).len()).unwrap_or(u64::MAX);
-        if absent >= RAW_CHUNKS
+        if progress.nearing(RAW_CHUNKS.saturating_sub(absent))
         {
             return;
         }
-        let status = pool();
-        assert!(
-            start.elapsed() < RAW_BOUND,
-            "{PHASE}: after {RAW_BOUND:?} at level {}, {absent} chunks of the fixture's main              region not present of the {RAW_CHUNKS} awaited, {} slots free",
-            status.level,
-            status.free_slots
-        );
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            let status = pool();
+            panic!(
+                "{PHASE}: at level {}, {absent} chunks of the fixture's main region not present \
+                 of the {RAW_CHUNKS} awaited, {} slots free: {why}",
+                status.level, status.free_slots
+            );
+        }
     }
 }
 
@@ -221,26 +228,23 @@ fn main_on_disk(authority: u64, process: u64, ready: &Ready) -> u64
 }
 
 /// Wait until no write is in flight, every slot taken of the `free0` free at
-/// the start holding a chunk on disk, within [`WRITE_BOUND`].
+/// the start holding a chunk on disk, a write ended a step of the wait
+/// ([`Progress`]).
 fn await_writes_ended(free0: u64)
 {
-    let start = Instant::now();
-    loop
-    {
-        let status = pool();
-        let taken = free0.saturating_sub(status.free_slots);
-        if taken.saturating_mul(CHUNK_LEN) == status.on_disk
-        {
-            return;
-        }
-        assert!(
-            start.elapsed() < WRITE_BOUND,
-            "{PHASE}: {taken} slots taken and {} bytes on disk {WRITE_BOUND:?} after the level \
-             fell from CRITICAL",
-            status.on_disk
-        );
-        std::thread::sleep(HOG_TICK);
-    }
+    Progress::start()
+        .stalled_after(WRITE_STALL)
+        .until_none(HOG_TICK, || {
+            let status = pool();
+            let taken = free0.saturating_sub(status.free_slots);
+            taken.saturating_mul(CHUNK_LEN).abs_diff(status.on_disk)
+        })
+        .unwrap_or_else(|why| {
+            panic!(
+                "{PHASE}: the bytes of the slots taken and those on disk differ after the level \
+                 fell from CRITICAL; {why}"
+            )
+        });
 }
 
 /// swapd's write-out of raw chunks and the fault path back (see the module
@@ -262,23 +266,26 @@ fn written_by_swapd(
     let _ = hog.fill_to_floor();
     // swapd writes any process's chunks: the wait counts the main region's.
     let awaited = WRITTEN_CHUNKS.saturating_mul(CHUNK_PAGES);
-    let start = Instant::now();
+    let mut progress = Progress::start().stalled_after(WRITE_STALL);
     loop
     {
         let on_disk = main_on_disk(authority, process, ready);
-        if on_disk >= awaited
+        if progress.nearing(awaited.saturating_sub(on_disk))
         {
             break;
         }
-        assert!(
-            start.elapsed() < WRITE_BOUND,
-            "{PHASE}: {on_disk} pages of the fixture's main region on disk {WRITE_BOUND:?} into \
-             CRITICAL, {awaited} awaited, {} bytes on disk in all",
-            pool().on_disk
-        );
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!(
+                "{PHASE}: {on_disk} pages of the fixture's main region on disk at CRITICAL, \
+                 {awaited} awaited, {} bytes on disk in all: {why}",
+                pool().on_disk
+            );
+        }
         std::thread::sleep(HOG_TICK);
         // swapd writes at `CRITICAL` alone: take what came free, such as what
-        // oomd's stops freed, so that the level reads it until the bound.
+        // oomd's stops freed, so that the level reads it until the wait ends.
         let _ = hog.fill_to_floor();
     }
     hog.release_from_critical();

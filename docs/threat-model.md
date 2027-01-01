@@ -269,7 +269,8 @@ service executes as built, since procmgr verified it.
   `acpid_request` (`services/devmgr/firmware/src/acpid_request.rs`), each held to its layout under
   the parser rule, and the words of the other requests devmgr answers without its control thread by
   `worker_request` (`services/devmgr/firmware/src/worker_request.rs`), held to theirs the same way.
-- A SEND that carries `PHASE_QUERY` reaches one label of devmgr's registry endpoint,
+- A SEND that carries `PHASE_QUERY`, which vfsd, procmgr, svcmgr, sessiond, crashd and the view
+  service of each session hold, reaches one label of devmgr's registry endpoint,
   `QUERY_DEVICE_PHASE`, which names no device. Any other request on it costs devmgr the gate's
   check and the refusal. An answered one costs the check, one read of a record under the registry's
   lock, which no holder keeps across an IPC call but the heap's to memmgr when a table it adds to

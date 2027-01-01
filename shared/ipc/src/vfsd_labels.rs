@@ -200,7 +200,9 @@ pub const END_SESSION: u64 = 21;
 /// most per-session endpoints or answers the walk or the narrowing
 /// `OutOfResources`, or vfsd's `CSpace` cannot be topped up for the
 /// anchor or that endpoint, or its reaper has no room for the endpoint's end;
-/// `IO_ERROR` when the mint fails.
+/// `BUSY` when a system sleep holds the disks and vfsd keeps its last free
+/// service thread, for the minter to send it again; `IO_ERROR` when the mint
+/// fails.
 pub const PATH_ROOT: u64 = 22;
 
 /// Mint the owner directory of session `data[0]` at the namespace rights
@@ -210,10 +212,11 @@ pub const PATH_ROOT: u64 = 22;
 /// lacks either is given it (docs/filesystem-layout.md § Owners). Replies
 /// `SUCCESS` with `caps[0]` the root; `NO_SESSION`; `INVALID_ARGUMENT` for
 /// rights outside the namespace rights; `NO_MOUNT` while no mount is at
-/// `/data/owners`; `TABLE_FULL` for the bounds of [`PATH_ROOT`];
-/// `IO_ERROR` when the session's endpoint to the driver cannot be made, the
-/// driver refuses or does not answer a lookup or a creation within vfsd's
-/// bound, or the narrowing or the mint fails.
+/// `/data/owners`; `TABLE_FULL` for the bounds of [`PATH_ROOT`], and
+/// its `BUSY`, the directories made so far kept; `IO_ERROR` when the
+/// session's endpoint to the driver cannot be made, the driver refuses or does
+/// not answer a lookup or a creation within vfsd's bound, or the narrowing or
+/// the mint fails.
 pub const OWNER_ROOT: u64 = 23;
 
 /// Drop every session and watch of the calling minter, as [`END_SESSION`]

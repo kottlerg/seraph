@@ -77,6 +77,12 @@ pub enum NsError
     /// The view service answers it for a launch view's walk it cannot
     /// forward now (`services/viewd/docs/view.md` § Threads).
     Busy = 13,
+    /// [`Self::Busy`], because the requests it would wait behind wait for the
+    /// disks, which the device phase of a system sleep holds
+    /// (`docs/power-management.md` § What a client sees). How long that lasts
+    /// says nothing of the server, so a client that bounds its repeats counts
+    /// the bound again from this answer.
+    Held = 14,
 }
 
 impl NsError
@@ -108,6 +114,7 @@ impl NsError
             11 => Self::NotSupported,
             12 => Self::OutOfResources,
             13 => Self::Busy,
+            14 => Self::Held,
             _ => return None,
         })
     }
@@ -138,6 +145,7 @@ mod tests
         assert_eq!(NsError::NotSupported.as_label(), 11);
         assert_eq!(NsError::OutOfResources.as_label(), 12);
         assert_eq!(NsError::Busy.as_label(), 13);
+        assert_eq!(NsError::Held.as_label(), 14);
     }
 
     #[test]
@@ -148,7 +156,7 @@ mod tests
             match NsError::from_label(label)
             {
                 Some(error) => assert_eq!(error.as_label(), label),
-                None => assert!(label == 0 || label > 13, "label {label} has an error"),
+                None => assert!(label == 0 || label > 14, "label {label} has an error"),
             }
         }
         assert_eq!(NsError::from_label(u64::MAX), None);
@@ -173,6 +181,7 @@ mod tests
             NsError::NotSupported,
             NsError::OutOfResources,
             NsError::Busy,
+            NsError::Held,
         ]
         {
             assert_ne!(err.as_label(), 0);

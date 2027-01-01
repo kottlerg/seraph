@@ -193,6 +193,8 @@ out depends on what a sender sends and never on the load of the host
   `WINDOW_FULL`, consumes nothing of it, and gives in `data[0]` the milliseconds after which to send
   it again, as logd does to a sender past its hold window ([ipc-interface.md](ipc-interface.md) §
   Hold window). A name registered past it is taken, and its line left off and counted as above.
+  A new sender that finds the slot table full evicts another sender's slot, and an eviction forgives
+  no debt: a sender with no slot owes the most any evicted sender still owes.
 
 The times below were measured on debug builds at 4 CPUs under QEMU, whose UART takes a byte as soon
 as the guest writes it and keeps no baud rate. The flood is the
@@ -204,7 +206,7 @@ drain is from logd's `started; pulling init-logd handover state` to its `handove
 | A 512-byte message of control characters, 2096 console bytes | 66 to 74 ms | 7 to 13 ms |
 | A 512-byte message of blank lines | about 1 ms | under 8 ms |
 | The drain with no flood | 8 ms (22 slots, 115 entries) | 35 ms (22 slots, 109 entries) |
-| The drain beside the flood | 6 ms (31 slots, 182 entries) | 128 ms (31 slots, 66 entries) |
+| The drain beside the flood | 8 ms (31 slots, 196 entries) | 56 ms (32 slots, 273 entries) |
 
 A UART that keeps 115200 baud takes 87 µs a byte, so by computation the first of these messages
 takes it 0.18 s, which real-logd's first call waits for at most once.
@@ -265,7 +267,7 @@ state up front.
 | Word | Meaning |
 |---|---|
 | 0 | `HEADER` |
-| 1 | total history-entry count ever pushed, text lines and records (monotonic; exceeds the entries the ring still holds once it has dropped its oldest) |
+| 1 | total history-entry count ever pushed, text lines and records (monotonic; exceeds the entries the history still holds once it has dropped any) |
 | 2 | active sender-slot count (non-zero badges in init-logd's slot table) |
 
 No inline bytes. No transferred caps.
@@ -298,13 +300,23 @@ name).
 
 ### `LINE` (3)
 
-One completed log line from init-logd's bounded history ring, a byte
-ring that packs its entries, text lines and records, by length and drops
-the oldest when full. Entries are sent in FIFO order, by absolute push
-sequence: oldest live entry first, each a `LINE` or a `RECORD` chunk as its
-kind says. An entry the ring drops before it is sent is skipped, and
-entries pushed while the drain runs are sent after the ones before them,
+One completed log line from init-logd's bounded history, a buffer of 32 KiB
+(`HISTORY_BYTES`) that packs its entries, text lines and records, by length.
+Entries are sent in the order they were taken, oldest first, each a `LINE` or a
+`RECORD` chunk as its kind says, and leave the history as they are sent.
+Entries taken while the drain runs are sent after the ones before them,
 including by a further drain after a deferred release.
+
+An entry that does not fit drops entries until it does, each the oldest of the
+sender that then holds the most bytes, the new entry's own counted to its
+sender ([`BootHistory`](../codec/src/history.rs), host-tested). A sender
+therefore loses a line only while it holds the most of the history: one that
+floods it drops its own lines, and a sender whose entries take at most an even
+share of the history, among the senders it holds and less one entry of the
+longest kind, loses none, whatever the others send. The kernel is one of those
+senders. The history counts the bytes of as many senders as the slot table
+holds, and of the kernel; the senders past them count as one together. An entry
+dropped before it is sent is skipped, and no chunk says so.
 
 | Word | Meaning |
 |---|---|
@@ -327,9 +339,9 @@ outlive its registering sender's slot in init-logd's small
 
 ### `RECORD` (4)
 
-One log record from the same history ring
+One log record from the same history
 ([`ipc-interface.md`](ipc-interface.md) § `stream_labels::STREAM_RECORD`),
-in the ring's push order with the `LINE` chunks.
+in one order with the `LINE` chunks.
 
 | Word | Meaning |
 |---|---|
@@ -400,13 +412,13 @@ since, the count pass, and `DONE`) before it repeats the release.
 
 When the hold after its `DONE` runs out before the release comes ([§ Waiting for
 real-logd](#waiting-for-real-logd)), init-logd takes the senders' lines again, and a line it takes
-there is written to the console and pushed to the history ring after the drain has caught up, so no
-chunk of that drain carries it. The release is deferred for it the same way: while the ring holds an
-entry the drain has not sent (`HistoryRing::unread`), init-logd answers `RELEASE_PENDING`, and the
-further drain sends the entry before its `DONE`. Every line init-logd takes before the release it
-acknowledges is therefore in the history real-logd serves, except an entry the ring drops before the
-drain sends it (§ `LINE`), an entry whose chunk a failed pull carried (§ Failure modes), and the
-lines of a release the bound below forces.
+there is written to the console and pushed to the history after the drain has caught up, so no
+chunk of that drain carries it. The release is deferred for it the same way: while the history holds
+an entry (`BootHistory::unsent`), init-logd answers `RELEASE_PENDING`, and the further drain sends
+the entry before its `DONE`. Every line init-logd takes before the release it acknowledges is
+therefore in the history real-logd serves, except an entry init-logd drops before the drain sends it
+(§ `LINE`), an entry whose chunk a failed pull carried (§ Failure modes), and the lines of a release
+the bound below forces.
 
 Init-logd defers at most `MAX_RELEASE_DEFERRALS` (8) releases, for names and entries together, and
 acknowledges the next one whatever is pending, so a sender that keeps renaming itself or logging
@@ -484,10 +496,10 @@ cleared when its notification was freed, and the new one's bind replaces any bin
 The wire contract — the reply, chunk-kind, and release-status codes, init-logd's answers
 before the release,
 `MAX_RELEASE_DEFERRALS`, `RELEASE_RETRY_BUDGET_US`, `HANDOVER_CALL_TIMEOUT_MS`, the sender's chunk
-encoders, history ring, and record of names to send again and of deferred releases, and the
+encoders, captured history, and record of names to send again and of deferred releases, and the
 receiver's chunk decoder — is defined once, in
 [`services/logd/codec/src/handover.rs`](../codec/src/handover.rs), with the
-history ring in [`history.rs`](../codec/src/history.rs) beside it
+history in [`history.rs`](../codec/src/history.rs) beside it
 ([`logd-codec`](../codec/README.md), host-tested). Both ends build against it:
 [`services/init/src/logging.rs`](../../init/src/logging.rs) (sender
 side) and [`services/logd/src/handover.rs`](../src/handover.rs)

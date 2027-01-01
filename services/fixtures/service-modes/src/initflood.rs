@@ -7,14 +7,21 @@
 //! log endpoint while real-logd takes the log service over
 //! (services/fixtures/service-modes/README.md#initflood).
 //!
-//! Its [`BLANK_THREADS`] threads send messages of blank lines, and its
-//! [`ESCAPE_THREADS`] threads messages of one line of control characters,
-//! each the next one as soon as the last is answered, a refusal included. The
-//! fixture registers no display name and says in every message that it did
+//! Once init-logd has taken one message of one line of control characters, its
+//! [`ESCAPE_THREADS`] threads send more of them, and its [`BLANK_THREADS`]
+//! threads messages of blank lines, each the next one as soon as the last is
+//! taken. A thread whose message is refused `WINDOW_FULL` waits the reply's
+//! hint before it sends again, as the protocol has a sender do. An init-logd
+//! that kept no budget would refuse nothing and meet the whole flood; one that
+//! keeps it is sent a message whenever it has room for one, and the threads
+//! leave the CPU to the boot while it has none.
+//!
+//! The fixture registers no display name and says in every message that it did
 //! (`ipc::stream_labels::SENDER_NAMED`): init-logd takes such a message, and
 //! real-logd answers it `NAME_UNKNOWN`, which is how a thread learns that
 //! real-logd serves the endpoint, and stops. The fixture then logs what
-//! init-logd answered, which svctest's `logd_handover` phase reads, and exits.
+//! init-logd answered and by when it had taken the last message, which
+//! svctest's `logd_handover` phase reads, and exits.
 
 use std::time::{Duration, Instant};
 
@@ -44,8 +51,12 @@ struct Answers
 {
     /// Messages init-logd took.
     taken: u64,
+    /// Those of them that are a line of control characters.
+    escapes: u64,
     /// Messages it refused `WINDOW_FULL`.
     refused: u64,
+    /// When it answered the last one it took.
+    last_taken: Option<Instant>,
     /// Whether real-logd answered the last one.
     handed_over: bool,
 }
@@ -57,7 +68,9 @@ impl Answers
     {
         Self {
             taken: self.taken.saturating_add(other.taken),
+            escapes: self.escapes.saturating_add(other.escapes),
             refused: self.refused.saturating_add(other.refused),
+            last_taken: self.last_taken.max(other.last_taken),
             handed_over: self.handed_over && other.handed_over,
         }
     }
@@ -75,37 +88,49 @@ pub fn main()
         *last = b'\n';
     }
     let (blank, escapes) = (&blank, &escapes);
+    let start = Instant::now();
+    // Alone, and before the blank lines can spend the budget, so the flood
+    // holds a line of control characters whichever threads run first.
+    let first = flood_escapes(escapes, start, 1);
     let all = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..BLANK_THREADS)
-            .map(|_| blank)
-            .chain((0..ESCAPE_THREADS).map(|_| escapes))
-            .map(|text| scope.spawn(move || flood(text)))
+        let threads: Vec<_> = (0..ESCAPE_THREADS)
+            .map(|_| scope.spawn(move || flood_escapes(escapes, start, u64::MAX)))
+            .chain((0..BLANK_THREADS).map(|_| scope.spawn(move || flood(blank, start, u64::MAX))))
             .collect();
         threads
             .into_iter()
             .map(|t| t.join().unwrap_or_default())
             .fold(
                 Answers {
-                    handed_over: true,
-                    ..Answers::default()
+                    // A first message that was neither taken nor answered by
+                    // real-logd is a failed call, as one of a thread is.
+                    handed_over: first.handed_over || first.taken == 1,
+                    ..first
                 },
                 Answers::and,
             )
     });
+    // From before the first message to after the answer to the last one taken,
+    // so no message was taken outside it, and no thread's wait after it counts.
+    let us = all
+        .last_taken
+        .map_or(0, |last| last.duration_since(start).as_micros());
     std::os::seraph::log::register_name(b"initflood");
     if all.handed_over
     {
         std::os::seraph::log!(
-            "flooded init-logd until the handover: taken={} refused={}",
+            "flooded init-logd until the handover: taken={} escapes={} refused={} us={us}",
             all.taken,
+            all.escapes,
             all.refused
         );
     }
     else
     {
         std::os::seraph::log!(
-            error: "no handover within {FLOOD_MS} ms: taken={} refused={}",
+            error: "no handover within {FLOOD_MS} ms: taken={} escapes={} refused={} us={us}",
             all.taken,
+            all.escapes,
             all.refused
         );
     }
@@ -125,17 +150,26 @@ fn take_round()
     }
 }
 
-/// Send `text` again and again until real-logd answers, a call fails, or
-/// [`FLOOD_MS`] has passed.
-fn flood(text: &[u8; MESSAGE_BYTES]) -> Answers
+/// [`flood`] with `text`, a line of control characters.
+fn flood_escapes(text: &[u8; MESSAGE_BYTES], start: Instant, most: u64) -> Answers
+{
+    let seen = flood(text, start, most);
+    Answers {
+        escapes: seen.taken,
+        ..seen
+    }
+}
+
+/// Send `text` again and again until init-logd has taken `most` messages,
+/// real-logd answers, a call fails, or [`FLOOD_MS`] has passed since `start`.
+fn flood(text: &[u8; MESSAGE_BYTES], start: Instant, most: u64) -> Answers
 {
     let cap = std::os::seraph::log::acquire();
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let label = STREAM_BYTES | SENDER_NAMED | length_bits(text.len()) | level_bits(LEVEL_INFO);
     let msg = IpcMessage::builder(label).bytes(0, text).build();
     let mut seen = Answers::default();
-    let start = Instant::now();
-    loop
+    while seen.taken < most
     {
         let left = Duration::from_millis(FLOOD_MS).saturating_sub(start.elapsed());
         let Ok(bound @ 1..) = u32::try_from(left.as_millis())
@@ -146,10 +180,16 @@ fn flood(text: &[u8; MESSAGE_BYTES]) -> Answers
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.
         match unsafe { ipc::ipc_call_timeout(cap, &msg, ipc_buf, bound) }
         {
-            Ok(reply) if reply.label == 0 => seen.taken = seen.taken.saturating_add(1),
+            Ok(reply) if reply.label == 0 =>
+            {
+                seen.taken = seen.taken.saturating_add(1);
+                seen.last_taken = Some(Instant::now());
+            }
             Ok(reply) if reply.label == WINDOW_FULL =>
             {
                 seen.refused = seen.refused.saturating_add(1);
+                let hint = reply.word(0).clamp(1, u64::from(bound));
+                std::thread::sleep(Duration::from_millis(hint));
             }
             Ok(reply) if reply.label == NAME_UNKNOWN =>
             {
@@ -159,4 +199,5 @@ fn flood(text: &[u8; MESSAGE_BYTES]) -> Answers
             _ => return seen,
         }
     }
+    seen
 }

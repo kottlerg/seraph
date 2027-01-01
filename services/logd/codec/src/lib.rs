@@ -8,8 +8,8 @@
 //! Holds the init-logd → real-logd handover wire contract ([`handover`]): its
 //! reply, chunk-kind, and release-status codes, the sender's chunk encoders,
 //! tracker of names that change after their slot was sent, and release-retry
-//! deadline, and the receiver's chunk decoder; init-logd's captured-history
-//! byte ring ([`history`]); logd's death-queue resync decisions
+//! deadline, and the receiver's chunk decoder; init-logd's captured
+//! history ([`history`]); logd's death-queue resync decisions
 //! ([`resync`]); the line logd logs when it evicts a slot ([`reclaim`]);
 //! which entries a query page carries ([`query`]); what logd answers a flush
 //! ([`flush`]); logd's sinks' stall
@@ -65,7 +65,7 @@ mod bounded_str;
 pub use bounded_str::BoundedStr;
 
 /// Per-sender line-buffer size of both log receivers (init-logd and logd),
-/// and the longest line init-logd's history ring records. A line longer than
+/// and the longest line init-logd's history records. A line longer than
 /// this is flushed without a trailing newline, which keeps the sender's
 /// `[name]` prefix on every emitted part. Not a capacity bound: an
 /// over-long line is split, never dropped.

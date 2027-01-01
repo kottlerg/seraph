@@ -1964,7 +1964,11 @@ impl Sessiond
         {
             return;
         };
-        if self.hang_up(key, slot, HangUp::Other)
+        // The end may be that of a view service this one was started in place of
+        // (`Sessiond::start_view`), under the same identity.
+        let view = self.tables().sessions.at(slot).map_or(0, |s| s.view.handle);
+        let runs = calls::query_process(view).is_some_and(|(state, _)| !has_ended(state));
+        if !runs && self.hang_up(key, slot, HangUp::Other)
         {
             std::os::seraph::log!(warn: "session {slot} hung up: its view service ended");
         }

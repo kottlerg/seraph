@@ -452,12 +452,14 @@ acpid), only to a caller whose badge carries `SHUTDOWN_DEVICE_AUTHORITY`: the se
 alone seeds, gates the labels acpid calls. The `SLEEP_AUTHORITY` badge bit, carried only by the
 seed-only `devmgr.sleep` cap that pwrmgr's recipe and svctest's test recipes alone seed, gates the
 steps of a system sleep's device phase, with which a holder stops every device of the machine. The
-`PHASE_QUERY` badge bit gates the question whether such a phase is open, and nothing else: vfsd
-holds it on a SEND init mints, and the seed-only `devmgr.phase` cap carries it, which svctest's
-recipe alone seeds. acpid's `IoPort` and `Mmio` region grants, its `Interrupt` caps on the lines of
-a Generic Event Device, and on x86-64 the one on the SCI's line, are derivations devmgr makes of
-caps it holds ([services/acpid/docs/devmgr.md](../services/acpid/docs/devmgr.md) § Capabilities,
-§ Event lines and § Region grants).
+`PHASE_QUERY` badge bit gates the question whether such a phase is open, and nothing else: vfsd and
+procmgr hold it on a SEND init mints, svcmgr on one it derives from its registry source, and the
+seed-only `devmgr.phase` cap carries it, which the recipes of sessiond and crashd and svctest's
+seed. sessiond gives each session's view service a copy. acpid's `IoPort` and `Mmio` region grants,
+its `Interrupt` caps on the lines of a Generic Event Device, and on x86-64 the one on the SCI's
+line, are derivations devmgr makes of caps it holds
+([services/acpid/docs/devmgr.md](../services/acpid/docs/devmgr.md) § Capabilities, § Event lines and
+§ Region grants).
 
 Every IoPort capability references an object of its own, as for [Mmio](#mmio): a derivation
 references a fresh object over the same range or part of it, funded the same way. Each thread

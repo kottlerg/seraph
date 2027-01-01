@@ -461,6 +461,17 @@ holds the main loop for 60 s per operation at most (`svcmgr_defs::file_ops`). A 
 walk is made again together with procmgr's verified read of it, which procmgr bounds (31 s for the
 largest) and whose failed read is `Other` too, so the two hold it for about 155 s per file at most.
 
+The device phase of a system sleep, during which no filesystem driver answers what needs its disk,
+counts against neither the bound nor the tries
+([docs/power-management.md](../../../docs/power-management.md#what-a-client-sees) § What a client
+sees). When an operation fails with either error of the walk, svcmgr asks devmgr whether a phase
+overlapped it, on a SEND with `PHASE_QUERY` alone that it derives at its start from its own
+registry source, waits an open phase out, and makes the operation again with its whole bound
+(`svcmgr_defs::file_ops::through_phases`, [shared/held-disk](../../../shared/held-disk/README.md)).
+svcmgr's main loop serves nothing meanwhile, as in any file operation; pwrmgr asks svcmgr for
+nothing that ends a phase, and devmgr answers without svcmgr. procmgr waits a phase out by itself
+in the create and the verified read.
+
 The same answers come from a failure no retry outlives, a corrupt directory entry or a device gone.
 Such a launch is retried within the bound all the same and given up at its end, about a minute
 later, named; devmgr's create retry makes the same trade
@@ -856,7 +867,8 @@ sender](../README.md#log-sender)) and is taken before the held lines, each stamp
 was logged. No log call holds svcmgr's main loop, whatever a log sink does, so none delays the
 report or the kill, but for the room svcmgr makes in a full queue for the lines init-logd takes
 (below). svcmgr's other calls keep their own bounds: the create of a restart procmgr's,
-the file operations of a launch `FILE_OP_BOUND_MS` a try (§ Launch retry), a `SHUTDOWN`
+the file operations of a launch `FILE_OP_BOUND_MS` a try, a sleep's device phase not counted
+(§ Launch retry), a `SHUTDOWN`
 `SHUTDOWN_ANSWER_TIMEOUT_MS`. The bootstrap round of another service's instance holds svcmgr's main
 thread for up to `BOOTSTRAP_ROUND_BOUND_MS` (§ Shared spawn primitives), by which, as by those
 bounds, the report and the kill can come later than their deadlines. svcmgr watches its gate
@@ -1023,7 +1035,8 @@ s and the counts below hold while no other service hangs before its bootstrap re
 does delays the log sink's kills by at most its own rounds before its budget ends it down, `2 x
 RESTART_BURST - 1` (5) rounds by the same arithmetic, 60 s and their creates, and only while it
 hangs. A file operation of svcmgr's that a filesystem driver does not answer delays them too, by up
-to 60 s each (§ Launch retry); the counts hold while every driver answers. A restart whose
+to 60 s each, and by the length of a system sleep's device phase that overlaps it (§ Launch retry);
+the counts hold while every driver answers. A restart whose
 attempt fails, its teardown outlasting `RELEASE_BOUND_MS` among the causes, waits in the memory wait
 and adds nothing to the window: the log sink's budget is charged at a clock that stands still from
 the first failed attempt until the one that starts an instance (`svcmgr_defs::budget_clock`), since

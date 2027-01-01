@@ -165,14 +165,23 @@ its bootstrap round and drops the endpoint. Source: `src/initflood.rs`.
 
 Twelve threads (`BLANK_THREADS`) send `STREAM_BYTES` messages of 512 bytes, all but the first a
 newline, and four (`ESCAPE_THREADS`) messages of one line of 511 control characters, which the
-console shows as four bytes each. Each thread sends its next message as soon as the last is
-answered, a refusal included. The fixture registers no display name and says in each message that it
+console shows as four bytes each. Before they start, the fixture sends one message of the second
+kind and waits until it is taken, so blank lines never spend the whole budget before the first line
+of control characters. Each thread sends its next message as soon as the last is taken, and after a
+refusal `WINDOW_FULL` once the hint the reply gives has passed ([§ Console
+budget](../../logd/docs/handover-protocol.md#console-budget)). So an init-logd that kept no budget
+would meet the whole flood. One that keeps it is sent a message whenever it has room for one, and
+while it has none the threads, which share the fair class with the services that start, leave them
+the CPU, the only one of a one-CPU machine. Where init-logd takes a message of blank lines no faster
+than the budget refills, it seldom lacks room for one: a riscv64 machine of one CPU under TCG
+took 2381 messages in 15 s. The fixture registers no display name and says in each message that it
 did (`ipc::stream_labels::SENDER_NAMED`): init-logd takes such a message, and logd answers it
 `NAME_UNKNOWN`, on which the thread stops. Once every thread has stopped so, the fixture registers
-the name `initflood`, logs `flooded init-logd until the handover: taken=<n> refused=<n>`, the
-messages init-logd took and those it refused `WINDOW_FULL`, and exits. When no handover has come
-after 60 s (`FLOOD_MS`), or a call failed, it logs `no handover within 60000 ms` with the same
-counts at error.
+the name `initflood`, logs `flooded init-logd until the handover: taken=<n> escapes=<n> refused=<n>
+us=<n>`, the messages init-logd took, those of them of control characters, those it refused
+`WINDOW_FULL`, and the microseconds from before the first message to after the answer to the last
+one taken, and exits. When no handover has come after 60 s (`FLOOD_MS`), or a call failed, it logs
+`no handover within 60000 ms` with the same counts at error.
 
 The recipe sets `binary = /system/tests/fixtures/service-modes`, `argv = service-modes initflood`,
 `restart = never`, `critical = no` and `namespace = none`, and is in svctest's `ci` set alone. The

@@ -300,10 +300,22 @@ impl Vfsd
 
     /// The root a `PATH_ROOT` or `OWNER_ROOT` request mints, or the code
     /// vfsd refused it with (0 when the call failed or the reply carried no
-    /// root).
+    /// root). Sent again after a `BUSY`, which vfsd gives while a sleep holds
+    /// the disks to keep a thread free, and not once the phase is over, so this
+    /// ends (services/vfsd/docs/namespace-composition.md § A held disk).
     fn root_of(&self, request: &MinterRequest) -> Result<u64, u64>
     {
-        let reply = call(self.minter, &minter_message(request)).map_err(|_| 0u64)?;
+        let message = minter_message(request);
+        let reply = loop
+        {
+            let reply = call(self.minter, &message).map_err(|_| 0u64)?;
+            if reply.label != vfsd_errors::BUSY
+            {
+                break reply;
+            }
+            delete_caps(&reply);
+            held_disk::pause();
+        };
         match (reply.label, reply.caps())
         {
             (vfsd_errors::SUCCESS, &[root]) => Ok(root),

@@ -36,7 +36,7 @@
 //! every SEND on the endpoint is of the client kind; the table's host tests
 //! check it.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ipc::acpid_labels;
 use ipc::gate::BadgeLayout;
@@ -44,11 +44,11 @@ use ipc::gate::BadgeLayout;
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
 use crate::phases::devmgr::registry_check;
+use crate::phases::progress::Progress;
 use crate::runner::Phase;
 
-/// How long the host-bridge phase waits for devmgr to hold acpid's pushes:
-/// acpid evaluates the tables under TCG after svcmgr starts it.
-const ACPID_WAIT_MS: u64 = 30_000;
+/// How often the host-bridge phase reads what devmgr holds of acpid's pushes.
+const BRIDGES_POLL: Duration = Duration::from_millis(50);
 
 /// The `_OSC` control dword QEMU's q35 and `virt` tables grant while ACPI
 /// PCI hotplug is on: SHPC hotplug, PME, AER and the PCI Express
@@ -94,6 +94,21 @@ struct Bridge
 
 impl Bridge
 {
+    /// How many of the kinds of push acpid makes for the bridge devmgr holds,
+    /// and one for the bridge itself.
+    fn pushes(&self) -> usize
+    {
+        [
+            true,
+            self.osc_evaluated,
+            self.routes_held,
+            self.windows_held,
+        ]
+        .into_iter()
+        .filter(|&held| held)
+        .count()
+    }
+
     /// Whether devmgr holds every push acpid makes for the bridge.
     fn complete(&self) -> bool
     {
@@ -154,22 +169,29 @@ fn host_bridges_phase(caps: &Caps)
         "acpi host bridges: no devmgr.registry cap seeded"
     );
 
-    // acpid pushes each bridge's _OSC, windows and routes in turn; wait
-    // until devmgr holds all of them for every bridge it knows.
-    let start = Instant::now();
-    let found = loop
-    {
-        let found = bridges(devmgr);
-        if (!found.is_empty() && found.iter().all(Bridge::complete))
-            || start.elapsed() >= Duration::from_millis(ACPID_WAIT_MS)
+    // acpid evaluates the tables once svcmgr has started it, and pushes each
+    // bridge's _OSC, windows and routes in turn; wait until devmgr holds all
+    // of them for every bridge it knows, each push a step of the wait. The
+    // checks below name what a wait that ended is missing.
+    let mut found = Vec::new();
+    let mut held = 0;
+    let waited = Progress::start().until(BRIDGES_POLL, |progress| {
+        found = bridges(devmgr);
+        let now = found.iter().map(Bridge::pushes).sum::<usize>();
+        if now > held
         {
-            break found;
+            held = now;
+            progress.step();
         }
-        std::thread::sleep(Duration::from_millis(50));
-    };
+        (!found.is_empty() && found.iter().all(Bridge::complete)).then_some(())
+    });
+    if let Err(why) = waited
+    {
+        std::os::seraph::log!("acpi host bridges: the wait for acpid's pushes ended: {why}");
+    }
     assert!(
         !found.is_empty(),
-        "acpi host bridges: devmgr holds no push for any host bridge {ACPID_WAIT_MS} ms in"
+        "acpi host bridges: devmgr holds no push for any host bridge"
     );
     for b in &found
     {

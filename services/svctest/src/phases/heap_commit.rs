@@ -33,13 +33,15 @@
 
 use std::os::seraph::startup_info;
 use std::process::exit;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use syscall_abi::PAGE_SIZE;
 
 use crate::bootstrap::Caps;
 use crate::phases::budget;
+use crate::phases::memmgr::returns_in_window;
+use crate::phases::progress::Progress;
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -151,18 +153,19 @@ pub(crate) const POOL_WINDOWS: u32 = 8;
 /// second, so many are cheap: enough to outlast another process's burst, such
 /// as svcmgr's restarts of a crashing service early in a boot.
 const SETTLE_WINDOWS: u32 = 32;
-/// Status queries per window after the children's destroy. A test wait bound.
-pub(crate) const POOL_POLLS: u32 = 256;
 /// Pages by which memmgr's free total, its metadata counted with it, may stand
 /// below that before a run of a child that takes most of RAM, and its promised
 /// total above it ([`full_run_returns`]): what the other processes of the boot
 /// take meanwhile. A page memmgr lost is judged apart, with no tolerance. A
 /// test tolerance.
 const FULL_RUN_SLACK_PAGES: u64 = 8192;
-/// How long the phase waits for memmgr to reclaim a child that has exited. A
-/// test wait bound: procmgr's teardown of the hog and memmgr's reclaim of
-/// what it committed, most of RAM.
-const RECLAIM_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the phase waits for memmgr to reclaim a child that has exited with
+/// no step of it seen ([`Progress`]). A test wait bound: procmgr's teardown of
+/// the hog and memmgr's reclaim of what it committed, most of RAM, whose
+/// charge may leave in few steps.
+const RECLAIM_STALL: Duration = Duration::from_secs(120);
+/// How often a wait on memmgr's charge or totals reads them.
+const RECLAIM_POLL: Duration = Duration::from_millis(1);
 
 /// The phase: the labels on a region of svctest's own, then the limited and
 /// the spanned child in windows until memmgr's levels return around them
@@ -228,6 +231,9 @@ struct PoolLevels
     committed_swapped: u64,
     metadata: u64,
     unaccounted: i128,
+    /// The deferred total (`data[4]`), in bytes, which no level compares:
+    /// what a window waits to see pooled ([`returns_in_window`]).
+    deferred: u64,
 }
 
 impl PoolLevels
@@ -266,6 +272,7 @@ impl PoolLevels
             committed_swapped: pages(18),
             metadata: pages(20),
             unaccounted,
+            deferred: reply.word(4),
         }
     }
 
@@ -350,23 +357,16 @@ fn settled_levels() -> PoolLevels
     PoolLevels::read()
 }
 
-/// Wait until memmgr's levels read `before`'s ([`PoolLevels::level`]),
-/// within [`POOL_POLLS`] polls, each after a recheck of memmgr's deferred
-/// list. `Err` carries the totals the last poll read.
+/// Whether memmgr's levels return to `before`'s ([`PoolLevels::level`]) in this
+/// window ([`returns_in_window`]). `Err` carries the totals read last.
 fn levels_settle_to(before: PoolLevels) -> Result<(), PoolLevels>
 {
     let mut last = before;
-    for _ in 0..POOL_POLLS
-    {
-        crate::phases::memmgr::recheck_deferred();
+    let back = returns_in_window(before.deferred, || {
         last = PoolLevels::read();
-        if last.level() == before.level()
-        {
-            return Ok(());
-        }
-        std::thread::yield_now();
-    }
-    Err(last)
+        last.level() == before.level()
+    });
+    if back { Ok(()) } else { Err(last) }
 }
 
 /// Run `window` in up to [`SETTLE_WINDOWS`] windows, until memmgr's free and
@@ -403,17 +403,17 @@ pub(crate) fn windows_settle(what: &str, mut window: impl FnMut(u64))
 }
 
 /// Run `child`, a child of svctest whose work is most of RAM, once, wait until
-/// memmgr has reclaimed it ([`children_reclaimed`]), and check within
-/// [`POOL_POLLS`] polls that memmgr lost no page over it, the pages in no
-/// account not above those before it ([`PoolLevels`]), and that its free total
-/// net of eviction, its metadata counted in it
-/// ([`PoolLevels::net_free_and_metadata`]), and its promised total net of
-/// eviction return to within [`FULL_RUN_SLACK_PAGES`] of the levels they read
+/// memmgr has reclaimed it ([`children_reclaimed`]), then until memmgr has lost
+/// no page over it, the pages in no account not above those before it
+/// ([`PoolLevels`]), and its free total net of eviction, its metadata counted
+/// in it ([`PoolLevels::net_free_and_metadata`]), and its promised total net of
+/// eviction are back within [`FULL_RUN_SLACK_PAGES`] of the levels they read
 /// before it. No other process's allocations move the pages in no account, so
 /// that check has no tolerance. Another process that frees pages meanwhile
 /// raises the free total or lowers the promised one, which passes: a page
-/// memmgr still holds for the child, or still promises, does neither. Panics,
-/// naming `what`, when they do not return.
+/// memmgr still holds for the child, or still promises, does neither. Levels
+/// nearer those bounds than before are a step of the wait ([`Progress`]).
+/// Panics, naming `what`, once none comes and they have not returned.
 pub(crate) fn full_run_returns(what: &str, child: impl FnOnce())
 {
     let children = children_charge();
@@ -421,8 +421,8 @@ pub(crate) fn full_run_returns(what: &str, child: impl FnOnce())
     child();
     children_reclaimed(children, what);
     let slack = i128::from(FULL_RUN_SLACK_PAGES);
-    let mut moved = String::new();
-    for _ in 0..POOL_POLLS
+    let mut progress = Progress::start();
+    loop
     {
         crate::phases::memmgr::recheck_deferred();
         let after = PoolLevels::read();
@@ -431,22 +431,31 @@ pub(crate) fn full_run_returns(what: &str, child: impl FnOnce())
             .net_free_and_metadata()
             .wrapping_sub(before.net_free_and_metadata());
         let promised = after.net_promised().wrapping_sub(before.net_promised());
-        moved = format!(
+        let moved = format!(
             "{lost:+} pages in no account, {free:+} free with the metadata and {promised:+} \
              promised, net of eviction, the metadata {:+}",
             i128::from(after.metadata).wrapping_sub(i128::from(before.metadata))
         );
-        if lost <= 0 && free >= slack.wrapping_neg() && promised <= slack
+        let apart = lost
+            .max(0)
+            .saturating_add(slack.saturating_neg().saturating_sub(free).max(0))
+            .saturating_add(promised.saturating_sub(slack).max(0));
+        if progress.nearing(u64::try_from(apart).unwrap_or(u64::MAX))
         {
             std::os::seraph::log!("{what}: memmgr's levels moved {moved}");
             return;
         }
-        std::thread::yield_now();
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!(
+                "memmgr's levels did not return after {what}: from {before}, they moved {moved}, \
+                 where no page may be lost and the rest of the boot may take \
+                 {FULL_RUN_SLACK_PAGES} pages: {why}"
+            );
+        }
+        std::thread::sleep(RECLAIM_POLL);
     }
-    panic!(
-        "memmgr's levels did not return after {what}: from {before}, they moved {moved}, where no \
-         page may be lost and the rest of the boot may take {FULL_RUN_SLACK_PAGES} pages"
-    );
 }
 
 /// What memmgr charges svctest's descendants, in pages: the subtree count of
@@ -463,26 +472,22 @@ pub(crate) fn children_charge() -> u64
 /// child's teardown wait charged. Neither the child's exit as std's
 /// `status()` sees it nor procmgr's `DESTROY_PROCESS` reply waits for
 /// memmgr's `PROCESS_DIED`, which frees the child's budget node, its regions
-/// and its commitment. Panics when the charge is still held after
-/// [`RECLAIM_TIMEOUT`].
+/// and its commitment. A charge nearer `level` is a step of the wait
+/// ([`Progress`]); panics once none has come for [`RECLAIM_STALL`].
 pub(crate) fn children_reclaimed(level: u64, what: &str)
 {
-    let start = Instant::now();
-    loop
-    {
-        crate::phases::memmgr::recheck_deferred();
-        let charge = children_charge();
-        if charge <= level
-        {
-            return;
-        }
-        assert!(
-            start.elapsed() < RECLAIM_TIMEOUT,
-            "memmgr still charged svctest's descendants {charge} pages, from {level} before \
-             {what}, {RECLAIM_TIMEOUT:?} after its exit"
-        );
-        std::thread::yield_now();
-    }
+    Progress::start()
+        .stalled_after(RECLAIM_STALL)
+        .until_none(RECLAIM_POLL, || {
+            crate::phases::memmgr::recheck_deferred();
+            children_charge().saturating_sub(level)
+        })
+        .unwrap_or_else(|why| {
+            panic!(
+                "memmgr still charged svctest's descendants more than the {level} pages before \
+                 {what}, after its exit; {why}"
+            )
+        });
 }
 
 /// memmgr's reply to `msg`.

@@ -431,8 +431,21 @@ bound of that `RESUME` is treated as in § Failure after the wake.
   back past vfsd's 10 s. When many requests wait at once, vfsd answers some that they are to be sent
   again, to keep a thread for the requests that need no disk
   ([namespace-composition.md](../services/vfsd/docs/namespace-composition.md#a-held-disk) § A held
-  disk). Services that bound their own calls to a filesystem driver do not ask, and a phase longer
-  than their bounds fails those calls ([#2817](https://github.com/kottlerg/seraph/issues/2817)).
+  disk).
+- **A service that bounds its own calls to a server of files** follows the same rule, on a SEND of
+  its own: procmgr's reads of a binary or an app
+  ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Requests
+  that wait on a sender's server), svcmgr's file operations
+  ([services/svcmgr/docs/restart-protocol.md](../services/svcmgr/docs/restart-protocol.md) § Launch
+  retry), sessiond's waits on files and on what reads them
+  ([services/sessiond/README.md](../services/sessiond/README.md)), each session's view service
+  ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § A held disk), and crashd's
+  writing of a core ([services/crashd/docs/operation.md](../services/crashd/docs/operation.md) § A
+  sleep during a core). What they do for a client so takes as much longer as the phase lasts. One
+  that cannot be asked twice is not repeated.
+- **A program** that opens, reads or lists files waits, as `std::fs` has no bound of its own, and
+  one that sets a call deadline has its call fail at it, `TimedOut`, whatever holds the disk
+  ([runtime/ruststd/README.md](../runtime/ruststd/README.md) § Call deadline).
 - **Any other driver's client** sees a restart, and recovers by the class watch as it does from a
   crash ([services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md) §
   Clients). Input that arrives during the sleep's device phases is lost.

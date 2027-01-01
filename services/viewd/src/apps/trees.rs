@@ -39,6 +39,7 @@ use std::os::seraph::{root_dir_cap, startup_info};
 use viewd_apps::{FileLine, Index, SealFile};
 
 use super::{Apps, Place};
+use crate::bound::Bound;
 use crate::walk;
 
 /// The app trees viewd holds at once, the least recently reached dropped
@@ -104,7 +105,7 @@ impl Apps
     /// once its seal is verified. `None`, logged, when the view holds no such
     /// app, procmgr refuses its seal, or its seal does not read or builds no
     /// tree.
-    pub(super) fn tree(&self, app: usize) -> Option<Arc<Index>>
+    pub(super) fn tree(&self, app: usize, bound: &Bound) -> Option<Arc<Index>>
     {
         let verified = {
             let mut trees = self.trees();
@@ -118,7 +119,11 @@ impl Apps
         let ident = String::from_utf8_lossy(&place.identifier);
         if !verified
         {
-            if let Err(code) = verify(place)
+            let verified = bound.run(
+                |&code| code == procmgr_errors::BUSY || code == procmgr_errors::IO_ERROR,
+                || verify(place),
+            );
+            if let Err(code) = verified
             {
                 if code == procmgr_errors::BUSY
                 {
@@ -139,7 +144,7 @@ impl Apps
                 trees.verified.push(app);
             }
         }
-        let tree = match read_tree(place)
+        let tree = match read_tree(place, bound)
         {
             Ok(tree) => Arc::new(tree),
             Err(why) =>
@@ -150,6 +155,23 @@ impl Apps
         };
         Some(self.trees().hold(app, tree))
     }
+}
+
+/// `place`'s store directory, reached within [`Bound::run`]'s call deadline on a
+/// bound of its own: a walk on the request's would count that from a phase's end
+/// itself, and leave `run`, whose deadline the phase used up, no phase to make its
+/// operation again for.
+fn store_directory(place: &Place, ipc_buf: *mut u64) -> Option<u64>
+{
+    let bound = Bound::start(viewd_apps::REQUEST_DEADLINE_MS);
+    walk::directory(
+        &bound,
+        root_dir_cap(),
+        &place.directory,
+        DIRECTORY_RIGHTS,
+        ipc_buf,
+    )
+    .ok()
 }
 
 /// Have procmgr verify `place`'s seal: `READ_APP_FILE` of the reserved
@@ -164,8 +186,7 @@ impl Apps
 fn verify(place: &Place) -> Result<(), u64>
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let directory = walk::directory(root_dir_cap(), &place.directory, DIRECTORY_RIGHTS, ipc_buf)
-        .map_err(|_| procmgr_errors::IO_ERROR)?;
+    let directory = store_directory(place, ipc_buf).ok_or(procmgr_errors::IO_ERROR)?;
     let request = procmgr_labels::ReadAppFileRequest {
         pin: place.pin,
         seal_hash: place.seal_hash,
@@ -251,9 +272,14 @@ fn verify(place: &Place) -> Result<(), u64>
 
 /// The bytes of the file `name` of the store directory `place` names, a
 /// file of at most `max` bytes.
-fn read_store_file(place: &Place, name: &str, max: usize) -> Result<Vec<u8>, &'static str>
+fn read_store_file(
+    bound: &Bound,
+    place: &Place,
+    name: &str,
+    max: usize,
+) -> Result<Vec<u8>, &'static str>
 {
-    read_bounded(&place.directory, name, max).map_err(|why| match why
+    read_bounded(bound, &place.directory, name, max).map_err(|why| match why
     {
         Unread::Failed => "a seal file does not read",
         Unread::TooLong => "a seal file is longer than a seal's",
@@ -272,16 +298,23 @@ pub(crate) enum Unread
 
 /// The bytes of the file `name` of the store directory `directory`, which is
 /// read only when it holds at most `max` bytes, and never past the length
-/// checked. The open, the reads and the close end within
-/// `walk::CALL_TIMEOUT_MS` together, so a store's server that does not answer
-/// holds the calling thread, the main thread's and a jobs thread's among them,
-/// no longer.
-pub(crate) fn read_bounded(directory: &[u8], name: &str, max: usize) -> Result<Vec<u8>, Unread>
+/// checked. The open, the reads and the close end within `bound` together, so a
+/// store's server that does not answer holds the calling thread, the main
+/// thread's and a jobs thread's among them, no longer.
+pub(crate) fn read_bounded(
+    bound: &Bound,
+    directory: &[u8],
+    name: &str,
+    max: usize,
+) -> Result<Vec<u8>, Unread>
 {
-    walk::within(walk::CALL_TIMEOUT_MS, || read_whole(directory, name, max))
+    bound.run(
+        |why| *why == Unread::Failed,
+        || read_whole(directory, name, max),
+    )
 }
 
-/// The body of [`read_bounded`], its calls under the read's deadline.
+/// The body of [`read_bounded`], once, its calls under the read's deadline.
 fn read_whole(directory: &[u8], name: &str, max: usize) -> Result<Vec<u8>, Unread>
 {
     let directory = core::str::from_utf8(directory).map_err(|_| Unread::Failed)?;
@@ -302,9 +335,9 @@ fn read_whole(directory: &[u8], name: &str, max: usize) -> Result<Vec<u8>, Unrea
 /// checked against the row's seal hash, each sub-listing against its
 /// reference, and the seal and its sub-listings served beside the lines.
 /// Why it builds none otherwise.
-fn read_tree(place: &Place) -> Result<Index, &'static str>
+fn read_tree(place: &Place, bound: &Bound) -> Result<Index, &'static str>
 {
-    let object = read_store_file(place, store::SEAL, SEAL_OBJECT_MAX)?;
+    let object = read_store_file(bound, place, store::SEAL, SEAL_OBJECT_MAX)?;
     let signed = objsig::trailer::split(&object).map_err(|_| "the seal does not split")?;
     if crypto::sha512(signed.body()) != place.seal_hash
     {
@@ -348,7 +381,7 @@ fn read_tree(place: &Place) -> Result<Index, &'static str>
             for (index, reference) in references.iter().enumerate()
             {
                 let name = format!("{}{index}", store::LISTING_PREFIX);
-                let bytes = read_store_file(place, &name, objsig::app::LISTING_MAX)?;
+                let bytes = read_store_file(bound, place, &name, objsig::app::LISTING_MAX)?;
                 let listing = Listing::<Line<'_>>::open(&bytes, &seal.contents, index)
                     .map_err(|_| "a sub-listing is not its reference's")?;
                 listing.items().iter().try_for_each(&mut take)?;

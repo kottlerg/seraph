@@ -62,7 +62,7 @@ pub const GET_LOG_CAP: u64 = 12;
 /// * The badge table — for every active sender badge init-logd
 ///   has seen, the `(badge, display_name)` pair, and again for each
 ///   slot whose name changed after the table was sent.
-/// * The captured-history ring — the complete text lines and records
+/// * The captured history — the complete text lines and records
 ///   init-logd still holds, oldest first, attributed by badge and
 ///   stamped as init-logd stamped them.
 ///

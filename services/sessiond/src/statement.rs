@@ -29,9 +29,9 @@
 //! node.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
 
 use death_set::DeathSet;
+use held_disk::Wait;
 use ipc::badge::{Badge, Kind, Rights};
 use ipc::bootstrap;
 use ipc::gate::gate;
@@ -67,7 +67,8 @@ const HANG_FIXTURE: (&str, &[&str]) = ("/system/tests/fixtures/service-modes", &
 /// buffer.
 pub const READER_PAGES_MAX: u64 = 1024;
 
-/// How long the reader may run before sessiond destroys it (docs/limits.md).
+/// How long the reader may run before sessiond destroys it (docs/limits.md), a
+/// device phase of a system sleep not counted (`crate::sleeps`).
 pub const READER_DEADLINE_MS: u64 = 10_000;
 
 /// The pages of the buffer.
@@ -345,12 +346,10 @@ impl Reader
                 key: sessiond_table::reader_key(self.seed, identity),
             };
             calls::start(handle).map_err(Refusal::Unmade)?;
-            let now = Instant::now();
-            let deadline = now
-                .checked_add(std::time::Duration::from_millis(READER_DEADLINE_MS))
-                .unwrap_or(now);
+            // The run goes on over a sleep that holds what the reader reads.
+            let bound = crate::sleeps::wait(READER_DEADLINE_MS);
             let mut owed = Owed::of(opened, buffer);
-            let ended = wait(rounds, deadline, &mut owed);
+            let ended = wait(rounds, &bound, &mut owed);
             owed.delete();
             ended
         });
@@ -435,8 +434,8 @@ impl Owed
 }
 
 /// Serve the reader's round on `rounds` from `owed` and wait for its end,
-/// until `deadline`: `Ok` on an exit of 0.
-fn wait(rounds: &Rounds, deadline: Instant, owed: &mut Owed) -> Result<(), Refusal>
+/// until `bound` has passed: `Ok` on an exit of 0.
+fn wait(rounds: &Rounds, bound: &Wait<'_>, owed: &mut Owed) -> Result<(), Refusal>
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let mut reply = Reply::in_wait_set();
@@ -444,9 +443,13 @@ fn wait(rounds: &Rounds, deadline: Instant, owed: &mut Owed) -> Result<(), Refus
     {
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.
         unsafe { reply.flush(rounds.endpoint, ipc_buf) };
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = bound.left();
         if left.is_zero()
         {
+            if bound.goes_on()
+            {
+                continue;
+            }
             return Err(Refusal::Deadline);
         }
         let left = u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1);
@@ -718,15 +721,16 @@ impl Sessiond
         drop(opened);
         // One bound on the new owners' writes together: this thread holds
         // the reader's lock and the registry's until the last is made.
-        let judged = trust::bounded(|| {
-            machine::judge(
-                &self.loaded,
-                &buffer,
-                (sequence, &pin),
-                self.named.test_seeds_held(),
-                &mut self.registry(),
-            )
-        })
+        let judged = machine::judge(
+            &self.loaded,
+            &buffer,
+            (sequence, &pin),
+            self.named.test_seeds_held(),
+            &mut machine::Owners {
+                registry: &mut self.registry(),
+                writes: trust::state_wait(),
+            },
+        )
         .map_err(|unjudged| {
             std::os::seraph::log!(warn: "the configuration reader's records refused: {unjudged:?}");
             Refusal::Records

@@ -90,6 +90,7 @@ use syscall_abi::{FAULT_ACCESS_READ, FAULT_KIND_VM, FAULT_LABEL, PAGE_SIZE, Sysc
 
 use crate::arch::current::REGS_SIZE;
 use crate::bootstrap::Caps;
+use crate::phases::progress::Progress;
 use crate::phases::session_servers::ServersUp;
 use crate::phases::snapshot::{Attached, account, snapshot};
 use crate::runner::Phase;
@@ -229,21 +230,21 @@ const ROOM_LIST_GRANTS: u64 = ROOM_GRANTS_MAX + GRANT_CAPS_MAX;
 const RELEASE_BATCH: usize = 32;
 /// How often the hog looks at the level once it holds it.
 pub(super) const HOG_TICK: Duration = Duration::from_millis(10);
-/// How long the hog takes to bring the level to `LOW`. A test wait bound.
-const FILL_BOUND: Duration = Duration::from_secs(120);
+/// How long the hog goes on toward a level without a grant taken or another
+/// step of the wait ([`Progress`]). A test wait bound.
+const FILL_STALL: Duration = Duration::from_secs(120);
 /// How long the phase waits, with the hog holding the level, for memmgr to
-/// swap more of the fixture's pages than the reserve. A test wait bound.
-const SWAP_BOUND: Duration = Duration::from_secs(90);
+/// swap more of the fixture's pages than the reserve, with no step of the wait
+/// seen ([`Progress`]). A test wait bound.
+const SWAP_STALL: Duration = Duration::from_secs(90);
 /// How often the phase asks the fixture how many of its pages are swapped.
 const SWAP_POLL: Duration = Duration::from_millis(50);
-/// How long the phase waits for a line of the fixture. A test wait bound.
+/// How long the phase waits for a line of the fixture, one step: its answer to
+/// what it was told. A test wait bound.
 const LINE_BOUND: Duration = Duration::from_secs(120);
-/// How long the phase waits for the fixture to exit. A test wait bound.
+/// How long the phase waits for the fixture to exit, one step, once its stdin
+/// is closed. A test wait bound.
 const EXIT_BOUND: Duration = Duration::from_secs(30);
-/// How long the phase waits, after it made everything resident, for memmgr's
-/// store to empty and its accounts to return to their baseline. A test wait
-/// bound.
-const SETTLE_BOUND: Duration = Duration::from_secs(30);
 /// How often the final wait looks again.
 const SETTLE_POLL: Duration = Duration::from_millis(50);
 /// How long the pages in no account and the charge below svctest's node must
@@ -251,17 +252,14 @@ const SETTLE_POLL: Duration = Duration::from_millis(50);
 /// phase started may still be releasing its pages.
 const BASELINE_QUIET: Duration = Duration::from_secs(2);
 /// How long the phase waits for its baseline to hold for
-/// [`BASELINE_QUIET`]. A test wait bound.
-const BASELINE_BOUND: Duration = Duration::from_secs(60);
+/// [`BASELINE_QUIET`] with no step of the wait seen ([`Progress`]). A test
+/// wait bound.
+const BASELINE_STALL: Duration = Duration::from_secs(60);
 /// Times the phase asks for a chunk to be made resident and reads its page
 /// again: memmgr may evict the chunk anew between the request and the read,
 /// its worker with the level held at `LOW`, or another restore's direct
 /// reclaim at `CRITICAL`.
 const RESIDENT_TRIES: u32 = 8;
-/// How long [`make_resident`] asks again after replies pending at chunks on
-/// disk before it fails the phase: swapd's restore of a chunk takes a slot's
-/// read and memmgr's open, a few milliseconds. A test wait bound.
-const PENDING_BOUND: Duration = Duration::from_secs(10);
 /// Time the phase holds the level at `CRITICAL` before the restores there and
 /// before the one direct reclaim pays for, so memmgr's clock runs a few slices
 /// (one each 10 ms) and ages the chunks it may take.
@@ -722,12 +720,13 @@ impl Hog
     /// read then.
     pub(super) fn fill_to_floor(&mut self) -> Pool
     {
-        let start = Instant::now();
+        let mut progress = Progress::start().stalled_after(FILL_STALL);
         let mut want = HOG_BLOCK_PAGES;
         loop
         {
             if self.take(want)
             {
+                progress.step();
                 continue;
             }
             if want > 1
@@ -742,21 +741,24 @@ impl Hog
             {
                 return status;
             }
-            assert!(
-                start.elapsed() < FILL_BOUND,
-                "{PHASE}: a grant of a page refused with the level at {} (0 normal, 1 low, 2 \
-                 critical) after {FILL_BOUND:?} of taking grants: {} pages available against a \
-                 reserve of {} and a growth floor of {} pages, {} pages held in {} grants; the \
-                 refusal's label {:#x} and words {:?} ({HOLD_REFUSED:#x}: the CSpace top-up)",
-                status.level,
-                status.available_pages(),
-                status.reserve_pages(),
-                status.floor / PAGE_SIZE,
-                self.pages,
-                self.grants.len(),
-                self.refusal.0,
-                self.refusal.1
-            );
+            progress.look();
+            if let Some(why) = progress.ended()
+            {
+                panic!(
+                    "{PHASE}: a grant of a page refused with the level at {} (0 normal, 1 low, 2 \
+                     critical): {} pages available against a reserve of {} and a growth floor of \
+                     {} pages, {} pages held in {} grants; the refusal's label {:#x} and words \
+                     {:?} ({HOLD_REFUSED:#x}: the CSpace top-up): {why}",
+                    status.level,
+                    status.available_pages(),
+                    status.reserve_pages(),
+                    status.floor / PAGE_SIZE,
+                    self.pages,
+                    self.grants.len(),
+                    self.refusal.0,
+                    self.refusal.1
+                );
+            }
             // The level is read again at memmgr's next turn, and pages may
             // have come free meanwhile.
             std::thread::sleep(HOG_TICK);
@@ -781,7 +783,8 @@ impl Hog
     /// Take grants until the level reads `LOW`, without a pause between them.
     pub(super) fn fill_to_low(&mut self)
     {
-        let start = Instant::now();
+        let mut progress = Progress::start().stalled_after(FILL_STALL);
+        let mut most = self.pages;
         loop
         {
             let status = self.tick();
@@ -789,13 +792,20 @@ impl Hog
             {
                 return;
             }
-            assert!(
-                start.elapsed() < FILL_BOUND,
-                "{PHASE}: the level read {} (0 normal, 1 low, 2 critical) after {FILL_BOUND:?} \
-                 of taking grants, {} pages held",
-                status.level,
-                self.pages
-            );
+            if self.pages > most
+            {
+                most = self.pages;
+                progress.step();
+            }
+            progress.look();
+            if let Some(why) = progress.ended()
+            {
+                panic!(
+                    "{PHASE}: the level read {} (0 normal, 1 low, 2 critical), {} pages held by \
+                     the hog: {why}",
+                    status.level, self.pages
+                );
+            }
         }
     }
 }
@@ -988,9 +998,10 @@ fn parse_ready(line: &str) -> Ready
 }
 
 /// With the hog at the floor, hold the level at `CRITICAL` until at least
-/// `want` bytes on disk are the fixture's main region's, for at most
-/// `bound`, failing in `phase`'s name: those bytes, and what the last round
-/// saw, for a later message.
+/// `want` bytes on disk are the fixture's main region's, more of them than
+/// before a step of the wait, which ends after `stall` without one
+/// ([`Progress`]), failing in `phase`'s name: those bytes, and what the last
+/// round saw, for a later message.
 ///
 /// `SWAP_TAKE`'s hand walks every process's chunks, so the chunks swapd
 /// writes first may be other processes'. Each round therefore counts only
@@ -1001,16 +1012,16 @@ fn parse_ready(line: &str) -> Ready
 /// does not fall while the level is held: nothing touches the main region
 /// then, and memmgr restores a chunk only for a fault or a request on it. The
 /// hog takes back, each round, the pages a write returned, so swapd writes on
-/// until the bound is met.
+/// until enough is on disk.
 pub(super) fn main_to_disk(
     hog: &mut Hog,
     fixture: &mut Fixture,
     want: u64,
-    bound: Duration,
+    stall: Duration,
     phase: &str,
 ) -> (u64, String)
 {
-    let start = Instant::now();
+    let mut progress = Progress::start().stalled_after(stall);
     loop
     {
         fixture.send("swapped");
@@ -1025,16 +1036,19 @@ pub(super) fn main_to_disk(
              region's",
             status.on_disk, status.swapped
         );
-        if main_on_disk >= want
+        if progress.nearing(want.saturating_sub(main_on_disk))
         {
             return (main_on_disk, seen);
         }
-        assert!(
-            start.elapsed() < bound,
-            "{phase}: {seen}: {} of the main region on disk {bound:?} into \
-             CRITICAL, {want} awaited",
-            byte_size::ByteSize(main_on_disk)
-        );
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!(
+                "{phase}: {seen}: {} of the main region on disk at CRITICAL, {want} awaited: \
+                 {why}",
+                byte_size::ByteSize(main_on_disk)
+            );
+        }
         std::thread::sleep(HOG_TICK);
         let _ = hog.fill_to_floor();
     }
@@ -1145,15 +1159,15 @@ pub(super) fn detach(authority: u64, process: u64, threads: &[u64], what: &str)
 /// asked again from where each success stopped until it reaches the range's
 /// end: memmgr makes a bounded part of a range resident per request. A reply
 /// pending at a chunk on disk is asked again after `ipc::PENDING_PAUSE_MS`,
-/// once swapd has restored the chunk, for at most [`PENDING_BOUND`] in all:
-/// swapd restores every chunk on disk a request posts. A success that stops
-/// where it started, or a range still pending past the bound, fails the
-/// phase.
+/// once swapd has restored the chunk: swapd restores every chunk on disk a
+/// request posts, and a reply that reaches further than every one before is a
+/// step of the wait ([`Progress`]). A success that stops where it started, or a
+/// range still pending once the wait is over, fails the phase.
 pub(super) fn make_resident(authority: u64, process: u64, va: u64, len: u64) -> u64
 {
     let end = va.saturating_add(len);
     let mut at = va;
-    let start = Instant::now();
+    let mut progress = Progress::start();
     loop
     {
         let req = IpcMessage::builder(procmgr_labels::MAKE_RESIDENT)
@@ -1165,12 +1179,16 @@ pub(super) fn make_resident(authority: u64, process: u64, va: u64, len: u64) -> 
         if reply.label == procmgr_errors::SUCCESS
             && reply.word(1) == memmgr_labels::RESIDENT_PENDING
         {
-            assert!(
-                start.elapsed() < PENDING_BOUND,
-                "{PHASE}: MAKE_RESIDENT from {at:#x} to {end:#x} still pending at {:#x} after \
-                 {PENDING_BOUND:?}: swapd did not restore the chunk on disk",
-                reply.word(0)
-            );
+            let _ = progress.nearing(end.saturating_sub(reply.word(0)));
+            progress.look();
+            if let Some(why) = progress.ended()
+            {
+                panic!(
+                    "{PHASE}: MAKE_RESIDENT from {at:#x} to {end:#x} still pending at {:#x}: \
+                     swapd did not restore the chunk on disk: {why}",
+                    reply.word(0)
+                );
+            }
             at = reply.word(0);
             std::thread::sleep(Duration::from_millis(ipc::PENDING_PAUSE_MS));
             continue;
@@ -1450,7 +1468,8 @@ fn swap_phase(caps: &Caps)
 
 /// Require the swap slots free at the baseline to hold what the phase must
 /// swap, so a swap partition too small for the machine's memory fails here,
-/// naming both, rather than as a wait that runs out at [`SWAP_BOUND`].
+/// naming both, rather than as a wait that ends with nothing swapped for
+/// [`SWAP_STALL`].
 ///
 /// While a swap service has registered slots, eviction at `LOW` runs only
 /// while the overcommit allowance the free slots give covers `promised` and a
@@ -1499,10 +1518,12 @@ pub(super) struct Baseline
 /// The phase's baseline, once the pool's pages in no account and the charge
 /// below svctest's node held unchanged for [`BASELINE_QUIET`]. At each read the
 /// identity holds, the store and the swapped total are empty, and memmgr's
-/// deferred list has settled.
+/// deferred list has settled. Less in no account and below svctest's node than
+/// before is a step of the wait ([`Progress`]): a child of an earlier phase
+/// gives its pages back.
 pub(super) fn phase_baseline(phase: &str) -> Baseline
 {
-    let start = Instant::now();
+    let mut progress = Progress::start().stalled_after(BASELINE_STALL);
     let mut last = baseline_read(phase);
     loop
     {
@@ -1512,16 +1533,17 @@ pub(super) fn phase_baseline(phase: &str) -> Baseline
         {
             return now;
         }
-        assert!(
-            start.elapsed() < BASELINE_BOUND,
-            "{phase}: baseline: the pages in no account ({} then {} bytes) or the charge below \
-             svctest's node ({} then {} bytes) changed in every {BASELINE_QUIET:?} for \
-             {BASELINE_BOUND:?}",
-            last.unaccounted,
-            now.unaccounted,
-            last.children,
-            now.children
-        );
+        let _ = progress.nearing(now.unaccounted.saturating_add(now.children));
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!(
+                "{phase}: baseline: the pages in no account ({} then {} bytes) or the charge \
+                 below svctest's node ({} then {} bytes) changed in every {BASELINE_QUIET:?}: \
+                 {why}",
+                last.unaccounted, now.unaccounted, last.children, now.children
+            );
+        }
         last = now;
     }
 }
@@ -1657,12 +1679,13 @@ fn read_before_hog(thread: u64, ready: &Ready)
 
 /// With the hog holding the level, wait until the fixture reports at least
 /// `want` pages of its main region swapped and memmgr's store and swapped
-/// total are nonzero. Only the main region's chunks are restored at
+/// total are nonzero, more of its pages swapped than before a step of the wait
+/// ([`Progress`]). Only the main region's chunks are restored at
 /// `CRITICAL` ([`critical_restore`]), and they must outnumber the restore
 /// headroom.
 pub(super) fn await_swapped(hog: &mut Hog, fixture: &mut Fixture, want: u64)
 {
-    let start = Instant::now();
+    let mut progress = Progress::start().stalled_after(SWAP_STALL);
     loop
     {
         let polled = Instant::now();
@@ -1686,15 +1709,17 @@ pub(super) fn await_swapped(hog: &mut Hog, fixture: &mut Fixture, want: u64)
             );
             return;
         }
-        assert!(
-            start.elapsed() < SWAP_BOUND,
-            "{PHASE}: after {SWAP_BOUND:?} at level {}, the fixture reports {swapped} pages \
-             of its main region swapped of the {want} awaited, memmgr's swapped total {} \
-             bytes and store {} bytes",
-            status.level,
-            status.swapped,
-            status.store
-        );
+        let _ = progress.nearing(want.saturating_sub(swapped));
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!(
+                "{PHASE}: at level {}, the fixture reports {swapped} pages of its main region \
+                 swapped of the {want} awaited, memmgr's swapped total {} bytes and store {} \
+                 bytes: {why}",
+                status.level, status.swapped, status.store
+            );
+        }
     }
 }
 
@@ -1957,13 +1982,14 @@ pub(super) fn settle_resident(authority: u64, phase: &str, baseline: Option<&Bas
 /// and, given a `baseline`, the pool's pages in no account
 /// ([`Pool::unaccounted`]) are not above the baseline's and the charge below
 /// svctest's node ([`children_charge`]) is back to it: no page the phase moved
-/// is lost, and the children it started hold none. Fails at once when memmgr
+/// is lost, and the children it started hold none. Less of all these left than
+/// before is a step of the wait ([`Progress`]). Fails at once when memmgr
 /// has stranded a run ([`Pool::stranded`]), whose pages never come back.
 /// `phase` names the phase in a panic. Returns the pages in no account then,
 /// in bytes.
 pub(super) fn settle(phase: &str, baseline: Option<&Baseline>) -> u64
 {
-    let start = Instant::now();
+    let mut progress = Progress::start();
     loop
     {
         crate::phases::memmgr::recheck_deferred();
@@ -1984,17 +2010,32 @@ pub(super) fn settle(phase: &str, baseline: Option<&Baseline>) -> u64
         {
             return unaccounted;
         }
-        if start.elapsed() >= SETTLE_BOUND
+        let left = unaccounted.map_or(u64::MAX, |unaccounted| {
+            let above = baseline.map_or(0, |b| {
+                unaccounted
+                    .saturating_sub(b.unaccounted)
+                    .saturating_add(children.saturating_sub(b.children))
+            });
+            status
+                .system_ram
+                .abs_diff(status.kernel_reserved.saturating_add(status.total))
+                .saturating_add(status.store)
+                .saturating_add(status.swapped)
+                .saturating_add(above)
+        });
+        let _ = progress.nearing(left);
+        progress.look();
+        if let Some(why) = progress.ended()
         {
             let expected = baseline.map_or_else(
                 || String::from("no baseline"),
                 |b| format!("{} and {} bytes", b.unaccounted, b.children),
             );
             panic!(
-                "{phase}: {SETTLE_BOUND:?} into the settle: identity {} (ram \
+                "{phase}: the memory it moved did not settle: identity {} (ram \
                  {} reserved {} total {}), store {} bytes, swapped {} bytes, bytes in no account \
                  {unaccounted:?} (free {} deferred {} metadata {} held {}) and charged below \
-                 svctest's node {children}, against {expected} at the start",
+                 svctest's node {children}, against {expected} at the start: {why}",
                 status.identity(),
                 status.system_ram,
                 status.kernel_reserved,

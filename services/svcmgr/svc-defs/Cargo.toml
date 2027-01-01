@@ -11,6 +11,8 @@ publish.workspace = true
 # `ipc::MAX_PATH_LEN` bounds the `subtree:<path>` value, and
 # `ipc::svcmgr_labels::NAME_MAX` the service and `provides` names.
 ipc = { path = "../../../shared/ipc" }
+# The rule for a file operation a system sleep held (`file_ops`).
+held-disk = { path = "../../../shared/held-disk" }
 namespace-protocol = { path = "../../../shared/namespace-protocol" }
 # `objsig::name_is_canonical` and `ipc::procmgr_labels::CREATE_NAME_MAX` bound
 # the `binary` value: svcmgr names the binary to procmgr by it.

@@ -4,12 +4,13 @@
 // core/kernel/src/arch/x86_64/timer.rs
 
 //! x86-64 preemption timer: TSC-deadline mode where the CPU advertises it
-//! (CPUID.01H:ECX[24]), otherwise the periodic local APIC timer.
+//! (CPUID.01H:ECX[24]), otherwise the local APIC timer, periodic while the CPU's
+//! tick runs and one-shot while it is stopped.
 //!
 //! The mode is decided once on the BSP during [`init`] and mirrored by every
 //! AP. TSC-deadline is classified Opportunistic by
 //! [platform-requirements.md](../../../../../docs/platform-requirements.md):
-//! the periodic fallback stays because the QEMU TCG emulator used for
+//! the fallback stays because the QEMU TCG emulator used for
 //! continuous integration does not expose the CPUID bit. Neither mode
 //! requires x2APIC — the LVT mode bits exist in both xAPIC and x2APIC
 //! register layouts, and the shared `apic_write` accessor abstracts them.
@@ -32,26 +33,29 @@
 //! implausible rate (an undecoded port 0x61 reads all ones and ends it at
 //! once), counts as no working 8254.
 //!
-//! The local-APIC timer's rate, which only the periodic tick uses, is measured
+//! The local-APIC timer's rate, which only the fallback uses, is measured
 //! against the TSC once the TSC rate is known, whatever its source: the timer
 //! runs at divide-by-16 from `0xFFFF_FFFF` over a 10 ms TSC window. Which clock
 //! feeds the APIC timer differs by platform and is not enumerable, so it is
 //! never taken from the crystal.
 //!
 //! # Timer ISR
-//! The ISR re-arms the deadline (TSC-deadline mode only; periodic mode
-//! reloads in hardware), records the tick if it came a period or more late
+//! The ISR re-arms the deadline a period on (TSC-deadline mode only; periodic
+//! mode reloads in hardware, and a one-shot count that ran out leaves the timer
+//! to the tick's end), records the tick if it came a period or more late
 //! (`sched::late_tick`), sends EOI, runs the I/O APIC's stuck-entry check
 //! (`ioapic::check_stuck_entries`), and invokes the scheduler tick for
 //! preemption.
 //!
-//! Every CPU takes the tick at the period [`init`] sets, idle or not, for as
-//! long as it runs. The stuck-entry check depends on that: it is the only
-//! recovery of a level-triggered line whose Remote IRR stays set, and it runs
-//! only from this ISR, on the CPU the line is routed to (`ioapic` module doc
-//! § Stuck entries). A change that stops a CPU's tick, such as a tickless
-//! idle, keeps the check running on every CPU that owns a level line. The monotonic tick counter is derived from the TSC (see
-//! [`current_tick`]) so that sleep deadlines stay phase-locked with
+//! A CPU that runs a thread takes the tick at the period [`init`] sets. An idle
+//! CPU stops its tick ([`stop_tick`]) until its timer has work, and the dispatch
+//! that ends the idle starts it again ([`restart_tick`]), as `sched::idle_tick`
+//! decides. The stuck-entry check is work of that kind: it is the only recovery
+//! of a level-triggered line whose Remote IRR stays set, and it runs only from
+//! this ISR, on the CPU the line is routed to (`ioapic` module doc § Stuck
+//! entries), so a CPU that owns a level line has its timer interrupt at the
+//! check's due time ([`own_work_due`]). The monotonic tick counter is derived from
+//! the TSC (see [`current_tick`]) so that sleep deadlines stay phase-locked with
 //! userspace `Instant::now()` across host preemption windows.
 //!
 //! # Clock
@@ -565,24 +569,10 @@ pub unsafe fn init(period_us: u64)
         let tps = unsafe { measure_apic_timer(tsc_hz) };
         APIC_TICKS_PER_SEC.store(tps, Ordering::Relaxed);
 
-        // Compute initial count for the requested period.
-        // Formula: initial_count = tps * period_us / 1_000_000. `tps` was
-        // measured with DIVIDE_BY_16 already applied, so no further division
-        // by the divide ratio is needed.
-        let initial_count = (tps.saturating_mul(period_us) / 1_000_000).max(1);
-
-        // Configure APIC timer: periodic mode, vector TIMER_VECTOR.
-        #[expect(
-            clippy::multiple_unsafe_ops_per_block,
-            reason = "every access is to a register of this CPU's local APIC timer, at a constant \
-                      offset"
-        )]
         // SAFETY: APIC registers are valid; single-threaded init context.
-        unsafe {
-            apic_write(APIC_TIMER_DIVIDE, DIVIDE_BY_16);
-            apic_write(APIC_LVT_TIMER, LVT_TIMER_PERIODIC | TIMER_VECTOR as u32);
-            apic_write(APIC_TIMER_INITIAL, initial_count as u32);
-        }
+        unsafe { apic_write(APIC_TIMER_DIVIDE, DIVIDE_BY_16) };
+        // SAFETY: as above, with the divide ratio set.
+        unsafe { start_periodic(tps, period_us) };
         crate::kprintln!(warn: "timer: periodic APIC mode, {tps} Hz");
     }
 
@@ -596,6 +586,22 @@ pub unsafe fn init(period_us: u64)
 /// No-op test stub: timer hardware cannot be accessed in host unit tests.
 #[cfg(test)]
 pub unsafe fn init(_period_us: u64) {}
+
+/// Start this CPU's local APIC timer in periodic mode, an interrupt every
+/// `period_us` from now, at `tps` timer ticks a second. `tps` is measured at
+/// divide-by-16, so the count needs no further division.
+///
+/// # Safety
+/// Ring 0, with this CPU's local APIC enabled and its timer's divide ratio 16.
+#[cfg(not(test))]
+unsafe fn start_periodic(tps: u64, period_us: u64)
+{
+    let count = (tps.saturating_mul(period_us) / 1_000_000).max(1);
+    // SAFETY: this CPU's APIC registers are valid (contract).
+    unsafe { apic_write(APIC_LVT_TIMER, LVT_TIMER_PERIODIC | TIMER_VECTOR as u32) };
+    // SAFETY: as above; the write starts the count.
+    unsafe { apic_write(APIC_TIMER_INITIAL, count as u32) };
+}
 
 /// Initialise the preemption timer on an AP, mirroring the BSP's mode.
 ///
@@ -639,19 +645,11 @@ pub unsafe fn init_ap(period_us: u64)
         // practice since APs start after BSP completes Phase 5.
         return;
     }
-    let initial_count = (tps.saturating_mul(period_us) / 1_000_000).max(1);
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "every access is to a register of this CPU's local APIC timer, at a constant \
-                  offset"
-    )]
     // SAFETY: APIC MMIO registers are valid (LAPIC software-enabled, caller's
     // contract).
-    unsafe {
-        apic_write(APIC_TIMER_DIVIDE, DIVIDE_BY_16);
-        apic_write(APIC_LVT_TIMER, LVT_TIMER_PERIODIC | TIMER_VECTOR as u32);
-        apic_write(APIC_TIMER_INITIAL, initial_count as u32);
-    }
+    unsafe { apic_write(APIC_TIMER_DIVIDE, DIVIDE_BY_16) };
+    // SAFETY: as above, with the divide ratio set.
+    unsafe { start_periodic(tps, period_us) };
     // SAFETY: IDT and timer ISR are initialized, so enabling interrupts is
     // safe as the timer handler is registered.
     unsafe {
@@ -686,6 +684,77 @@ pub unsafe fn stop_this_cpu()
         // SAFETY: as for the LVT write; a zero count stops the timer.
         unsafe { apic_write(APIC_TIMER_INITIAL, 0) };
     }
+}
+
+/// Make this CPU's next timer interrupt come at clock `due` instead of at the next
+/// tick, which its idle tick asks for (`sched::idle_tick`). A value the clock has
+/// passed raises the interrupt at once.
+///
+/// In TSC-deadline mode one write of the deadline. The periodic timer changes to
+/// one-shot mode with the count to `due`: once that count has run out it raises
+/// nothing more, so the interrupt's tick stops the timer again or restarts it.
+///
+/// # Safety
+/// Ring 0 on a CPU whose timer runs, with interrupts disabled.
+#[cfg(not(test))]
+pub unsafe fn stop_tick(due: u64)
+{
+    if TSC_DEADLINE_MODE.load(Ordering::Relaxed)
+    {
+        // SAFETY: ring 0; the mode was established by init()/init_ap() on this
+        // core, and an unchanged LVT needs no fence.
+        unsafe { cpu::write_msr(IA32_TSC_DEADLINE, CLOCK.counter_at(due)) };
+        return;
+    }
+    let count = timer_rate::one_shot_count(
+        due.saturating_sub(clock_now()),
+        APIC_TICKS_PER_SEC.load(Ordering::Relaxed),
+        tsc_hz(),
+    );
+    // One-shot is the entry without a mode bit.
+    // SAFETY: this CPU's APIC registers are valid (contract).
+    unsafe { apic_write(APIC_LVT_TIMER, TIMER_VECTOR as u32) };
+    // SAFETY: as above; the write starts the count.
+    unsafe { apic_write(APIC_TIMER_INITIAL, count) };
+}
+
+/// Start this CPU's tick again after [`stop_tick`], a period from now, and return
+/// the clock now and the one at which the tick is due. A timer interrupt the local
+/// APIC has accepted already is still taken, as a tick that comes early.
+///
+/// # Safety
+/// As [`stop_tick`].
+#[cfg(not(test))]
+pub unsafe fn restart_tick() -> (u64, u64)
+{
+    let now = clock_now();
+    let next = now.wrapping_add(PERIOD_TSC_TICKS.load(Ordering::Relaxed));
+    if TSC_DEADLINE_MODE.load(Ordering::Relaxed)
+    {
+        // SAFETY: as in stop_tick.
+        unsafe { cpu::write_msr(IA32_TSC_DEADLINE, CLOCK.counter_at(next)) };
+    }
+    else
+    {
+        // SAFETY: ring 0, the local APIC enabled and the divide ratio set by
+        // init()/init_ap() on this core.
+        unsafe {
+            start_periodic(
+                APIC_TICKS_PER_SEC.load(Ordering::Relaxed),
+                crate::sched::TICK_PERIOD_US,
+            );
+        }
+    }
+    (now, next)
+}
+
+/// The clock from which this CPU's timer interrupt next has work of the
+/// architecture's own: the I/O APIC's stuck-entry check, on a CPU with a level
+/// line, else never (`u64::MAX`).
+#[cfg(not(test))]
+pub fn own_work_due() -> u64
+{
+    super::ioapic::check_due()
 }
 
 /// Busy-wait for approximately `us` microseconds using the TSC.
@@ -728,7 +797,8 @@ pub fn delay_us(_us: u64) {}
 ///
 /// Reads the clock once. In TSC-deadline mode, re-arms the (one-shot) deadline
 /// first, a period from that read; periodic mode reloads in hardware, and the
-/// next tick is due a period from the read. Then records the tick's lateness
+/// next tick is due a period from the read; a one-shot count that ran out
+/// (`stop_tick`) is started again by `timer_tick`. Then records the tick's lateness
 /// against the deadline the previous tick armed (`sched::late_tick::on_tick`),
 /// sends EOI, runs the I/O APIC's stuck-entry check, and calls the scheduler
 /// tick, which may preempt the current thread. Both the re-arm and the EOI must
@@ -755,7 +825,7 @@ pub fn timer_isr(user_pc: Option<u64>)
     // away) to avoid masking the APIC.
     interrupts::eoi();
     // Before the scheduler tick, which may switch away.
-    super::ioapic::check_stuck_entries();
+    super::ioapic::check_stuck_entries(now, period);
     // SAFETY: called from interrupt handler on a valid kernel stack.
     unsafe {
         crate::sched::timer_tick(times);
@@ -825,7 +895,26 @@ pub fn tick_at(_clock: u64) -> u64
     0
 }
 
-/// Return the timer interrupt rate (interrupts per second, matching `current_tick()`).
+/// The first clock value in tick `tick`: [`tick_at`]'s inverse, rounded up, so a
+/// timer armed for it interrupts in that tick and not at the end of the one before.
+#[cfg(not(test))]
+pub fn clock_at_tick(tick: u64) -> u64
+{
+    clock_at_us(clock::us_of_tick(
+        tick,
+        INTERRUPT_RATE.load(Ordering::Relaxed),
+    ))
+}
+
+/// The first clock value `us` microseconds after calibration: [`us_at`]'s
+/// inverse, rounded up.
+#[cfg(not(test))]
+pub fn clock_at_us(us: u64) -> u64
+{
+    counts_of(us, TSC_PER_US.load(Ordering::Relaxed))
+}
+
+/// Return the timer interrupt rate (ticks per second, matching `current_tick()`).
 pub fn ticks_per_second() -> u64
 {
     INTERRUPT_RATE.load(Ordering::Relaxed)
@@ -874,6 +963,14 @@ pub fn us_at(clock: u64) -> Option<u64>
 pub fn us_of(ticks: u64, rate: u64) -> Option<u64>
 {
     ticks.checked_div(rate)
+}
+
+/// The least number of TSC ticks that [`us_of`] converts to `us` microseconds at
+/// `rate` ticks a microsecond.
+#[inline]
+pub fn counts_of(us: u64, rate: u64) -> u64
+{
+    us.saturating_mul(rate)
 }
 
 /// The rate the clock's host tests run at, in [`us_of`]'s unit: a 3 GHz TSC.

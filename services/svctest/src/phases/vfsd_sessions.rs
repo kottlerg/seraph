@@ -125,7 +125,7 @@ use ipc::{memmgr_labels, procmgr_errors, procmgr_labels};
 use namespace_protocol::{NamespaceRights, NsError, forward_rights_word, rights};
 
 use super::fs_sessions::{charge_handle, sub_node};
-use super::memmgr::{deferred_bytes, recheck_deferred, settled_deferred_bytes};
+use super::memmgr::{await_deferred_at_least, recheck_deferred, settled_deferred_bytes};
 use super::node_handle::{expect, handle_of, node_usage, notification};
 use super::progress::Progress;
 use super::unmount::{
@@ -496,6 +496,16 @@ pub(super) fn path_root(
     (want == vfsd_errors::SUCCESS).then(|| root_of(&reply, &what))
 }
 
+/// The `PATH_ROOT` of `session` at `path` with every right.
+pub(super) fn path_root_request(session: &Session, path: &str) -> Box<IpcMessage>
+{
+    Box::new(minter_message(&MinterRequest::PathRoot {
+        session: session.id,
+        rights: ALL,
+        path: RootPath::new(path.as_bytes()).unwrap_or_else(|| panic!("{path}: no root path")),
+    }))
+}
+
 /// The root of `owner`'s directory on `session`, asserting `OWNER_ROOT`
 /// replies `want`.
 fn owner_root(minter: u64, session: &Session, owner: OwnerId, want: u64) -> Option<u64>
@@ -557,23 +567,12 @@ fn answered(cap: u64, bound_ms: u32) -> bool
 /// Call `look` until what it reads is 0: how far a count is from the one a
 /// phase waits for, which vfsd's reaper, the drivers and memmgr move without
 /// logging it. A look nearer to it than every one before is a step of the wait
-/// ([`Progress`]); once none comes, panic with `left`.
-fn await_nearing(mut look: impl FnMut() -> u64, left: &str)
+/// ([`Progress::until_none`]); once none comes, panic with `left`.
+fn await_nearing(look: impl FnMut() -> u64, left: &str)
 {
-    let mut nearest = u64::MAX;
     Progress::start()
-        .until(LOOK_INTERVAL, |progress| {
-            let apart = look();
-            if apart < nearest
-            {
-                nearest = apart;
-                progress.step();
-            }
-            (apart == 0).then_some(())
-        })
-        .unwrap_or_else(|why| {
-            panic!("{left}; {nearest} from the count awaited at the nearest: {why}")
-        });
+        .until_none(LOOK_INTERVAL, look)
+        .unwrap_or_else(|why| panic!("{left}; {why}"));
 }
 
 /// Wait until the node `node` holds `pages` pages, or panic with `left`, what
@@ -967,23 +966,14 @@ fn hold_endpoint(endpoint: u64, what: &str)
         .unwrap_or_else(|e| panic!("{what}: binding this thread's upcall class failed ({e})"));
 }
 
-/// Wait until memmgr defers at least `floor` bytes: until vfsd's reaper has
-/// released the run of the endpoint [`driver_caps_phase`] holds, which memmgr
-/// then finds reachable.
-fn await_deferred(floor: u64, phase: &str)
-{
-    await_nearing(
-        || floor.saturating_sub(deferred_bytes()),
-        &format!("{phase}: memmgr never deferred the {floor} bytes of a held run"),
-    );
-}
-
 /// Assert that the pages of the ended `session` leave its node once this thread
 /// lets go of the endpoint it holds, of which `run` pages stay charged until
 /// then, and that the filesystem session's page leaves `fs_node`.
 fn assert_pages_settle(session: &Session, fs_node: u64, run: u64, held_floor: u64, phase: &str)
 {
-    await_deferred(held_floor, phase);
+    // Until vfsd's reaper has released the run of the endpoint, which memmgr then
+    // finds reachable.
+    await_deferred_at_least(held_floor, phase);
     assert_eq!(
         node_usage(session.node, phase).2,
         run,

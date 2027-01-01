@@ -1231,7 +1231,7 @@ Options:
           The configuration to capture
 
           Possible values:
-          - x86-default:         q35 as the tree boots it
+          - x86-default:         q35 as `run --suspend` boots it, with S3 offered
           - x86-rootport:        q35 with an empty PCI Express root port (`pcie-root-port,id=rp0,chassis=1,addr=0x1c`)
           - x86-rootport-native: `x86-rootport` with ACPI PCI hotplug off (`-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off`), so the firmware grants native hotplug
           - riscv64-rootport:    riscv64 `virt` with an empty PCI Express root port (`pcie-root-port,id=rp0,chassis=1`)

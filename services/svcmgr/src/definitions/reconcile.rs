@@ -99,11 +99,11 @@ pub struct ShutdownActuator
 {
     /// The actuator's slot in [`ServiceTable::services`].
     pub slot: usize,
-    /// The badge of the `provides` entry `<name>` names (a client-kind entry carrying a right),
-    /// which svcmgr stamps on the SEND it derives from the actuator's own endpoint to call
-    /// the shutdown request. Derived from the endpoint, not resolved by name
-    /// from the registry, whose entry for the name may be another
-    /// publisher's.
+    /// The badge of the `provides` entry `<name>` names (a client-kind entry
+    /// carrying the shutdown right), which svcmgr stamps on the SEND it derives
+    /// from the actuator's own endpoint to call the shutdown request.
+    /// Derived from the endpoint, not resolved by name from the registry, whose
+    /// entry for the name may be another publisher's.
     pub badge: u64,
 }
 

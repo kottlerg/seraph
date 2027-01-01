@@ -47,7 +47,7 @@ permissions:
 
 jobs:
   kani:
-    # Every crate, one job per crate or shard, at most four side by side
+    # Every crate, one job per crate or shard, at most two side by side
     # (.github/workflows/kani.yml). A job whose pass a run of this repository
     # stored is not run again unless the dispatch's kani-prove-all asks;
     # reading the stored passes needs `actions: read`.

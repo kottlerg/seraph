@@ -30,6 +30,10 @@
 //! nothing would end, is refused `NO_WAKE_SOURCE` once the devices are down,
 //! and they are brought back. One with a button would sleep until it is pressed,
 //! which the `shutdown` case does.
+//!
+//! Once pwrmgr has answered, nothing is asserted before the drivers devmgr
+//! withdrew serve again: without the serial driver a failure's message reaches
+//! no console.
 
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -39,7 +43,7 @@ use ipc::{IpcMessage, blk_errors, blk_labels, pwrmgr_errors, pwrmgr_labels};
 use ipc::{rtc_errors, rtc_labels};
 
 use super::devmgr_sleep::{
-    Before, FileLoad, assert_none_crashed, assert_serves, drivers_running, kept, live,
+    Before, FileLoad, assert_none_crashed, assert_serves, await_back, drivers_running, kept, live,
     served_before,
 };
 use super::process_kill::IOMMU_NAME;
@@ -295,8 +299,10 @@ fn refused_without_a_source(caps: &Caps)
     let before = served_before(caps);
     let drivers = drivers_running(caps.debug_authority);
     let since = logd_newest_seq(caps.logd_query);
+    let status = suspend(caps.pwrmgr_suspend, 0);
+    await_back(&before);
     assert_eq!(
-        suspend(caps.pwrmgr_suspend, 0),
+        status,
         pwrmgr_errors::NO_WAKE_SOURCE,
         "{PHASE}: a sleep that nothing would end"
     );
@@ -318,6 +324,7 @@ fn sleep_phase(caps: &Caps)
     let other = second(caps);
     let (clock, day) = (Instant::now(), time_of_day(rtc));
     let status = suspend(caps.pwrmgr_suspend, DELAY_MS);
+    await_back(&before);
     let (awake, passed) = (clock.elapsed(), time_of_day(rtc).saturating_sub(day));
     let other = other
         .join()

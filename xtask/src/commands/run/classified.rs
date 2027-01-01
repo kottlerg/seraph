@@ -303,7 +303,8 @@ fn run_waves(
     let mut dispatched: u32 = 0;
     while dispatched < total_runs
     {
-        let wave_size = std::cmp::min(args.parallel, total_runs.saturating_sub(dispatched));
+        let interrupted = crate::term::signal::interrupted;
+        let wave_size = next_wave(interrupted, dispatched, total_runs, args.parallel)?;
         let mut handles: Vec<JoinHandle<Result<RunOutcome>>> =
             Vec::with_capacity(wave_size as usize);
 
@@ -542,22 +543,25 @@ fn run_waves(
                     matched,
                 };
 
-                let mut kept_logs = Vec::new();
-                if let Some(dir) = &save_logs
-                {
-                    let saved = SavedRun {
-                        arch,
-                        cpus,
-                        accel,
-                        execution,
-                        run: run_id,
-                        clocksource: crate::host_lock::clocksource(),
-                        commit,
-                    };
-                    save_log(dir, &log_path, &saved, &outcome)?;
-                    kept_logs.push(dir.join(saved_log_name(&saved)));
-                }
-                kept_logs.extend(finalize_log(&workdir, &log_path, run_id, &outcome.status)?);
+                let kept_logs = record_then(&outcome, record_outcome, || {
+                    let mut kept = Vec::new();
+                    if let Some(dir) = &save_logs
+                    {
+                        let saved = SavedRun {
+                            arch,
+                            cpus,
+                            accel,
+                            execution,
+                            run: run_id,
+                            clocksource: crate::host_lock::clocksource(),
+                            commit,
+                        };
+                        save_log(dir, &log_path, &saved, &outcome)?;
+                        kept.push(dir.join(saved_log_name(&saved)));
+                    }
+                    kept.extend(finalize_log(&workdir, &log_path, run_id, &outcome.status)?);
+                    Ok(kept)
+                })?;
                 // Symbolized only for a run that keeps its log, after the log is
                 // in place, so the report can neither cost a discarded run nor
                 // lose a kept log.
@@ -576,9 +580,7 @@ fn run_waves(
             }));
         }
 
-        let wave = join_wave(handles)?;
-        wave.iter().for_each(record_outcome);
-        outcomes.extend(wave);
+        outcomes.extend(join_wave(handles)?);
         dispatched = dispatched.saturating_add(wave_size);
     }
 
@@ -599,6 +601,32 @@ fn run_waves(
         );
     }
     Ok(())
+}
+
+/// How many of the `runs` runs the wave after the `done` ones boots, at most
+/// `parallel`; an error once `interrupted` reports Ctrl+C, since each run that
+/// ended has an outcome of its own and nothing else ends the set.
+fn next_wave(interrupted: impl FnOnce() -> bool, done: u32, runs: u32, parallel: u32)
+-> Result<u32>
+{
+    if interrupted()
+    {
+        bail!("interrupted after {done} of {runs} runs");
+    }
+    Ok(parallel.min(runs.saturating_sub(done)))
+}
+
+/// `record` the outcome of a run, and only then `keep` its logs, which can
+/// fail: the outcome stands whatever becomes of them, or of another run of the
+/// wave.
+fn record_then<T>(
+    outcome: &RunOutcome,
+    record: impl FnOnce(&RunOutcome),
+    keep: impl FnOnce() -> Result<T>,
+) -> Result<T>
+{
+    record(outcome);
+    keep()
 }
 
 /// Add a run's outcome to the command's record.
@@ -2071,6 +2099,41 @@ mod tests
         assert_eq!(finished.load(Ordering::Acquire), 2);
         let ok: Vec<JoinHandle<Result<u32>>> = vec![thread::spawn(|| Ok(7))];
         assert_eq!(join_wave(ok).unwrap(), [7]);
+    }
+
+    // Defect caught: a failed run left out of the command's record because its
+    // log could not be kept, or because another run of its wave had an error.
+    #[test]
+    fn a_runs_outcome_is_recorded_before_its_logs_are_kept()
+    {
+        let outcome = RunOutcome {
+            run: 3,
+            slot: 0,
+            status: Status::Fail,
+            elapsed: Duration::ZERO,
+            matched: None,
+        };
+        let recorded = std::cell::RefCell::new(Vec::new());
+        let kept: Result<()> = record_then(
+            &outcome,
+            |o| recorded.borrow_mut().push((o.run, o.status.label())),
+            || {
+                assert_eq!(recorded.borrow().len(), 1);
+                bail!("no space left")
+            },
+        );
+        assert!(kept.is_err());
+        assert_eq!(*recorded.borrow(), [(3, "FAIL".to_owned())]);
+    }
+
+    // Defect caught: Ctrl+C ending one wave's QEMUs and the next wave starting.
+    #[test]
+    fn no_wave_starts_after_an_interrupt()
+    {
+        assert_eq!(next_wave(|| false, 2, 5, 2).unwrap(), 2);
+        assert_eq!(next_wave(|| false, 4, 5, 2).unwrap(), 1);
+        let err = next_wave(|| true, 2, 5, 2).unwrap_err();
+        assert_eq!(err.to_string(), "interrupted after 2 of 5 runs");
     }
 
     // Defect caught: a worker's error return between QEMU's spawn and its

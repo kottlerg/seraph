@@ -34,13 +34,19 @@ pub fn learn(phase_query: u64)
     let _ = SLEEPS.set(Sleeps::new(phase_query));
 }
 
+/// What sessiond knows of the device phases, and the clock its waits are
+/// counted on.
+pub fn clock() -> &'static Sleeps
+{
+    // Set at the start of `main`; until then no phase is known of.
+    SLEEPS.get_or_init(|| Sleeps::new(0))
+}
+
 /// The wait of a request that begins now and may last `ms`, a device phase not
 /// counted.
 pub fn wait(ms: u64) -> Wait<'static>
 {
-    // Set at the start of `main`; until then no phase is known of.
-    let sleeps = SLEEPS.get_or_init(|| Sleeps::new(0));
-    Wait::start(sleeps, Duration::from_millis(ms))
+    Wait::start(clock(), Duration::from_millis(ms))
 }
 
 /// Whether a file operation that failed with `e` may have failed for a held

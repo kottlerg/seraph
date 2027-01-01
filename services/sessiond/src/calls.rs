@@ -703,9 +703,9 @@ pub fn query_process(handle: u64) -> Option<(u64, u64)>
 }
 
 /// Send `DESTROY_PROCESS` on `handle`, retrying a call a stop of this thread
-/// interrupted.
+/// interrupted: whether procmgr answered it, upon which the process is gone.
 #[inline(never)]
-pub fn destroy_process(handle: u64)
+pub fn destroy_process(handle: u64) -> bool
 {
     let req = IpcMessage::new(procmgr_labels::DESTROY_PROCESS);
     loop
@@ -714,7 +714,7 @@ pub fn destroy_process(handle: u64)
         {
             Err(e) if e == SyscallError::Interrupted as i64 =>
             {}
-            Ok(_) | Err(_) => return,
+            answer => return answer.is_ok(),
         }
     }
 }

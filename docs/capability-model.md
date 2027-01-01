@@ -902,11 +902,12 @@ number of rights it defines:
 | a session's log endpoint (logd) | client (0); session minter (0); session service (0); session reader (0); crash report (0) | 5 | 0 |
 | vfsd | client (3: mount, seed, swap); session minter (0) | 2 | 3 |
 | viewd request | client (0); sessiond (0); leader resolver (1: start jobs); job (2: launch, leader); volume placer (1: add a volume) | 5 | 2 |
-| devmgr registry | client (7: registry query, drivers directory, shutdown device, bind, class, ACPI, sleep); class (2: the rights its class grants on the driver endpoint); device (0) | 3 | 6 |
+| devmgr registry | client (8: registry query, drivers directory, shutdown device, bind, class, ACPI, sleep, phase query); class (2: the rights its class grants on the driver endpoint); device (0) | 3 | 8 |
 | a kept driver's control endpoint | client (2: suspend, resume) | 1 | 2 |
 | virtio-blk's service and grant endpoints, and svctest's ramdisk | client, a partition or the whole disk (1: mount); region (0); the driver's own threads (0); grant (0) | 4 | 1 |
 | swapd | client (0); redirect (0) | 2 | 0 |
-| pwrmgr, acpid, crashd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |
+| pwrmgr | client (2: shutdown, suspend) | 1 | 2 |
+| acpid, crashd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |
 | serial's service endpoint, and its receive side (read alone) | client (2: write, read) | 1 | 2 |
 | timed | client (0) | 1 | 0 |
 

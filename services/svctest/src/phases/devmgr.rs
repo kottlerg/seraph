@@ -529,6 +529,37 @@ pub(crate) fn await_class(class: u64, what: &str) -> Result<u64, u64>
     }
 }
 
+/// How long a wait for devmgr's restart of a driver goes on with nothing logged:
+/// past the longest pause between devmgr's retries (32 s, `retry_delay_ms` in
+/// services/devmgr/firmware/src/restart.rs), its whole schedule (63 s) and a
+/// settle bound. A test wait bound.
+pub(super) const RETRY_STALL: Duration = Duration::from_secs(90);
+
+/// Wait until devmgr serves a driver at the ordinal `next` of the class SEND
+/// `class`, the restart of a `what` driver that died: the driver SEND. A query
+/// there waits for the dead driver's withdrawal and for a restart that is
+/// posted, and names the driver once the restart has settled. It answers
+/// `NO_DEVICE` when the withdrawal outlasts devmgr's `WITHDRAWAL_WAIT`, and
+/// between two retries of a restart whose read or create was refused
+/// (services/devmgr/docs/responsibilities.md § When a driver restarts), so that
+/// is asked again until the wait is over ([`Progress`]).
+pub(super) fn await_restarted(class: u64, next: u64, what: &str) -> u64
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    Progress::start()
+        .stalled_after(RETRY_STALL)
+        .until(Duration::from_millis(10), |_| {
+            // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+            match unsafe { ipc::query_device(class, next, ipc_buf) }
+            {
+                Ok(served) => Some(served),
+                Err(ipc::ClassCallError::Refused(ipc::devmgr_errors::NO_DEVICE)) => None,
+                Err(e) => panic!("{what}: querying the restarted driver's ordinal {next} ({e:?})"),
+            }
+        })
+        .unwrap_or_else(|why| panic!("{what}: devmgr restarted no driver at ordinal {next}: {why}"))
+}
+
 /// `WATCH_CLASS` on the class SEND `class`: the watch, or devmgr's refusal
 /// label.
 fn watch_class(class: u64) -> Result<ipc::ClassWatch, u64>
@@ -991,12 +1022,9 @@ fn assert_holds_returned(memmgr: u64, free_before: u64)
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let margin = (ipc::test_fault_labels::HOLD_BYTES / 2) as u64;
     let mut free_after = 0;
-    let returned = Progress::start().until(Duration::from_millis(10), |_| {
+    let returned = Progress::start().until_none(Duration::from_millis(10), || {
         free_after = free_bytes(memmgr, ipc_buf);
-        let enough = free_after
-            .checked_add(margin)
-            .expect("devmgr_on_demand_bind: free_after + margin overflowed");
-        (enough >= free_before).then_some(())
+        free_before.saturating_sub(free_after.saturating_add(margin))
     });
     if let Err(why) = returned
     {

@@ -65,12 +65,13 @@
 
 use std::cell::RefCell;
 use std::os::seraph::{current_ipc_buf, startup_info};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use ipc::blk_region::{self, Mapped, Seen, Withdrawal};
 use ipc::{IpcMessage, blk_errors, blk_labels};
+use syscall_abi::{CAP_INFO_THREAD_UPCALL, THREAD_UPCALL_IN_CALL};
 
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
@@ -133,9 +134,6 @@ const MANY_GRANTS: usize = 20;
 
 /// Reads of one grant [`backlog_of_one_grant`] queues, each on a thread.
 const BACKLOG_READS: usize = 16;
-
-/// How long [`behind_backlog`] gives a thread about to send to have sent.
-const QUEUE_WAIT: Duration = Duration::from_millis(20);
 
 /// The process name of a virtio-blk driver: its install path, which devmgr
 /// creates it with as its `argv[0]`.
@@ -1612,10 +1610,10 @@ fn attached_drivers(authority: u64) -> Vec<(u64, Vec<u64>)>
 /// `service` are suspended; let them run on, and return each read's reply
 /// label, `None` for a call that ended with none.
 ///
-/// A thread counts itself in just before its call, and no query says that the
-/// call is queued, so each step also waits [`QUEUE_WAIT`]. A read queued later
-/// than that is served after the probe's request, as the driver may serve any
-/// of them.
+/// Each thread's Thread cap tells when its request is queued: with the drivers
+/// stopped, a thread blocked in its call ([`THREAD_UPCALL_IN_CALL`]) waits on
+/// the endpoint. So `probe`'s request is let go once every read is queued, and
+/// the drivers once it is too.
 ///
 /// Every thread exists before the drivers stop, so none is started while the
 /// disk answers nothing.
@@ -1627,39 +1625,43 @@ fn behind_backlog(
 ) -> Vec<Option<u64>>
 {
     let (read_gate, probe_gate) = (AtomicBool::new(false), AtomicBool::new(false));
-    let waiting = AtomicUsize::new(0);
-    let sending = AtomicUsize::new(0);
-    let pass = |gate: &AtomicBool| {
-        waiting.fetch_add(1, Ordering::Release);
+    // Give the thread's cap out, and wait to be let go.
+    let pass = |gate: &AtomicBool, cap: &mpsc::Sender<u64>| {
+        let _ = cap.send(std::os::seraph::thread::current_thread_cap());
         while !gate.load(Ordering::Acquire)
         {
             std::thread::sleep(Duration::from_millis(1));
         }
-        sending.fetch_add(1, Ordering::Release);
     };
-    let reach = |count: &AtomicUsize, want: usize| {
+    let await_queued = |threads: &[u64]| {
         let start = Instant::now();
-        while count.load(Ordering::Acquire) < want
+        while !threads.iter().all(|&thread| {
+            syscall::cap_info(thread, CAP_INFO_THREAD_UPCALL)
+                .is_ok_and(|flags| flags & THREAD_UPCALL_IN_CALL != 0)
+        })
         {
             assert!(
                 start.elapsed() < THREAD_WAIT,
-                "blk_regions: the backlog's threads did not start"
+                "blk_regions: the backlog's requests were not queued"
             );
             std::thread::sleep(Duration::from_millis(1));
         }
     };
+    let (read_caps, reading) = mpsc::channel();
+    let (probe_cap, probed) = mpsc::channel();
     std::thread::scope(|scope| {
         let (pass, read_gate, probe_gate) = (&pass, &read_gate, &probe_gate);
         let readers: Vec<_> = (0..BACKLOG_READS)
             .map(|slot| {
                 let offset = u64::try_from(slot.saturating_mul(block)).expect("an offset fits");
+                let cap = read_caps.clone();
                 scope.spawn(move || {
                     let msg = IpcMessage::builder(blk_labels::BLK_READ_REGION)
                         .word(0, 0)
                         .word(1, 1)
                         .word(2, offset)
                         .build();
-                    pass(read_gate);
+                    pass(read_gate, &cap);
                     // SAFETY: `current_ipc_buf` is this thread's registered
                     // IPC buffer page.
                     unsafe { ipc::ipc_call(reads.cap, &msg, current_ipc_buf()) }
@@ -1669,18 +1671,21 @@ fn behind_backlog(
             })
             .collect();
         let probing = scope.spawn(move || {
-            pass(probe_gate);
+            pass(probe_gate, &probe_cap);
             probe();
         });
-        reach(&waiting, BACKLOG_READS.saturating_add(1));
+        let started = |caps: &mpsc::Receiver<u64>| {
+            caps.recv_timeout(THREAD_WAIT)
+                .unwrap_or_else(|_| panic!("blk_regions: the backlog's threads did not start"))
+        };
+        let reading: Vec<u64> = (0..BACKLOG_READS).map(|_| started(&reading)).collect();
+        let probed = started(&probed);
 
         let held = Suspended::new(service, "blk_regions: virtio-blk");
         read_gate.store(true, Ordering::Release);
-        reach(&sending, BACKLOG_READS);
-        std::thread::sleep(QUEUE_WAIT);
+        await_queued(&reading);
         probe_gate.store(true, Ordering::Release);
-        reach(&sending, BACKLOG_READS.saturating_add(1));
-        std::thread::sleep(QUEUE_WAIT);
+        await_queued(&[probed]);
         drop(held);
 
         probing

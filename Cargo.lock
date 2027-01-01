@@ -1239,6 +1239,7 @@ name = "sessiond-table"
 version = "0.1.8"
 dependencies = [
  "crypto",
+ "held-disk",
 ]
 
 [[package]]

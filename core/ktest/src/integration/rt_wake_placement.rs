@@ -21,27 +21,43 @@
 //! Needs 4 CPUs and the `SchedControl` cap (skips otherwise). The harness, at
 //! the harness's `INIT_PRIORITY` (30), pins itself to CPU 0. Spinners that
 //! yield in a loop are pinned to CPU 1 and CPU 3 at [`WORKER_PRIORITY`], and
-//! to CPU 2 at the floor (fair) level. A worker at [`WORKER_PRIORITY`] runs on
-//! CPU 1 beside its spinner, clears its affinity, and parks; the harness, on
-//! CPU 0, wakes it. Every CPU runs a thread, so every load reads alike, and
-//! only CPU 2 runs a level the worker outranks. The worker records the CPU it
-//! wakes on, pins itself back to CPU 1, and parks again, for [`ROUNDS`]
-//! rounds.
+//! to CPU 2 at the floor (fair) level. A worker at [`WORKER_PRIORITY`], pinned
+//! to CPU 1 beside its spinner, parks there; the harness, on CPU 0, clears the
+//! parked worker's affinity and wakes it. Every CPU runs a thread, so every load
+//! reads alike, and only CPU 2 runs a level the worker outranks. The harness
+//! then pins the worker back to CPU 1, where it reports and parks again, for
+//! [`ROUNDS`] rounds.
+//!
+//! The harness judges the CPU the wake linked the worker on, not one the
+//! worker reads once it runs, which a later move can change. It reads the
+//! worker's CPU and pull count (`CAP_INFO_THREAD_PLACEMENT`) around the send,
+//! before it pins the worker back: with no pull between the reads, the CPU is
+//! the wake's. Two moves are kept out of the round:
+//!
+//! - The worker stays pinned until it is parked, and the harness pins it back
+//!   once it has read where the wake linked it. Unpinned before its park, it
+//!   stands beside a spinner of its own level, from where CPU 1's RT push can
+//!   take it to CPU 0 while the harness blocks.
+//! - The harness waits until the worker reads as blocked in its wait
+//!   ([`spawn::wait_until_in_syscall`]), its switch off CPU 1 done. The send
+//!   then always finds it parked, and the save-window pin never keeps it on
+//!   CPU 1.
 //!
 //! ## Pass criterion
 //!
-//! Of the rounds whose wake left CPU 1 (a round whose send beat the park stays
-//! there), none lands on CPU 0 or CPU 3, which run a level at or above the
-//! worker's: at 4 CPUs each lands on CPU 2, and above 4 on CPU 2 or an idle
-//! CPU. At least half the rounds leave CPU 1.
-
-use core::sync::atomic::{AtomicU32, Ordering};
+//! No judged wake lands on CPU 0, CPU 1 or CPU 3, which run a level at or above
+//! the worker's: at 4 CPUs each lands on CPU 2, and above 4 on CPU 2 or an idle
+//! CPU. A round whose worker was pulled between the reads is not judged; at
+//! least half the rounds are.
 
 use syscall::{
-    cap_copy, cap_create_notification, cap_delete, notification_send, notification_wait,
-    notification_wait_timeout, system_info, thread_exit, thread_set_affinity, thread_yield,
+    cap_copy, cap_create_notification, cap_delete, cap_info_thread_placement, notification_send,
+    notification_wait, notification_wait_timeout, system_info, thread_exit, thread_set_affinity,
+    thread_yield,
 };
-use syscall_abi::SystemInfoType;
+use syscall_abi::{
+    SYS_NOTIFICATION_WAIT, SystemInfoType, THREAD_PLACEMENT_CPU, THREAD_PLACEMENT_PULLS,
+};
 
 use crate::{ChildStack, TestContext, TestResult, spawn};
 
@@ -68,39 +84,25 @@ const PEER_CPU: u32 = 3;
 /// `SYS_THREAD_SET_AFFINITY`'s value clearing a hard affinity.
 const AFFINITY_ANY: u32 = u32::MAX;
 
-/// Yields the harness or the worker takes to reach its pinned CPU.
+/// Yields the harness takes to reach its pinned CPU.
 const MAX_YIELDS: u32 = 64;
 
-/// 1 ms waits the harness gives the worker to park, and then to report a
-/// round; applied through [`crate::scaled_polls`].
+/// 1 ms polls the harness gives the worker to park, and then waits for its
+/// report of a round; applied through [`crate::scaled_polls`].
 const PARK_POLLS: u32 = 2_000;
 const REPORT_POLLS: u32 = 2_000;
-
-/// The round the worker is about to park for (1-based; 0 before the first).
-static PARKING: AtomicU32 = AtomicU32::new(0);
-
-/// The CPU the worker woke on in the last round it reported.
-static WOKE_ON: AtomicU32 = AtomicU32::new(u32::MAX);
-
-/// Syscall failures in the worker.
-static WORKER_ERRORS: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy)]
 struct WorkerArgs
 {
-    /// The worker's copy of its own Thread cap.
-    me: u64,
-    /// Its copy of `go` (wait).
+    /// The worker's copy of `go` (wait).
     go: u64,
     /// Its copy of `done` (notify).
     done: u64,
 }
 
-static WORKER_ARGS: spawn::ArgBlock<WorkerArgs, 1> = spawn::ArgBlock::new(WorkerArgs {
-    me: 0,
-    go: 0,
-    done: 0,
-});
+static WORKER_ARGS: spawn::ArgBlock<WorkerArgs, 1> =
+    spawn::ArgBlock::new(WorkerArgs { go: 0, done: 0 });
 
 /// Stacks: the worker on 0, the spinners of CPU 1, 2 and 3 after it.
 static mut STACKS: [ChildStack; 4] = [const { ChildStack::ZERO }; 4];
@@ -222,9 +224,6 @@ fn rounds(
         start(spinner, spinner_entry, slot.saturating_add(1), 0, cpu)?;
     }
 
-    PARKING.store(0, Ordering::Release);
-    WOKE_ON.store(u32::MAX, Ordering::Release);
-    WORKER_ERRORS.store(0, Ordering::Release);
     let _ = notification_wait_timeout(go, 1);
     let _ = notification_wait_timeout(done, 1);
     let worker = worker
@@ -232,8 +231,6 @@ fn rounds(
         .ok_or("rt_wake_placement: no worker slot")?;
     *worker = spawn::new_child_at(ctx, ctx.sched_control_cap, WORKER_PRIORITY, 0)
         .map_err(|_| "rt_wake_placement: spawn worker failed")?;
-    let me = cap_copy(worker.th, worker.cs, syscall_abi::RIGHTS_THREAD_CONTROL)
-        .map_err(|_| "rt_wake_placement: cap_copy thread failed")?;
     let worker_go = cap_copy(go, worker.cs, syscall_abi::RIGHTS_NTF_WAIT)
         .map_err(|_| "rt_wake_placement: cap_copy go failed")?;
     let worker_done = cap_copy(done, worker.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
@@ -244,7 +241,6 @@ fn rounds(
         WORKER_ARGS.publish(
             0,
             WorkerArgs {
-                me,
                 go: worker_go,
                 done: worker_done,
             },
@@ -253,95 +249,95 @@ fn rounds(
     start(worker, worker_entry, 0, arg, HOME_CPU)?;
 
     let mut placed = 0u32;
-    for round in 1..=ROUNDS
+    for _ in 0..ROUNDS
     {
-        await_park(done, round)?;
-        notification_send(go, 1).map_err(|_| "rt_wake_placement: send go failed")?;
-        let mut reported = false;
-        for _ in 0..crate::scaled_polls(REPORT_POLLS)
-        {
-            if notification_wait_timeout(done, 1).is_ok_and(|bits| bits != 0)
-            {
-                reported = true;
-                break;
-            }
-        }
-        if !reported
-        {
-            return Err("rt_wake_placement: the worker never reported its wake");
-        }
-        let woke_on = WOKE_ON.load(Ordering::Acquire);
-        if woke_on == HOME_CPU
+        spawn::wait_until_in_syscall(
+            worker.th,
+            SYS_NOTIFICATION_WAIT,
+            crate::scaled_polls(PARK_POLLS),
+        )?;
+        let woke_on = place_wake(worker.th, go)?;
+        thread_set_affinity(worker.th, HOME_CPU)
+            .map_err(|_| "rt_wake_placement: pin of the worker failed")?;
+        await_report(done)?;
+        let Some(cpu) = woke_on
+        else
         {
             continue;
-        }
-        if woke_on == HARNESS_CPU || woke_on == PEER_CPU
+        };
+        if [HARNESS_CPU, HOME_CPU, PEER_CPU]
+            .map(u64::from)
+            .contains(&cpu)
         {
             crate::log_u64(
-                "rt_wake_placement woke behind a thread it does not outrank on ",
-                u64::from(woke_on),
+                "rt_wake_placement placed behind a thread it does not outrank on ",
+                cpu,
             );
             return Err("rt_wake_placement: an RT wake went to a CPU running its level or above");
         }
         placed = placed.saturating_add(1);
     }
-    if WORKER_ERRORS.load(Ordering::Acquire) != 0
-    {
-        return Err("rt_wake_placement: a worker syscall failed");
-    }
     crate::log_u64("rt_wake_placement placed=", u64::from(placed));
     if placed < ROUNDS / 2
     {
-        return Err("rt_wake_placement: fewer than half the wakes left the worker's busy CPU");
+        return Err("rt_wake_placement: fewer than half the wakes were judged");
     }
     Ok(())
 }
 
-/// Block until the worker publishes `round`, then one more 1 ms wait, in which
-/// it reaches its park.
-fn await_park(done: u64, round: u32) -> TestResult
+/// Clear the parked worker's affinity and wake it through `go`: the CPU the
+/// wake linked it on, or `None` when a pull moved it before that CPU was read.
+///
+/// The worker stays unpinned, so nothing but a pull moves it before the caller
+/// pins it again.
+fn place_wake(worker: u64, go: u64) -> Result<Option<u64>, &'static str>
 {
-    for _ in 0..crate::scaled_polls(PARK_POLLS)
+    let pulls = || {
+        cap_info_thread_placement(worker, THREAD_PLACEMENT_PULLS)
+            .map_err(|_| "rt_wake_placement: read of the worker's pulls failed")
+    };
+    thread_set_affinity(worker, AFFINITY_ANY)
+        .map_err(|_| "rt_wake_placement: unpin of the worker failed")?;
+    let before = pulls()?;
+    notification_send(go, 1).map_err(|_| "rt_wake_placement: send go failed")?;
+    let cpu = cap_info_thread_placement(worker, THREAD_PLACEMENT_CPU)
+        .map_err(|_| "rt_wake_placement: read of the worker's CPU failed")?;
+    Ok((pulls()? == before).then_some(cpu))
+}
+
+/// Block until the worker reports that it is back on [`HOME_CPU`].
+fn await_report(done: u64) -> TestResult
+{
+    for _ in 0..crate::scaled_polls(REPORT_POLLS)
     {
-        let _ = notification_wait_timeout(done, 1);
-        if PARKING.load(Ordering::Acquire) == round
+        if notification_wait_timeout(done, 1).is_ok_and(|bits| bits != 0)
         {
-            let _ = notification_wait_timeout(done, 1);
             return Ok(());
         }
     }
-    Err("rt_wake_placement: the worker never reached its park")
+    Err("rt_wake_placement: the worker never reported its wake")
 }
 
-/// Each round: clear this thread's affinity (it stays on [`HOME_CPU`] until it
-/// parks), publish the round, park on `go`, record the CPU the wake placed it
-/// on, pin back to [`HOME_CPU`], return there, and report on `done`.
+/// Each round: park on `go`, yield until the harness has pinned this thread
+/// back to [`HOME_CPU`] and it runs there, and report on `done`. A failed call
+/// ends the thread, which the harness's next wait for it finds.
 extern "C" fn worker_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `rounds` published for this worker.
-    let WorkerArgs { me, go, done } = unsafe { spawn::child_args(arg) };
-    let fail = || {
-        WORKER_ERRORS.fetch_add(1, Ordering::AcqRel);
-    };
-    for round in 1..=ROUNDS
+    let WorkerArgs { go, done } = unsafe { spawn::child_args(arg) };
+    for _ in 0..ROUNDS
     {
-        if thread_set_affinity(me, AFFINITY_ANY).is_err()
-        {
-            fail();
-        }
-        PARKING.store(round, Ordering::Release);
         if notification_wait(go).is_err()
         {
-            fail();
+            break;
         }
-        WOKE_ON.store(current_cpu(), Ordering::Release);
-        if thread_set_affinity(me, HOME_CPU).is_err() || !reach(HOME_CPU)
+        while current_cpu() != HOME_CPU
         {
-            fail();
+            let _ = thread_yield();
         }
         if notification_send(done, 1).is_err()
         {
-            fail();
+            break;
         }
     }
     thread_exit()

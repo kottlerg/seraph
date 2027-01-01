@@ -18,6 +18,10 @@
 //!   it to the next instance, until an instance that still serves has answered
 //!   the `UNMAP`; the hold goes after that. An answer the instance's death
 //!   overtook is not recorded, and the call is made again.
+//! - *Either in flight as a system sleep takes the units*: the instance's
+//!   answer is recorded as any other, so an abort, which gives the instance
+//!   back with its tables, has no call to make again on it. A wake replaces the
+//!   instance, as a death does.
 //! - *Its `MAP` in flight*: a restart leaves the row out. The hold is let go
 //!   of only when an instance that still serves refused the `MAP` with nothing
 //!   installed, or never had it because the lender revoked the cap on its way,
@@ -73,16 +77,18 @@ pub trait Calls
     /// boot.
     fn kept(&self, badge: u64, mapping: &Mapping);
 
-    /// The instance that serves, waited for while a restart runs; `None`
-    /// when none does.
+    /// The instance that serves, waited for while a restart runs or a sleep
+    /// holds the units; `None` when none does.
     fn await_serving(&self) -> Option<Self::Instance>;
 
-    /// Whether `to` still serves: devmgr knows of no death of it. Called
+    /// Whether `to` still serves: devmgr knows of no death of it, and no wake
+    /// has replaced it. One that rests for a sleep does. Called
     /// with the table's lock held, so that a restart reads the table only
     /// after what the caller records in it.
     fn serves(&self, to: Self::Instance) -> bool;
 
-    /// Give the death watch of `to` the time to report its death.
+    /// Give the death watch of `to` the time to report its death, once a sleep
+    /// that holds the units is over.
     fn await_death_report(&self, to: Self::Instance);
 
     /// Have `to` install a derivation of `mapping`'s cap in the domain
@@ -474,6 +480,23 @@ mod tests
         Withdraw,
         /// The lender revokes [`LENT`].
         Revoke,
+        /// A sleep takes the units: devmgr calls the instance no more.
+        Rest,
+        /// The sleep is aborted: devmgr calls the same instance again.
+        Resume,
+        /// The machine wakes: the units lost their tables, and another
+        /// instance is due.
+        Wake,
+    }
+
+    /// The one sleep a run takes at most.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Sleep
+    {
+        ToCome,
+        /// It holds the units.
+        Holds,
+        Over,
     }
 
     /// The choices of one run, taken in order; a run past the end takes the
@@ -533,8 +556,10 @@ mod tests
         tape: Tape,
         /// The events and faults still to come in this run.
         budget: usize,
-        /// The instance devmgr knows to serve.
+        /// The instance devmgr knows to serve, or to have served when a sleep
+        /// took the units.
         link: Option<u32>,
+        sleep: Sleep,
         /// The instance that lives.
         alive: Option<u32>,
         next: u32,
@@ -613,6 +638,7 @@ mod tests
                     tape,
                     budget: 0,
                     link: Some(0),
+                    sleep: Sleep::ToCome,
                     alive: Some(0),
                     next: 1,
                     read: None,
@@ -645,6 +671,8 @@ mod tests
                 // never comes between its read and its commit.
                 Event::Withdraw => !w.withdrawn && !restarting,
                 Event::Revoke => !w.revoked,
+                Event::Rest => w.link.is_some() && w.sleep == Sleep::ToCome,
+                Event::Resume | Event::Wake => w.sleep == Sleep::Holds,
             }
         }
 
@@ -654,7 +682,15 @@ mod tests
             match event
             {
                 Event::Die => self.world.borrow_mut().alive = None,
-                Event::Report => self.world.borrow_mut().link = None,
+                Event::Report =>
+                {
+                    let mut w = self.world.borrow_mut();
+                    w.link = None;
+                    if w.sleep == Sleep::Holds
+                    {
+                        w.sleep = Sleep::Over;
+                    }
+                }
                 Event::Read =>
                 {
                     let plan = self.table.borrow_mut().replay().unwrap();
@@ -683,8 +719,10 @@ mod tests
                     let taken = self.table.borrow_mut().withdraw(BADGE).unwrap();
                     let mut w = self.world.borrow_mut();
                     w.withdrawn = true;
-                    let blocked =
-                        w.link.is_some() && w.alive == w.link && w.domain != Domain::Failed;
+                    let blocked = w.link.is_some()
+                        && w.sleep != Sleep::Holds
+                        && w.alive == w.link
+                        && w.domain != Domain::Failed;
                     if blocked
                     {
                         w.units.clear();
@@ -696,6 +734,16 @@ mod tests
                     }
                 }
                 Event::Revoke => self.world.borrow_mut().revoked = true,
+                Event::Rest => self.world.borrow_mut().sleep = Sleep::Holds,
+                Event::Resume => self.world.borrow_mut().sleep = Sleep::Over,
+                Event::Wake =>
+                {
+                    let mut w = self.world.borrow_mut();
+                    w.sleep = Sleep::Over;
+                    w.link = None;
+                    w.alive = None;
+                    w.units.clear();
+                }
             }
             self.world.borrow().check();
         }
@@ -732,13 +780,27 @@ mod tests
                 Event::Commit,
                 Event::Withdraw,
                 Event::Revoke,
+                Event::Rest,
+                Event::Resume,
+                Event::Wake,
             ]);
         }
 
-        /// Run a restart under way, or owed to a death, to its commit.
+        /// End a sleep that holds the units, in an abort or in a wake.
+        fn sleep_over(&self)
+        {
+            if self.possible(Event::Resume)
+            {
+                let wakes = self.world.borrow_mut().fault(2) == 1;
+                self.apply(if wakes { Event::Wake } else { Event::Resume });
+            }
+        }
+
+        /// Abort a sleep that holds the units, and run a restart under way, or
+        /// owed to a death, to its commit.
         fn restarted(&self)
         {
-            for event in [Event::Report, Event::Read, Event::Commit]
+            for event in [Event::Resume, Event::Report, Event::Read, Event::Commit]
             {
                 if self.possible(event)
                 {
@@ -895,6 +957,7 @@ mod tests
         fn await_serving(&self) -> Option<u32>
         {
             self.any();
+            self.sleep_over();
             if self.world.borrow().link.is_none()
             {
                 // The wait ends with the restart's commit, or with none.
@@ -911,13 +974,21 @@ mod tests
         {
             // The table is locked, so neither the restart nor a withdrawal
             // comes between this and what is recorded.
-            self.step(&[Event::Die, Event::Report, Event::Revoke]);
+            self.step(&[
+                Event::Die,
+                Event::Report,
+                Event::Revoke,
+                Event::Rest,
+                Event::Resume,
+                Event::Wake,
+            ]);
             self.world.borrow().link == Some(to)
         }
 
         fn await_death_report(&self, to: u32)
         {
             self.any();
+            self.sleep_over();
             let mut w = self.world.borrow_mut();
             if w.alive != Some(to) && w.link == Some(to)
             {
@@ -970,6 +1041,10 @@ mod tests
                 access: mapping.access,
             };
             self.answer(to, |w| {
+                if w.units.iter().any(|r| r.device_addr == range.device_addr)
+                {
+                    return Err(iommu_errors::ADDRESS_IN_USE);
+                }
                 w.units.push(range);
                 Ok(())
             })
@@ -1014,8 +1089,8 @@ mod tests
 
     // Defect caught: a hold let go of while the unit still walks the range,
     // or a restart that loses a mapping, at any interleaving of a map with
-    // the driver's death and restart, the unit's timeouts, the device's
-    // withdrawal and the lender's revoke.
+    // the driver's death and restart, a sleep's abort and its wake, the unit's
+    // timeouts, the device's withdrawal and the lender's revoke.
     #[test]
     fn frames_the_device_reaches_stay_held_however_a_map_is_overtaken()
     {
@@ -1088,6 +1163,29 @@ mod tests
             }
         });
         assert!(runs > 1000, "the model made {runs} runs alone");
+    }
+
+    // Defect caught: a call under way as a sleep that is then aborted takes the
+    // units made a second time on the instance that carried it out: the map
+    // refused and its hold let go of under the device, or the unmap failed.
+    #[test]
+    fn a_sleep_aborted_during_a_call_changes_nothing_of_it()
+    {
+        let aborted = Cell::new(0);
+        every_run(1, |model| {
+            let mapped = map(model, BADGE, LENT, PAGE_SIZE, RW);
+            let unmapped = mapped.map(|addr| unmap(model, BADGE, addr));
+            let w = model.world.borrow();
+            // The sleep takes the run's one event, so nothing else fails.
+            if w.events.first() == Some(&Event::Rest)
+            {
+                aborted.set(aborted.get() + 1);
+                assert_eq!(unmapped, Ok(devmgr_dma_errors::SUCCESS));
+                assert_eq!(w.kept, []);
+                assert_eq!((w.units.len(), w.holds.len()), (1, 1));
+            }
+        });
+        assert!(aborted.get() > 0);
     }
 
     #[test]

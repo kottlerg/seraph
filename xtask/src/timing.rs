@@ -1053,8 +1053,16 @@ pub fn host_differences(baseline: &Baseline, current: &[(String, String)]) -> Ve
         let then = baseline.header(key);
         if now != then
         {
+            let side = if key == "clocksource"
+            {
+                "the log"
+            }
+            else
+            {
+                "this host"
+            };
             warnings.push(format!(
-                "{key} differs: baseline `{}`, this log `{}`; the comparison is not like for like",
+                "{key} differs: baseline `{}`, {side} `{}`; the comparison is not like for like",
                 then.unwrap_or("-"),
                 now.unwrap_or("-")
             ));
@@ -1486,7 +1494,7 @@ mod tests
         now[4].1 = "acpi_pm".to_string();
         let warnings = host_differences(&baseline, &now);
         assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].starts_with("clocksource differs"));
+        assert!(warnings[0].starts_with("clocksource differs: baseline `tsc`, the log `acpi_pm`"));
         assert_eq!(
             host_differences(&baseline, &baseline.headers),
             [] as [String; 0]

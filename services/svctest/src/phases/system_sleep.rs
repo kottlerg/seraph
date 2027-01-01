@@ -208,6 +208,7 @@ fn sleep_phase(caps: &Caps)
     load.await_round();
     assert_served_again(caps, since, &before, &drivers);
     assert_wake_lines(caps.logd_query, since);
+    super::wall_clock::assert_read_again(PHASE, caps.logd_query, since, || time_of_day(rtc));
     let rounds = load.stop();
     assert_serves(
         block,

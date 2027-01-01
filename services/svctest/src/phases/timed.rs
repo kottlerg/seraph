@@ -17,9 +17,13 @@
 //! serve its time; one holds the read for some seconds before it answers, as
 //! a kept driver does through the device phase of a system sleep or of one
 //! that is aborted (docs/power-management.md § What a client sees), and timed must read
-//! the clock again and serve its time; and one never receives the read, and
-//! timed must serve all the same, without a wall clock. That last timed is
-//! started first, so that its wait for the clock runs beside the others.
+//! the clock again and serve its time.
+//!
+//! The two RTC silent phases do the same with a driver that never receives the
+//! read: timed must serve all the same, without a wall clock, once its own wait
+//! for the clock (60 s) has passed. The first starts that timed and the second
+//! asks it for the time. `vfsd_held_disk`, which holds the disks for longer than
+//! that wait, runs between them, so the wait adds nothing to the boot.
 //!
 //! The RTC restart phase kills the RTC driver through the debug authority,
 //! with a fault at an unmapped address, and waits for devmgr's restart of
@@ -72,6 +76,7 @@
 //! driver, and the phase fails. Its restart leaves timed holding the withdrawn
 //! ordinal, which the RTC restart phase's kill of timed resolves again.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ipc::gate::BadgeLayout;
@@ -120,6 +125,25 @@ pub fn phases() -> &'static [Phase]
             run: timed_rtc_restart_phase,
         },
     ]
+}
+
+/// The start of the timed whose driver is silent, to run before a phase that
+/// takes longer than timed waits for the clock.
+pub fn silent_start() -> &'static [Phase]
+{
+    &[Phase {
+        name: "timed_rtc_silent_start",
+        run: timed_rtc_silent_start_phase,
+    }]
+}
+
+/// The question to that timed, to run after it.
+pub fn silent_answer() -> &'static [Phase]
+{
+    &[Phase {
+        name: "timed_rtc_silent",
+        run: timed_rtc_silent_phase,
+    }]
 }
 
 /// timed's process name: the first word of its recipe's `argv`.
@@ -174,7 +198,7 @@ fn timed_gate_phase(caps: &Caps)
 /// timed's binary, which the RTC answer phase starts.
 const TIMED_BINARY: &str = "/system/services/timed";
 
-/// The bound on each step of the RTC answer phase: timed's requests, and its
+/// The bound on each step of the RTC answer and silent phases: timed's requests, and its
 /// answer, which comes at the latest once its own wait for the clock (60 s) has
 /// passed. A test wait bound.
 const STEP_BOUND_MS: u32 = 90_000;
@@ -187,18 +211,16 @@ const HOLD: Duration = Duration::from_secs(6);
 /// looks whether timed has answered.
 const READ_LOOK_MS: u64 = 100;
 
-/// The RTC answer phase's name.
+/// What the messages of the RTC answer phase, and of the silent ones, begin with.
 const RTC_ANSWER: &str = "timed_rtc_answer";
 
-/// The badge of every SEND the RTC answer phase gives its timed.
+/// The badge of every SEND the phases give a timed of their own.
 const OWN_BADGE: u64 = 1;
 
 /// How the driver of the RTC answer phase takes timed's read of the clock.
 #[derive(Clone, Copy, Debug)]
 enum RtcAnswer
 {
-    /// It never receives it.
-    Silent,
     /// The time, with a capability beside it.
     ExtraCap,
     /// The time.
@@ -212,30 +234,65 @@ enum RtcAnswer
 /// Unix epoch.
 const OWN_RTC_US: u64 = SYSTEM_TIME_AFTER_2024_SECS * 1_000_000;
 
+/// The timed whose driver is silent, from its start to its answer.
+static SILENT: Mutex<Option<OwnTimed>> = Mutex::new(None);
+
+/// Start a timed whose driver never receives its read.
+fn start_silent_timed() -> OwnTimed
+{
+    let own = start_own_timed();
+    serve_own_class(&own);
+    own
+}
+
+/// Start the timed that [`timed_rtc_silent_phase`] asks.
+fn timed_rtc_silent_start_phase(_: &Caps)
+{
+    let own = start_silent_timed();
+    *SILENT.lock().expect("no phase panics with it held") = Some(own);
+}
+
+/// A timed whose driver never answers serves, without a wall clock. In a run
+/// that did not select the start, the phase makes it and waits timed's wait out.
+fn timed_rtc_silent_phase(_: &Caps)
+{
+    let started = SILENT.lock().expect("no phase panics with it held").take();
+    let own = started.unwrap_or_else(start_silent_timed);
+    let began = Instant::now();
+    let reply = ask_own_timed(own.service, "Silent");
+    destroy_own_timed(&own);
+    assert_no_clock(&reply, "Silent");
+    std::os::seraph::log!(
+        "{RTC_ANSWER}: Silent answered {:#x} after {} ms",
+        reply.label,
+        began.elapsed().as_millis()
+    );
+}
+
+/// Assert that `reply`, to a `GET_WALL_TIME` in the case `case`, gives no time.
+fn assert_no_clock(reply: &IpcMessage, case: &str)
+{
+    assert_eq!(
+        reply.label,
+        timed_errors::WALL_CLOCK_UNAVAILABLE,
+        "{RTC_ANSWER}: {case}: timed took no answer of its driver for one"
+    );
+}
+
 /// timed serves whatever the RTC driver answers, and serves a wall clock only
 /// from an answer the protocol allows (see the module documentation).
 fn timed_rtc_answer_phase(_: &Caps)
 {
-    let silent = start_own_timed();
-    serve_own_class(&silent);
     for (answer, serves) in [
         (RtcAnswer::ExtraCap, false),
         (RtcAnswer::Time, true),
         (RtcAnswer::Held, true),
-        (RtcAnswer::Silent, false),
     ]
     {
         let began = Instant::now();
-        let reply = match answer
-        {
-            RtcAnswer::Silent => own_timed_reply(&silent, answer),
-            RtcAnswer::ExtraCap | RtcAnswer::Time | RtcAnswer::Held =>
-            {
-                let own = start_own_timed();
-                serve_own_class(&own);
-                own_timed_reply(&own, answer)
-            }
-        };
+        let own = start_own_timed();
+        serve_own_class(&own);
+        let reply = own_timed_reply(&own, answer);
         if serves
         {
             assert_eq!(
@@ -254,11 +311,7 @@ fn timed_rtc_answer_phase(_: &Caps)
         }
         else
         {
-            assert_eq!(
-                reply.label,
-                timed_errors::WALL_CLOCK_UNAVAILABLE,
-                "{RTC_ANSWER}: {answer:?}: timed took no answer of its driver for one"
-            );
+            assert_no_clock(&reply, &format!("{answer:?}"));
         }
         std::os::seraph::log!(
             "{RTC_ANSWER}: {answer:?} answered {:#x} after {} ms",
@@ -268,7 +321,7 @@ fn timed_rtc_answer_phase(_: &Caps)
     }
 }
 
-/// A timed the RTC answer phase started, and the endpoints it is served on:
+/// A timed a phase here started, and the endpoints it is served on:
 /// the phase is its creator, its devmgr and its RTC driver, and receives on
 /// each as the holder of the endpoint.
 struct OwnTimed
@@ -374,15 +427,15 @@ fn serve_own_read(own: &OwnTimed, time: &IpcMessage) -> bool
     true
 }
 
-/// Ask the timed that receives on `service` for the time.
-fn ask_own_timed(service: u64, answer: RtcAnswer) -> IpcMessage
+/// Ask the timed that receives on `service` for the time, in the case `case`.
+fn ask_own_timed(service: u64, case: &str) -> IpcMessage
 {
     let client = own_send(service, syscall::RIGHTS_EP_SEND);
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let request = IpcMessage::new(timed_labels::GET_WALL_TIME);
     // SAFETY: ipc_buf is this thread's registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call_timeout(client, &request, ipc_buf, STEP_BOUND_MS) }
-        .unwrap_or_else(|e| panic!("{RTC_ANSWER}: {answer:?}: timed does not serve, err={e}"));
+        .unwrap_or_else(|e| panic!("{RTC_ANSWER}: {case}: timed does not serve, err={e}"));
     let _ = syscall::cap_delete(client);
     reply
 }
@@ -405,7 +458,7 @@ fn hold_own_read(own: &OwnTimed, time: &IpcMessage) -> IpcMessage
     unsafe { ipc::ipc_reply(time, ipc_buf) }
         .unwrap_or_else(|e| panic!("{RTC_ANSWER}: the reply to the held read failed ({e})"));
     let service = own.service;
-    let client = std::thread::spawn(move || ask_own_timed(service, RtcAnswer::Held));
+    let client = std::thread::spawn(move || ask_own_timed(service, "Held"));
     let mut again = false;
     while !client.is_finished()
     {
@@ -427,11 +480,10 @@ fn own_timed_reply(own: &OwnTimed, answer: RtcAnswer) -> IpcMessage
     let time = IpcMessage::builder(rtc_errors::SUCCESS).word(0, OWN_RTC_US);
     let read = |reply: &IpcMessage| {
         answer_own_timed(own.driver, rtc_labels::RTC_GET_EPOCH_TIME, reply);
-        ask_own_timed(own.service, answer)
+        ask_own_timed(own.service, &format!("{answer:?}"))
     };
     let reply = match answer
     {
-        RtcAnswer::Silent => ask_own_timed(own.service, answer),
         RtcAnswer::ExtraCap => read(
             &time
                 .cap(own_send(own.driver, syscall::RIGHTS_EP_SEND))

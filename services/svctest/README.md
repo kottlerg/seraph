@@ -727,15 +727,17 @@ ordinal on `caps[19]`, before the next phase kills it, since devmgr restarts no 
 that dies before its batch settles and serves it, and that driver a new process; and devmgr's line
 for a retry of its create ([devmgr
 responsibilities](../devmgr/docs/responsibilities.md#create-retry)). The `timed_rtc_answer` phase
-uses no seed: it starts four instances of timed's binary of its own, serves each its bootstrap
-round, a service endpoint and an `rtc` class SEND of the phase's, and answers its
-`QUERY_DEVICE` with a SEND on an endpoint the phase serves as the RTC driver. The first driver never
-receives timed's `RTC_GET_EPOCH_TIME`: timed must then answer `GET_WALL_TIME`
-`WALL_CLOCK_UNAVAILABLE`, once its wait for the clock (60 s) has passed. The others run one after
-another beside that wait. One answers with a capability beside the time, which timed must take as no
-answer; one with the time alone, which timed must serve; and one holds the read for 6 s, as a kept
-driver does through a device phase, and answers each read after it at once: timed must read the
-clock again and serve its time. The `timed_rtc_restart` phase kills the RTC driver (`cmos-rtc` on
+uses no seed: it starts three instances of timed's binary of its own, one after another, serves each
+its bootstrap round, a service endpoint and an `rtc` class SEND of the phase's, and answers its
+`QUERY_DEVICE` with a SEND on an endpoint the phase serves as the RTC driver. One driver answers
+timed's `RTC_GET_EPOCH_TIME` with a capability beside the time, which timed must take as no answer;
+one with the time alone, which timed must serve; and one holds the read for 6 s, as a kept driver
+does through a device phase, and answers each read after it at once: timed must read the clock again
+and serve its time. The `timed_rtc_silent_start` phase starts a fourth in the same way, whose driver
+never receives the read, and the `timed_rtc_silent` phase asks it for the time: timed must answer
+`GET_WALL_TIME` `WALL_CLOCK_UNAVAILABLE`, once its wait for the clock (60 s) has passed. The
+`vfsd_held_disk` phase, which holds the disks for 65 s, runs between the two, so that wait adds
+nothing to the boot. The `timed_rtc_restart` phase kills the RTC driver (`cmos-rtc` on
 x86-64, `goldfish-rtc` on riscv64) through `caps[37]` and waits for devmgr's restart of it, then
 kills timed (its recipe's `argv = timed` names it), and requires `SystemTime::now()` to give a time
 between 2024 and 2100 again: the restarted timed resolves the RTC past the withdrawn ordinal
@@ -1976,7 +1978,7 @@ its retirement succeed, and a read through a region, with the region's state, is
 written to the disk before it. The serial driver is away meanwhile, so the phase asserts nothing
 before its end, and what it logs reaches the console once that driver is back.
 
-The phase after it (`vfsd_held_disk`) opens one more device phase, keeps it at its last step before
+The `vfsd_held_disk` phase opens one more device phase after it, keeps it at its last step before
 the sleep for 65 s, longer than each bound a client puts on its files, and aborts it. Meanwhile it
 sends devmgr a step out of order every 30 s or sooner, which devmgr refuses and counts as the owner
 heard. A thread for the root filesystem and one for the data partition each write and sync a file

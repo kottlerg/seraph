@@ -62,6 +62,11 @@ const MODES: &[&str] = &["full", "delta", "audit"];
 /// is a run with the reviewer, whose audit applies neither.
 const AUDIT_ONLY_SECTIONS: &[&str] = &["auditor-only", "completing-audit"];
 
+/// The audit section that lists the findings about the wording of the PR body
+/// alone, matched in a section's name without regard to case: they are
+/// corrected without a new audit (docs/conventions.md § Pre-merge review).
+const WORDING_SECTION: &str = "body wording";
+
 /// The value of `stats.form` in a record of the defect form.
 const DEFECT_FORM: &str = "defects";
 
@@ -534,16 +539,24 @@ fn run_number(record: &Value) -> u64
     field(record, "/stats/run").as_u64().unwrap_or(0)
 }
 
-/// Whether a record's run passes: `AUDIT PASS`, no failed agent, and a
-/// reviewer verdict of `READY TO MERGE`, or, in an earlier-form record,
-/// `NON-BLOCKING ISSUES ONLY`.
-fn passes(record: &Value) -> bool
+/// Whether no agent of a record's run failed.
+fn no_failed_agent(record: &Value) -> bool
 {
-    field(record, "/audit_verdict") == "AUDIT PASS"
-        && field(record, "/stats/failed")
-            .as_array()
-            .is_some_and(Vec::is_empty)
-        && verdict_passes(record)
+    field(record, "/stats/failed")
+        .as_array()
+        .is_some_and(Vec::is_empty)
+}
+
+/// Whether a record's audit passes: `AUDIT PASS` and no failed agent.
+fn audit_passes(record: &Value) -> bool
+{
+    record["audit_verdict"] == "AUDIT PASS" && no_failed_agent(record)
+}
+
+/// Whether a record's reviewer verdict passes, with no failed agent.
+fn reviewer_passes(record: &Value) -> bool
+{
+    verdict_passes(record) && no_failed_agent(record)
 }
 
 /// Whether a record's reviewer verdict lets the PR merge: `READY TO MERGE`,
@@ -640,38 +653,101 @@ fn completed_run<'a>(runs: &[&'a Record]) -> Option<&'a Record>
         .copied()
 }
 
+/// What the PR's branch holds between an earlier run's head and the PR head.
+#[derive(Clone, Copy, Debug)]
+pub struct Since
+{
+    /// A sync, a merge of the base branch.
+    pub synced: bool,
+    /// Nothing but syncs without a conflict in code.
+    pub syncs_only: bool,
+}
+
+/// Reads `Since` for the head of an earlier run; `None` when that head is not
+/// on the branch's own line, or the history cannot be read.
+pub type ReadSince<'a> = &'a dyn Fn(&str) -> Option<Since>;
+
+/// `Since` for the head `record` reviewed.
+fn since_run(record: &Value, since: ReadSince<'_>) -> Option<Since>
+{
+    since(field(record, "/stats/head").as_str()?)
+}
+
+/// The audit that stands at the head when the last run there is the reviewer
+/// alone: the PR's latest audit, when it passed and only syncs without a
+/// conflict in code lie between its head and this one (docs/conventions.md
+/// § Syncing with `master`).
+fn standing_audit<'a>(records: &'a [Record], since: ReadSince<'_>) -> Option<&'a Record>
+{
+    records
+        .iter()
+        .filter(|(_, r)| r["audit_verdict"] != NOT_RUN)
+        .max_by_key(|(_, r)| run_number(r))
+        .filter(|(_, r)| audit_passes(r))
+        .filter(|(_, r)| since_run(r, since).is_some_and(|s| s.synced && s.syncs_only))
+}
+
+/// The error of an auditor-only run made over a sync, which owes a run with
+/// the reviewer (docs/conventions.md § Syncing with `master`): `last`, the last
+/// run at the head, is an audit, and a sync lies between the head the latest
+/// run with the reviewer reviewed and this one.
+fn unreviewed_sync(records: &[Record], last: &Record, since: ReadSince<'_>) -> Option<Diag>
+{
+    if field(&last.1, "/stats/mode") != "audit"
+    {
+        return None;
+    }
+    let (_, reviewer) = records
+        .iter()
+        .filter(|(_, r)| field(r, "/stats/mode") != "audit")
+        .max_by_key(|(_, r)| run_number(r))?;
+    since_run(reviewer, since)
+        .is_none_or(|s| s.synced)
+        .then(|| {
+            Diag::error(
+                "gate-sync-unreviewed",
+                last.0.as_str(),
+                "the last run at this head is an audit, and a sync lies between the last run \
+                 with the reviewer and this head, or that run's head is not on the branch's own \
+                 line; the head owes a `delta` run of the reviewer",
+            )
+        })
+}
+
 /// The merge condition's record part (docs/conventions.md § Pre-merge
 /// review): the last run at `head` has no failed agent, `AUDIT PASS`, and a
 /// reviewer verdict of `READY TO MERGE` (or, in an earlier-form record,
 /// `NON-BLOCKING ISSUES ONLY`). An earlier passing run at the same head does
-/// not count.
-pub fn gate_diags(records: &[Record], head: &str) -> Vec<Diag>
+/// not count. A last run of the reviewer alone passes with the audit of an
+/// earlier head that stands over the syncs since (`standing_audit`).
+pub fn gate_diags(records: &[Record], head: &str, since: ReadSince<'_>) -> Vec<Diag>
 {
     let runs = match runs_at(records, head)
     {
         Ok(runs) => runs,
         Err(diags) => return diags,
     };
-    let Some((name, record)) = runs.last().copied()
+    let Some(last) = runs.last().copied()
     else
     {
         return Vec::new();
     };
-    if record["audit_verdict"] == NOT_RUN
+    let (name, record) = last;
+    let audited = match audit_relied_on(records, last, since)
     {
-        return vec![Diag::error(
-            "gate-audit-not-run",
-            name.as_str(),
-            "the last run at this head is the reviewer alone; the audit is still owed, as an \
-             `audit` record at this head with a greater `stats.run`",
-        )];
+        Ok(audited) => audited,
+        Err(diags) => return diags,
+    };
+    if let Some(unreviewed) = unreviewed_sync(records, last, since)
+    {
+        return vec![unreviewed];
     }
-    let misled = check_run_kind(name, record);
+    let misled = check_run_kind(&audited.0, &audited.1);
     if !misled.is_empty()
     {
         return misled;
     }
-    if !passes(record)
+    if !(audit_passes(&audited.1) && reviewer_passes(record))
     {
         return vec![Diag::error(
             "gate-review-record",
@@ -687,10 +763,7 @@ pub fn gate_diags(records: &[Record], head: &str) -> Vec<Diag>
     // blocks whatever the audit record states.
     let completed = completed_run(&runs);
     if let Some((run_name, run)) = completed
-        && !(verdict_passes(run)
-            && field(run, "/stats/failed")
-                .as_array()
-                .is_some_and(Vec::is_empty))
+        && !reviewer_passes(run)
     {
         return vec![Diag::error(
             "gate-review-record",
@@ -723,6 +796,7 @@ pub fn gate_diags(records: &[Record], head: &str) -> Vec<Diag>
             ),
         ));
     }
+    out.extend(wording_diag(audited));
     let off_surface = recorded_defects(records);
     if off_surface > 0
     {
@@ -736,6 +810,73 @@ pub fn gate_diags(records: &[Record], head: &str) -> Vec<Diag>
         ));
     }
     out
+}
+
+/// The record whose audit the gate relies on: `last`, the last run at the
+/// head, or the earlier run whose audit stands when `last` is the reviewer
+/// alone. Every record must be well-formed for the second, since a malformed
+/// one could be a later audit.
+fn audit_relied_on<'a>(
+    records: &'a [Record],
+    last: &'a Record,
+    since: ReadSince<'_>,
+) -> Result<&'a Record, Vec<Diag>>
+{
+    if field(&last.1, "/audit_verdict") != NOT_RUN
+    {
+        return Ok(last);
+    }
+    let malformed: Vec<Diag> = records
+        .iter()
+        .flat_map(|(name, record)| check_record(name, record))
+        .collect();
+    if !malformed.is_empty()
+    {
+        return Err(malformed);
+    }
+    standing_audit(records, since).ok_or_else(|| {
+        vec![Diag::error(
+            "gate-audit-not-run",
+            last.0.as_str(),
+            "the last run at this head is the reviewer alone, and no passing audit stands from \
+             an earlier head with only syncs without a conflict in code since; the audit is \
+             still owed, as an `audit` record at this head with a greater `stats.run`",
+        )]
+    })
+}
+
+/// The reader's reminder of the wording findings `audited` lists, if any.
+fn wording_diag(audited: &Record) -> Option<Diag>
+{
+    let wording = wording_findings(&audited.1);
+    (wording > 0).then(|| {
+        Diag::warning(
+            "gate-body-wording",
+            audited.0.as_str(),
+            format!(
+                "the audit lists {wording} finding(s) about the wording of the PR body alone; \
+                 confirm each is corrected and that no edit since the audit changed a fact the \
+                 body states"
+            ),
+        )
+    })
+}
+
+/// The findings about the body's wording alone that a record's audit lists.
+fn wording_findings(record: &Value) -> usize
+{
+    field(record, "/audit/sections")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|section| {
+            section["name"]
+                .as_str()
+                .is_some_and(|name| name.to_ascii_lowercase().contains(WORDING_SECTION))
+        })
+        .filter_map(|section| section["items"].as_array())
+        .map(Vec::len)
+        .sum()
 }
 
 /// The defects the PR's defect-form runs reported off the surface (their
@@ -1099,6 +1240,17 @@ mod tests
 
     const HEAD: &str = "0a82b0aa11112222333344445555666677778888";
     const NAME: &str = "delta-0a82b0aa.json";
+
+    /// The gate over a branch with no sync since any run.
+    fn gate_diags(records: &[Record], head: &str) -> Vec<Diag>
+    {
+        super::gate_diags(records, head, &|_| {
+            Some(Since {
+                synced: false,
+                syncs_only: true,
+            })
+        })
+    }
 
     fn finding(claim: &str, status: &str) -> Value
     {
@@ -1635,6 +1787,62 @@ mod tests
         assert_eq!(gate_diags(&records, HEAD), [] as [Diag; 0]);
     }
 
+    // Defect caught: a sync refused for want of a second audit, or an audit
+    // let stand over a change of the PR's own, a failed later audit, or a sync
+    // no reviewer read.
+    #[test]
+    fn an_audit_stands_over_syncs_alone_and_no_audit_replaces_their_reviewer_run()
+    {
+        let earlier = |number: u64, audit: &str| {
+            let mut r = run("full", number, PASS.0, audit);
+            r["stats"]["head"] = json!("1".repeat(40));
+            ("full-11111111.json".to_owned(), r)
+        };
+        let over =
+            |synced: bool, syncs_only: bool| move |_: &str| Some(Since { synced, syncs_only });
+        let alone = (NAME.to_owned(), reviewer_alone(2, PASS.0, vec![]));
+        let records = vec![earlier(1, "AUDIT PASS"), alone.clone()];
+        let gate =
+            |records: &[Record], since: ReadSince| rules(&super::gate_diags(records, HEAD, since));
+        assert_eq!(gate(&records, &over(true, true)), [] as [&str; 0]);
+        assert_eq!(gate(&records, &over(true, false)), ["gate-audit-not-run"]);
+        assert_eq!(gate(&records, &|_| None), ["gate-audit-not-run"]);
+        let failed = vec![earlier(1, "AUDIT FAIL"), alone];
+        assert_eq!(gate(&failed, &over(true, true)), ["gate-audit-not-run"]);
+        let blocking = vec![
+            earlier(1, "AUDIT PASS"),
+            (
+                NAME.to_owned(),
+                reviewer_alone(2, "BLOCKING ISSUES", vec![]),
+            ),
+        ];
+        assert_eq!(gate(&blocking, &over(true, true)), ["gate-review-record"]);
+
+        let audit = (
+            "audit-0a82b0aa.json".to_owned(),
+            run("audit", 2, PASS.0, PASS.1),
+        );
+        let audited = vec![earlier(1, "AUDIT PASS"), audit];
+        assert_eq!(gate(&audited, &over(true, true)), ["gate-sync-unreviewed"]);
+        assert_eq!(gate(&audited, &over(false, false)), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn a_wording_finding_passes_and_is_named_for_the_reader()
+    {
+        let mut r = with_sections(passing(), "delta", &["PR-body claims", "Body wording"]);
+        assert_eq!(
+            gate_diags(&[(NAME.to_owned(), r.clone())], HEAD),
+            [] as [Diag; 0]
+        );
+        r["audit"]["sections"] = json!([
+            {"name": "Body wording", "verdict": "PASS", "items": ["Summary: say which cell"]},
+        ]);
+        let found = gate_diags(&[(NAME.to_owned(), r)], HEAD);
+        assert_eq!(rules(&found), ["gate-body-wording"]);
+        assert!(!fails(&found, Strictness::ErrorsOnly));
+    }
+
     #[test]
     fn the_ledger_reads_a_reviewer_alone_record()
     {
@@ -1773,9 +1981,9 @@ mod tests
         // A non-blocking verdict passes only in the earlier form.
         let mut late = defect_record("READY TO MERGE", vec![]);
         late["verdict"] = json!("NON-BLOCKING ISSUES ONLY");
-        assert!(!passes(&late));
+        assert!(!reviewer_passes(&late));
         late["stats"].as_object_mut().unwrap().remove("form");
-        assert!(passes(&late));
+        assert!(audit_passes(&late) && reviewer_passes(&late));
     }
 
     #[test]

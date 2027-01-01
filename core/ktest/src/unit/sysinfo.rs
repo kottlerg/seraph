@@ -604,12 +604,12 @@ const IDLE_SLEEP_MS: u64 = 2;
 /// 100 ms of measured sleep in all.
 const IDLE_SLEEPS: u32 = 50;
 /// Sleeps that `sleep_full` takes to make up one duration before it fails:
-/// each early return is a coalesced wake the park consumed.
+/// each can end up to a timer tick short of it by `ElapsedUs`.
 const SLEEP_TRIES: u32 = 8;
 
 /// Sleep the calling thread until `ElapsedUs` has advanced `ms`
-/// milliseconds: a sleep that returns early, as `SYS_THREAD_SLEEP` does at
-/// once on a pending coalesced wake, is slept again for the rest.
+/// milliseconds. `SYS_THREAD_SLEEP` counts its deadline in whole timer ticks
+/// from the one in progress, so the part of a tick it ends short is slept again.
 fn sleep_full(ms: u64) -> Result<(), &'static str>
 {
     let elapsed = || {

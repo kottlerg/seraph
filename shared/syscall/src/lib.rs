@@ -1759,9 +1759,12 @@ pub fn cap_delete(slot: u64) -> Result<(), i64>
 /// calls again, at once or between other work, until it gets `Ok`. By then
 /// every capability that was below the slot is gone, and so is every mapping
 /// and binding made through one. Until then others may still use and derive
-/// from the capabilities that are left, and each derive in the system removes
-/// more of them than it adds, so the calls end (`docs/capability-model.md`
-/// § Revocation). [`cap_revoke_all`] makes the calls.
+/// from the capabilities that are left. Each derive in the system removes more
+/// of them than it adds, so the calls end, for the first 16 revokes the
+/// caller's `CSpace` has begun and not ended; derives pay nothing towards a
+/// further one until one of those ends (`docs/capability-model.md`
+/// § Revocation, core/kernel/docs/capability-internals.md § Unfinished
+/// Revokes). [`cap_revoke_all`] makes the calls.
 ///
 /// A revoked capability that was an object's last reference tears the object
 /// down as [`cap_delete`] describes, including the cases in which the call
@@ -1789,10 +1792,14 @@ pub fn cap_revoke(slot: u64) -> Result<(), i64>
 /// thread's run count, so a caller under a run limit may revoke a subtree of
 /// any size.
 ///
-/// The loop ends whatever the holders of the subtree do ([`cap_revoke`]), after
-/// a number of calls that grows with the subtree: some 4,000 for a million
-/// capabilities. A thread that serves others while it revokes a subtree another
-/// program sized makes the calls itself, one between two pieces of its work.
+/// While at most 16 revokes of the caller's `CSpace`, this one included, have
+/// not ended, the loop ends whatever the holders of the subtree do
+/// ([`cap_revoke`]), after a number of calls that grows with the subtree: some
+/// 4,000 for a million capabilities. With 16 others unfinished, holders that
+/// keep deriving can keep it going, so a caller that leaves revokes unfinished
+/// ends those first. A thread that serves others while it revokes a subtree
+/// another program sized makes the calls itself, one between two pieces of its
+/// work.
 ///
 /// # Errors
 /// As for [`cap_revoke`], but never `Interrupted`.
@@ -3043,7 +3050,9 @@ pub fn thread_set_priority(thread_cap: u64, priority: u8, sched_cap: u64) -> Res
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidCapability` if the thread cap
 /// is invalid, `InsufficientRights` if it lacks Control rights, or
-/// `InvalidArgument` if `cpu_id` names an offline or out-of-range CPU.
+/// `InvalidArgument` if `cpu_id` is neither below the CPU count nor `u32::MAX`.
+/// A stopped CPU is accepted: a thread pinned to one runs when that CPU is
+/// started again.
 #[inline]
 pub fn thread_set_affinity(thread_cap: u64, cpu_id: u32) -> Result<(), i64>
 {
@@ -3912,10 +3921,9 @@ pub fn system_sleep(authority: u64, operand: u64) -> Result<(), i64>
 /// Sleep the calling thread for `ms` milliseconds.
 ///
 /// The thread is blocked and woken by the kernel's timer tick handler when
-/// the deadline expires. A wake that coalesced before the sleep refuses the
-/// park, and the call returns `Ok` at once without sleeping, so a caller that
-/// needs the full duration re-checks elapsed time (core/kernel/docs/syscalls.md
-/// § `SYS_THREAD_SLEEP`).
+/// the deadline expires. `Ok` means that the timer ended the sleep at its
+/// deadline, or that `ms` was 0; a sleep that ends early returns `Interrupted`
+/// (core/kernel/docs/syscalls.md § `SYS_THREAD_SLEEP`).
 ///
 /// # Errors
 /// Returns `-16` (`Interrupted`) if the thread is interrupted by an upcall

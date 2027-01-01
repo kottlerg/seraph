@@ -1038,11 +1038,12 @@ pub struct ThreadControlBlock
     /// [`in_fault_delivery`](Self::in_fault_delivery) marks. Cleared with the
     /// binding read that opens a delivery, set by a binder's
     /// `ipc::fault::publish_bindings` when it changes the binding of a class
-    /// whose delivery is in flight, both under [`sched_lock`](Self::sched_lock),
-    /// and read under that lock by the thread itself: as it blocks, when it ends
-    /// its own wait (`sched::commit_wait`), and as it closes a delivery whose
-    /// endpoint had no receiver. It then delivers the fault again. The binder ends
-    /// the wait of a thread that is blocked already.
+    /// whose delivery is in flight, both under [`sched_lock`](Self::sched_lock).
+    /// The thread itself reads it: under that lock as it names or commits its wait,
+    /// which it then ends (`sched::commit_wait`), and, once it has closed a delivery
+    /// that no reply answered, without the lock, since nothing sets the mark after
+    /// the close (`ipc::fault::close_delivery`). It then delivers the fault again. The
+    /// binder ends the wait of a thread that has begun it.
     pub fault_rebound: bool,
 
     // === Asynchronous upcall ===

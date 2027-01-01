@@ -54,7 +54,7 @@ use crate::cap::drain::DeviceScan;
 use crate::cap::freed_ref::{FreedRef, Receives};
 use crate::cap::hosted::{Entry, LIST, Node, OwedDelete, Reclaimed, Rest, Taken};
 use crate::cap::retype::{
-    CLEAR_BATCH_PAGES, FreePlace, clear_freed, retype_free, retype_free_runs,
+    CLEAR_BATCH_PAGES, FreePlace, Runs, clear_freed, retype_free, retype_free_runs,
 };
 use crate::cap::slot_header::Origin;
 use crate::mm::paging::{phys_to_virt, virt_to_phys};
@@ -135,7 +135,7 @@ struct Donations
     walk: RunWalk,
     /// The rest of the run being cleared.
     span: (u64, u64),
-    /// Where the last batch of runs left the Memory object's page free list.
+    /// Where the last batch of runs left the free of the group.
     place: FreePlace,
 }
 
@@ -414,23 +414,17 @@ impl Donations
                     else
                     {
                         step = Step::Done;
-                        break;
+                        return Runs::Last;
                     };
                     if from < to
                     {
                         free_run(from, to.saturating_sub(from));
                     }
                 }
+                Runs::More
             });
         }
-        self.place = if step == Step::Done
-        {
-            FreePlace::new()
-        }
-        else
-        {
-            place
-        };
+        self.place = place;
         step
     }
 }

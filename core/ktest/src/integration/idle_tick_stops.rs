@@ -134,7 +134,7 @@ fn halts_stay_at_the_bound(thread: u64, cpu: u32) -> TestResult
         crate::log_args(format_args!(
             "idle_tick_stops: cpu={cpu} slept_ms={slept_ms} halts={halts} most={most}"
         ));
-        // A sleep cut short, by a wake an earlier cell left pending, counts nothing.
+        // A sleep measured more than a millisecond short of its window counts nothing.
         if slept_ms.saturating_add(1) >= WINDOW_MS && halts <= most
         {
             return Ok(());

@@ -581,7 +581,7 @@ pub enum ParkChoice
     {
         /// The slot's index.
         index: usize,
-        /// The record's stamp.
+        /// The record's live stamp, also when a claimant has it in hand.
         stamp: u64,
     },
 }
@@ -684,22 +684,23 @@ impl RecvParkTable
             .enumerate()
             .min_by_key(|&(_, stamp)| stamp)
             .unwrap_or((0, 0));
+        // A claimant that has the record in hand may put it back with no mark.
+        let stamp = stamp & !PARK_PINNING;
         ParkChoice::Evict { index, stamp }
     }
 
-    /// Put the record `stamp` of slot `index` in transit and return its queue
-    /// word and receiver, or `None` when a claim emptied the slot first, which
-    /// the parker then takes as an empty slot. A claimant that has the record in
-    /// hand is waited out, a wait of two accesses with interrupts off: it may put
-    /// the record back. The caller moves the receiver to the queue's endpoint
-    /// ([`RecvQueue::link_evicted`]) and ends the transit by its publish into the
-    /// slot.
+    /// Put the record of slot `index` whose live stamp is `stamp`
+    /// ([`ParkChoice::Evict`]) in transit and return its queue word and receiver, or
+    /// `None` when a claim emptied the slot first, which the parker then takes as an
+    /// empty slot. A claimant that has the record in hand is waited out, a wait of two
+    /// accesses with interrupts off: it may put the record back. The caller moves the
+    /// receiver to the queue's endpoint ([`RecvQueue::link_evicted`]) and ends the
+    /// transit by its publish into the slot.
     ///
     /// The caller is this table's CPU, with interrupts off.
     pub fn evict(&self, index: usize, stamp: u64) -> Option<(*mut u8, *mut ThreadControlBlock)>
     {
         let slot = self.slot(index);
-        let stamp = stamp & !PARK_PINNING;
         while !slot.begin_transit(stamp)
         {
             let rec = slot.read();
@@ -2153,6 +2154,52 @@ mod tests
         {
             assert_eq!(f.local(q, 0), Some(q));
         }
+    }
+
+    // Guards: an eviction that names a record by the mark of the claimant that had
+    // it in hand, so that the receiver the claimant put back is linked nowhere.
+    #[test]
+    fn a_record_in_a_claimants_hand_is_evicted_once_its_leaving_receiver_is_put_back()
+    {
+        let mut f = Fixture::new(5, 5, 1, 0);
+        for q in 0..4
+        {
+            f.park(q, q, 0);
+        }
+        // Claimants on other CPUs have every record in hand.
+        let slots: Vec<(usize, u64)> = (0..4)
+            .map(|index| (index, f.tables[0].slot(index).read().stamp))
+            .collect();
+        for &(index, stamp) in &slots
+        {
+            assert!(f.tables[0].slot(index).claim_pinning(stamp));
+        }
+        let choice = f.tables[0].choose(&raw const f.queues[4], &f.hints[4]);
+        let oldest = f.hint(0, 0).unwrap();
+        assert_eq!(
+            choice,
+            ParkChoice::Evict {
+                index: oldest,
+                stamp: 1
+            }
+        );
+        // The receiver of the chosen record leaves, so its claimant puts it back.
+        assert_eq!(f.word(0).end(Ender::Waker), Some(Named::InQueue));
+        for (index, stamp) in slots
+        {
+            let slot = f.tables[0].slot(index);
+            let receiver = slot.read().receiver;
+            // SAFETY: this test won the record's pinning claim above, and its receiver
+            // is a live fixture TCB.
+            let got = unsafe { slot.end_pinned(stamp, receiver) };
+            assert_eq!(got.is_null(), index == oldest);
+        }
+        assert!(f.tables[0].evict(oldest, 1).is_some());
+        assert!(f.link_evicted(0, 0, oldest, 1, 0));
+        assert!(
+            f.leave(0, 0),
+            "the eviction linked the receiver to its queue"
+        );
     }
 
     #[test]

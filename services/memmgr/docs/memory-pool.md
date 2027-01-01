@@ -1410,8 +1410,8 @@ The buffer and the window are reached only through the thread's answer to its tu
 thread's slot holds its chunk buffer alone, mapped at startup, beside its chunk window, prepared
 then; memmgr does not serve without them, as without its boot records. The runs leave the pool for
 good and stay in `pool_total` as memmgr's metadata, as the compression worker's run does. A CPU
-whose thread cannot be created, mapped or placed (an offline CPU refuses the affinity) gets none:
-memmgr serves on the threads it has, since every thread receives on the one endpoint.
+whose thread cannot be created, mapped or placed (the kernel refuses an index past its CPUs) gets
+none: memmgr serves on the threads it has, since every thread receives on the one endpoint.
 
 No receive thread has a fault handler. A fault of any receive thread ends memmgr's address space,
 which the kernel ends at the first terminal end of any of its threads, and so does a panic of any,

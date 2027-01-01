@@ -399,7 +399,6 @@ unsafe fn open_redirect(tcb: *mut ThreadControlBlock, class: usize)
 /// # Safety
 /// `tcb` must be the current CPU's running thread, whose `sched_lock` the
 /// caller holds; `class < FAULT_CLASSES`.
-#[cfg(not(test))]
 unsafe fn arm_delivery(tcb: *mut ThreadControlBlock, class: usize)
 {
     #[expect(
@@ -428,7 +427,6 @@ unsafe fn arm_delivery(tcb: *mut ThreadControlBlock, class: usize)
 ///
 /// # Safety
 /// `tcb` must be a valid TCB whose `sched_lock` the caller holds.
-#[cfg(not(test))]
 pub unsafe fn delivery_in_flight(tcb: *mut ThreadControlBlock, class: usize) -> bool
 {
     #[expect(
@@ -548,16 +546,18 @@ impl Drop for InheritedBindings
 /// The same hold ends a delivery in flight under a replaced binding that
 /// changed (another endpoint or badge), so the faulting thread makes it again
 /// under the binding current when it next runs ([`FAULT_OUTCOME_REDELIVER`]). A
-/// thread has at most one delivery in flight. When the thread is blocked, this
-/// ends its wait, unless a reply or another event has ended it, and returns what
-/// the caller wakes it with once it holds no lock, before it releases the
-/// endpoints. When the thread has yet to block, the mark `fault_rebound` has it
-/// end the wait at its commit ([`delivery_rebound`]), or deliver again when its
-/// endpoint had no receiver ([`close_unparked_delivery`]).
+/// thread has at most one delivery in flight. This ends the wait of the delivery,
+/// unless a reply or another event has ended it, so the old handler finds no pending
+/// reply from then on. For a blocked thread it returns what the caller wakes it with
+/// once it holds no lock, before it releases the endpoints. A thread that has yet to
+/// block runs, and finds its wait over at its commit. One that has yet to begin the
+/// wait ends it itself by the mark `fault_rebound`, before the old handler can answer
+/// ([`delivery_rebound`]). Until then a handler can be handed the message, whose reply
+/// is refused. By the same mark the end of the old endpoint or handler, which can come
+/// first, does not decide the fault ([`close_delivery`]).
 ///
 /// # Safety
 /// `tcb` must be a valid TCB the caller pins; the caller holds no lock.
-#[cfg(not(test))]
 pub unsafe fn publish_bindings(
     tcb: *mut ThreadControlBlock,
     selected: [bool; FAULT_CLASSES],
@@ -599,7 +599,7 @@ pub unsafe fn publish_bindings(
             unsafe { (*tcb).fault_rebound = true };
             // SAFETY: tcb is valid, and its sched_lock is the only lock held; the
             // caller wakes it.
-            cancelled = unsafe { crate::sched::abandon_wait(tcb) };
+            cancelled = unsafe { crate::sched::abandon_delivery(tcb) };
         }
     }
     // SAFETY: paired with the lock_raw above.
@@ -856,12 +856,11 @@ unsafe fn reply_reason(tcb: *mut ThreadControlBlock) -> Option<u64>
 /// until it is given a disposition, which is returned as its `fault_outcome`
 /// value, or return [`DELIVERY_UNBOUND`] when no binding was found, or,
 /// without parking, when the endpoint has no receiver left:
-/// [`FAULT_OUTCOME_REDELIVER`] when a binding change cancelled the delivery
-/// before that ([`close_unparked_delivery`]), and
-/// [`FAULT_OUTCOME_NO_RECEIVER`] otherwise. A
-/// redirected delivery carries the redirector's word as data word
-/// [`syscall::FAULT_REDIRECT_WORD`]; a `forwarded` delivery through a binding
-/// carries the forwarder's reason (`0` for none) as data word
+/// [`FAULT_OUTCOME_NO_RECEIVER`]. A delivery that ends without an answer after a
+/// binding change cancelled it returns [`FAULT_OUTCOME_REDELIVER`]
+/// ([`close_delivery`]). A redirected delivery carries the redirector's word as
+/// data word [`syscall::FAULT_REDIRECT_WORD`]; a `forwarded` delivery through a
+/// binding carries the forwarder's reason (`0` for none) as data word
 /// [`syscall::FAULT_FORWARD_REASON_WORD`].
 ///
 /// Mirrors [`crate::syscall::ipc::sys_ipc_call`] but commits the
@@ -956,14 +955,7 @@ unsafe fn deliver_once(
             // SAFETY: as for the release below; the thread has not parked.
             unsafe { crate::cap::object::release_ref(ep_obj.cast::<KernelObjectHeader>()) };
             // SAFETY: tcb is the running thread, with no lock held.
-            return if unsafe { close_unparked_delivery(tcb) }
-            {
-                FAULT_OUTCOME_REDELIVER
-            }
-            else
-            {
-                FAULT_OUTCOME_NO_RECEIVER
-            };
+            return unsafe { close_delivery(tcb, FAULT_OUTCOME_NO_RECEIVER) };
         }
         crate::ipc::endpoint::CallRendezvous::Bound(wake) => Some(wake),
         // No handler waiting: this thread is queued on the endpoint's send queue as
@@ -1017,18 +1009,24 @@ unsafe fn deliver_once(
         "fault_dispatch: a delivery ended with no outcome"
     );
     // SAFETY: tcb is the running thread, with no lock held.
-    unsafe { close_delivery(tcb) };
-    outcome
+    unsafe { close_delivery(tcb, outcome) }
 }
 
-/// Close `tcb`'s fault delivery under the lock [`pin_binding`] or
-/// [`open_redirect`] opened it under, so a binder's in-flight check
-/// ([`delivery_in_flight`]) never reads a torn marker.
+/// Close `tcb`'s fault delivery, which ended with `outcome`, under the lock
+/// [`pin_binding`] or [`open_redirect`] opened it under, so a binder's in-flight
+/// check ([`delivery_in_flight`]) never reads a torn marker. Returns what the
+/// delivery comes to.
+///
+/// That is `outcome`, unless a binding change cancelled the delivery while it was in
+/// flight (`fault_rebound`, which [`publish_bindings`] sets under the same lock) and no
+/// reply had answered it: the end of the handler, or of its endpoint, then says
+/// nothing about the fault, which the thread delivers again under the binding current
+/// then ([`FAULT_OUTCOME_REDELIVER`]). Only a delivery that failed reads the mark: a
+/// fault that is resumed, the common one, pays nothing for it.
 ///
 /// # Safety
 /// `tcb` must be the current CPU's running thread, with no lock held.
-#[cfg(not(test))]
-unsafe fn close_delivery(tcb: *mut ThreadControlBlock)
+unsafe fn close_delivery(tcb: *mut ThreadControlBlock, outcome: u8) -> u8
 {
     // SAFETY: tcb is the running thread (contract).
     let sched_lock = unsafe { &(*tcb).sched_lock };
@@ -1039,42 +1037,45 @@ unsafe fn close_delivery(tcb: *mut ThreadControlBlock)
     unsafe { (*tcb).in_fault_delivery = false };
     // SAFETY: paired with the lock_raw above.
     unsafe { sched_lock.unlock_raw(saved) };
+    if outcome == FAULT_OUTCOME_RESUME
+    {
+        return FAULT_OUTCOME_RESUME;
+    }
+    match outcome
+    {
+        FAULT_OUTCOME_KILL | FAULT_OUTCOME_NO_RECEIVER =>
+        {
+            // SAFETY: tcb is the running thread, whose delivery the hold above closed.
+            unsafe { unanswered(tcb, outcome) }
+        }
+        _ => outcome,
+    }
 }
 
-/// Close `tcb`'s fault delivery that ended without a park, as
-/// [`close_delivery`] does, and return whether a binding change cancelled it
-/// while it was in flight (`fault_rebound`, which [`publish_bindings`] sets
-/// under the same lock): the faulting thread itself then delivers the fault again
-/// under the binding current then.
+/// What the closed delivery of `tcb` comes to, which ended with `outcome` and without
+/// a reply ([`close_delivery`]).
 ///
 /// # Safety
-/// `tcb` must be the current CPU's running thread, with no lock held.
-#[cfg(not(test))]
-unsafe fn close_unparked_delivery(tcb: *mut ThreadControlBlock) -> bool
+/// `tcb` must be the current CPU's running thread, which has closed the delivery.
+#[cold]
+unsafe fn unanswered(tcb: *mut ThreadControlBlock, outcome: u8) -> u8
 {
-    // SAFETY: tcb is the running thread (contract).
-    let sched_lock = unsafe { &(*tcb).sched_lock };
-    // SAFETY: lock_raw paired with the unlock_raw below.
-    let saved = unsafe { sched_lock.lock_raw() };
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "every access is to a fault-delivery marker of tcb, which the held sched_lock \
-                  serialises"
-    )]
-    // SAFETY: tcb is valid; both markers are written under the held
-    // sched_lock.
-    let rebound = unsafe {
-        (*tcb).in_fault_delivery = false;
-        (*tcb).fault_rebound
-    };
-    // SAFETY: paired with the lock_raw above.
-    unsafe { sched_lock.unlock_raw(saved) };
-    rebound
+    // SAFETY: tcb is the running thread. Another thread sets the mark only while
+    // in_fault_delivery holds, under sched_lock, so the close saw the last such write
+    // in its hold, and only this thread's next delivery clears the mark.
+    if unsafe { (*tcb).fault_rebound }
+    {
+        FAULT_OUTCOME_REDELIVER
+    }
+    else
+    {
+        outcome
+    }
 }
 
-/// Whether `tcb`, which commits a wait, delivers a fault or an upcall whose
+/// Whether `tcb`, which names or commits a wait, delivers a fault or an upcall whose
 /// binding has changed since the delivery began ([`publish_bindings`]): the thread
-/// then ends the wait itself, and makes the delivery again.
+/// then ends the wait itself, if it is not over, and makes the delivery again.
 ///
 /// # Safety
 /// `tcb` is a valid TCB whose `sched_lock` the caller holds.
@@ -1094,6 +1095,10 @@ pub unsafe fn delivery_rebound(tcb: *mut ThreadControlBlock) -> bool
 mod tests
 {
     use super::*;
+    use crate::host::arch::with_interrupts;
+    use crate::ipc::endpoint::{CallRendezvous, EndpointState, endpoint_call};
+    use crate::sched::thread::{TCB_MAGIC, ThreadState, begin_wait};
+    use crate::sched::wait_word::{Ender, Named};
 
     #[test]
     fn all_classes_mask_selects_every_class()
@@ -1176,5 +1181,241 @@ mod tests
     fn upcalls_use_the_upcall_class()
     {
         assert_eq!(class_of_kind(syscall::FAULT_KIND_UPCALL), CLASS_UPCALL);
+    }
+
+    /// A thread whose fault goes to an endpoint at which waits that are over keep the
+    /// call from committing its own at once, with interrupts between two holds of the
+    /// lock; and a handler that has come to the endpoint. All of it is used on the
+    /// test's thread alone and freed never.
+    #[derive(Clone, Copy)]
+    struct Bench
+    {
+        ep: *mut EndpointState,
+        faulting: *mut ThreadControlBlock,
+        handler: *mut ThreadControlBlock,
+    }
+
+    /// An endpoint as its retype slot holds it, with the slot hints of a few CPUs.
+    #[repr(C)]
+    struct Slot
+    {
+        state: EndpointState,
+        hints: [u8; 64],
+    }
+
+    fn thread() -> *mut ThreadControlBlock
+    {
+        // SAFETY: an all-zero TCB is a thread on no queue whose wait is idle.
+        let mut tcb: Box<ThreadControlBlock> = Box::new(unsafe { core::mem::zeroed() });
+        tcb.magic = TCB_MAGIC;
+        tcb.state = ThreadState::Running;
+        Box::into_raw(tcb)
+    }
+
+    impl Bench
+    {
+        fn new() -> Self
+        {
+            crate::host::one_cpu();
+            let slot: *mut Slot = Box::leak(Box::new(Slot {
+                state: EndpointState::new(),
+                hints: [0; 64],
+            }));
+            let bench = Self {
+                ep: slot.cast(),
+                faulting: thread(),
+                handler: thread(),
+            };
+            bench.state().note_receiver_filled();
+            for _ in 0..3
+            {
+                let gone = thread();
+                // SAFETY: the TCB is this test's, and begins its first wait.
+                unsafe { begin_wait(gone, Named::InQueue) };
+                // SAFETY: the TCB is on no queue, and one thread uses the endpoint.
+                unsafe { bench.state().recv.push(gone, 0, 0) };
+                // SAFETY: a TCB of this test.
+                assert!(unsafe { (*gone).wait.end(Ender::Timer) }.is_some());
+            }
+            // SAFETY: a TCB of this test, whose lock nothing contends for.
+            unsafe { arm_delivery(bench.faulting, CLASS_VM) };
+            bench
+        }
+
+        #[expect(
+            clippy::mut_from_ref,
+            reason = "one thread uses it, one call at a time"
+        )]
+        fn state(&self) -> &mut EndpointState
+        {
+            // SAFETY: the endpoint lives for ever, and no other reference is live.
+            unsafe { &mut *self.ep }
+        }
+
+        /// Another CPU binds a new handler. The thread runs, so it is owed no wake.
+        fn rebinds(self)
+        {
+            let new = (core::ptr::null_mut(), 1);
+            // SAFETY: a TCB of this test, whose lock is free.
+            let (_, woken) = unsafe {
+                publish_bindings(self.faulting, [true, false, false], [new; FAULT_CLASSES])
+            };
+            assert!(woken.is_none());
+        }
+
+        /// The old handler receives. Returns whether it got the fault.
+        fn receives(self) -> bool
+        {
+            // SAFETY: the faulting thread is in the send queue; one thread uses all of
+            // them.
+            unsafe {
+                crate::sched::bind_queued_caller(
+                    &mut self.state().header.waiters,
+                    self.faulting,
+                    IpcThreadState::BlockedOnFault,
+                    self.handler,
+                )
+            }
+            .is_some()
+        }
+
+        /// The old handler takes the thread off its reply slot and answers. Returns
+        /// whether the answer stands.
+        fn answers(self) -> bool
+        {
+            // SAFETY: a TCB of this test.
+            let slot = unsafe { &(*self.handler).reply_tcb };
+            let caller = slot.swap(core::ptr::null_mut(), Ordering::AcqRel);
+            assert!(core::ptr::eq(caller, self.faulting));
+            // SAFETY: both are TCBs of this test, and the swap took the thread off the
+            // handler's slot.
+            unsafe { crate::ipc::endpoint::end_call(self.handler, caller) }
+        }
+
+        /// Make the delivery, with `meanwhile` run once in its first window.
+        fn delivers(self, meanwhile: impl FnOnce() + 'static)
+        {
+            let mut meanwhile = Some(meanwhile);
+            let ran = std::rc::Rc::new(core::cell::Cell::new(false));
+            let runs = ran.clone();
+            let interrupt = move || {
+                if let Some(meanwhile) = meanwhile.take()
+                {
+                    meanwhile();
+                    runs.set(true);
+                }
+            };
+            // SAFETY: the endpoint and the TCB are this test's, and no lock is held.
+            let call = with_interrupts(interrupt, || unsafe {
+                endpoint_call(self.ep, self.faulting, IpcThreadState::BlockedOnFault, 0)
+            });
+            assert!(matches!(call, CallRendezvous::Queued(None)));
+            assert!(ran.get());
+        }
+
+        /// The thread goes on from its delivery. Returns what the delivery comes to.
+        fn goes_on(self) -> u8
+        {
+            // SAFETY: a TCB of this test.
+            assert_eq!(unsafe { (*self.faulting).state }, ThreadState::Running);
+            // SAFETY: as above, and no lock is held.
+            let _ = unsafe { crate::ipc::finish_wait(self.faulting) };
+            // SAFETY: a TCB of this test.
+            assert!(unsafe { (*self.faulting).wait.is_idle() });
+            // SAFETY: as above.
+            let outcome = unsafe { (*self.faulting).fault_outcome.load(Ordering::Acquire) };
+            // SAFETY: as above, and its lock is free.
+            unsafe { close_delivery(self.faulting, outcome) }
+        }
+    }
+
+    // Defect guarded: a thread killed for the end of a handler endpoint that is no longer
+    // its own, because the change of its handler left the wait for the thread to end.
+    #[test]
+    fn the_end_of_the_old_endpoint_does_not_end_a_delivery_that_a_rebind_cancelled()
+    {
+        let bench = Bench::new();
+        bench.delivers(move || {
+            bench.rebinds();
+            assert!(bench.state().note_receiver_released());
+            // SAFETY: the endpoint is this test's, with no receiver, and no lock is held.
+            unsafe { crate::ipc::endpoint::release_waiters(bench.ep) };
+        });
+        assert_eq!(bench.goes_on(), FAULT_OUTCOME_REDELIVER);
+    }
+
+    // Defect guarded: a handler that receives, or answers, a fault after the change of
+    // the binding that it came through.
+    #[test]
+    fn the_old_handler_gets_no_fault_and_no_answer_in_after_a_rebind()
+    {
+        let bench = Bench::new();
+        bench.delivers(move || {
+            bench.rebinds();
+            assert!(!bench.receives());
+        });
+        assert_eq!(bench.goes_on(), FAULT_OUTCOME_REDELIVER);
+
+        let bench = Bench::new();
+        bench.delivers(move || {
+            assert!(bench.receives());
+            bench.rebinds();
+            assert!(!bench.answers());
+        });
+        assert_eq!(bench.goes_on(), FAULT_OUTCOME_REDELIVER);
+    }
+
+    // Defect guarded: the same, for a change that comes before the thread is queued.
+    #[test]
+    fn a_delivery_cancelled_before_it_is_queued_is_not_received()
+    {
+        let bench = Bench::new();
+        bench.rebinds();
+        bench.delivers(move || assert!(!bench.receives()));
+        assert_eq!(bench.goes_on(), FAULT_OUTCOME_REDELIVER);
+    }
+
+    // Defect guarded: a thread that is killed after the change, and so never finishes the
+    // wait, left in the reply slot of a handler that outlives it.
+    #[test]
+    fn a_thread_that_exits_after_a_rebind_is_taken_back_from_the_handler()
+    {
+        let bench = Bench::new();
+        bench.delivers(move || {
+            assert!(bench.receives());
+            bench.rebinds();
+            // SAFETY: a TCB of this test.
+            unsafe { (*bench.faulting).state = ThreadState::Exited };
+        });
+        // SAFETY: a TCB of this test.
+        let slot = unsafe { (*bench.handler).reply_tcb.load(Ordering::Relaxed) };
+        assert!(slot.is_null());
+        // SAFETY: a TCB of this test.
+        assert!(unsafe { (*bench.faulting).wait.is_idle() });
+    }
+
+    // Defect guarded: a thread killed for the end of its old handler between the change
+    // of the binding and the thread's wait, or an answer that is dropped although it came
+    // before the change.
+    #[test]
+    fn a_rebind_turns_the_end_of_a_handler_but_no_answer_into_a_redelivery()
+    {
+        for (outcome, rebound) in [
+            (FAULT_OUTCOME_KILL, FAULT_OUTCOME_REDELIVER),
+            (FAULT_OUTCOME_NO_RECEIVER, FAULT_OUTCOME_REDELIVER),
+            (FAULT_OUTCOME_RESUME, FAULT_OUTCOME_RESUME),
+            (FAULT_OUTCOME_DECLINED, FAULT_OUTCOME_DECLINED),
+            (FAULT_OUTCOME_REDIRECTED, FAULT_OUTCOME_REDIRECTED),
+        ]
+        {
+            let bench = Bench::new();
+            // SAFETY: a TCB of this test, whose lock is free.
+            assert_eq!(unsafe { close_delivery(bench.faulting, outcome) }, outcome);
+            // SAFETY: as above.
+            unsafe { arm_delivery(bench.faulting, CLASS_VM) };
+            bench.rebinds();
+            // SAFETY: as above.
+            assert_eq!(unsafe { close_delivery(bench.faulting, outcome) }, rebound);
+        }
     }
 }

@@ -380,10 +380,11 @@ freed after it: the endpoint's dealloc waits for them.
       the server's receive released any earlier binding), and arm a timed
       call's sleep-list entry (arm_timed_park)
    c. commit_wait(current_tcb, BlockedOnReply or BlockedOnFault, recv_tcb).
-      An exit or a pending upcall ends the wait there, with INTERRUPTED
-      (REDELIVER for a fault delivery), and takes current_tcb back from the
-      server; the thread then runs on, and the server gets the message all
-      the same
+      An exit ends the wait there, and so does a change of the handler
+      binding that a fault delivery goes through (REDELIVER), and takes
+      current_tcb back from the server; the thread then runs on, and the
+      server gets the message all the same. A pending upcall does not: it
+      stays pending until the call returns
    d. Release endpoint lock
    e. Copy the staged message into recv_tcb.ipc_msg (copy_message), which
       this call owns from the end of recv_tcb's wait until the wake:
@@ -427,7 +428,8 @@ freed after it: the endpoint's dealloc waits for them.
       passes, go on past them (QueuedCall::go_on), with an interrupt window
       between two holds: a receiver found there takes the call as at 4b
       (wait-protocol.md § Waits That Are Over). Then commit_wait(current_tcb,
-      BlockedOnSend, ep), which an exit or a pending upcall ends there
+      BlockedOnSend, ep), which an exit or a changed handler binding ends
+      there, as at 4c
       e. Release endpoint lock
    f. Wake the thread whose wait at the wait set step d ended, if any, as 4g
       wakes recv_tcb
@@ -482,9 +484,9 @@ no syscall on either side. Nothing is allocated on the path.
 3. When receivers != 0 and send_nonempty is 0, park in this CPU's
    parked-receiver table, with interrupts masked and no lock held (§ Wait
    Queues): choose a slot (a choice of the queue continues below), evict
-   its record if it holds another endpoint's, store context_saved = 0, begin the wait
-   (begin_wait), store a timed receive's sleep_deadline, publish the record
-   as tentative, then load
+   its record if it holds another endpoint's, begin the wait (begin_wait),
+   store a timed receive's sleep_deadline, publish the record as tentative,
+   then load
    send_nonempty, receivers and the header of endpoint_cap's slot (SeqCst);
    if a caller is queued, no receiver is left, or the slot no longer holds
    the capability, used and not barred, retract the record, take
@@ -746,8 +748,8 @@ path then parks the caller through `schedule`; the reply path returns to the ser
 pub struct NotificationState
 {
     /// The lock and the waiter queue. `header.lock` serialises every non-atomic
-    /// field that changes after construction: the waiter queue, the slow-path
-    /// send/wait, and the wait-set link. `header.waiters` holds the threads
+    /// field that changes after construction: the waiter queue, `round`, the
+    /// slow-path send/wait, the wait-set link, and `unfinished`. `header.waiters` holds the threads
     /// waiting in SYS_NOTIFICATION_WAIT, in arrival order (a WaitQueue: a
     /// circular FIFO through each TCB's ipc_wait_next and ipc_wait_prev storing
     /// only its tail; see § Wait Queues; scheduling-internals.md
@@ -763,6 +765,14 @@ pub struct NotificationState
     /// the Dekker pair is documented in scheduling-internals.md § Atomic
     /// Ordering Invariants.
     pub link: WaitSetLink,
+
+    /// The round of the threads that wait here (wait-protocol.md § Waits That
+    /// Are Over).
+    pub round: u32,
+
+    /// The notification's place on the list of a CPU that has a signal of an
+    /// interrupt to finish here (wait-protocol.md § An Event in an Interrupt).
+    pub unfinished: Unfinished,
 }
 ```
 
@@ -897,7 +907,7 @@ pub struct EventQueueState
 {
     /// The lock and the waiter queue. `header.lock` serialises every
     /// non-atomic field that changes after construction: the ring contents,
-    /// `write_idx`, `read_idx`, the waiters, the wait-set link, and the
+    /// `round`, `read_idx`, the waiters, the wait-set link, and the
     /// observer free list. `header.waiters` holds the receivers blocked in
     /// SYS_EVENT_RECV, in arrival order.
     pub header: SourceHeader,
@@ -913,10 +923,12 @@ pub struct EventQueueState
     /// the lock; every mutation is under `lock`.
     pub count: AtomicU32,
 
-    /// Write index (producer position, modulo capacity + 1).
-    pub write_idx: u32,
+    /// The round of the threads that wait here (wait-protocol.md § Waits That
+    /// Are Over).
+    pub round: u32,
 
-    /// Read index (consumer position, modulo capacity + 1).
+    /// Read index (the oldest entry, modulo capacity + 1). The next slot to
+    /// write is `count` slots on.
     pub read_idx: u32,
 
     /// Free observer nodes (the pool inline after the ring) and the
@@ -936,10 +948,10 @@ two-word entries laid out **inline within the same retype slot** that holds the
 `EVENT_QUEUE_RING_OFFSET`; see
 [memory-internals.md § Kernel Object Memory](memory-internals.md#kernel-object-memory-capretypers)).
 Full and empty are detected from `count` (also the lockless wait-set readiness
-witness), not from the gap between `write_idx` and `read_idx`. Both indices
-advance modulo N+1, so every slot is written in rotation, but at most N slots
-are occupied at any time (the extra slot is never needed for full/empty
-detection) and the user observes exactly N usable slots. The ring is reclaimed
+witness). Only the read index is stored: an entry goes into the slot `count`
+places after `read_idx`, modulo N+1, so every slot is written in rotation, but at
+most N slots are occupied at any time (the extra slot is never needed for
+full/empty detection) and the user observes exactly N usable slots. The ring is reclaimed
 wholesale with the wrapper on `dealloc_object(EventQueue)`.
 
 The queue's observer nodes follow the ring in the same slot
@@ -984,7 +996,7 @@ at creation.
    c. Syscall handler: select_target_cpu + enqueue_and_wake(tcb)
 3. if count >= capacity:
    Release eq.lock; return QueueFull
-4. ring[write_idx] = entry; write_idx = (write_idx + 1) % (capacity + 1)
+4. ring[(read_idx + count) % (capacity + 1)] = entry
 5. count += 1 (Release); if a wait set is registered, waitset_notify (on
    every entry rung, not only the 0 -> 1 transition)
 6. Release eq.lock
@@ -995,7 +1007,7 @@ if there is room, releases the lock, takes interrupts, and goes on
 ([wait-protocol.md](wait-protocol.md) § Waits That Are Over, *A full event queue* included).
 
 The ring has `capacity + 1` slots internally; full and empty are detected from
-`count`, not the index gap, and the user observes exactly N usable slots as
+`count`, and the user observes exactly N usable slots as
 requested. `count` tracks occupancy and doubles as the lockless wait-set
 level-readiness witness.
 
@@ -1056,7 +1068,7 @@ pub const WAIT_SET_MAX_MEMBERS: usize = 1024;
 pub struct WaitSetState
 {
     /// The lock, which serialises every field that changes after construction
-    /// (the members, `member_count`, the ready ring, `ready_head`,
+    /// (the members, `round`, `member_count`, the ready ring, `ready_head`,
     /// `ready_tail`, and the waiters) and is inner to every source's lock
     /// (see § Lock Ordering); and in `waiters` the threads blocked in
     /// SYS_WAIT_SET_WAIT, in arrival order. A WaitQueue, so its claims share
@@ -1066,12 +1078,16 @@ pub struct WaitSetState
     /// Registered members, `capacity` slots inline after this struct. A slot
     /// whose `source_ptr` is null is vacant. SYS_WAIT_SET_ADD returns
     /// InvalidArgument when every slot is occupied.
+    ///
+    /// The ready ring follows them: a ring buffer of pending member indices,
+    /// `capacity + 1` u16 slots, whose address is computed from `members` and
+    /// `capacity`. One slot stays empty to tell full from empty, so it holds at
+    /// most `capacity` entries; each names a distinct member.
     members: *mut WaitSetMember,
 
-    /// Ring buffer of pending member indices, `capacity + 1` slots inline
-    /// after the members. One slot stays empty to tell full from empty, so it
-    /// holds at most `capacity` entries; each names a distinct member.
-    ready_ring: *mut u16,
+    /// The round of the threads that wait here (wait-protocol.md § Waits That
+    /// Are Over).
+    round: u32,
 
     /// Member capacity, fixed at creation; occupied member slots.
     capacity: u16,
@@ -1091,7 +1107,7 @@ struct WaitSetMember
     /// `source_ptr` is non-null.
     shape: SourceShape,
 
-    /// Whether `ready_ring` holds an entry for this member (at most one).
+    /// Whether the ready ring holds an entry for this member (at most one).
     queued: bool,
 
     /// Opaque badge returned to the caller when this source is ready.
@@ -1484,12 +1500,13 @@ The capability-revocation deferred-cleanup pattern remains specified in
 
 The per-CPU parked-receiver tables (§ Wait Queues) add no lock: their slots and the endpoints' slot
 hints are atomics, claimed by compare-and-swap. They add three waits, each bounded and on a path
-that holds no lock the waited-for CPU needs: a removal's spin, under the endpoint lock and the
-receiver's `sched_lock`, on a local claim's pinning record, which lasts two stores with interrupts
-masked; a locked call's or a drain's spin, under the endpoint lock, on a tentative record, which
-lasts a few loads and a store with interrupts masked; and the release drain's wait, holding no lock,
-for an evicting CPU's transit, which lasts at most one acquisition of the evicted endpoint's ticket
-lock and the hold sections queued before it (scheduling-internals.md § Lock Hierarchy).
+that holds no lock the waited-for CPU needs: the spin of a removal, under the endpoint lock alone,
+or of an eviction, holding no lock, on a local claim's pinning record, which lasts the exchange of
+the receiver's wait word and one store with interrupts masked; a locked call's or a drain's spin,
+under the endpoint lock, on a tentative record, which lasts a few loads and a store with interrupts
+masked; and the release drain's wait, holding no lock, for an evicting CPU's transit, which lasts at
+most one acquisition of the evicted endpoint's ticket lock and the hold sections queued before it
+(scheduling-internals.md § Lock Hierarchy).
 
 ### Cross-CPU Wakeup
 

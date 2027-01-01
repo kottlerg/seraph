@@ -660,8 +660,10 @@ record 0 is a group of its own. For each group the teardown sorts the kept pages
 gives them their leases, clears what goes back, and then frees it, up to `RUN_BATCH_CUTS` runs in
 one hold (`retype_free_runs`), each batch going on where the last one left the page free list
 (`FreePlace`). A group's donations that end contiguously at their Memory object's bump frontier roll
-it back over them all, as returning them one by one from the highest would. The memory is cleared
-before the locks are taken ([memory-internals.md](memory-internals.md) § Kernel Object Memory).
+it back over them all, as returning them one by one from the highest would: a batch keeps back the
+contiguous runs it ends with until a later one shows whether they reach the frontier. The memory is
+cleared before the locks are taken ([memory-internals.md](memory-internals.md) § Kernel Object
+Memory).
 
 So a teardown's time grows with what the owner held: with its slots, with how much was donated, each
 page of which is cleared once, and with how finely, the same memory donated as single pages costing
@@ -839,16 +841,18 @@ funding Memory, `CAP_INFO_MEMORY_MAPPINGS` of pages a dead address space mapped,
 
 ### Body Arena
 
-Some kernel objects a syscall creates have no Memory capability in the call to be retyped from:
-the body of a `SYS_MEMORY_SPLIT` tail, the fresh object of an `Mmio`, `IoPort`, or `Interrupt`
+Some kernel objects a syscall creates have no Memory capability in the call to be retyped from: the
+body of a `SYS_MEMORY_SPLIT` tail, the fresh object of an `Mmio`, `IoPort`, or `Interrupt`
 derivation ([§ Copies and Lineages](#copies-and-lineages)) and of a narrowed `SchedControl`
-derivation, and a thread's port-binding table ([§ IoPort Bindings](#ioport-bindings)). A `CSpace`
-the call names funds them from its pool, as it funds the slot:
+derivation, that of a `SYS_IRQ_MSG_ALLOC` mint, and a thread's port-binding table ([§ IoPort
+Bindings](#ioport-bindings)). A `CSpace` the call names funds them from its pool, as it funds the
+slot:
 
 | Body | Funded by |
 |---|---|
 | A memory split's tail | the caller's `CSpace`, which receives it |
 | An `Mmio`, `IoPort`, `Interrupt`, or narrowed `SchedControl` derivation | the destination `CSpace` |
+| A message-signaled `Interrupt` that `SYS_IRQ_MSG_ALLOC` mints | the caller's `CSpace`, which receives it |
 | A port-binding table | the bound thread's own `CSpace` |
 
 All but the port-binding table are 128-byte chunks of the `CSpace`'s body arena (`cap/arena.rs`).
@@ -2092,7 +2096,8 @@ delegate authority that can later be revoked without losing your own access:
 2. Derive C1 from C — you retain C1 as an intermediary.
 3. Derive C2 from C1 — C2 is the delegated capability.
 4. Derive C3 from C2 into the child's CSpace (SYS_CAP_DERIVE naming it as the destination).
-5. To revoke: call SYS_CAP_REVOKE on your slot holding C1.
+5. To revoke: call SYS_CAP_REVOKE on your slot holding C1 until it returns 0
+   (cap_revoke_all of shared/syscall makes the calls).
    This destroys every descendant of C1 — both your C2 and the child's C3.
    You still hold C and C1 with their rights intact, ready to re-delegate.
 ```

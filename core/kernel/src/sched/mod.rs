@@ -2846,8 +2846,8 @@ pub fn sleep_deadline_after_ms(ms: u64) -> u64
 /// invariant 1). A `deadline` of 0 is an untimed park's: it lists nothing.
 ///
 /// # Safety
-/// `tcb` is this CPU's running thread, with no sleep-list entry, before
-/// anything names it for its wait.
+/// `tcb` is this CPU's running thread, with no sleep-list entry, and no event can
+/// have ended the wait it has begun yet (`ipc::arm_timed_park`).
 pub unsafe fn arm_sleep_deadline(tcb: *mut ThreadControlBlock, deadline: u64)
 {
     let cpu = crate::arch::current::cpu::current_cpu();
@@ -5243,8 +5243,8 @@ pub(crate) struct Abandoned
 
 /// End the wait of the `Blocked` thread `tcb`, before what it waits for has come,
 /// so that it runs on ([`thread::leave_abandoned`]): for an upcall, or a change of
-/// the fault handler its fault is with. `None` when `tcb` is not `Blocked` or
-/// another event has ended the wait, whose result stands.
+/// the fault handler its fault is with ([`abandon_delivery`]). `None` when `tcb`
+/// is not `Blocked` or another event has ended the wait, whose result stands.
 ///
 /// # Safety
 /// `tcb` is a valid TCB whose `sched_lock` the caller holds, with no scheduler and
@@ -5257,6 +5257,36 @@ pub(crate) unsafe fn abandon_wait(tcb: *mut ThreadControlBlock) -> Option<Abando
     // SAFETY: the wait of tcb was just ended here, and its wake is to come.
     unsafe { thread::leave_abandoned(tcb) };
     Some(Abandoned { tcb, queue })
+}
+
+/// End the wait of `tcb` for its fault delivery, which a change of its handler
+/// cancels: for a `Blocked` thread as [`abandon_wait`] does. A thread that has begun
+/// the wait and not committed it runs, and is owed no wake: this ends its wait as the
+/// thread's own commit would ([`commit_wait`]), so that no event at the old handler
+/// ends it first, and no reply of that handler is taken. The commit then finds the
+/// wait over and, with the mark that the caller set, takes the thread back from a
+/// server.
+///
+/// # Safety
+/// As for [`abandon_wait`], and the delivery of `tcb` is in flight and marked
+/// `fault_rebound` in this hold.
+pub(crate) unsafe fn abandon_delivery(tcb: *mut ThreadControlBlock) -> Option<Abandoned>
+{
+    // SAFETY: tcb is valid; state is read under its held sched_lock (contract).
+    if unsafe { (*tcb).state } == thread::ThreadState::Blocked
+    {
+        // SAFETY: the caller's contract is this callee's.
+        return unsafe { abandon_wait(tcb) };
+    }
+    // A delivery has no deadline to remove.
+    // SAFETY: tcb is valid; the word is atomic.
+    if unsafe { (*tcb).wait.end(wait_word::Ender::Itself) }.is_some()
+    {
+        // SAFETY: this ended the wait of tcb, which reads the result only after its
+        // commit, and that takes the held sched_lock.
+        unsafe { thread::leave_abandoned(tcb) };
+    }
+    None
 }
 
 impl Abandoned
@@ -5963,7 +5993,9 @@ pub enum WaitCommit
 /// (`syscall::thread::upcall_may_cancel`, reading `upcall_pending`, which the post
 /// writes under this lock), or that the handler of the fault it delivers has changed
 /// since (`ipc::fault::delivery_rebound`). It leaves the result of that, removes its
-/// deadline, and takes itself back from a server. An event that ended the wait first
+/// deadline, and takes itself back from a server. Whoever changed that handler ends
+/// the wait in the thread's place when it has begun ([`abandon_delivery`]), and owes no
+/// wake. An event that ended the wait first
 /// and still owes the wake is waited for instead, unless the thread has exited: that
 /// event then ends as if the thread had been blocked.
 ///
@@ -6010,6 +6042,10 @@ pub unsafe fn commit_wait(
 /// it lets go to go past waits that are over (`ipc::endpoint`). [`commit_named`]
 /// commits the wait.
 ///
+/// A mark that has the commit end the wait ends it here already, before the thread
+/// lets that lock go: a server that came after would take the call of a thread that
+/// has given it up.
+///
 /// # Safety
 /// As for [`commit_wait`].
 #[cold]
@@ -6031,6 +6067,15 @@ pub unsafe fn name_wait(
     unsafe {
         (*tcb).ipc_state = ipc;
         (*tcb).blocked_on_object = blocked_on;
+    }
+    // SAFETY: tcb is valid, and its sched_lock is held.
+    let runs = unsafe { may_run_on(tcb) };
+    // SAFETY: as above.
+    if !runs || unsafe { is_marked(tcb) }
+    {
+        // SAFETY: tcb is the running thread, which has begun the wait `ipc`, and its
+        // sched_lock is held.
+        unsafe { end_own_wait(tcb, ipc) };
     }
     // SAFETY: paired with lock_raw above.
     unsafe { tcb_lock.unlock_raw(saved) };
@@ -6070,18 +6115,8 @@ unsafe fn commit_under_lock(tcb: *mut ThreadControlBlock, ipc: thread::IpcThread
 {
     // SAFETY: tcb is valid, and its sched_lock is held (contract).
     let runs = unsafe { may_run_on(tcb) };
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "two marks of one valid TCB, which its held sched_lock serialises"
-    )]
-    // SAFETY: tcb is valid and its sched_lock is held.
-    let marked = unsafe {
-        (*tcb)
-            .upcall_pending
-            .load(core::sync::atomic::Ordering::Relaxed)
-            || (*tcb).fault_rebound
-    };
-    if !runs || marked
+    // SAFETY: as above.
+    if !runs || unsafe { is_marked(tcb) }
     {
         // SAFETY: the contract is this callee's.
         unsafe { end_own_wait(tcb, ipc) };
@@ -6100,6 +6135,27 @@ unsafe fn commit_under_lock(tcb: *mut ThreadControlBlock, ipc: thread::IpcThread
     }
 }
 
+/// Whether the running thread `tcb` has been marked, by a posted upcall or a change of
+/// its fault handler, so that it may have to end its own wait ([`end_own_wait`]).
+///
+/// # Safety
+/// `tcb` is a valid TCB, whose `sched_lock` the caller holds.
+#[inline]
+unsafe fn is_marked(tcb: *const ThreadControlBlock) -> bool
+{
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "two marks of one valid TCB, which its held sched_lock serialises"
+    )]
+    // SAFETY: tcb is valid and its sched_lock is held.
+    unsafe {
+        (*tcb)
+            .upcall_pending
+            .load(core::sync::atomic::Ordering::Relaxed)
+            || (*tcb).fault_rebound
+    }
+}
+
 /// Whether the running thread `tcb` has not been marked `Exited`.
 ///
 /// # Safety
@@ -6115,7 +6171,10 @@ unsafe fn may_run_on(tcb: *const ThreadControlBlock) -> bool
 }
 
 /// End the wait `ipc` of the running thread `tcb`, which found a mark while it
-/// committed the wait, when the mark is one that ends this wait ([`commit_wait`]).
+/// named or committed the wait, when the mark is one that ends this wait
+/// ([`commit_wait`]). A wait that is over already keeps its result. Either way the
+/// thread takes itself back from a server: one that has exited does not get to
+/// [`crate::ipc::finish_wait`], which does it for any other.
 ///
 /// # Safety
 /// As for [`commit_under_lock`].
@@ -6131,20 +6190,21 @@ unsafe fn end_own_wait(tcb: *mut ThreadControlBlock, ipc: thread::IpcThreadState
         || unsafe { crate::syscall::thread::upcall_may_cancel(tcb, ipc) }
         // SAFETY: as above.
         || unsafe { crate::ipc::fault::delivery_rebound(tcb) };
-    if ends_it && let Some(named) = wait.end(wait_word::Ender::Itself)
+    if !ends_it
+    {
+        return;
+    }
+    if wait.end(wait_word::Ender::Itself).is_some()
     {
         // SAFETY: this call ended the wait, and no wake follows; a sleep-list
         // lock nests under the held sched_lock.
         unsafe { crate::ipc::cancel_timed_entry(tcb) };
-        if named == wait_word::Named::ByServer
-        {
-            // SAFETY: this call ended the wait, wrote the binding, and holds the
-            // thread's lock.
-            unsafe { crate::ipc::endpoint::take_caller_back(tcb) };
-        }
         // SAFETY: the caller is the thread itself, whose wait this call ended.
         unsafe { thread::leave_abandoned(tcb) };
     }
+    // SAFETY: the wait is over, its binding is written, and the thread's lock is
+    // held.
+    unsafe { crate::ipc::endpoint::take_caller_back(tcb) };
 }
 
 /// Write `Blocked` for the running thread `tcb` ([`commit_wait`]).
@@ -8520,7 +8580,8 @@ pub unsafe fn select_target_cpu(tcb: *mut ThreadControlBlock) -> usize
 /// Like [`select_target_cpu`], but treat `exclude` (when `Some`) as ineligible
 /// for the save-window-pin, RT, sticky, and min-load branches — UNLESS hard
 /// `cpu_affinity` names it (affinity is a correctness constraint that
-/// overrides the placement hint) or it is the only CPU.
+/// overrides the placement hint) or no other CPU is online
+/// ([`crate::cpu_online`]).
 ///
 /// `dealloc_object(Thread)`'s deferred reply-wake passes
 /// `exclude = Some(dealloc_cpu)`; the rationale is in

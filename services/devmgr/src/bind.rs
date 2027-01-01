@@ -142,21 +142,15 @@ impl Records
             .release_removed(|index| pci.state(index) == Some(RecordState::Removed))
     }
 
-    /// Mark the record of the function at `at`, which is gone, bound, so no
-    /// pass binds it before its slot's removal job takes it.
-    pub fn hold(&mut self, at: (u16, u8, u8, u8)) -> bool
+    /// Mark the record of the function at `at`, which is gone, leaving
+    /// ([`PciRecords::mark_leaving`]): no pass binds it, and no start of its
+    /// driver that is pending is made, until it is removed.
+    pub fn leave(&mut self, at: (u16, u8, u8, u8))
     {
-        firmware::hotplug::hold_port(&mut self.pci, at)
-    }
-
-    /// Mark the record of the function at `at` removed: it is gone. Whether
-    /// one was.
-    pub fn remove(&mut self, at: (u16, u8, u8, u8)) -> bool
-    {
-        let index = self.pci.devices().iter().enumerate().position(|(i, d)| {
-            firmware::acpid::address(d) == at && self.pci.state(i) != Some(RecordState::Removed)
-        });
-        index.is_some_and(|i| self.pci.remove(i))
+        if let Some(index) = self.pci.live_at(at)
+        {
+            self.pci.mark_leaving(index);
+        }
     }
 
     /// The PCI functions of every record not removed, in record order.

@@ -607,8 +607,7 @@ pub enum Refusal
     StillMaster(Address),
     /// The function was confined before the sleep and is not now.
     Unconfined,
-    /// A removed function's driver is not withdrawn yet
-    /// ([`Configuration::next_removed`]).
+    /// [`Configuration::next_removed`] has a removed function left to name.
     RemovedPending,
     /// The function has no MSI-X in use, or no table was saved.
     NoTable,
@@ -943,9 +942,11 @@ impl Configuration
         }
     }
 
-    /// The next function the wake found gone, whose driver the caller withdraws
-    /// once the IOMMU is settled, before [`Self::settle`], since only then can a
-    /// unit block the device; each is named once.
+    /// The next function the wake found gone; each is named once. The caller
+    /// takes every name before [`Self::open_units`], which refuses while one is
+    /// left, and withdraws the drivers of the functions named once the IOMMU is
+    /// settled, before [`Self::settle`], since only then can a unit block a
+    /// device.
     pub fn next_removed(&mut self) -> Option<Address>
     {
         let saved = self
@@ -1091,12 +1092,16 @@ impl Configuration
         Ok(())
     }
 
-    /// The functions the wake found that were not saved, whose drivers can now
-    /// be bound, and how many more there was no memory to note.
+    /// The functions the wake found that were not saved, and how many more there
+    /// was no memory to note. The caller binds no driver to one: the reset left
+    /// its BARs without an address. One behind a hotplug slot is added by its
+    /// slot, which gives its BARs theirs; any other is only logged, and not used
+    /// until the next boot.
     ///
     /// # Errors
-    /// [`Refusal::OutOfOrder`] before [`Self::answered`]: a driver's file is on
-    /// a disk that does not serve until then.
+    /// [`Refusal::OutOfOrder`] before [`Self::answered`]: the slots add their
+    /// functions, whose drivers' files are on a disk that does not serve until
+    /// then, once the wake is over.
     pub fn take_added(&mut self) -> Result<(Vec<Address>, usize), Refusal>
     {
         self.at(Stage::Answered)?;

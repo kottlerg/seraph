@@ -37,8 +37,9 @@ pub enum RecordState
     /// starts, or as the port of a hotplug slot its poller manages; no pass
     /// binds it again.
     Bound,
-    /// The function's slot is being emptied, whether a driver was started for it
-    /// or not: no pass binds it, and no driver is started for it again.
+    /// The function's slot is being emptied, or a wake found the function gone,
+    /// whether a driver was started for it or not: no pass binds it, and no
+    /// driver is started for it again.
     Leaving,
     /// The function is gone: no pass matches the record again until a
     /// function arrives at its address and takes it over.
@@ -173,6 +174,17 @@ impl PciRecords
             .map(|(index, (device, _))| (index, device))
     }
 
+    /// The record not removed of the function at `at` (segment, bus, device,
+    /// function), by its index; `None` when none is.
+    #[must_use]
+    pub fn live_at(&self, at: (u16, u8, u8, u8)) -> Option<usize>
+    {
+        self.devices
+            .iter()
+            .zip(&self.states)
+            .position(|(d, s)| address(d) == at && s.state != RecordState::Removed)
+    }
+
     /// Another function that has an MMIO BAR in a page of the `bytes` at
     /// `phys`, a range of `device`'s BARs a bind would deliver; the first of
     /// one that is not removed. A capability covers whole pages, so the
@@ -212,7 +224,8 @@ impl PciRecords
     }
 
     /// Record that the slot of the function of the record at `index` is being
-    /// emptied. A removed record is left as it is.
+    /// emptied, or that a wake found the function gone. A removed record is left
+    /// as it is.
     pub fn mark_leaving(&mut self, index: usize)
     {
         if let Some(standing) = self.states.get_mut(index)

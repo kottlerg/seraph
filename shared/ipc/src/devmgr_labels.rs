@@ -634,7 +634,8 @@ pub const QUERY_HOST_BRIDGE: u64 = 30;
 /// of adds is spent for its window (services/devmgr/docs/hotplug.md), either
 /// of which records nothing; [`super::devmgr_errors::WITHDRAWING`], logged, for
 /// an add while a driver behind the slot is being withdrawn, which records
-/// nothing, and for a removal whose drivers' withdrawals run past devmgr's wait
+/// nothing, and for a removal whose drivers' withdrawals run past devmgr's wait,
+/// or are under way as a system sleep's device phase opens
 /// (services/devmgr/docs/hotplug.md § ACPI Hotplug), which goes on;
 /// [`super::devmgr_errors::BUSY`] past the requests devmgr admits to wait for
 /// its control thread ([`ACPI_CALLERS`]);

@@ -414,12 +414,6 @@ fn released_keeps_the_charge(top: u64, sig: u64)
 /// lent to the phase, and exits holding it: the charge is on the node while the
 /// child lives, and the child's death ends every one of the [`TREE`] the phase
 /// derived from its copy and returns the charge.
-///
-/// A thread at svctest's own level, in the fair class as the child is, reads the
-/// copies from before the child exits. On one CPU it runs once the exit has begun
-/// only when procmgr and memmgr let a fair thread, so a teardown whose calls
-/// follow each other at their levels has ended every copy before the thread sees
-/// the first gone ([`assert_end_shared_the_cpu`]).
 fn holder_death(top: u64, query: u64)
 {
     let what = "the charge-holder child";
@@ -466,12 +460,38 @@ fn holder_death(top: u64, query: u64)
         (u64::from(GRANT_PAGES), DONATED_MAX, u64::from(GRANT_PAGES)),
         "the holder's grant is not charged to the phase's node"
     );
+    end_holder(process, thread, lent, what);
+    await_charge(
+        query,
+        node,
+        0,
+        "NODE_QUERY_USAGE of the dead holder's node",
+        "the dead holder's grant is still charged to the phase's node",
+    );
+    let _ = syscall::cap_delete(endpoint);
+    release_refused(node, "the holder's node");
+}
+
+/// Answer the report of the `charge-holder` child `what`, whose process and
+/// thread `process` and `thread` name and which waits for the answer to exit,
+/// once [`TREE`] copies are derived from `lent`, its copy of its grant; then
+/// assert that it exited as it should, and that every copy ended with it.
+///
+/// A thread at svctest's own level, in the fair class as the child is, reads the
+/// copies from before the child exits. On one CPU it runs once the exit has begun
+/// only when procmgr and memmgr let a fair thread, so a teardown whose calls
+/// follow each other at their levels has ended every copy before the thread sees
+/// the first gone ([`assert_end_shared_the_cpu`]).
+#[inline(never)]
+fn end_holder(process: u64, thread: u64, lent: u64, what: &'static str)
+{
     fund_copies(TREE, what);
     let mut copies = derive_many(lent, syscall::RIGHTS_MEM_MAP, TREE, what);
     let sample: Vec<u64> = copies.iter().copied().step_by(LENT_STEP).collect();
     let read = sample.len();
     copies.push(lent);
     let reader = std::thread::spawn(move || left_at_first_end(&sample, what));
+    let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
     unsafe { ipc::ipc_reply(&IpcMessage::new(memmgr_errors::SUCCESS), ipc_buf) }
         .expect("answering the holder's report");
@@ -484,20 +504,11 @@ fn holder_death(top: u64, query: u64)
          {HOLDER_NO_HANDLE}=no handle in the reply, {HOLDER_REFUSED}=the charged grant refused, \
          {HOLDER_REPORT_FAILED}=the copy or the report failed, a fault reason=the child was killed"
     );
-    let left = reader
+    let standing = reader
         .join()
         .unwrap_or_else(|_| panic!("{what}: the reading thread panicked"));
-    assert_end_shared_the_cpu(left, read, "procmgr", what);
+    assert_end_shared_the_cpu(standing, read, "procmgr", what);
     assert_copies_end(&copies, what);
-    await_charge(
-        query,
-        node,
-        0,
-        "NODE_QUERY_USAGE of the dead holder's node",
-        "the dead holder's grant is still charged to the phase's node",
-    );
-    let _ = syscall::cap_delete(endpoint);
-    release_refused(node, "the holder's node");
 }
 
 /// A child created with `CREATE_NODE_HANDLE` under a sub-node of `top`, never

@@ -597,6 +597,7 @@ namespace-protocol/
 ├── README.md
 ├── fuzz/
 │   └── namespace-protocol/
+│       ├── regressions/  # Inputs of defects the fuzz target found, replayed by `cargo xtask test`
 │       └── seeds/     # Checked-in inputs of the `namespace-protocol` fuzz target
 └── src/
     ├── lib.rs         # NodeKind, NodeStat, EntryName, EntryTarget, EntryView, MemoryReply,

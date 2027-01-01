@@ -60,6 +60,11 @@ pub const RTC_DRIVER_NAME: &[u8] = b"/system/services/drivers/goldfish-rtc";
 /// a delay: QEMU's `virt` has none.
 pub const HAS_POWER_BUTTON: bool = false;
 
+/// What the IOMMU driver logs when it sets the units up anew
+/// (`services/drivers/iommu/riscv`), as it does after every sleep: it has no
+/// check for units that kept their registers. They remap no interrupt.
+pub const IOMMU_ANEW: &[&str] = &["IOMMUs translating"];
+
 /// Execute `unimp`, which raises an illegal-instruction exception; the thread never returns from it.
 pub fn illegal_instruction() -> !
 {

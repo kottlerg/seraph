@@ -968,7 +968,7 @@ impl Backend for Vtd
             entries,
             extended: extended && self.units.iter().all(|u| u.ecap & regs::ECAP_EIM != 0),
         };
-        if self.start.adopts_table(self.committed)
+        let how = if self.start.adopts_table(self.committed)
         {
             let irta = remap::irta(table.base, entries, table.extended);
             if self
@@ -992,6 +992,7 @@ impl Backend for Vtd
                 self.submit(unit, &[queue::iec_global()])?;
             }
             self.touched = touched;
+            "adopted"
         }
         else
         {
@@ -1004,8 +1005,10 @@ impl Backend for Vtd
                     return Err(self.remap_disable().err().unwrap_or(e));
                 }
             }
-        }
+            "set up"
+        };
         self.remap = Some(table);
+        std::os::seraph::log!("interrupt remapping {}, entries={}", how, entries);
         Ok(table.extended)
     }
 

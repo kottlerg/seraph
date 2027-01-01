@@ -242,6 +242,7 @@ pub mod swap_raw;
 pub mod swap_sleep;
 pub mod swapd;
 pub mod system_sleep;
+pub mod system_sleep_abort;
 pub mod thread_bound;
 pub mod thread_exits;
 pub mod threadchurn;
@@ -327,7 +328,9 @@ fn device_phases(out: &mut Vec<Phase>)
     out.extend_from_slice(devmgr_sleep::phases());
     out.extend_from_slice(vfsd_held_disk::phases());
     out.extend_from_slice(swap_sleep::phases());
-    // After the device phase has been shown to work with no sleep in it.
+    // After the device phase has been shown to work with no sleep in it, the
+    // way back from an attempt before the sleep itself.
+    out.extend_from_slice(system_sleep_abort::phases());
     out.extend_from_slice(system_sleep::phases());
 }
 

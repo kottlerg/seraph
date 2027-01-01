@@ -271,6 +271,8 @@ fn wait(taken: &[Taken], wait_set: u64, hold: &Hold, fired: impl Fn(usize))
         let index = match syscall::wait_set_wait(wait_set)
         {
             Ok(badge) => usize::try_from(badge).unwrap_or(usize::MAX),
+            // An upcall or a stop of this thread ended the wait, not the set.
+            Err(e) if e == syscall_abi::SyscallError::Interrupted as i64 => continue,
             Err(e) =>
             {
                 std::os::seraph::log!(error: "waiting for the event lines failed, err={e}");

@@ -14,9 +14,6 @@ only the test recipes' processes ask
 ([services/pwrmgr/README.md](../services/pwrmgr/README.md) § Suspend). The launch of a machine that
 can sleep is `cargo xtask run --suspend` ([build-system.md](build-system.md) § QEMU and Firmware).
 
-Design intent; not yet implemented: the two test cases of § What the Tests Prove that it marks so
-([#1942](https://github.com/kottlerg/seraph/issues/1942)).
-
 § Evidence records what QEMU does, as measured with a throwaway EFI program that enters the sleep
 state itself.
 
@@ -584,16 +581,14 @@ asks for a sleep type that QEMU ignores, and checks that the call is refused wit
 It proves the kernel's part of the two items below, and no more. Its launch passes `--suspend`;
 without it the machine offers no `\_S3_` and no SUSP, and the case skips.
 
-**The system.** svctest's `system_sleep` phase asks pwrmgr for a sleep with a delay on both
-architectures: the RTC's alarm wakes the machine, every driver serves again, and files load. On
-riscv64 it also asks for one without a delay, which pwrmgr refuses for want of a source once the
-device phase is over, so every driver goes through a real abort
-([services/svctest/README.md](../services/svctest/README.md)). The `shutdown` case adds a devmgr
-that never answers after the wake, on both, and on x86-64 the button: a press that aborts, one that
-wakes and one that shuts down ([testing.md](testing.md) § Power button and § Failed wake). Design
-intent; not yet implemented, [#1942](https://github.com/kottlerg/seraph/issues/1942): a suspend case
-and an abort case of the whole system. What a sleep in a test proves differs, because of what QEMU's
-machines do:
+**The system.** Two phases of svctest ask pwrmgr for a sleep with a delay, on both architectures. In
+`system_sleep` the RTC's alarm wakes the machine, every driver serves again, files load, and pages
+that were on the swap disk read back ([testing.md](testing.md) § System sleep). In
+`system_sleep_abort` the alarm passes before the kernel's call, which is refused, and every device
+resumes ([testing.md](testing.md) § Refused sleep). The `shutdown` case adds a devmgr that never
+answers after the wake, on both, and on x86-64 the button: a press that aborts, one that wakes and
+one that shuts down ([testing.md](testing.md) § Power button and § Failed wake). What a sleep in a
+test proves differs, because of what QEMU's machines do:
 
 - **x86-64: a real loss of state.** QEMU resets every CPU and every device, so a test proves the
   resume of the CPUs, the interrupt controllers, the IOMMU, the PCI configuration, the drivers and

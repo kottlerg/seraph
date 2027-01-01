@@ -17,6 +17,11 @@
 //! * the RTC driver set its alarm before acpid held the events, and acpid
 //!   handled them again only after that driver, a device of the phase, was back;
 //! * pwrmgr took no wake for a press of the power button;
+//! * the next IOMMU driver set its units up anew, the interrupt remapping table
+//!   of a VT-d unit included, and no interrupt was refused for want of a
+//!   remapping entry;
+//! * pages of a process that were on the swap disk before the sleep are there
+//!   after the wake, and each then reads back from it as it was written;
 //! * every driver devmgr withdrew is served again and left no crash report, the
 //!   kept ones answer on the capabilities from before, and a thread that writes
 //!   and reads files throughout loses no byte.
@@ -37,8 +42,16 @@ use super::devmgr_sleep::{
     Before, FileLoad, assert_none_crashed, assert_serves, drivers_running, kept, live,
     served_before,
 };
+use super::process_kill::IOMMU_NAME;
 use super::procmgr::{logd_history_with, logd_newest_seq};
 use super::progress::Progress;
+use super::session_servers::ServersUp;
+use super::swap::{
+    Baseline, Fill, Fixture, Hog, OomdHeld, main_pages, phase_baseline, pool, settle_resident,
+    start_fixture,
+};
+use super::swap_client::{await_normal, disk_and_free};
+use super::swapd::to_disk;
 use super::vfsd_held_disk::device_phase;
 use crate::arch;
 use crate::bootstrap::Caps;
@@ -51,7 +64,7 @@ const PHASE: &str = "system_sleep";
 const DELAY_MS: u64 = 20_000;
 
 /// The least time the machine must have slept, by the RTC's whole seconds.
-const SLEPT_AT_LEAST: Duration = Duration::from_secs(3);
+pub(super) const SLEPT_AT_LEAST: Duration = Duration::from_secs(3);
 
 /// The bound on one `SUSPEND`: past pwrmgr's own on every step of it.
 const SUSPEND_MS: u32 = 600_000;
@@ -66,7 +79,7 @@ pub fn phases() -> &'static [Phase]
 
 /// Ask pwrmgr on `send` for a sleep that ends after `delay_ms`, 0 for none:
 /// its status.
-fn suspend(send: u64, delay_ms: u64) -> u64
+pub(super) fn suspend(send: u64, delay_ms: u64) -> u64
 {
     let request = IpcMessage::builder(pwrmgr_labels::SUSPEND)
         .word(0, delay_ms)
@@ -79,7 +92,7 @@ fn suspend(send: u64, delay_ms: u64) -> u64
 }
 
 /// The time of day the RTC driver `rtc` reads.
-fn time_of_day(rtc: u64) -> Duration
+pub(super) fn time_of_day(rtc: u64) -> Duration
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let request = IpcMessage::new(rtc_labels::RTC_GET_EPOCH_TIME);
@@ -106,7 +119,7 @@ fn second(caps: &Caps) -> JoinHandle<u64>
 }
 
 /// Every driver of `before` is served again.
-fn assert_served_again(caps: &Caps, since: u64, before: &[Before], drivers: &[u64])
+pub(super) fn assert_served_again(caps: &Caps, since: u64, before: &[Before], drivers: &[u64])
 {
     for driver in before
     {
@@ -115,9 +128,10 @@ fn assert_served_again(caps: &Caps, since: u64, before: &[Before], drivers: &[u6
     assert_none_crashed(caps, since, drivers);
 }
 
-/// Assert, from logd's history after `since`, that acpid handled the events
-/// again after the RTC driver was back, and that pwrmgr was handed no press.
-fn assert_wake_lines(query: u64, since: u64)
+/// Assert that the lines of the RTC driver, of acpid's hold of the events and
+/// of pwrmgr's presses in logd's history after `since` begin as `expected`, in
+/// that order, with no other among them. `phase` names the phase.
+pub(super) fn assert_sleep_lines(query: u64, since: u64, expected: [&str; 4], phase: &str)
 {
     let starts = [
         &b"wake alarm: "[..],
@@ -134,21 +148,126 @@ fn assert_wake_lines(query: u64, since: u64)
     .flatten()
     .collect();
     lines.reverse();
-    let expected = [
-        "wake alarm: set for ",
-        "sleep: S3 prepared, armed=",
-        "wake alarm: ",
-        "sleep: over",
-    ];
     assert!(
         lines.len() == expected.len()
             && lines
                 .iter()
                 .zip(expected)
                 .all(|(line, start)| line.starts_with(start)),
-        "{PHASE}: the alarm set, the events held, the RTC driver back, the events handled again, \
-         and no press: {lines:?}"
+        "{phase}: the alarm set, the events held, the RTC driver back, the events handled again, \
+         and no press: {lines:?}, not {expected:?}"
     );
+}
+
+/// What an attempt to sleep did to the IOMMU's units.
+#[derive(Clone, Copy)]
+pub(super) enum Units
+{
+    /// The machine slept: a new driver set them up.
+    SetUpAnew,
+    /// The sleep was refused: the running driver kept them.
+    Kept,
+}
+
+/// Assert, from logd's history after `since`, that an IOMMU driver set its units
+/// up as `units` says, and that no interrupt was refused for want of a remapping
+/// entry. Nothing on a machine that runs no such driver.
+pub(super) fn assert_iommu(caps: &Caps, since: u64, units: Units, phase: &str)
+{
+    if super::crash::badge_named(caps.debug_authority, IOMMU_NAME.as_bytes()).is_none()
+    {
+        std::os::seraph::log!("{phase}: IOMMU case skipped: no IOMMU driver");
+        return;
+    }
+    let told = arch::current::IOMMU_ANEW;
+    let expected = match units
+    {
+        Units::SetUpAnew => told,
+        Units::Kept => &[],
+    };
+    let mut lines: Vec<String> = logd_history_with(caps.logd_query, None, |entry| {
+        let line = String::from_utf8_lossy(entry.bytes);
+        let of_units = told.iter().any(|what| line.contains(what));
+        let refused = line.contains("IOMMU fault: ") && line.contains("remapping handle");
+        (entry.seq > since && (of_units || refused)).then(|| line.into_owned())
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    lines.reverse();
+    assert!(
+        lines.len() == expected.len()
+            && lines
+                .iter()
+                .zip(expected)
+                .all(|(line, what)| line.contains(what)),
+        "{phase}: the IOMMU driver logged {lines:?}, not {expected:?}"
+    );
+}
+
+/// A child of svctest with pages on the swap disk and no other process's there.
+struct OnDisk
+{
+    fixture: Fixture,
+    baseline: Baseline,
+    /// The pages on disk and the slots free.
+    held: (u64, u64),
+}
+
+impl OnDisk
+{
+    /// Start `memmgr_swap`'s fixture and have swapd write chunks of its main
+    /// region to disk, oomd suspended while the level is at `CRITICAL`. The
+    /// level is `NORMAL` again on return, at which swapd writes nothing.
+    fn new(caps: &Caps) -> Self
+    {
+        let authority = caps.debug_authority;
+        let mut hog = Hog::new(ServersUp::await_all(caps, PHASE));
+        let _ = settle_resident(authority, PHASE, None);
+        let baseline = phase_baseline(PHASE);
+        let pages = main_pages(pool().reserve_pages());
+        let (mut fixture, ready, process) = start_fixture(authority, pages, Fill::Page);
+        let up = ServersUp::await_all(caps, PHASE);
+        let oomd = OomdHeld::new(authority);
+        let _ = to_disk(up, authority, &mut hog, &mut fixture, &ready, process, &[]);
+        oomd.release();
+        await_normal();
+        let held = disk_and_free();
+        assert!(held.0 > 0, "{PHASE}: no page on disk before the sleep");
+        Self {
+            fixture,
+            baseline,
+            held,
+        }
+    }
+
+    /// Require the pages to be on disk still, and then to read back whole, which
+    /// leaves none there: how many they were.
+    fn read_back(mut self, authority: u64) -> u64
+    {
+        assert_eq!(
+            disk_and_free(),
+            self.held,
+            "{PHASE}: the pages on disk and the slots free after the wake, and before the sleep"
+        );
+        self.fixture.send("verify");
+        let verdict = self.fixture.line(None, "verify");
+        assert_eq!(
+            verdict.trim(),
+            "ok",
+            "{PHASE}: pages that were on disk through the sleep"
+        );
+        assert_eq!(
+            disk_and_free().0,
+            0,
+            "{PHASE}: pages on disk once the fixture has read each of its own"
+        );
+        self.fixture.send("exit");
+        let status = self.fixture.exit_status();
+        assert!(status.success(), "{PHASE}: the fixture exited {status:?}");
+        let _ = settle_resident(authority, PHASE, Some(&self.baseline));
+        self.held.0
+    }
 }
 
 /// On a machine without a power button, a `SUSPEND` without a delay is refused
@@ -174,6 +293,7 @@ fn sleep_phase(caps: &Caps)
 {
     let (_, block) = live(caps.block_class, "block");
     let (_, rtc) = live(caps.rtc_class, "rtc");
+    let on_disk = OnDisk::new(caps);
     let load = FileLoad::start();
     refused_without_a_source(caps);
 
@@ -207,9 +327,21 @@ fn sleep_phase(caps: &Caps)
     );
     load.await_round();
     assert_served_again(caps, since, &before, &drivers);
-    assert_wake_lines(caps.logd_query, since);
+    assert_sleep_lines(
+        caps.logd_query,
+        since,
+        [
+            "wake alarm: set for ",
+            "sleep: S3 prepared, armed=",
+            "wake alarm: ",
+            "sleep: over",
+        ],
+        PHASE,
+    );
+    assert_iommu(caps, since, Units::SetUpAnew, PHASE);
     super::wall_clock::assert_read_again(PHASE, caps.logd_query, since, || time_of_day(rtc));
     let rounds = load.stop();
+    let pages = on_disk.read_back(caps.debug_authority);
     assert_serves(
         block,
         blk_labels::BLK_GET_GEOMETRY,
@@ -221,7 +353,7 @@ fn sleep_phase(caps: &Caps)
         let _ = syscall::cap_delete(cap);
     }
     std::os::seraph::log!(
-        "{PHASE}: slept_ms={} awake_ms={} rounds={rounds}",
+        "{PHASE}: slept_ms={} awake_ms={} rounds={rounds} on_disk={pages} pages",
         slept.as_millis(),
         awake.as_millis()
     );

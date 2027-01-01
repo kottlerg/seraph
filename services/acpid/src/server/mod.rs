@@ -783,10 +783,27 @@ fn watch(
             // what fired, so a level-triggered SCI is no longer asserted.
             let _ = syscall::irq_ack(events.sci());
         });
-        if let Err(e) = syscall::notification_wait(notification)
+        if let Err(e) = next_sci(notification)
         {
             std::os::seraph::log!(error: "waiting for the SCI failed, err={e}");
             return;
+        }
+    }
+}
+
+/// Wait until the SCI signals `notification`. An upcall or a stop of the
+/// thread ends a wait, not the signal, so it waits again here: a turn of the
+/// hold without a signal would count as an event while a sleep is prepared.
+fn next_sci(notification: u64) -> Result<(), i64>
+{
+    loop
+    {
+        match syscall::notification_wait(notification)
+        {
+            Ok(_) => return Ok(()),
+            Err(e) if e == syscall_abi::SyscallError::Interrupted as i64 =>
+            {}
+            Err(e) => return Err(e),
         }
     }
 }

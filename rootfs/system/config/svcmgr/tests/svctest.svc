@@ -122,12 +122,12 @@
 # after sessiond.shutdown, and device-sleep.svc alone seeds it beside this
 # recipe.
 # devmgr.phase is the SEND on that registry with the right to ask whether such a
-# phase is open alone: the vfsd_held_disk phase asks through it, and the devmgr
-# deny phase that it reaches nothing else. It rides after devmgr.sleep.
+# phase is open alone: the vfsd_held_disk and system_sleep phases ask through
+# it, and the devmgr deny phase that it reaches nothing else. It rides after devmgr.sleep.
 # pwrmgr.suspend is the SEND on pwrmgr's service endpoint with the right to have
-# the machine sleep alone: the system_sleep phase asks for a sleep through it,
-# and the pwrmgr_gate phase that it can neither power off nor reset. It rides
-# after devmgr.phase.
+# the machine sleep alone: the system_sleep_abort and system_sleep phases ask
+# for a sleep through it, and the pwrmgr_gate phase that it can neither power
+# off nor reset. It rides after devmgr.phase.
 # stop_authority = yes delivers svcmgr's stop-kind SEND in the slot
 # after that, through which the svcmgr_stop_service phase stops and lists
 # services and lists the stop sources. pmu_authority = yes delivers svcmgr's

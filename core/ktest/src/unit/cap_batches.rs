@@ -148,6 +148,11 @@ fn notification(ctx: &TestContext) -> Result<Owned, &'static str>
 /// drain takes the slots in ascending order, so a mark in one of the first
 /// slots shows its first batch made, and one in the last slots its last, before
 /// any window the kernel opens after that batch.
+///
+/// The release pass takes the slots in ascending order too. Once it has dropped
+/// a last mark's copy, that mark reads as one whose copy is not yet drained; the
+/// first mark that showed the drain begun has lost its copy by then, which tells
+/// the two apart.
 struct DrainMarks
 {
     /// The address space the `CSpace`'s device capability is mapped into: sole
@@ -186,7 +191,9 @@ impl DrainMarks
         {
             return Ok(true);
         }
-        self.last.read()
+        // The first mark is read after the last one, so a copy the release pass
+        // dropped before that read is seen here as gone.
+        Ok(self.last.read()? || self.first.drained_copy_dropped()?)
     }
 
     /// Whether the release pass has dropped every mark's copy.
@@ -245,6 +252,19 @@ impl<const N: usize> Marks<N>
             self.read = self.read.saturating_add(1);
         }
         Ok(self.drained)
+    }
+
+    /// Whether the release pass has dropped the copy a revoke showed drained;
+    /// false while none has.
+    fn drained_copy_dropped(&self) -> Result<bool, &'static str>
+    {
+        // The mark that showed it is the last one read.
+        let shown = self.read.checked_sub(1);
+        match shown.and_then(|at| self.notifications.get(at))
+        {
+            Some(mark) if self.drained => sole(mark.0),
+            _ => Ok(false),
+        }
     }
 
     /// Whether no mark is left to read.

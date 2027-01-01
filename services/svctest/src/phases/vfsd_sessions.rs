@@ -321,8 +321,7 @@ fn call_within(cap: u64, msg: &IpcMessage, what: &str, bound_ms: u32) -> IpcMess
 /// bounds ([`call_within`]).
 fn call_in(progress: &Progress, cap: u64, msg: &IpcMessage, what: &str) -> IpcMessage
 {
-    // 0 would wait without bound.
-    call_within(cap, msg, what, progress.left_ms().max(1))
+    call_within(cap, msg, what, progress.left_ms())
 }
 
 /// Send `request` on the minter, assert the reply's label is `want`, and

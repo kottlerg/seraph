@@ -572,17 +572,17 @@ The wait fails once none has come for 30 s, or once 300 s have passed whatever t
 which ends a wait beside a component that logs without end. Work that may log nothing for longer has
 a longer silence: 60 s for oomd's stops and the boot servers' starts, for logdisk's writes and
 restart, and for a round of `devmgr_sleep`'s files, 60 s to 120 s for what memmgr, swapd or a
-filesystem driver gives back, evicts or writes, and 90 s for devmgr's retries of a driver's create.
-A wait that is one call to a service, such as that of `timed_rtc_restart` for the restarted timed,
-ends only at the 300 s when the service stays down. In the critical window of `logd_reserve` svctest
-reads no progress: the wait ends on what svcmgr and procmgr do ([Capabilities](#capabilities),
-`caps[6]`), and after the 300 s when they do nothing. A phase that compares memmgr's totals, which
-other processes move too, runs several windows, and one ends without a match once the runs it gave
-back have left memmgr's deferred list and the totals still differ. A child of svctest that waits for
-a count has no history to read, and only the count's steps. A wait on one step of a child has a
-bound of its own, and so have a time a phase judges and each wait this document gives a time for. A
-process whose recipe seeds no `logd.query`, or that has not armed it (`progress::arm`), would see no
-step, so such a wait fails there at once and says so.
+filesystem driver gives back, evicts or writes, and 90 s for devmgr's restart of a driver, with its
+retries. A wait that is one call to a service, such as that of `timed_rtc_restart` for the restarted
+timed, ends only at the 300 s when the service stays down. In the critical window of `logd_reserve`
+svctest reads no progress: the wait ends on what svcmgr and procmgr do
+([Capabilities](#capabilities), `caps[6]`), and after the 300 s when they do nothing. A phase that
+compares memmgr's totals, which other processes move too, runs several windows, and one ends without
+a match once the runs it gave back have left memmgr's deferred list and the totals still differ. A
+child of svctest that waits for a count has no history to read, and only the count's steps. A wait
+on one step of a child has a bound of its own, and so have a time a phase judges and each wait this
+document gives a time for. A process whose recipe seeds no `logd.query`, or that has not armed it
+(`progress::arm`), would see no step, so such a wait fails there at once and says so.
 
 ---
 
@@ -731,18 +731,18 @@ uses no seed: it starts three instances of timed's binary of its own, one after 
 its bootstrap round, a service endpoint and an `rtc` class SEND of the phase's, and answers its
 `QUERY_DEVICE` with a SEND on an endpoint the phase serves as the RTC driver. One driver answers
 timed's `RTC_GET_EPOCH_TIME` with a capability beside the time, which timed must take as no answer;
-one with the time alone, which timed must serve; and one holds the read for 6 s, as a kept driver
-does through a device phase, and answers each read after it at once: timed must read the clock again
-and serve its time. The `timed_rtc_silent_start` phase starts a fourth in the same way, whose driver
-never receives the read, and the `timed_rtc_silent` phase asks it for the time: timed must answer
-`GET_WALL_TIME` `WALL_CLOCK_UNAVAILABLE`, once its wait for the clock (60 s) has passed. The
-`vfsd_held_disk` phase, which holds the disks for 65 s, runs between the two, so that wait adds
-nothing to the boot. The `timed_rtc_restart` phase kills the RTC driver (`cmos-rtc` on
-x86-64, `goldfish-rtc` on riscv64) through `caps[37]` and waits for devmgr's restart of it, then
-kills timed (its recipe's `argv = timed` names it), and requires `SystemTime::now()` to give a time
-between 2024 and 2100 again: the restarted timed resolves the RTC past the withdrawn ordinal
-([services/timed/README.md](../timed/README.md)). Both waits are bounded as
-[Waits on the system](#waits-on-the-system) says.
+one with the time alone at each read, which timed must serve; and one holds the read for 6 s, as a
+kept driver does through a device phase, and answers each read after it at once: timed must read the
+clock again and serve its time. The `timed_rtc_silent_start` phase starts a fourth in the same way,
+whose driver never receives the read, and the `timed_rtc_silent` phase asks it for the time: timed
+must answer `GET_WALL_TIME` `WALL_CLOCK_UNAVAILABLE`, once its wait for the clock (60 s) has passed.
+The `vfsd_held_disk` phase, which holds the disks for 65 s, runs between the two, so that wait adds
+nothing to the boot. The `timed_rtc_restart` phase kills the RTC driver (`cmos-rtc` on x86-64,
+`goldfish-rtc` on riscv64) through `caps[37]` and waits for devmgr's restart of it, then kills timed
+(its recipe's `argv = timed` names it), and requires `SystemTime::now()` to give a time between 2024
+and 2100 again: the restarted timed resolves the RTC past the withdrawn ordinal
+([services/timed/README.md](../timed/README.md)). Both waits are bounded as [Waits on the
+system](#waits-on-the-system) says.
 
 The `logd_handover` phase ([`logd_handover.rs`](src/phases/logd_handover.rs)) runs first of the
 phases after the fixture check, while logd's history still holds the boot's start, and skips when
@@ -755,11 +755,12 @@ the flood ran until init-logd stopped serving and init-logd held it to that budg
 a call of its own, so a handover whose calls waited behind the flood ends with fewer ([logd handover
 protocol](../logd/docs/handover-protocol.md#waiting-for-real-logd)).
 
-The `logd_sinks` phase's framebuffer-restarted case queries the framebuffer class's ordinal 1
-through `caps[13]`, finds, attaches to, and stops the instance devmgr restarted through `caps[37]`,
-sends as many lines at critical as the stopped case, each answered within half logd's stall bound,
-starts the instance, and requires through `caps[6]` a notice of the framebuffer's drops that logd's
-history did not hold before the stop: a new one, or one logd updated in place with a new count.
+The `logd_sinks` phase's framebuffer-restarted case waits until devmgr serves the framebuffer
+class's ordinal 1 through `caps[13]`, finds, attaches to, and stops the instance devmgr restarted
+through `caps[37]`, sends as many lines at critical as the stopped case, each answered within half
+logd's stall bound, starts the instance, and requires through `caps[6]` a notice of the
+framebuffer's drops that logd's history did not hold before the stop: a new one, or one logd updated
+in place with a new count.
 
 The `logd_follow`, `logd_gate` and `logd_control` phases
 ([`logd_follow.rs`](src/phases/logd_follow.rs) states their cases) run right after `logd_sinks`'s

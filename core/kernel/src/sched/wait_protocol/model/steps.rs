@@ -294,8 +294,7 @@ impl Taking<'_>
         if let Some(badge) = badge
             && self.s.objects[on as usize].member
         {
-            // A caller that queued is there to take whatever ends its wait.
-            if self.model.keeps(Rule::QueueMember) && (on == On::Endpoint || self.s.is_ready(on))
+            if self.model.keeps(Rule::QueueMember)
             {
                 self.s.queue_member(small(badge));
             }
@@ -675,14 +674,12 @@ impl Taking<'_>
                 {
                     self.whose = Whose::Interrupt;
                 }
+                // With the bits taken since they were raised, there is nothing to
+                // tell a thread here, or the wait set.
                 if self.s.is_ready(On::Notification)
                 {
                     return Ok(!self.strike_later(Queue::Notification, Aim::Announce)
                         && self.past(Queue::Notification, ALL)?);
-                }
-                if self.waiting(Queue::Notification).is_empty()
-                {
-                    return self.ring(On::Notification);
                 }
             }
             Do::Post(entry) =>
@@ -703,7 +700,7 @@ impl Taking<'_>
                     return Ok(false);
                 }
                 let past = self.post_past(entry)?;
-                if self.release_one(Queue::Events, Told::Entry(u16::from(entry)), &[])? || past
+                if self.post_one(entry)? || past
                 {
                     return Ok(false);
                 }

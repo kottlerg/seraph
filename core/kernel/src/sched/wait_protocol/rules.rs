@@ -8,7 +8,7 @@
 //! with a scene that breaks a guarantee without it. And the scenes in which waits that are over stand in the way.
 
 use super::conform::Kinds;
-use super::model::{Broken, Do, Explored, Model, Queue, Rule};
+use super::model::{Broken, Do, Explored, Model, Partner, Queue, Rule};
 use super::stand::{Act, Does, On, Only, Scene};
 use crate::host::Runs;
 
@@ -96,6 +96,23 @@ const PASSED: &[(&str, Model)] = &[
                 on(2, &[Act::Receive { for_ticks: 0 }, Act::Reply]),
             ],
         )),
+    ),
+    (
+        // The caller that is answered is owed its wake, whatever ends the server's
+        // wait while that goes past the other call.
+        "a reply and a receive past a call that is over, and the server's end",
+        Model::of(Scene {
+            cpus: 2,
+            ..scene(
+                &[1, 1],
+                &[
+                    on(0, &[RECEIVE, Act::ReplyReceive { for_ticks: 1 }]),
+                    on(1, &[CALL]),
+                    on(1, &[Act::Call { for_ticks: 1 }]),
+                    on(1, &[Act::Kill(0)]),
+                ],
+            )
+        }),
     ),
     (
         "two calls, one over, and a poll",
@@ -284,7 +301,7 @@ fn a_wait_that_is_over_keeps_no_other_waiting()
     let past = [Queue::Notification, Queue::Events, Queue::Send].map(|queue| Do::Past(queue, 0));
     let others = [
         Do::PastInSet(On::Notification, 0),
-        Do::Meet(None),
+        Do::Meet(Partner::Server),
         Do::PostFull(0, 0),
         Do::GoOn,
     ];

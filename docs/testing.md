@@ -3402,18 +3402,19 @@ could owe the cell without a judgement call: CI boots svctest at one CPU whateve
 a change touches, and the release host runs boot the cell whatever the release's pull requests
 touched. The usertest boot alone waits for the release, so a wait only a program reaches is found
 there. CI's boot has its own budget, in its job ([build-system.md](build-system.md) § Continuous
-Integration). The budgets of the commands below, 2400 s for svctest and 120 s for usertest, are each
+Integration). The budgets of the commands below, 2460 s for svctest and 120 s for usertest, are each
 the larger of three times a riscv64 boot on the reference host and that boot plus 100 s, rounded up
 to a minute, the rule the disk variations' budget follows; a change to those boots' times re-derives
 them. The svctest boot took 798 s, its system sleep included, with no other QEMU on a host that kept
-time on the acpi_pm clocksource; the usertest boot took 19 s, the slower of two. The x86_64 boots,
-under KVM, take 467 s (svctest, measured the same way) and 3 s.
+time on the acpi_pm clocksource, and its budget counts the up to 14 s more that `system_sleep_abort`
+and `system_sleep`'s pages on the swap disk add since; the usertest boot took 19 s, the slower of
+two. The x86_64 boots, under KVM, take 467 s (svctest, measured the same way) and 3 s.
 
 ```sh
 # One-CPU cell, per architecture (clean between architectures):
 cargo xtask build --arch <arch>
 cargo xtask mkdisk --arch <arch> --repack-only --svctest ci
-cargo xtask run --arch <arch> --cpus 1 --runs 1 --timeout 2400 --test-devices --suspend \
+cargo xtask run --arch <arch> --cpus 1 --runs 1 --timeout 2460 --test-devices --suspend \
     --crash-reports reports
 cargo xtask mkdisk --arch <arch>
 cargo xtask mkdisk --arch <arch> --repack-only --usertest

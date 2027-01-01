@@ -153,7 +153,7 @@ jobs:
             riscv64-debug-svctest)    budget=3060 ;;  # worst pass 1008.0 s (est.)
             riscv64-debug-usertest)   budget=360 ;;   # worst pass 104.7 s (est.)
             riscv64-debug-ktest)      budget=540 ;;   # worst pass 165.2 s (est.)
-            riscv64-release-svctest)  budget=2220 ;;  # worst pass 720.6 s (est.)
+            riscv64-release-svctest)  budget=2220 ;;  # worst pass 738.7 s (est.)
             riscv64-release-usertest) budget=180 ;;   # worst pass 59.6 s (est.)
             riscv64-release-ktest)    budget=420 ;;   # worst pass 130.6 s (est.)
             x86_64-debug-svctest)     budget=2700 ;;  # worst pass 882.1 s (est.)

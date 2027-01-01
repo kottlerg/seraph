@@ -471,18 +471,18 @@ jobs:
         # ktest cell's worst there was 141.0 s, and it keeps the higher worst
         # of the 174 build-test runs from 2026-11-17 22:44 to 2026-11-18 15:28
         # UTC. The svctest cells' worsts are of the passing runs of 2027-01-01
-        # from 05:52 to 07:55 UTC, heads dff15912d to 795248584, which hold
-        # svctest's sleep of the machine; 14 s are added to the passes of all
-        # but the last, for the refused sleep (system_sleep_abort) and the
-        # pages on the swap disk in the sleep, which only the last made. The
-        # ktest cells' worsts leave out the 10 s of their two sleeps
-        # (integration::system_sleep_wakes), which their budgets hold.
+        # from 05:52 to 08:13 UTC, which hold svctest's sleep of the machine;
+        # 14 s are added to the passes of every head but 795248584, for the
+        # refused sleep (system_sleep_abort) and the pages on the swap disk in
+        # the sleep, which only that head had. The ktest cells' worsts leave
+        # out the 10 s of their two sleeps (integration::system_sleep_wakes),
+        # which their budgets hold.
         run: |
           case "${{ matrix.arch }}-${{ matrix.profile }}-${{ matrix.tester }}" in
             riscv64-debug-svctest)    budget=3060 ;;  # worst pass 1008.0 s
             riscv64-debug-usertest)   budget=360 ;;   # worst pass 104.7 s
             riscv64-debug-ktest)      budget=420 ;;   # worst pass 121.1 s
-            riscv64-release-svctest)  budget=2220 ;;  # worst pass 720.6 s
+            riscv64-release-svctest)  budget=2220 ;;  # worst pass 738.7 s
             riscv64-release-usertest) budget=180 ;;   # worst pass 59.6 s
             riscv64-release-ktest)    budget=300 ;;   # worst pass 82.6 s
             x86_64-debug-svctest)     budget=2280 ;;  # worst pass 753.9 s
@@ -763,14 +763,16 @@ jobs:
       - name: Run svctest at one CPU
         # The launch of the One-CPU cell's commands (docs/testing.md
         # § Coverage tiers). The budget is derived from the worst pass beside
-        # it, as the validate job's are; the passes are those of the run of
-        # 2027-01-01 03:30 UTC, head cd34ebbe8, and leave out the up to 27 s the
-        # sleep of svctest's system_sleep adds, which the budgets hold. A pass
-        # over half of it is flagged as the validate job flags one.
+        # it, as the validate job's are; the passes are of the runs of
+        # 2027-01-01 from 03:30 to 08:13 UTC. riscv64's, of head cd34ebbe8,
+        # counts 41 s more for svctest's system_sleep_abort and system_sleep,
+        # which that head did not run, and x86_64's, of head 4fbdd60ce, which
+        # slept once, 14 s more. A pass over half of it is flagged as the
+        # validate job flags one.
         run: |
           case "${{ matrix.arch }}" in
-            riscv64) budget=2880 ;;  # worst pass 928.0 s
-            x86_64)  budget=2160 ;;  # worst pass 673.1 s
+            riscv64) budget=2940 ;;  # worst pass 969.0 s
+            x86_64)  budget=2340 ;;  # worst pass 761.7 s
             *) echo "no budget for this cell" >&2; exit 1 ;;
           esac
           started=$SECONDS

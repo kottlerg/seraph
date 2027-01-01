@@ -1,114 +1,114 @@
 # Host-mode bands, written by `cargo xtask bench-baseline --host --bands`: each
 # 3 times its measurement's spread over the calibration runs, the range of
 # their p50s over their median. Format: xtask/README.md (`cargo xtask bench-check`).
-fsbench.open depth=3 cpus=4 band=41.54
-fsbench.open depth=3 affinity=any cpus=4 band=43.44
-fsbench.read size=1024 path=frame cpus=4 band=70.62
-fsbench.read size=1024 path=inline cpus=4 band=115.64
-fsbench.read size=16 path=frame cpus=4 band=279.07
-fsbench.read size=16 path=inline cpus=4 band=87.47
-fsbench.read size=16 path=inline affinity=any cpus=4 band=81.94
-fsbench.read size=16384 path=frame cpus=4 band=53.47
-fsbench.read size=16384 path=inline cpus=4 band=10.12
-fsbench.read size=4096 path=frame cpus=4 band=46.47
-fsbench.read size=4096 path=inline cpus=4 band=80.62
-fsbench.read size=65536 path=frame cpus=4 band=23.89
-fsbench.read size=65536 path=inline cpus=4 band=11.19
-fsbench.write size=4096 path=frame cpus=4 band=79.60
-fsbench.write size=65536 path=frame cpus=4 band=80.99
-ktest.aspace_harvest_all_accessed pages=32 va=congruent cpus=4 band=11.74
-ktest.aspace_harvest_all_accessed pages=32 va=offset cpus=4 band=11.04
-ktest.aspace_harvest_none_accessed pages=32 va=congruent cpus=4 band=6.38
-ktest.aspace_harvest_none_accessed pages=32 va=offset cpus=4 band=5.40
-ktest.cap_create_delete cpus=4 band=2.18
-ktest.cap_info_lookup cpus=4 band=2.01
-ktest.context_switch_pair cpus=4 band=1.02
-ktest.context_switch_pair iopb=bound cpus=4 band=0.35
-ktest.context_switch_pair iopb=none cpus=4 band=0.69
-ktest.empty_window cpus=4 band=4.00
-ktest.event_post_recv cpus=4 band=0.91
-ktest.fault_round_trip placement=apart leg=total cpus=4 band=71.08
-ktest.fault_round_trip placement=same leg=delivery cpus=4 band=1.96
-ktest.fault_round_trip placement=same leg=handler cpus=4 band=10.55
-ktest.fault_round_trip placement=same leg=resume cpus=4 band=8.09
-ktest.fault_round_trip placement=same leg=total cpus=4 band=5.94
-ktest.ipc_round_trip words=0 cpus=4 band=2.63
-ktest.ipc_round_trip words=0 aspace=cross cpus=4 band=5.56
-ktest.ipc_round_trip words=0 aspace=same cpus=4 band=3.49
-ktest.ipc_round_trip words=0 fpu=both cpus=4 band=2.82
-ktest.ipc_round_trip words=0 iopb=none cpus=4 band=1.86
-ktest.ipc_round_trip words=0 placement=apart cpus=4 band=19.57
-ktest.ipc_round_trip words=0 placement=fan_in cpus=4 band=87.10
-ktest.ipc_round_trip words=0 placement=fan_in server=reply_recv cpus=4 band=14.06
-ktest.ipc_round_trip words=0 placement=same cpus=4 band=1.24
-ktest.ipc_round_trip words=0 placement=unpinned cpus=4 band=1.03
-ktest.ipc_round_trip words=0 placement=unpinned server=reply_recv cpus=4 band=3.03
-ktest.ipc_round_trip words=0 server=reply_recv cpus=4 band=67.15
-ktest.ipc_round_trip words=1 cpus=4 band=2.63
-ktest.ipc_round_trip words=16 cpus=4 band=5.63
-ktest.ipc_round_trip words=6 cpus=4 band=2.34
-ktest.ipc_round_trip words=64 cpus=4 band=4.35
-ktest.ipc_round_trip words=7 cpus=4 band=3.34
-ktest.large_leaf_promote promote=no cpus=4 band=18.23
-ktest.large_leaf_promote promote=yes cpus=4 band=5.85
-ktest.mem_map_unmap cpus=4 band=13.91
-ktest.mem_protect_pair va=congruent cpus=4 band=17.18
-ktest.mem_protect_pair va=offset cpus=4 band=17.66
-ktest.notification_cross_cpu cpus=4 band=11.33
-ktest.notification_roundtrip cpus=4 band=2.16
-ktest.null_syscall_roundtrip cpus=4 band=2.72
-ktest.thread_lifecycle cpus=4 band=44.47
-ktest.thread_read_mem_page cpus=4 band=25.68
-ktest.timer_tick cpus=4 band=17.23
-ktest.tlb_reach pages=1024 cpus=4 band=69.96
-ktest.tlb_reach pages=16 cpus=4 band=0.28
-ktest.tlb_reach pages=256 cpus=4 band=72.96
-ktest.tlb_reach pages=4096 cpus=4 band=57.57
-ktest.tlb_reach pages=64 cpus=4 band=0.56
-ktest.tlb_reach_leaf leaf=2m pages=1024 cpus=4 band=35.50
-ktest.tlb_reach_leaf leaf=2m pages=4096 cpus=4 band=116.87
-ktest.tlb_reach_leaf leaf=4k pages=1024 cpus=4 band=28.84
-ktest.tlb_reach_leaf leaf=4k pages=4096 cpus=4 band=67.31
-ktest.tlb_shootdown_concurrent op=map cpus=4 band=59.66
-ktest.tlb_shootdown_concurrent op=unmap cpus=4 band=77.36
-ktest.tlb_shootdown_unmap cpus=4 band=29.35
-ktest.wait_set_cycle cpus=4 band=88.21
-ubench.cap_lookup threads=1 slots=distinct cpus=4 band=60.11
-ubench.cap_lookup threads=1 slots=shared cpus=4 band=14.98
-ubench.cap_lookup threads=4 slots=distinct cpus=4 band=2.36
-ubench.cap_lookup threads=4 slots=shared cpus=4 band=52.51
-ubench.console_write bytes=4096 cpus=4 band=51.16
-ubench.console_write bytes=64 cpus=4 band=21.14
-ubench.cow_fault threads=1 cpus=4 band=106.58
-ubench.cow_fault threads=2 cpus=4 band=259.94
-ubench.cow_fault threads=4 cpus=4 band=188.29
+fsbench.open depth=3 cpus=4 band=20.56
+fsbench.open depth=3 affinity=any cpus=4 band=33.68
+fsbench.read size=1024 path=frame cpus=4 band=68.01
+fsbench.read size=1024 path=inline cpus=4 band=48.25
+fsbench.read size=16 path=frame cpus=4 band=68.23
+fsbench.read size=16 path=inline cpus=4 band=84.46
+fsbench.read size=16 path=inline affinity=any cpus=4 band=84.36
+fsbench.read size=16384 path=frame cpus=4 band=42.99
+fsbench.read size=16384 path=inline cpus=4 band=26.84
+fsbench.read size=4096 path=frame cpus=4 band=89.24
+fsbench.read size=4096 path=inline cpus=4 band=81.51
+fsbench.read size=65536 path=frame cpus=4 band=13.53
+fsbench.read size=65536 path=inline cpus=4 band=7.06
+fsbench.write size=4096 path=frame cpus=4 band=106.45
+fsbench.write size=65536 path=frame cpus=4 band=39.54
+ktest.aspace_harvest_all_accessed pages=32 va=congruent cpus=4 band=6.54
+ktest.aspace_harvest_all_accessed pages=32 va=offset cpus=4 band=4.36
+ktest.aspace_harvest_none_accessed pages=32 va=congruent cpus=4 band=16.76
+ktest.aspace_harvest_none_accessed pages=32 va=offset cpus=4 band=81.50
+ktest.cap_create_delete cpus=4 band=3.24
+ktest.cap_info_lookup cpus=4 band=2.05
+ktest.context_switch_pair cpus=4 band=0.85
+ktest.context_switch_pair iopb=bound cpus=4 band=1.37
+ktest.context_switch_pair iopb=none cpus=4 band=1.54
+ktest.empty_window cpus=4 band=32.00
+ktest.event_post_recv cpus=4 band=3.23
+ktest.fault_round_trip placement=apart leg=total cpus=4 band=23.50
+ktest.fault_round_trip placement=same leg=delivery cpus=4 band=3.14
+ktest.fault_round_trip placement=same leg=handler cpus=4 band=9.05
+ktest.fault_round_trip placement=same leg=resume cpus=4 band=5.88
+ktest.fault_round_trip placement=same leg=total cpus=4 band=3.10
+ktest.ipc_round_trip words=0 cpus=4 band=3.09
+ktest.ipc_round_trip words=0 aspace=cross cpus=4 band=5.65
+ktest.ipc_round_trip words=0 aspace=same cpus=4 band=1.84
+ktest.ipc_round_trip words=0 fpu=both cpus=4 band=2.16
+ktest.ipc_round_trip words=0 iopb=none cpus=4 band=1.07
+ktest.ipc_round_trip words=0 placement=apart cpus=4 band=49.25
+ktest.ipc_round_trip words=0 placement=fan_in cpus=4 band=92.56
+ktest.ipc_round_trip words=0 placement=fan_in server=reply_recv cpus=4 band=26.53
+ktest.ipc_round_trip words=0 placement=same cpus=4 band=1.91
+ktest.ipc_round_trip words=0 placement=unpinned cpus=4 band=2.01
+ktest.ipc_round_trip words=0 placement=unpinned server=reply_recv cpus=4 band=2.44
+ktest.ipc_round_trip words=0 server=reply_recv cpus=4 band=2.64
+ktest.ipc_round_trip words=1 cpus=4 band=4.77
+ktest.ipc_round_trip words=16 cpus=4 band=1.55
+ktest.ipc_round_trip words=6 cpus=4 band=2.30
+ktest.ipc_round_trip words=64 cpus=4 band=1.57
+ktest.ipc_round_trip words=7 cpus=4 band=3.02
+ktest.large_leaf_promote promote=no cpus=4 band=26.84
+ktest.large_leaf_promote promote=yes cpus=4 band=5.38
+ktest.mem_map_unmap cpus=4 band=16.92
+ktest.mem_protect_pair va=congruent cpus=4 band=27.42
+ktest.mem_protect_pair va=offset cpus=4 band=28.15
+ktest.notification_cross_cpu cpus=4 band=18.45
+ktest.notification_roundtrip cpus=4 band=1.38
+ktest.null_syscall_roundtrip cpus=4 band=19.10
+ktest.thread_lifecycle cpus=4 band=45.58
+ktest.thread_read_mem_page cpus=4 band=8.19
+ktest.timer_tick cpus=4 band=58.66
+ktest.tlb_reach pages=1024 cpus=4 band=58.58
+ktest.tlb_reach pages=16 cpus=4 band=7.82
+ktest.tlb_reach pages=256 cpus=4 band=63.08
+ktest.tlb_reach pages=4096 cpus=4 band=47.14
+ktest.tlb_reach pages=64 cpus=4 band=0.28
+ktest.tlb_reach_leaf leaf=2m pages=1024 cpus=4 band=32.32
+ktest.tlb_reach_leaf leaf=2m pages=4096 cpus=4 band=185.39
+ktest.tlb_reach_leaf leaf=4k pages=1024 cpus=4 band=3.78
+ktest.tlb_reach_leaf leaf=4k pages=4096 cpus=4 band=120.70
+ktest.tlb_shootdown_concurrent op=map cpus=4 band=53.58
+ktest.tlb_shootdown_concurrent op=unmap cpus=4 band=85.85
+ktest.tlb_shootdown_unmap cpus=4 band=13.44
+ktest.wait_set_cycle cpus=4 band=50.87
+ubench.cap_lookup threads=1 slots=distinct cpus=4 band=42.71
+ubench.cap_lookup threads=1 slots=shared cpus=4 band=35.86
+ubench.cap_lookup threads=4 slots=distinct cpus=4 band=52.25
+ubench.cap_lookup threads=4 slots=shared cpus=4 band=61.51
+ubench.console_write bytes=4096 cpus=4 band=17.13
+ubench.console_write bytes=64 cpus=4 band=74.87
+ubench.cow_fault threads=1 cpus=4 band=65.62
+ubench.cow_fault threads=2 cpus=4 band=79.84
+ubench.cow_fault threads=4 cpus=4 band=183.59
 ubench.empty_window cpus=4 band=72.00
-ubench.fault_fill path=fault pages=1 cpus=4 band=83.65
-ubench.fault_fill path=fault pages=16 cpus=4 band=118.23
-ubench.fault_fill path=fault pages=32 cpus=4 band=108.95
-ubench.fault_fill path=grant pages=16 cpus=4 band=112.05
-ubench.fault_fill path=grant pages=16 affinity=any cpus=4 band=125.00
-ubench.fault_rate procs=1 pages=16 cpus=4 band=109.92
-ubench.fault_rate procs=2 pages=16 cpus=4 band=93.35
-ubench.fault_rate procs=4 pages=16 cpus=4 band=107.01
-ubench.fault_scaling threads=1 pages=16 cpus=4 band=57.00
-ubench.fault_scaling threads=2 pages=16 cpus=4 band=75.46
-ubench.fault_scaling threads=4 pages=16 cpus=4 band=84.16
-ubench.ipc_rt words=0 cpus=4 band=1.12
-ubench.ipc_rt words=6 cpus=4 band=15.78
-ubench.ipc_rt words=64 cpus=4 band=60.90
-ubench.ipc_rt words=7 cpus=4 band=88.33
-ubench.pipeline work=0 cpus=4 band=90.41
-ubench.pipeline work=1024 cpus=4 band=53.95
-ubench.pipeline work=65536 cpus=4 band=9.43
-ubench.pipeline work=8192 cpus=4 band=31.35
-ubench.shmem_ring bytes=4096 wrap=no cpus=4 band=53.53
-ubench.shmem_ring bytes=4096 wrap=yes cpus=4 band=138.95
-ubench.shmem_ring bytes=512 wrap=no cpus=4 band=55.76
-ubench.shmem_ring bytes=512 wrap=yes cpus=4 band=101.00
-ubench.shmem_ring bytes=64 wrap=no cpus=4 band=89.11
-ubench.shmem_ring bytes=64 wrap=yes cpus=4 band=99.48
-ubench.shmem_ring bytes=65536 wrap=no cpus=4 band=77.58
-ubench.shmem_ring bytes=65536 wrap=yes cpus=4 band=140.77
-ubench.tlb_reach mib=256 cpus=4 band=510.79
-ubench.tlb_reach mib=4 cpus=4 band=49.37
+ubench.fault_fill path=fault pages=1 cpus=4 band=94.31
+ubench.fault_fill path=fault pages=16 cpus=4 band=109.23
+ubench.fault_fill path=fault pages=32 cpus=4 band=164.28
+ubench.fault_fill path=grant pages=16 cpus=4 band=141.80
+ubench.fault_fill path=grant pages=16 affinity=any cpus=4 band=91.09
+ubench.fault_rate procs=1 pages=16 cpus=4 band=36.07
+ubench.fault_rate procs=2 pages=16 cpus=4 band=77.10
+ubench.fault_rate procs=4 pages=16 cpus=4 band=71.64
+ubench.fault_scaling threads=1 pages=16 cpus=4 band=81.44
+ubench.fault_scaling threads=2 pages=16 cpus=4 band=76.38
+ubench.fault_scaling threads=4 pages=16 cpus=4 band=86.36
+ubench.ipc_rt words=0 cpus=4 band=85.98
+ubench.ipc_rt words=6 cpus=4 band=1.48
+ubench.ipc_rt words=64 cpus=4 band=106.10
+ubench.ipc_rt words=7 cpus=4 band=1.09
+ubench.pipeline work=0 cpus=4 band=180.12
+ubench.pipeline work=1024 cpus=4 band=70.87
+ubench.pipeline work=65536 cpus=4 band=8.99
+ubench.pipeline work=8192 cpus=4 band=43.14
+ubench.shmem_ring bytes=4096 wrap=no cpus=4 band=117.90
+ubench.shmem_ring bytes=4096 wrap=yes cpus=4 band=48.00
+ubench.shmem_ring bytes=512 wrap=no cpus=4 band=68.43
+ubench.shmem_ring bytes=512 wrap=yes cpus=4 band=88.32
+ubench.shmem_ring bytes=64 wrap=no cpus=4 band=170.59
+ubench.shmem_ring bytes=64 wrap=yes cpus=4 band=96.32
+ubench.shmem_ring bytes=65536 wrap=no cpus=4 band=146.38
+ubench.shmem_ring bytes=65536 wrap=yes cpus=4 band=97.79
+ubench.tlb_reach mib=256 cpus=4 band=54.81
+ubench.tlb_reach mib=4 cpus=4 band=310.67

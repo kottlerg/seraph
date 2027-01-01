@@ -928,22 +928,26 @@ must read, once logd's ask is answered, the leader's app and entry, so a session
 arrive after a restart, under their origin and app. Last, it runs the `logd_death_forward` check
 again, against the new instance's fresh table and the death queue it registered.
 
-On an image that stages crashd both ways a crash report can lose its logd are made, and the report
-must be whole in the history the next instance took itself (`ORIGIN_LIVE`), since crashd sends a
-report again whole to the next logd once the first has ended ([crashd block
-format](../crashd/docs/block-format.md#delivery) § Delivery). In the `logd_restart` phase it is
-logd's own report. The phase stops the serial driver before the kill and lets it run once procmgr no
-longer lists the killed logd, so nothing of the report reaches serial from the instance that took
-it, and logd's flush answers that the log is written because the sink is stalled; and a child
-process named `logd` runs from before the kill until the report is found, so a process of that name
-does not pass for the instance that ended. The `logd_crash_block` phase, after it, has a child fault
-while logd's serial writer thread is suspended with nothing to write, so logd takes the head of the
-child's report, up to its hold window, writes none of it and refuses the rest. Once the history
-shows that head, the phase ends logd with no report of crashd's own: it has bound the exception
-class of logd's main thread to an endpoint of svctest's, points the thread at an unmapped address,
-and declines its fault itself. svcmgr allows three restarts of logd within its restart window, and
-`logd_reserve`, `logd_restart` and `logd_crash_block` use them. Without crashd on the image
-`logd_restart` kills logd alone and `logd_crash_block` logs its skip.
+On an image that stages crashd three phases end a logd that took lines of a crash report, and the
+report must be whole in the history the next instance took itself (`ORIGIN_LIVE`), since crashd
+sends a report again whole to the next logd once the first has ended ([crashd block
+format](../crashd/docs/block-format.md#delivery) § Delivery). In the `logd_reserve` phase it is the
+report of logd's own fault while memory is critical; the phase asks for it once the level has
+fallen, and never takes the report of the worker it faults after logd for it. In the `logd_restart`
+phase it is logd's own report too. The phase stops the serial driver before the kill and lets it run
+once procmgr no longer lists the killed logd, so nothing of the report reaches serial from the
+instance that took it, and logd's flush answers that the log is written because the sink is stalled;
+and a child process named `logd` runs from before the kill until the report is found, so a process
+of that name does not pass for the instance that ended. The `logd_crash_block` phase, after it, has
+a child fault while logd's serial writer thread is suspended with nothing to write, so logd takes
+the head of the child's report, up to its hold window, writes none of it and refuses the rest. Once
+the history shows that head, the phase ends logd with no report of crashd's own: it has bound the
+exception class of logd's main thread to an endpoint of svctest's, points the thread at an unmapped
+address, and declines its fault itself. When that head has not come 2.5 s after the fault, the phase
+lets the writer run, waits until logd has the whole report of that child, and begins again with
+another. svcmgr allows three restarts of logd within its restart window, and `logd_reserve`,
+`logd_restart` and `logd_crash_block` use them. Without crashd on the image `logd_reserve` and
+`logd_restart` kill logd alone and `logd_crash_block` logs its skip.
 
 crashd's bounds are times, 5 s after the decline on a logd that serves and 10 s on a report sent
 again, logd's restart included ([crashd operation](../crashd/docs/operation.md#bounds) § Bounds), so
@@ -951,12 +955,15 @@ on a slow host it may give a report up. Each phase then logs that the report is 
 the time, and goes on, in these cases alone: the next instance first answered later than 5 s after
 the fault and holds crashd's line that the report is cut, stamped 10 s or more after the fault; it
 first answered later than 10 s after the fault; or, in `logd_crash_block`, logd was dead only 5 s or
-more after the child's fault; or, in `logd_restart`, procmgr listed the killed logd for 0.5 s or
-more after its main thread ended and the log holds no cut line: crashd waits 1 s for that
-teardown, after which a logd that still answers may tell it that the report is written. The last
-three are taken only once crashd can send no line any more, 13 s after the fault, and only when the
-next instance holds no line of the report, since a line there shows that crashd did send it again. A
-report found whole until then is the check made. Any other missing report fails the phase.
+more after the child's fault; or, in `logd_reserve` and `logd_restart`, procmgr listed the killed
+logd for 0.5 s or more after its main thread ended and the log holds no cut line: crashd waits 1 s
+for that teardown, after which a logd that still answers may tell it that the report is written. The
+last three are taken only once crashd can send no line any more, 13 s after the fault, and only when
+the next instance holds no line of the report, since a line there shows that crashd did send it
+again. A report found whole until then is the check made. In `logd_crash_block` there is one case
+more: a child's head came too late, and crashd cut its report, with the line stamped 5 s or more
+after the fault; the phase then ends there, without ending logd. Any other missing report fails the
+phase.
 
 The line names the report's id, or says that it is unknown (`crash_report::UNCHECKED_TAG`). `cargo
 xtask run --crash-reports` reads it, accepts that report without its last lines, which it lacks when

@@ -1028,8 +1028,8 @@ unsafe fn bind_next_sender(
         // SAFETY: caller is on the send queue, whose lock is held.
         unsafe { ep.header.waiters.pass_over(caller) };
     }
-    // Republish the send-queue level, for the lockless wait-set level self-heal
-    // (#285).
+    // Republish the send-queue level, which a wait on the endpoint's wait set and
+    // a receive about to park read with no lock.
     // SAFETY: ep.lock held.
     unsafe { ep.refresh_send_ready() };
     sought

@@ -131,7 +131,7 @@ pub const fn cap_handle_gen(handle: u64) -> u32
 // ── Retype costs ──────────────────────────────────────────────────────────────
 
 // The raw bytes the kernel debits from a Memory cap's retype budget for one
-// sub-page kernel object of a fixed size: the 24-byte object wrapper plus the
+// sub-page kernel object of a fixed size: the 32-byte object wrapper plus the
 // object's state (`cap::retype::dispatch_for` in core/kernel/src/cap/retype.rs,
 // which uses these constants and pins them to the real sizes with const
 // assertions). A userspace slab allocator sizes its request from them; the
@@ -174,15 +174,16 @@ pub const fn retype_class_bytes(bytes: u64) -> u64
 }
 
 /// Raw retype debit of one `Notification`, in bytes.
-pub const NOTIFICATION_RETYPE_BYTES: u64 = 80;
+pub const NOTIFICATION_RETYPE_BYTES: u64 = 88;
 
 /// Largest member capacity of a `WaitSet` (`SYS_CAP_CREATE` arg3 is
 /// in `1..=WAIT_SET_MAX_MEMBERS`).
 ///
 /// The set is caller-funded ([`wait_set_retype_bytes`]), so the ceiling
-/// protects no shared pool. It bounds the level-readiness walk a wait makes
-/// over every member with interrupts off; a server with more sources splits
-/// them across sets and waiting threads, so the bound only splits work.
+/// protects no shared pool. It bounds the walks over the members and the ready
+/// ring that an add, a remove and a wait make with interrupts off; a server with
+/// more sources splits them across sets and waiting threads, so the bound only
+/// splits work.
 pub const WAIT_SET_MAX_MEMBERS: u32 = 1024;
 
 /// Raw retype debit of one `WaitSet` of `capacity` members, in bytes: the

@@ -11799,10 +11799,11 @@ pub unsafe fn apply_changed_level()
 /// point: the one-load test of `percpu::return_work::AT_EXCEPTION`, the
 /// counter-read grant when its bit is set (`perfmon::sync_grant`), the running
 /// thread's changed priority when its bit is ([`apply_changed_level`]), the
-/// preemption decision when any is, and, only for a thread that decision
-/// rescheduled, [`interrupt_return_work`] with `deliver`, the interrupt
-/// delivery point, as for a thread an interrupt preempted
-/// (docs/fault-handling.md § Delivery points).
+/// signals to finish (`ipc::interrupt_signals`) and the preemption decision when
+/// any is, and, only for a thread that decision rescheduled,
+/// [`interrupt_return_work`] with `deliver`, the interrupt delivery point, as
+/// for a thread an interrupt preempted (docs/fault-handling.md § Delivery
+/// points).
 ///
 /// # Safety
 /// As for [`preempt_if_outranked`], at the end of an exception that resumes
@@ -11848,6 +11849,10 @@ unsafe fn exception_return_slow(deliver: impl FnMut())
         // SAFETY: a return to user mode with interrupts disabled (contract).
         unsafe { apply_changed_level() };
     }
+    // Before the decision, which sees the threads it wakes here.
+    // SAFETY: the end of an exception from user mode on the thread's kernel
+    // stack, no lock held, interrupts disabled (contract).
+    unsafe { crate::ipc::interrupt_signals::finish() };
     // SAFETY: the caller's contract is preempt_if_outranked's.
     if unsafe { preempt_if_outranked() }
     {

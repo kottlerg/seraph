@@ -64,6 +64,13 @@ impl BadTally
         self.record(error as u64);
     }
 
+    /// Whether anything was recorded.
+    #[must_use]
+    pub fn any(&self) -> bool
+    {
+        self.count.load(Ordering::Acquire) != 0
+    }
+
     /// Fail with `message` if anything was recorded, logging the count and
     /// the recorded result word (one of the last, per [`record`](Self::record))
     /// under `cell`, the cell's log name (`stress::<name>`).

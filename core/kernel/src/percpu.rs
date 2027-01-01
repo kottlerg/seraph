@@ -326,9 +326,14 @@ pub mod return_work
     pub const AT_INTERRUPT: u32 =
         SOLE_REF | RUN_LIMIT | UPCALL_ANY | PMU_GRANT | LEVEL | PREEMPT | SIGNAL;
     /// The bits the return from an exception taken in user mode handles: the
-    /// counter-read grant, a changed priority and the wake preemption, which
-    /// leads to the interrupt return's work when it reschedules.
-    pub const AT_EXCEPTION: u32 = PMU_GRANT | LEVEL | PREEMPT;
+    /// counter-read grant, a changed priority, the signals to finish and the wake
+    /// preemption, which leads to the interrupt return's work when it reschedules.
+    pub const AT_EXCEPTION: u32 = PMU_GRANT | LEVEL | PREEMPT | SIGNAL;
+
+    // Every return to user mode finishes the signals the CPU has listed: the wait
+    // protocol's model has none that does not
+    // (core/kernel/docs/wait-protocol.md § The Model, `FinishEvent`).
+    const _: () = assert!(AT_SYSCALL & AT_INTERRUPT & AT_EXCEPTION & SIGNAL != 0);
 }
 
 // ── PerCpuData ────────────────────────────────────────────────────────────────

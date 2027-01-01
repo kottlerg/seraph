@@ -1193,11 +1193,8 @@ rules keep.
       ready (Source::is_ready) right now: members[member_idx].queued = false; skip it
    c. ready_ring.push(member_idx) (queued stays set: the member is queued
       again behind the others); Release lock; return members[member_idx].badge
-3. Level-readiness self-heal (the ring is now empty): for each member, if
-   Source::is_ready(source) right now, queue it (ready_ring.push, queued =
-   true), Release lock, and return its badge.
-4. else, still under the lock (a try-once instead releases the lock and
-   returns WouldBlock):
+3. the ring is now empty. Still under the lock (a try-once instead releases
+   the lock and returns WouldBlock):
    a. ipc::wait_at: begin the wait (begin_wait); waiters.push(current_tcb)
       (the tail, behind any threads already waiting); arm a bounded wait's
       sleep-list entry (arm_timed_park)
@@ -1210,7 +1207,7 @@ rules keep.
       WouldBlock for TimedOut (the timer), else wakeup_value
 ```
 
-A try-once wait (`timeout_ms == WAIT_TRY_ONCE`, `waitset_try_wait`) runs steps 1 to 3
+A try-once wait (`timeout_ms == WAIT_TRY_ONCE`, `waitset_try_wait`) runs steps 1 and 2
 and never parks, so it joins neither `waiters` nor the sleep list.
 
 **What a returned badge means.** A ring entry is a hint that the member became
@@ -1218,27 +1215,26 @@ ready, not a reservation of what made it ready: the queued sender that pushed an
 endpoint's entry can be destroyed, or its timed call can expire, before the waiter
 runs, which leaves the send queue empty, and a direct `SYS_NOTIFICATION_WAIT` can drain the
 bits that pushed a notification's. Step 2b therefore re-checks the source as it
-pops the entry, with the same lockless reads as step 3, and skips an entry whose
-readiness lapsed. An entry is pushed only after its source's readiness signal is
-stored, and the push and the pop both hold the wait set's lock, so the re-check
-never drops a live edge. A returned badge names a source that was ready when the wait
-returned (step 2 or 3), or when its readiness woke the waiter. That readiness can
+pops the entry and skips one whose readiness lapsed. An entry is pushed only after its
+source's readiness signal is stored, and the push and the pop both hold the wait set's
+lock, so the re-check never drops a live edge. A returned badge names a source that was
+ready when the wait returned (step 2), or when its readiness woke the waiter. That readiness can
 still lapse before the caller's own receive on the source, for the same reasons,
 so that receive can find nothing to take.
 
 **Several waiters.** Any number of threads may wait on one set, queued in arrival
 order on `waiters`. Each `waitset_notify` wakes the head and leaves the rest
-parked, and the set's destruction wakes them all. A thread parks only after steps 2
-and 3 found nothing ready under the lock, so no member's readiness is stranded
-while a thread waits: every readiness after that point reaches `waitset_notify`.
+parked, and the set's destruction wakes them all. A thread parks only after step 2
+emptied the ring under the lock, so no member's readiness is stranded while a thread
+waits: a readiness that had no entry then has its `waitset_notify` still to come.
 The badge a wake deposits reserves nothing. A member handed to one thread, by a wake or
 by a wait's return, stays queued while its source is ready, so any thread that enters
-the wait before the first one receives can be returned the same member by step 2 (or,
-should its entry be missing, step 3) and take what made it ready; the first thread's
-receive then finds nothing. A thread that shares a set with others therefore receives
-with the source's try-once mode (`WAIT_TRY_ONCE` on `SYS_IPC_RECV`,
-`SYS_NOTIFICATION_WAIT`, or `SYS_EVENT_RECV`) and returns to the set on `WouldBlock`, or
-accepts that its blocking receive waits for the source's next arrival.
+the wait before the first one receives can be returned the same member by step 2 and
+take what made it ready; the first thread's receive then finds nothing. A thread that
+shares a set with others therefore receives with the source's try-once mode
+(`WAIT_TRY_ONCE` on `SYS_IPC_RECV`, `SYS_NOTIFICATION_WAIT`, or `SYS_EVENT_RECV`) and
+returns to the set on `WouldBlock`, or accepts that its blocking receive waits for the
+source's next arrival.
 
 A wake hands one arrival to one thread, and the set does not wake another for it. If the
 woken thread does not take the work (it is stopped or destroyed after the wake, or it
@@ -1248,33 +1244,39 @@ whose every other thread is parked therefore leaves that work untaken until a th
 enters the wait or another arrival wakes one; § Wait Set Readiness Model states this as
 property P1.
 
-**Why step 3 exists, and its memory-ordering requirement.** Every arrival of work
-on a member queues it (§ Readiness Notification), a member leaves the ring only when a
-wait finds it drained at the head (step 2b), and a member ready when it is added is
-queued at the add (§ Wait Set Add/Remove), so a ready member always has an entry
-(invariant I2 of § Wait Set Readiness Model). The self-heal of step 3 is the backstop
-behind that bookkeeping: before a thread parks, a ready member that no entry names is returned and
-queued rather than left beside the parked thread. Run only when the ring is empty, it
-costs one walk over the members per park.
+**No search for a ready member precedes a park.** The ring alone says which members are
+ready. Every arrival of work on a member queues it (§ Readiness Notification), a member
+leaves the ring only when a wait finds it drained at the head (step 2b), and a member
+ready when it is added is queued at the add (§ Wait Set Add/Remove), so a ready member
+without an entry is one whose arrival has raised the level and not yet called
+`waitset_notify` (invariant I2 of § Wait Set Readiness Model). That call takes
+`ws.lock`, so it comes after the park and wakes the thread. A walk over the members
+before the park would find that member a moment earlier and no other, at a cost that
+grows with the set's capacity, under the lock with interrupts off, on every park. A
+server sizes its set for the most members it may ever have and parks once per request.
+Nothing therefore stands behind the ring: a path that raises a level and does not tell
+the set loses a wake. The host tests named in § Wait Set Readiness Model check that none
+does.
 
-Steps 2b and 3 read source readiness **without taking the source lock**: taking
+Step 2b reads source readiness **without taking the source lock**: taking
 it here would acquire `source.lock` while holding `ws.lock`, inverting the
 `source.lock → ws.lock` order `waitset_notify` uses (it runs under the source
 lock and acquires `ws.lock`) and deadlocking (rule 2 of
 [scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy)).
 Because the read is lockless, each source's readiness signal is an atomic that
-they read with `Acquire`. `EventQueueState::count` and
+it reads with `Acquire`. `EventQueueState::count` and
 `EndpointState::send_nonempty` MUST be mutated with `Release` or stronger under the
 source lock (`send_nonempty` with `SeqCst`, one of the accesses of the lock-free
 receive park's rendezvous, § Wait Queues), and the `Acquire` load pairs with those
-stores. Without that pairing, a weak-memory
-target (riscv64) can observe a stale not-ready and strand a queued sender or event
-that no ring entry names (lost wakeup). `NotificationState::bits` is the
-exception. `notification_send` sets it with a lock-free `Relaxed` `fetch_or` that
-the SeqCst Dekker fence pair orders against `notification_wait`, so their
-`Acquire` load of `bits` has no `Release` partner (`bits` carries no dependent
-payload). The readiness signals are: `NotificationState::bits`
-(`AtomicU64`), `EventQueueState::count` (`AtomicU32`), and
+stores. `NotificationState::bits` is the exception. `notification_send` sets it with a
+lock-free `Relaxed` `fetch_or` that the SeqCst Dekker fence pair orders against
+`notification_wait`, so the `Acquire` load of `bits` has no `Release` partner (`bits`
+carries no dependent payload). A read can still find the level as it was before an
+arrival that has not yet taken `ws.lock`, and drop an older entry of the member as
+drained; the arrival's `waitset_notify` then queues the member again. An arrival that has
+told the set released that lock before the wait took it, so its level is seen. The
+readiness signals are:
+`NotificationState::bits` (`AtomicU64`), `EventQueueState::count` (`AtomicU32`), and
 `EndpointState::send_nonempty` (`AtomicU32`, a shadow of the send queue being non-empty,
 republished under `ep.lock` at every send-queue mutation); their pairings are tabulated in
 [scheduling-internals.md](scheduling-internals.md#atomic-ordering-invariants) § Atomic Ordering
@@ -1402,8 +1404,7 @@ at the head.
 | add | Vacant to Idle; to Queued at the tail if the source is ready at the add, then the longest-parked thread, if any, is woken with the member's badge | `install` |
 | arrival | Idle to Queued at the tail; a Queued member keeps its place; then the longest-parked thread, if any, is woken with the member's badge | `on_arrival` |
 | wait, step 2 | the head entry is popped; a ready member is Queued again at the tail and returned; a drained one becomes Idle and the next entry is popped | `pop_ready` |
-| wait, step 3 | with the ring empty, the first ready Idle member is Queued at the tail and returned | `next_ready` |
-| park | with no member returned by steps 2 and 3, the thread joins the tail of `waiters` | `waitset_wait` |
+| park | with no member returned by step 2, the thread joins the tail of `waiters` | `waitset_wait` |
 | remove | any state to Vacant, the member's entry leaving the ring | `remove_member` |
 | source freed | any state to Vacant, the member's entry leaving the ring, before the source's free | `detach_dying_source` |
 | destroy | every member to Vacant, then every parked thread is woken with `Interrupted` | `wait_set_drop` |
@@ -1416,17 +1417,37 @@ at the head.
   its `capacity`, and a push always fits.
 - **I2, coverage:** a member whose source is ready is Queued, except between the level's
   rise and the `waitset_notify` of the same arrival. A member is queued by every arrival,
-  and it leaves the ring only when a wait finds it drained.
+  and it leaves the ring only when a wait finds it drained. The table below has every
+  arrival, and what its `waitset_notify` rests on when it comes in a later hold.
 - **I3, bounded turns:** a ready Queued member is returned by one of the next `L`
   successful waits, where `L` is the ring's length, at most `member_count`. Each
   successful wait returns the head entry and queues it behind the rest, or drops a
   drained head. An arrival never moves a Queued member, and a newly queued member joins
   behind it.
-- **I4, no lost wake:** a thread parks only when steps 2 and 3, under `ws.lock`, found
-  no ready member. Every later arrival takes `ws.lock` and wakes the longest-parked
+- **I4, no lost wake:** a thread parks only when step 2, under `ws.lock`, left the ring
+  empty. By I2 each ready member then has its arrival's `waitset_notify` still to come.
+  That arrival, like every later one, takes `ws.lock` and wakes the longest-parked
   thread, so while threads are parked each arrival wakes exactly one of them, in arrival
   order. Arrivals beyond the number parked leave the member Queued for the next wait.
   With the whole pool parked, no work waits.
+
+**Every rise of a level, and its way to the set.** An arrival that goes past more waits that are
+over than one hold may ([wait-protocol.md](wait-protocol.md) § Waits That Are Over) tells the set in
+a later hold, and no wait looks for its member meanwhile. So each arrival MUST tell the set of a
+level that still stands when the arrival ends, and whatever carries the rest of one MUST keep the
+source itself, not a path to it that can change:
+
+| The level rises in | Reached by | What tells the set, at the latest |
+|---|---|---|
+| `notification_send` (`bits`) | `SYS_NOTIFICATION_SEND`; the reaper's bell, which is in no set | The same call, in a hold that finds the bits and no live direct waiter (`Delivery::hold`). It tells none when its `fetch_or` finds no observer, for the add then reads the bits; when a receive has taken the bits; or when a direct waiter takes them |
+| `notification_send_once` (`bits`), by `interrupt_signals::signal` | a device's interrupt; the kernel log's signal, in the tick or the idle loop | The one hold, or the CPU whose list has the notification (`interrupt_signals::finish`), which a reference keeps: the unbinding of the line or the log changes nothing. That CPU does not halt, stop, or return to user code before a finish. A signal that finds the notification listed has a pass made for it after the one under way. With the last reference gone there is no list, and the notification's end takes it out of the set |
+| `event_queue_post` (`count`) | `SYS_EVENT_POST`; the end of a thread or an address space, and a bind to one that has ended; a sole-reference observer's post, made at a system call's or an interrupt's return, in the idle loop or in the reaper ([capability-internals.md](capability-internals.md) § Sole-Reference Observers) | The same call, in a hold that finds entries and no live direct waiter (`Post::hold`). A post whose hold ends a direct wait is over and tells none: the waiter takes the post's own entry, or an older one, in whose place the post's own goes into the ring. An older one stands in the ring only while some post, not always the one that left it there, is still on its way: that post tells the set, since it goes on for as long as the ring holds an entry, whoever's it is. A post that finds the ring full raises nothing |
+| `endpoint_call` (`send_nonempty`) | `SYS_IPC_CALL`; a fault's message | The same call, in the hold that queues the caller or in `QueuedCall::go_on`. It tells none when the caller is no longer queued, which takes it off the send queue, or when the endpoint has no receiver left, whose drain empties the queue |
+| `waitset_add`, of a source whose level stands | `SYS_WAIT_SET_ADD` | The add, which queues the member in the hold that installs it, and goes on past the threads at the set |
+
+Nothing else raises a level: a receive, a removal and a drain lower it, and the end of a source
+takes it out of its set. An arrival that goes on and finds the source in another set than the one it
+told ends there, since the add to that set read the level.
 
 **Properties of the contract** (`SYS_WAIT_SET_WAIT` states both):
 
@@ -1439,13 +1460,15 @@ at the head.
   waiting, or re-arms the pool when it loses one.
 - **P2, a badge reserves nothing.** A member handed to one thread stays Queued while its
   source is ready, so another thread's wait can be returned the same member before the
-  first thread receives, through the ring (step 2) and not only through the self-heal
-  (step 3). One of the two then finds nothing to take.
+  first thread receives. One of the two then finds nothing to take.
 
 The host test `generated_sequences_keep_the_readiness_invariants` in `wait_set.rs`
 drives these methods through generated sequences of arrivals, waits, takes, abandoned
 handouts, removes and adds, over capacities of 1 to 6 members and pools of 1 to 4
-threads. It checks I1 to I4 after every step.
+threads. It checks I1 to I4 after every step. The wait-protocol model
+([wait-protocol.md](wait-protocol.md) § The Model) has the ring too, and a level's rise and
+the `waitset_notify` of its arrival as two steps: it finds no scene that leaves a thread at the
+set beside a ready member, and the kernel's own code follows it there.
 
 ---
 

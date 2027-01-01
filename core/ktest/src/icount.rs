@@ -19,7 +19,7 @@
 
 use syscall_abi::SystemInfoType;
 
-use crate::unit::{revoke_calls, sent_children, sent_payer};
+use crate::unit::{revoke_calls, sent_children, sent_payer, wait_set_capacity};
 use crate::{TestContext, TestResult, run_test};
 
 /// Rounds of each size; the least count of each step is its cost. Rounds differ
@@ -29,7 +29,7 @@ const ROUNDS: u32 = 3;
 
 /// How many times a step may cost at the large size what it costs at the small.
 /// Measured on both architectures, a step that does not pay for what the client
-/// sized costs at most 1.09 times as much, and one that pays at least 30 times.
+/// sized costs at most 1.09 times as much, and one that pays at least 13 times.
 const MAX_RATIO: u64 = 2;
 
 /// The rounds of a case, as many of each size as the count says: `Err` when a
@@ -48,6 +48,10 @@ pub fn run_all(ctx: &TestContext)
     run_test!("icount::sent_children", judge(ctx, sent_children::rounds));
     run_test!("icount::revoke_calls", judge(ctx, revoke_calls::rounds));
     run_test!("icount::sent_payer", judge(ctx, sent_payer::rounds));
+    run_test!(
+        "icount::wait_set_capacity",
+        judge(ctx, wait_set_capacity::rounds)
+    );
     crate::arch::run_icount(ctx);
 }
 

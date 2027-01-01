@@ -1537,24 +1537,26 @@ pub struct DispatchEntry
 /// `EventQueueObject` wrapper bytes, used by the `EventQueue` layout helpers.
 const EVENT_QUEUE_WRAPPER_BYTES: u64 = 24;
 
-// The sub-page wrappers but the endpoint's, whose debit `ipc::endpoint` computes
-// from its size, are header (16) + one pointer, and `dispatch_for` budgets them
-// as the literal 24 (this constant, the Notification and WaitSet entries). Their construction sites write the state
-// at `size_of::<Wrapper>()`, so a field added to a wrapper would silently
-// drift the budget away from the layout; pin both sides here.
+// The event queue's and the wait set's wrappers are header (16) + one pointer,
+// and the notification's has its teardown link besides; `dispatch_for` budgets
+// them as the literals 24 and 32 (this constant, the WaitSet entry and
+// `NOTIFICATION_RAW_BYTES`). Their construction sites write the state at
+// `size_of::<Wrapper>()`, so a field added to a wrapper would silently drift the
+// budget away from the layout; pin both sides here. The endpoint's debit
+// `ipc::endpoint` computes from its wrapper's size.
 const _: () = assert!(core::mem::size_of::<KernelObjectHeader>() == 16);
-const _: () = assert!(core::mem::size_of::<crate::cap::object::NotificationObject>() == 24);
+const _: () = assert!(core::mem::size_of::<crate::cap::object::NotificationObject>() == 32);
 const _: () = assert!(core::mem::size_of::<crate::cap::object::WaitSetObject>() == 24);
 const _: () = assert!(
     core::mem::size_of::<crate::cap::object::EventQueueObject>()
         == EVENT_QUEUE_WRAPPER_BYTES as usize
 );
 
-/// Raw bytes of a Notification retype slot: the 24 B `NotificationObject`
+/// Raw bytes of a Notification retype slot: the 32 B `NotificationObject`
 /// wrapper plus `NotificationState` (a bin overflow is caught by the const
 /// assertion in core/kernel/src/ipc/notification.rs).
 pub const NOTIFICATION_RAW_BYTES: u64 =
-    24 + core::mem::size_of::<crate::ipc::notification::NotificationState>() as u64;
+    32 + core::mem::size_of::<crate::ipc::notification::NotificationState>() as u64;
 
 /// `EventQueueState` body bytes, kept in sync with the struct in
 /// `core/kernel/src/ipc/event_queue.rs` (anchored by the const assertion
@@ -1685,10 +1687,10 @@ pub fn dispatch_for(object_type: ObjectType, size_arg: u64) -> Option<DispatchEn
         // Sub-page wrapper + state. The Notification debit is the ABI's
         // retype-cost constant, which userspace sizes its slab requests from;
         // the const assertions after this function pin it to the real
-        // `24 + size_of::<State>()`, so a field change breaks the build
+        // `32 + size_of::<State>()`, so a field change breaks the build
         // instead of drifting (a bin overflow is caught by the const-assert in
         // notification.rs).
-        // Notification: 24 wrapper + NotificationState → BIN_128.
+        // Notification: 32 wrapper + NotificationState → BIN_128.
         ObjectType::Notification => Some(DispatchEntry {
             raw_bytes: syscall::NOTIFICATION_RETYPE_BYTES,
             split: false,

@@ -237,6 +237,13 @@ impl Taking<'_>
                 {
                     object.member &= on != On::WaitSet && at != on as usize;
                 }
+                for (place, &member) in (0..).zip(self.model.scene.members)
+                {
+                    if !self.s.objects[member as usize].member
+                    {
+                        self.s.drop_entry(place);
+                    }
+                }
             }
             Do::Drain(on) =>
             {

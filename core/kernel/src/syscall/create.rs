@@ -614,6 +614,7 @@ unsafe fn build_notification(carve: &Carve) -> NonNull<KernelObjectHeader>
             NotificationObject {
                 header: KernelObjectHeader::with_ancestor(ObjectType::Notification, carve.source),
                 state,
+                deferred_next: core::ptr::null_mut(),
             },
         )
     }

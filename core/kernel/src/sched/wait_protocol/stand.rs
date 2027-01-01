@@ -53,7 +53,7 @@ const IDLE: usize = 100;
 /// The most threads of a scene.
 const THREADS: usize = 4;
 const ENTRIES: usize = 4;
-const MEMBERS: usize = 3;
+const MEMBERS: usize = model::MEMBERS;
 const HINTS: usize = 8;
 
 /// An object a thread waits on.

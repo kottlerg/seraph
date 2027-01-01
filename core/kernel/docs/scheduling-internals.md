@@ -1579,12 +1579,14 @@ parks) is reserved for the waker's dispatch instead of linked (`sched::wake_pass
   `sched_lock` (rule 4), so it reads no field of the reserved thread but through the queue
   predicate. The flip and the fallback link take the reserved thread's `sched_lock` with no lock
   held, then one run-queue lock under it, the order of rule 1.
-- **Reschedules, return work and the turn.** A reschedule a wake posts on k is an RT thread
-  linked there, which the predicate reads under k's run-queue lock; one posted after the selection
-  preempts the reserved thread at its return to user mode, as it preempts a linked pass after its
-  dequeue. Return work runs at the dispatched thread's return to user mode on both paths, and
-  neither runs it before the switch. The reserved thread runs on the turn its caller lent, as a
-  front-segment pass does: neither the reservation nor the switch starts a turn.
+- **Reschedules, return work and the turn.** A reschedule a wake posts on k is an RT thread linked
+  there, which the predicate reads under k's run-queue lock; one posted after the selection preempts
+  the reserved thread at its return to user mode, as it preempts a linked pass after its dequeue.
+  Return work runs at the dispatched thread's return to user mode on both paths, and neither runs it
+  before the switch. A reserved receiver runs on the turn its caller lent, a caller that a reply
+  resumes on what is left of its own, and a thread woken at a wait set on its own until its receive
+  binds the call, as each does from the front segment: neither the reservation nor the switch starts
+  a turn.
 
 **The home pass.** A reply's wake of a fair caller whose hard affinity names a CPU b other than the
 waker's CPU k, with a hint other than `WakeHint::None`, targets b with `WakeLink::Home`

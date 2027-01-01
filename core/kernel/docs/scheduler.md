@@ -916,13 +916,13 @@ A reply to a fair caller whose hard affinity names a CPU other than the server's
 home, while its turn lasts (a hint other than `WakeHint::None`): the caller is linked into the front
 segment of the fair queue of the CPU its affinity names (`WakeLink::Home`,
 `sched::select_reply_target`), ahead of every fair thread queued there, and that CPU displaces the
-fair thread it runs at its next return to user mode (§ Wake Preemption). The reply to a fault
-is such a reply. The caller runs on the turn the reply gave back, as a passed
-thread does. A call, a fault delivery and every other wake of a thread pinned elsewhere link it at
-the tail there: a server woken by a call runs on its caller's turn, which began on the caller's CPU,
-and a home pass of it would bring every caller's turn to the server's CPU, so callers on several
-CPUs feeding a server pinned to one CPU would starve that CPU's own fair threads; a reply returns
-the caller's turn to the CPU where that turn began, and brings none
+fair thread it runs at its next return to user mode (§ Wake Preemption). The reply to a fault is
+such a reply. The caller runs on the turn the reply gave back, as a passed thread does. A call, a
+fault delivery and every other wake of a thread pinned elsewhere link it at the tail there: a server
+woken by a call runs on its caller's turn, at once or from its receive on, which began on the
+caller's CPU, and a home pass of it would bring every caller's turn to the server's CPU, so callers
+on several CPUs feeding a server pinned to one CPU would starve that CPU's own fair threads; a reply
+returns the caller's turn to the CPU where that turn began, and brings none
 ([scheduling-internals.md](scheduling-internals.md) § Wake Protocol Invariants, "The home pass").
 
 A synchronous wake that does not pass places its thread by its waker too. A call that finds a
@@ -1921,12 +1921,13 @@ List Invariants). The wake a tick makes preempts wherever it is placed, as any o
 A fair thread's call to a fair service is not delayed by the fair threads queued on its CPU, by
 the rule of § Thread Assignment and the turn of § Time Slice Policy:
 
-- **The rule.** The call, the reply and a fault delivery pass the woken thread: it is linked on
-  its waker's CPU ahead of every fair thread queued there, or, when the waker blocks and nothing
-  queued there runs first, switched to directly (§ Thread Assignment). The thread runs on its
-  caller's turn, which the call moved to it, and the reply moves what is left back. A reply to a
-  caller pinned to another CPU passes it home there instead, displacing the fair thread that CPU
-  runs (§ Wake Preemption).
+- **The rule.** The call, the reply and a fault delivery pass the woken thread: it is linked on its
+  waker's CPU ahead of every fair thread queued there, or, when the waker blocks and nothing queued
+  there runs first, switched to directly (§ Thread Assignment). A server that the call bound runs on
+  its caller's turn, which the call moved to it, one woken at a wait set on its own until its
+  receive binds the call, and the reply moves what is left back. A reply to a caller pinned to
+  another CPU passes it home there instead, displacing the fair thread that CPU runs (§ Wake
+  Preemption).
 - **The bound.** For a fair thread T that calls a fair server S, while T's turn lasts, the call
   completes within the time S's request path takes, two switches, the RT work on the CPUs that run S
   and T meanwhile, and two waits. A call with a receive thread of S parked and no backlog, as a

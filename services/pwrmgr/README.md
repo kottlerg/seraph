@@ -256,9 +256,12 @@ later pwrmgr takes the ordinary shutdown, its end abrupt. A lost root disk is sv
 what it held for a sleep the last instance did not finish; `SUSPEND` is answered `BUSY` until acpid
 has answered. devmgr ends the last instance's phase itself.
 
-svctest's `system_sleep` phase sleeps the machine through this path on both architectures, and
-`cargo xtask test shutdown --cause power-button,wake-devmgr` checks the presses and the power-off
-([docs/testing.md](../../docs/testing.md#power-button-shutdown-case) § Power button and
+svctest's `system_sleep` phase sleeps the machine through this path on both architectures, its
+`system_sleep_abort` phase has the kernel refuse the sleep, and `cargo xtask test shutdown --cause
+power-button,wake-devmgr` checks the presses and the power-off
+([docs/testing.md](../../docs/testing.md#system-sleep-svctest-cells) § System sleep,
+[§ Refused sleep](../../docs/testing.md#refused-sleep-svctest-cells),
+[§ Power button](../../docs/testing.md#power-button-shutdown-case) and
 [§ Failed wake](../../docs/testing.md#failed-wake-shutdown-case)).
 
 ---

@@ -56,6 +56,17 @@ pub const RTC_DRIVER_NAME: &[u8] = b"/system/services/drivers/cmos-rtc";
 /// a delay: QEMU's q35 has one.
 pub const HAS_POWER_BUTTON: bool = true;
 
+/// Whether a sleep resets the IOMMU, so that its driver must set it up anew
+/// after the wake: QEMU resets every device of its q35.
+pub const SLEEP_RESETS_IOMMU: bool = true;
+
+/// What the IOMMU driver logs, in order, when it sets the units and their
+/// interrupt remapping table up anew (`services/drivers/iommu/vtd`).
+pub const IOMMU_ANEW: &[&str] = &["units translating", "interrupt remapping set up"];
+
+/// What it logs when it finds both as the instance before it left them.
+pub const IOMMU_ADOPTED: &[&str] = &["units adopted", "interrupt remapping adopted"];
+
 /// Execute `ud2`, which raises `#UD`; the thread never returns from it.
 pub fn illegal_instruction() -> !
 {

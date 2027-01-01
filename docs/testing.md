@@ -576,8 +576,9 @@ program.
 `sysroot/system/config/devmgr/classes/`, the directory svcmgr reads class files from, and the
 svctest boot runs with `--test-devices`, which attaches `edu` and five QEMU `pci-testdev` functions
 that no other launch attaches and no production driver binds. svctest fails, naming the flag, when
-they are missing. The boot also runs with `--suspend`: svctest's `system_sleep` phase sleeps the
-machine and wakes it by the clock's alarm, and fails, naming the flag, without it.
+they are missing. The boot also runs with `--suspend`: svctest's `system_sleep_abort` and
+`system_sleep` phases ask for a sleep ([System sleep](#system-sleep-svctest-cells)), and fail,
+naming the flag, without it.
 
 **svctest fixture sets.** A fixture is a test recipe that svctest's phases drive when it is staged
 beside svctest (`services/svctest/fixtures`). `cargo xtask mkdisk --svctest <set>` stages svctest's
@@ -653,17 +654,17 @@ for the x86_64 debug `ktest` cell's boot of its idle-wait selection
 ([Idle wait](#idle-wait-ktest-cell); see
 [xtask/README.md](../xtask/README.md#cargo-xtask-mkdisk)).
 
-CI's ktest boots, the `ktest` cells' own boot and the burn-in's ktest boots, run at the fixed 4
-CPUs on the fixed device set ([Coverage tiers](#coverage-tiers)), where no test's skip condition
-holds: every CPU minimum in ktest is 4 or less, and the launch hands ktest every device and
-capability a test gates on. They pass `--suspend`, since a machine offers a sleep only when launched
-so, and `integration::system_sleep_wakes` sleeps. The svctest boots pass it too, for svctest's
-`system_sleep` phase. Each ktest boot carries `--fail-also ' SKIP '`, so a test
-that logs its SKIP line ([core/ktest/README.md](../core/ktest/README.md)) fails the boot, as does a
-test whose CPU minimum is above 4. The `bench` cell's boots carry no such check: its one-CPU boots
-skip what needs more CPUs, a functional ktest boot runs every benchmark at 4 CPUs, and
-`bench-check` judges the cell's counts ([Benchmarks](#benchmarks-bench-cell)). A local boot at
-fewer CPUs keeps its skips.
+CI's ktest boots, the `ktest` cells' own boot and the burn-in's ktest boots, run at the fixed 4 CPUs
+on the fixed device set ([Coverage tiers](#coverage-tiers)), where no test's skip condition holds:
+every CPU minimum in ktest is 4 or less, and the launch hands ktest every device and capability a
+test gates on. They pass `--suspend`, since a machine offers a sleep only when launched so, and
+`integration::system_sleep_wakes` sleeps. The svctest boots pass it too, for svctest's
+`system_sleep_abort` and `system_sleep` phases. Each ktest boot carries `--fail-also ' SKIP '`, so a
+test that logs its SKIP line ([core/ktest/README.md](../core/ktest/README.md)) fails the boot, as
+does a test whose CPU minimum is above 4. The `bench` cell's boots carry no such check: its one-CPU
+boots skip what needs more CPUs, a functional ktest boot runs every benchmark at 4 CPUs, and
+`bench-check` judges the cell's counts ([Benchmarks](#benchmarks-bench-cell)). A local boot at fewer
+CPUs keeps its skips.
 
 ### Interactive input (`terminal` case)
 
@@ -1440,6 +1441,42 @@ fails the boot. devmgr is not killed, since the death of a critical service powe
 by itself (Core death below), whatever pwrmgr makes of the step. A devmgr that answers
 `NO_INTERRUPT_ROUTE` takes the same path in pwrmgr at once, which its library's host tests cover. In
 CI it is the `shutdown` case's boot after the power-button one, or after the reboot one on riscv64.
+
+### System sleep (svctest cells)
+
+svctest's `system_sleep` phase puts the machine to sleep through pwrmgr's `SUSPEND` and has the
+real-time clock's alarm wake it. Every driver must serve again, no file may lose a byte, and pages
+of a process that were on the swap disk before the sleep must be there after it and read back
+intact ([services/svctest/README.md](../services/svctest/README.md), its paragraph on
+`system_sleep`). CI's svctest cells boot it on both architectures, with `--suspend`, on the default
+OVMF on x86_64. What a pass proves differs
+([power-management.md](power-management.md) § What the Tests Prove):
+
+- **x86_64.** QEMU resets every CPU and every device, so the pass proves that each was restored. The
+  phase requires the VT-d driver's lines that it set its units and their interrupt remapping table
+  up anew, and no interrupt refused for want of a remapping entry.
+- **riscv64.** The pass proves the kernel's path, the wake by the clock's interrupt and the order of
+  the device phase alone: OpenSBI's test device powers nothing down, so no device had lost its
+  state. The phase requires the IOMMU driver's line that it found its units as they were.
+
+The phase cannot be run by itself: `cargo xtask test` has no case for it, and its failure ends the
+svctest boot it is in.
+
+### Refused sleep (svctest cells)
+
+svctest's `system_sleep_abort` phase has a sleep refused at its last step, by the same cause on both
+architectures, and checks that every device resumed. It suspends acpid, which pwrmgr asks last
+before the kernel's sleep call, asks pwrmgr for a sleep of 1 s, and lets acpid go on once the
+clock's alarm has passed. The alarm's line then owes an acknowledgement, so the kernel refuses the
+call ([power-management.md](power-management.md) § An event that arrives before the sleep) and
+pwrmgr must answer `INTERRUPTED`. Every driver withdrawn must serve again, the block and clock
+drivers must answer on the capabilities from before, no file may lose a byte, and the IOMMU driver
+must have found its units as they were. No machine sleeps, so the pass proves the same on both
+architectures: the way back from the last moment before the sleep.
+
+It runs in the same boots as `system_sleep`, right before it, and cannot be run by itself either.
+The refusal a press of the power button causes is x86_64's alone
+([Power button](#power-button-shutdown-case)).
 
 ### Core death (`shutdown` case)
 

@@ -456,12 +456,18 @@ takes. A new label takes a row for each kind of cap it is sent on.
 | 11 | `NotSupported` | Operation not implemented on this server, an `NS_FORWARD` rights word with a reserved bit set, or a walk that reaches a forwarded entry on a server that does not forward |
 | 12 | `OutOfResources` | Server resource exhaustion |
 | 13 | `Busy` | The server does not admit the request while others wait; nothing was done, and the same request may be sent again |
+| 14 | `Held` | As `Busy`, because the requests it would wait behind wait for disks that a system sleep holds ([docs/power-management.md](../../docs/power-management.md#what-a-client-sees) § What a client sees) |
 
-A server answers `Busy` only where a repeat of the request can pass without the client freeing
-anything, and `OutOfResources` otherwise. The view service answers it for a launch view's walk whose
-forward it does not admit ([view.md](../../services/viewd/docs/view.md) § Threads). std sends such a
-walk again within a bound ([runtime/ruststd/README.md](../../runtime/ruststd/README.md)
-§ Namespace capabilities).
+A server answers `Busy` or `Held` only where a repeat of the request can pass without the client
+freeing anything, and `OutOfResources` otherwise. The view service answers either for a launch
+view's walk whose forward it does not admit ([view.md](../../services/viewd/docs/view.md) §
+Threads), and vfsd answers `Held` for a request that would take its last free thread into a wait
+for a sleep's device phase
+([namespace-composition.md](../../services/vfsd/docs/namespace-composition.md#a-held-disk) § A held
+disk). How long a server answers `Busy` tells its client something of the server; how long it
+answers `Held` does not, since the phase's length is the drivers'. So std, which sends both again,
+bounds the repeats from the first answer or from the last `Held` one, whichever is later
+([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Namespace capabilities).
 
 No server sends codes 6 to 9: `NS_READ` and `NS_READ_MEMORY` are not implemented (§ Backend trait).
 The `FS_*` labels, `FS_READ_MEMORY` among them, answer with `ipc::fs_errors` codes, where the same
@@ -591,6 +597,7 @@ namespace-protocol/
 ├── README.md
 ├── fuzz/
 │   └── namespace-protocol/
+│       ├── regressions/  # Inputs of defects the fuzz target found, replayed by `cargo xtask test`
 │       └── seeds/     # Checked-in inputs of the `namespace-protocol` fuzz target
 └── src/
     ├── lib.rs         # NodeKind, NodeStat, EntryName, EntryTarget, EntryView, MemoryReply,

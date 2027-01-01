@@ -15,7 +15,9 @@ through the [`leader`](../leader/README.md) fixture of an operator session it op
 `oom-hold` mode, and through its `crash_origin` phase in the `vm` mode as a program it creates from
 the install path, as many times as the core budget takes, in the `vm` and `forge` modes in an
 operator session, and in the `oom-hold` mode as an app it creates, and through its
-`crash_report_badges` phase in the `live` mode, as a child it kills
+`crash_report_badges` phase in the `live` mode, as a child it kills, and through its
+`vfsd_held_disk` phase in the `exception-on-line` mode, whose core crashd writes while the device
+phase of a sleep holds the disks
 ([services/svctest/README.md § Fixtures](../../svctest/README.md#fixtures)). The fixture installs at
 `/system/tests/fixtures/programs/crashme`. In sessions it runs as the fixtures set's app
 `test.seraph.crashme` (entry `crashme`, executable `bin/crashme`, job path
@@ -26,6 +28,7 @@ install path.
 |---|---|
 | `vm` | A write to the null page: a page fault memmgr cannot back, which it forwards to the crash endpoint |
 | `exception` | An illegal instruction (`ud2` on x86-64, `unimp` on riscv64) |
+| `exception-on-line` | As `exception`, once a line arrives on stdin, for which it waits after it printed `ready` |
 | `worker` | The illegal instruction on a spawned thread, listed past the first page of an attach (after four parked threads), while a sibling is held blocked on a fault at the same instruction: the main thread binds the sibling's exception class to its own endpoint, and a holder thread receives that fault and never answers it |
 | `registry-main` | The illegal instruction on the main thread, with two parked threads registered and a detached one exited |
 | `registry-worker` | The illegal instruction on a spawned thread, after its registered sibling was joined |

@@ -21,6 +21,8 @@ crypto = { path = "../../shared/crypto" }
 # The sessions, opens and held pages of the tmpfs backend, kept as every
 # filesystem driver keeps them, and the charged pages its trees lie in.
 fs-session = { path = "../fs/session" }
+# The rule for a request that a system sleep held (`bound`).
+held-disk = { path = "../../shared/held-disk" }
 ipc = { path = "../../shared/ipc" }
 namespace-protocol = { path = "../../shared/namespace-protocol" }
 # The set, its sub-listings and the seal (`objsig::app`), and the signed

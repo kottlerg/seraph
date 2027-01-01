@@ -1356,6 +1356,14 @@ pub struct PerCpuScheduler
     /// atomic only so a shared reference can reach it.
     in_idle_set: AtomicBool,
 
+    /// Whether this CPU's tick is stopped (`sched::idle_tick`): its timer is
+    /// armed for a due time past the next tick. Set only while the idle thread
+    /// runs here, and cleared before another thread does. Written and read
+    /// only by this CPU, by its `timer_tick`, its dispatch and its stop, with
+    /// interrupts disabled, so Relaxed suffices; atomic only so a shared
+    /// reference can reach it.
+    tick_stopped: AtomicBool,
+
     /// Where this CPU's idle push starts its scan of the idle-CPU set: the CPU
     /// after this one, or, in a set of more than `sched::CPU_SCAN_WINDOW` CPUs,
     /// the CPU after the last one the previous scan read when it found no CPU
@@ -1517,6 +1525,7 @@ impl PerCpuScheduler
             tick_backlog: AtomicU32::new(NO_TICK_BACKLOG),
             backlog_episode: AtomicU32::new(0),
             in_idle_set: AtomicBool::new(false),
+            tick_stopped: AtomicBool::new(false),
             idle_push_cursor: AtomicUsize::new(0),
             rt_push_cursor: AtomicUsize::new(0),
             balance_cursor: AtomicUsize::new(0),
@@ -3365,6 +3374,30 @@ impl PerCpuScheduler
             self.in_idle_set.store(true, Ordering::Relaxed);
         }
         joins
+    }
+
+    /// Whether this CPU's tick is stopped. Called only by this CPU.
+    #[cfg(not(test))]
+    #[inline]
+    pub fn tick_stopped(&self) -> bool
+    {
+        self.tick_stopped.load(Ordering::Relaxed)
+    }
+
+    /// Record that this CPU's tick is stopped. Called only by this CPU, with
+    /// interrupts disabled, beside the write of its timer.
+    #[cfg(not(test))]
+    pub fn mark_tick_stopped(&self)
+    {
+        self.tick_stopped.store(true, Ordering::Relaxed);
+    }
+
+    /// Record that this CPU's tick runs, or that its timer is off. Called as
+    /// [`PerCpuScheduler::mark_tick_stopped`] is.
+    #[cfg(not(test))]
+    pub fn clear_tick_stopped(&self)
+    {
+        self.tick_stopped.store(false, Ordering::Relaxed);
     }
 
     /// Record that this CPU is out of the idle-CPU set, and return whether it

@@ -2534,9 +2534,11 @@ pub enum SystemInfoType
     /// that CPU since the calling thread's previous `IdleHalts` call, when
     /// that call ran on the same CPU: one per stretch in which the CPU found
     /// no thread to run, and one more for each interrupt or wake that ends a
-    /// halt, or monitored wait, and leaves it with none. Each call marks its CPU and that CPU's count in
-    /// the calling thread, so a thread reads only the halts between two of
-    /// its own calls on one CPU, never a count since boot. `InvalidState`
+    /// halt, or monitored wait, and leaves it with none. A wait that returns
+    /// with neither, as `mwait` and `wrs.nto` may, is taken again as the same
+    /// halt. Each call marks its CPU and that CPU's count in the calling
+    /// thread, so a thread reads only the halts between two of its own calls
+    /// on one CPU, never a count since boot. `InvalidState`
     /// when the thread has made no call, or made its previous one on another
     /// CPU: that call marks its CPU too, and the next call there answers.
     /// Takes no argument, and answers for no other CPU. A diagnostic,
@@ -2608,19 +2610,20 @@ pub enum SystemInfoType
     /// arg1 names (`LATE_TICKS_NEXT`, `LATE_TICKS_SPAN`, `LATE_TICKS_LOST`),
     /// read through the calling thread's cursor on that CPU. The record holds
     /// each tick of that CPU's timer that came a whole tick period or more past
-    /// its deadline: the deadline in microseconds on the `ElapsedUs` clock, the
-    /// tick's lateness in microseconds, and the part of the lateness that was
-    /// the host's (a hold of the vCPU, or firmware time on bare metal), which
+    /// its deadline, or whose place a dispatch on an idle CPU took that late:
+    /// the deadline in microseconds on the `ElapsedUs` clock, the tick's
+    /// lateness in microseconds, and the part of the lateness that was the
+    /// host's (a hold of the vCPU, or firmware time on bare metal), which
     /// includes no time the kernel ran with interrupts masked beyond the
-    /// handler of an NMI or SSE event taken in the idle halt. Which ticks
-    /// it holds and how it divides their lateness are the timer's
-    /// (core/kernel/docs/scheduler.md § Late Ticks). A thread's first call on
-    /// a CPU, whatever the word, and a call after its cursor was set on another
+    /// handler of an NMI or SSE event taken in the idle halt. Which ticks it
+    /// holds and how it divides their lateness are the timer's
+    /// (core/kernel/docs/scheduler.md § Late Ticks). A thread's first call on a
+    /// CPU, whatever the word, and a call after its cursor was set on another
     /// CPU set the cursor at that CPU's next record and return `InvalidState`,
     /// so a thread reads only the records written after its first call there,
     /// never a record since boot. Answers for no other CPU. A diagnostic,
-    /// readable by any process with no capability, with which a test pinned
-    /// to a CPU tells a host hold of that vCPU from a delay the guest caused
+    /// readable by any process with no capability, with which a test pinned to
+    /// a CPU tells a host hold of that vCPU from a delay the guest caused
     /// (core/kernel/docs/syscalls.md § `SYS_SYSTEM_INFO`). `InvalidArgument`
     /// for an unknown word.
     LateTicks = 22,

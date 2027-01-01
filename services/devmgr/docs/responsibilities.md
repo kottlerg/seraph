@@ -477,7 +477,8 @@ responsibilities are:
   phase of a system sleep is open, or how long ago the last one ended, and names no device and no
   owner of the phase ([docs/power-management.md](../../../docs/power-management.md#devices) §
   Devices). `PHASE_QUERY` (right 7 of the registry's client kind) gates that label and no other:
-  init mints it for vfsd, and svcmgr for the seed-only name `devmgr.phase`. The control thread
+  init mints it for vfsd and procmgr, and svcmgr for itself and for the seed-only name
+  `devmgr.phase`, which sessiond and crashd seed. The control thread
   records the opening before the phase's first step acts on a driver, and the end with its last, in
   the registry's state (`firmware::phase::Record`), and a worker answers from that record, so the
   answer comes during the phase too and waits for nothing, and takes no slot of devmgr's `CSpace`

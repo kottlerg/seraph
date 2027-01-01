@@ -583,7 +583,7 @@ impl AppRead<'_>
                 current.cap()
             };
             // SAFETY: `ipc_buf` is this worker's registered IPC buffer.
-            let reply = unsafe { image::client_call(target, &msg, self.ipc_buf, self.deadline) }
+            let reply = unsafe { image::client_lookup(target, &msg, self.ipc_buf, self.deadline) }
                 .map_err(|_| procmgr_errors::IO_ERROR)?;
             // The server is the sender's choice, so its reply is taken whole
             // or not at all.

@@ -183,18 +183,19 @@ sequence floor or the mark) and the buffer's capability with map and write right
 `.profile`, in index order, decodes each as an image profile's file is decoded, writes it as a
 fixed-form record, does the same for the statement's `spaces.conf` when the index names it, one
 record a space, and exits 0 once the header is written. A crash, another exit code,
-`READER_DEADLINE_MS` (10000) past, or a stop by oomd (the reader is a stop candidate at the job
-rank, listed first, under a key that names that one run, `sessiond_table::reader_key`) destroys the
-reader and refuses the statement, logged. Only after the reader's exit of 0 does sessiond revoke
-every capability derived from its allocation, to the revoke's end, map the buffer read-only, copy it
-once into its own memory and decode the records under the parser rule (`record::decode`), so no
-writer lives at decode. It then judges each machine profile as an image profile is judged and within
-image policy's ceiling ([docs/configuration.md](docs/configuration.md) § Machine profiles). The
-first accepted read of a sessiond's start applies the machine profiles: it enters their restarts in
-the tables, makes their endpoints, records the statement as loaded and its machine trust, writes the
-statement's `sequence` as the floor when it is above it, and starts each boot profile among them; a
-later read judges and replies and applies nothing. The floor is
-[docs/owner-registry.md](docs/owner-registry.md) § The sequence record's.
+`READER_DEADLINE_MS` (10000) past (§ A held disk), or a stop by oomd (the reader is a stop
+candidate at the job rank, listed first, under a key that names that one run,
+`sessiond_table::reader_key`) destroys the reader and refuses the statement, logged. Only after the
+reader's exit of 0 does sessiond revoke every capability derived from its allocation, to the
+revoke's end, map the buffer read-only, copy it once into its own memory and decode the records
+under the parser rule (`record::decode`), so no writer lives at decode. It then judges each machine
+profile as an image profile is judged and within image policy's ceiling
+([docs/configuration.md](docs/configuration.md) § Machine profiles). The first accepted read of a
+sessiond's start applies the machine profiles: it enters their restarts in the tables, makes their
+endpoints, records the statement as loaded and its machine trust, writes the statement's `sequence`
+as the floor when it is above it, and starts each boot profile among them; a later read judges and
+replies and applies nothing. The floor is [docs/owner-registry.md](docs/owner-registry.md) § The
+sequence record's.
 
 Each session has a view service of its own ([services/viewd/README.md](../viewd/README.md);
 [docs/session-supervision.md](../../docs/session-supervision.md) § A session's services), which
@@ -383,6 +384,29 @@ every holder of one name shares one count, and the holders of two names never do
   failed receive through `ipc::recv_guard::RecvGuard`, which logs it, backs off, and ends sessiond
   when the failures persist
   ([docs/ipc-design.md](../../docs/ipc-design.md) § Receive-Failure Policy).
+
+---
+
+## A held disk
+
+While the device phase of a system sleep lasts, no filesystem driver answers what needs its disk
+([docs/power-management.md](../../docs/power-management.md#what-a-client-sees) § What a client
+sees). sessiond's bounds on what such a driver can hold, the files it reads and writes itself
+(`STATE_TIMEOUT_MS`), the configuration reader's run (`READER_DEADLINE_MS`), a session's view
+service (`INIT_TIMEOUT_MS`, `RESOLVE_TIMEOUT_MS`, `ADOPT_TIMEOUT_MS`) and procmgr's `BUSY`
+(`PROCMGR_BUSY_WAIT_MS`), count only time without such a phase. When one passes, sessiond asks
+devmgr on `devmgr.phase` whether a phase overlapped the wait, waits an open one out, and goes on
+with the whole bound from its end; with no phase the bound stands (`src/sleeps.rs`,
+[shared/held-disk](../../shared/held-disk/README.md)).
+
+What is asked again is only what may be done twice: a read, a walk, a write of the same bytes over
+the same file, a `RESOLVE_APP`. An `ADOPT_LEADER` is sent again with a new installer, and
+`ALREADY_ADOPTED` then means that the first was carried out. A view service whose `INIT` was not
+answered is destroyed and another is started, since the leader's root goes with the lost answer. The
+reader runs on. A `PATH_ROOT` or an `OWNER_ROOT` vfsd refuses `BUSY`, to keep a thread free in the
+phase, is sent again every 100 ms until vfsd admits it (`src/vfsd.rs`). No wait here keeps a phase
+open: pwrmgr asks sessiond for nothing during one, and a
+shutdown has a thread of its own.
 
 ---
 
@@ -588,6 +612,7 @@ sessiond/
 │   ├── stop.rs            # The list and stop paths of the stop thread, the reader as a candidate
 │   ├── trust.rs           # The machine scope: the statement's open, TRUST_EXTEND, the bounds
 │   ├── vfsd.rs            # The session minter: each session's endpoint and root, its end, owners
+│   ├── sleeps.rs          # The bounds over a system sleep's device phase
 │   └── view.rs            # Each session's view service: endpoints, round, INIT, RESOLVE_APP, end
 └── table/                 # Slot tables, candidate keys, the paging of the list (host-tested)
     ├── Cargo.toml
@@ -609,19 +634,21 @@ sessiond/
 | `caps[1]` | `vfsd.sessions`, vfsd's session-minter SEND |
 | `caps[2]` | `logd.sessions`, logd's session-minter `SEND\|GRANT` |
 | `caps[3]` | `timed`, timed's service endpoint SEND, which sessiond gives each session's leader and view service under `process_abi::TIMED_NAME`; absent when svcmgr did not resolve it |
-| `caps[4]` | The session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, which svcmgr serves after the seeds (`session_creator = yes`); sessiond creates every leader and view service on it, or on the session's tree creator `TRUST_EXTEND` on it mints |
-| `caps[5]` | The stop endpoint's RECV, which svcmgr serves after the session creator (`stop_endpoint = yes`) |
+| `caps[4]` | `devmgr.phase`, a SEND on devmgr's registry that carries `PHASE_QUERY` alone, on which sessiond asks whether a system sleep holds the disks (§ A held disk), and of which it gives each view service a copy (`viewd_labels::PHASE_NAME`); absent when svcmgr did not resolve it, and a server is then given up at its bound |
+| `caps[5]` | The session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, which svcmgr serves after the seeds (`session_creator = yes`); sessiond creates every leader and view service on it, or on the session's tree creator `TRUST_EXTEND` on it mints |
+| `caps[6]` | The stop endpoint's RECV, which svcmgr serves after the session creator (`stop_endpoint = yes`) |
+| `caps[7]` | The shutdown endpoint's RECV, which svcmgr serves after the stop endpoint's, for the recipe's `sessiond.shutdown` entry |
 
 In the usertest image, whose recipe (`tests/usertest/sessiond.svc`, `argv` `test-seeds`) seeds
 sessiond the four test seeds of `sessiond_labels::TEST_SEEDS` (`pwrmgr.shutdown`, `pwrmgr.deny`,
-`logd.query` and `logd.control`) after `timed`, the table grows by four: the test seeds are
-`caps[4]` to `caps[7]`, the session creator `caps[8]` and the stop endpoint `caps[9]`. A profile's
-`seeds` key hands the session's view service the test seeds it names, by name, for its launches to
-grant, and the leader none; its `on_exit = shutdown` has sessiond call pwrmgr `SHUTDOWN` with
-`pwrmgr.shutdown` when the leader exits ([configuration.md](docs/configuration.md) § Image
-profiles).
+`logd.query` and `logd.control`) after `devmgr.phase`, the table grows by four: the test seeds are
+`caps[5]` to `caps[8]`, the session creator `caps[9]`, the stop endpoint `caps[10]` and the shutdown
+endpoint `caps[11]`. A profile's `seeds` key hands the session's view service the test seeds it
+names, by name, for its launches to grant, and the leader none; its `on_exit = shutdown` has
+sessiond call pwrmgr `SHUTDOWN` with `pwrmgr.shutdown` when the leader exits
+([configuration.md](docs/configuration.md) § Image profiles).
 
-sessiond requests its slots at start (the six above, ten in the usertest image), opens every
+sessiond requests its slots at start (the eight above, twelve in the usertest image), opens every
 session's vfsd endpoint on vfsd's minter and its log endpoint on logd's. It logs an error and exits
 when an endpoint, a minter or the session creator is missing, when vfsd refuses the start of its
 side of the minter (`RESET_SESSIONS`, `WATCH_OWNERS`), when logd refuses its `RESET_SESSIONS`, or

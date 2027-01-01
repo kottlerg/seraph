@@ -31,6 +31,7 @@ use sessiond_owners::{Attached, Key, Kind, Label, Origin, Registry, Source};
 use namespace_protocol::rights::{self, NamespaceRights};
 use sessiond_table::OwnerStorage;
 
+use crate::machine::Owners;
 use crate::profiles::{Loaded, Record, Space};
 
 /// The rights of a space's root granted for read alone: look up, list, stat
@@ -119,25 +120,27 @@ pub fn image(loaded: &mut Loaded, registry: &mut Registry)
     };
     let mut taken = Vec::new();
     let mut names = Vec::new();
-    crate::trust::bounded(|| {
-        for space in spaces.spaces()
+    let mut owners = Owners {
+        registry,
+        writes: crate::trust::state_wait(),
+    };
+    for space in spaces.spaces()
+    {
+        if names.try_reserve(1).is_ok()
         {
-            if names.try_reserve(1).is_ok()
-            {
-                names.push(String::from(space.name));
-            }
-            let grants = grants(
-                &space,
-                |name| loaded.records.iter().any(|r| r.name == name),
-                |name| held(taken.iter(), name),
-            );
-            if let Some(space) = take(space.name, grants, source, registry)
-                && taken.try_reserve(1).is_ok()
-            {
-                taken.push(space);
-            }
+            names.push(String::from(space.name));
         }
-    });
+        let grants = grants(
+            &space,
+            |name| loaded.records.iter().any(|r| r.name == name),
+            |name| held(taken.iter(), name),
+        );
+        if let Some(space) = take(space.name, grants, source, &mut owners)
+            && taken.try_reserve(1).is_ok()
+        {
+            taken.push(space);
+        }
+    }
     loaded.spaces = taken;
     loaded.image_space_names = names;
 }
@@ -156,12 +159,12 @@ pub struct Statement<'a>
 }
 
 /// The spaces of the first `count` space records of `slots`, the reader's,
-/// judged by `statement`, each owner found or made in `registry`: those
+/// judged by `statement`, each owner found or made through `owners`: those
 /// taken, and how many records were refused.
 pub fn statement(
     statement: &Statement<'_>,
     (slots, count): (&[[u8; RECORD_SIZE]], usize),
-    registry: &mut Registry,
+    owners: &mut Owners<'_>,
 ) -> (Vec<Space>, usize)
 {
     if !statement.admitted
@@ -210,7 +213,7 @@ pub fn statement(
         let grants = grants(&space, profile_taken, |profile| {
             held(statement.loaded.spaces.iter().chain(&taken), profile)
         });
-        if let Some(space) = take(name, grants, statement.source, registry)
+        if let Some(space) = take(name, grants, statement.source, owners)
             && taken.try_reserve(1).is_ok()
         {
             taken.push(space);
@@ -271,12 +274,12 @@ fn grants(
 }
 
 /// The space `name` with `grants`, defined under `source`, its owner found
-/// or made in `registry`; `None`, logged, when it has no grant or no owner.
+/// or made through `owners`; `None`, logged, when it has no grant or no owner.
 fn take(
     name: &str,
     grants: Vec<(String, bool)>,
     source: Source,
-    registry: &mut Registry,
+    owners: &mut Owners<'_>,
 ) -> Option<Space>
 {
     let refuse = |why: core::fmt::Arguments<'_>| {
@@ -298,7 +301,7 @@ fn take(
         label,
         source,
     };
-    let owner = match crate::machine::owner(registry, key)
+    let owner = match crate::machine::owner(owners, key)
     {
         Ok(Attached::Recorded(owner)) => owner,
         Ok(Attached::Made(owner)) =>

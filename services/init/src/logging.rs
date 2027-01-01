@@ -27,9 +27,9 @@
 //!   (`ipc::init_log::TABLE`). It maintains a per-badge line buffer; on `\n` it emits
 //!   `[sec.usfrac] LEVEL  [name] <line>\r\n` (`logd_codec::prefix`) to the
 //!   serial port AND records the line in a bounded
-//!   history ring for handover to real-logd. A `STREAM_RECORD` message is
+//!   history for handover to real-logd ([`HISTORY`]). A `STREAM_RECORD` message is
 //!   one complete record: the thread renders it as one line
-//!   (`logd_codec::record`) and records it in the same ring, leaving the
+//!   (`logd_codec::record`) and records it there too, leaving the
 //!   sender's partial text line as it was. What one message and one sender
 //!   write to the serial port is bounded (`init_sender_table::console`).
 //!
@@ -37,12 +37,12 @@
 //!   first reader. A notification the kernel signals when it appends a line is
 //!   the third member of the wait set the thread waits on. The thread writes
 //!   each kernel line to the serial port as a `[kernel]` line among the
-//!   senders' lines, and records it in the history ring under
+//!   senders' lines, and records it in the history under
 //!   `LOG_BADGE_KERNEL` (`docs/console-model.md` item 3). It stops reading
 //!   at the handover's first pull and leaves the rest to real-logd.
 //!
 //! * **Handover (`HANDOVER_PULL` + `HANDOVER_RELEASE`):** the receiver
-//!   serves real-logd's drain of the badge table and history ring on an
+//!   serves real-logd's drain of the badge table and history on an
 //!   endpoint of its own, so no pull waits behind the senders, and
 //!   exits on the release, as `services/logd/docs/handover-protocol.md`
 //!   § Call shape and § Termination specify; the wire contract is
@@ -68,7 +68,7 @@ use ipc::stream_labels::{
 };
 use logd_codec::LINE_BUF_SIZE;
 use logd_codec::handover::{self, NameResend};
-use logd_codec::history::{ENTRY_MAX_BYTES, EntryKind, HistoryCursor, HistoryRing};
+use logd_codec::history::{BootHistory, ENTRY_MAX_BYTES, EntryKind};
 use logd_codec::kernel::{Accept, Cursor, KERNEL_NAME, KernelLine};
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -102,19 +102,30 @@ pub(crate) const LOG_THREAD_STACK_PAGES: u64 = 4;
 
 /// Maximum number of distinct sender badges the log receiver tracks at once.
 /// Every process that logs before real-logd takes over the endpoint holds a
-/// slot (boots peak at about 15), and each registers its name once, so a
-/// table smaller than that count evicts named senders, which then log as
-/// `[?]` for the rest of the boot. Twice the observed peak leaves room for
-/// new boot-time services.
-const MAX_SENDERS: usize = 32;
+/// slot (33 in the largest boot measured, svctest's with its fixtures at one
+/// CPU), and each registers its name once, so a table smaller than that count
+/// evicts named senders, which then log as `[?]` for the rest of the boot.
+/// About twice the measured peak leaves room for new boot-time services.
+const MAX_SENDERS: usize = 72;
 
-/// Bytes of init-logd's captured-history ring. Entries are packed by length
-/// (`logd_codec::history`), so the ring holds about 160 entries of the 80-odd
-/// bytes boot lines run to, against a pre-handover peak of about 50, and
-/// still more than 50 lines at the full `LINE_BUF_SIZE`. A full ring drops
-/// its oldest entries (FIFO), losing only boot history real-logd would
-/// otherwise inherit, never a sender or a live line.
-const HISTORY_RING_BYTES: usize = 16 * 1024;
+/// Bytes of init-logd's captured history, in which entries are packed by
+/// length (`logd_codec::history`). The largest boot measured, svctest's with
+/// its fixtures at one CPU, logs about 17 KB before the takeover, headers
+/// included and its flooding fixture's lines apart, its largest sender 3.5 KB.
+/// The rest is room for a crash report of the most lines
+/// (`crash_report::MAX_LINES`) and for the lines a sender that floods the
+/// history holds beside them, about as many bytes as the largest other sender.
+/// A full history drops the oldest entries of the sender holding the most
+/// bytes, so no sender's volume costs another its boot lines, and never drops
+/// a sender or a live line.
+const HISTORY_BYTES: usize = 32 * 1024;
+
+/// Rows of the history's holder table: one for each sender the receiver
+/// tracks, the kernel's, and the one any sender past them shares.
+const HISTORY_HOLDERS: usize = MAX_SENDERS + 2;
+
+/// init-logd's captured history.
+type History = BootHistory<HISTORY_BYTES, HISTORY_HOLDERS>;
 
 // ── Mutable state (sender side, main-thread bound) ──────────────────────────
 
@@ -454,18 +465,19 @@ extern "C" fn log_thread_entry(_arg: u64) -> !
 
 /// Per-sender state, keyed by the kernel-delivered badge: the display name
 /// registered via `STREAM_REGISTER_NAME` and the bytes accumulated since the
-/// last newline. Too large for the log thread's 16 KiB stack (about 10 KiB
-/// at [`MAX_SENDERS`]), so it sits in init's BSS like [`HISTORY`]. The log
-/// thread is its only user; `log_receive_loop` takes the one reference to it.
+/// last newline. Too large for the log thread's 16 KiB stack (about 39 KiB
+/// at [`MAX_SENDERS`], its name counts among them), so it sits in init's BSS
+/// like [`HISTORY`]. The log thread is its only user; `log_receive_loop` takes
+/// the one reference to it.
 static mut SENDERS: SenderTable<MAX_SENDERS> = SenderTable::new();
 
-/// Captured history: the completed log lines and the records
-/// `take_stream` records, for handover to real-logd, oldest
-/// dropped first when full. Too large for the
-/// log thread's 16 KiB stack, so it sits in init's BSS like [`SENDERS`]. The
-/// log thread is its only user; `log_receive_loop` takes the one reference
-/// to it.
-static mut HISTORY: HistoryRing<HISTORY_RING_BYTES> = HistoryRing::new();
+/// Captured history: the completed log lines, the records `take_stream`
+/// records and the kernel's lines, for handover to real-logd. When it is
+/// full, the sender holding the most of it loses its oldest entries
+/// (`logd_codec::history::BootHistory`). Too large for the log thread's 16 KiB
+/// stack, so it sits in init's BSS like [`SENDERS`]. The log thread is its
+/// only user; `log_receive_loop` takes the one reference to it.
+static mut HISTORY: History = History::new();
 
 /// How long, in milliseconds, init-logd waits for real-logd's next handover
 /// call before it serves the senders again (`log_receive_loop`). real-logd
@@ -676,10 +688,7 @@ fn log_receive_loop(ipc_buf_raw: *mut u64) -> !
 /// which to send it again, as real-logd refuses one past its window.
 fn take_stream(
     op: StreamOp,
-    (senders, history): (
-        &mut SenderTable<MAX_SENDERS>,
-        &mut HistoryRing<HISTORY_RING_BYTES>,
-    ),
+    (senders, history): (&mut SenderTable<MAX_SENDERS>, &mut History),
     drain: &mut HandoverDrain,
     recv: &ipc::IpcMessage,
     reply: &mut Reply,
@@ -755,7 +764,7 @@ fn serve_handover(
     (drain, senders, history): (
         &mut HandoverDrain,
         &mut SenderTable<MAX_SENDERS>,
-        &mut HistoryRing<HISTORY_RING_BYTES>,
+        &mut History,
     ),
     reply: &mut Reply,
 ) -> bool
@@ -789,10 +798,10 @@ fn serve_handover(
 fn release_status(
     drain: &mut HandoverDrain,
     senders: &SenderTable<MAX_SENDERS>,
-    history: &HistoryRing<HISTORY_RING_BYTES>,
+    history: &History,
 ) -> u64
 {
-    let unsent = history.unread(&drain.history);
+    let unsent = history.unsent();
     let status = drain.name_resend.release_status(unsent);
     if status == handover::RELEASE_ACK
     {
@@ -869,7 +878,7 @@ static mut KERNEL_READ_BUF: [u8; KERNEL_READ_BYTES] = [0; KERNEL_READ_BYTES];
 /// init-logd as the kernel log's first reader (`docs/console-model.md`
 /// item 3): it writes each kernel line to the serial port between the
 /// senders' lines, so no kernel line lands inside one, and records it in the
-/// history ring for real-logd.
+/// history for real-logd.
 struct KernelReader
 {
     /// The `KernelLog` capability; 0 when there is none.
@@ -931,7 +940,7 @@ impl KernelReader
     }
 
     /// The kernel signalled: take its bits and write what it appended.
-    fn wake(&mut self, history: &mut HistoryRing<HISTORY_RING_BYTES>)
+    fn wake(&mut self, history: &mut History)
     {
         let _ = syscall::notification_try_wait(self.ntf);
         if !self.drain_reads(history, KERNEL_WAKE_READS)
@@ -942,7 +951,7 @@ impl KernelReader
     }
 
     /// Write every record the kernel holds, before the first sender is served.
-    fn drain(&mut self, history: &mut HistoryRing<HISTORY_RING_BYTES>)
+    fn drain(&mut self, history: &mut History)
     {
         let _ = self.drain_reads(history, KERNEL_START_READS);
     }
@@ -950,7 +959,7 @@ impl KernelReader
     /// Read and write the kernel's records, at most `reads` reads, each
     /// acknowledging the records written before it. Returns whether a read
     /// found nothing more (or the reader does not read).
-    fn drain_reads(&mut self, history: &mut HistoryRing<HISTORY_RING_BYTES>, reads: u32) -> bool
+    fn drain_reads(&mut self, history: &mut History, reads: u32) -> bool
     {
         if !self.reading
         {
@@ -983,11 +992,7 @@ impl KernelReader
     /// Write `record` to the serial port as the kernel's line, stamped with
     /// its own time, in parts of at most `LINE_BUF_SIZE` bytes, and record each
     /// part in `history`. A gap before it is named in a line of init-logd's.
-    fn write(
-        &mut self,
-        record: &syscall_abi::KernelLogRecord<'_>,
-        history: &mut HistoryRing<HISTORY_RING_BYTES>,
-    )
+    fn write(&mut self, record: &syscall_abi::KernelLogRecord<'_>, history: &mut History)
     {
         match self.cursor.accept(record.seq)
         {
@@ -1046,8 +1051,6 @@ struct HandoverDrain
     header_sent: bool,
     /// The next slot-table index the slot pass sends.
     slot_idx: usize,
-    /// The next history entry to send.
-    history: HistoryCursor,
     /// Slots whose name changed after the slot pass began; the drain sends
     /// them again before it reports `DONE` or acks the release.
     name_resend: NameResend<MAX_SENDERS>,
@@ -1065,7 +1068,6 @@ impl HandoverDrain
         Self {
             header_sent: false,
             slot_idx: 0,
-            history: HistoryCursor::new(),
             name_resend: NameResend::new(),
             count_idx: 0,
             overflow_sent: false,
@@ -1086,7 +1088,7 @@ impl HandoverDrain
     fn next_chunk(
         &mut self,
         senders: &SenderTable<MAX_SENDERS>,
-        history: &HistoryRing<HISTORY_RING_BYTES>,
+        history: &mut History,
     ) -> ipc::IpcMessage
     {
         let slots = senders.slots();
@@ -1118,13 +1120,14 @@ impl HandoverDrain
             }
         }
 
-        // History, by absolute push sequence: an entry evicted before it was
-        // sent is skipped, and entries pushed after the drain caught up are
-        // sent by a later pull, the further drain of the release they defer.
+        // History, oldest first: an entry dropped before it was sent is
+        // skipped, and entries pushed after the drain caught up are sent by a
+        // later pull, the further drain of the release they defer. An entry
+        // sent leaves the history, so a reply real-logd did not take loses it.
         let mut bytes = [0u8; ENTRY_MAX_BYTES];
-        if let Some(entry) = history.read_next(&mut self.history, &mut bytes)
+        if let Some(entry) = history.take_next(&mut bytes)
         {
-            // `read_next` caps `entry.len` at the length of `bytes`.
+            // `take_next` wrote `entry.len` of the bytes.
             let bytes = bytes.get(..entry.len).unwrap_or_default();
             return match entry.kind
             {

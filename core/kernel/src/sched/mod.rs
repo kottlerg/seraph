@@ -24,6 +24,7 @@ pub mod fpu_switch;
 pub(crate) mod hardlockup;
 pub mod hold;
 mod idle_cpus;
+mod idle_tick;
 pub mod idle_wake;
 pub mod late_tick;
 #[cfg(not(test))]
@@ -833,9 +834,10 @@ pub(crate) struct CpuDiag
     /// The times this CPU's idle thread has halted it since boot, one per
     /// halt of the idle loop ([`note_idle_halt`]): one per stretch in which
     /// the CPU found no thread to run, and one more for each interrupt or
-    /// wake that ends a halt, or monitored wait, and leaves it with none.
-    /// Written by the idle thread only,
-    /// a Relaxed load and store; read by a syscall on this CPU only
+    /// wake that ends a halt, or monitored wait, and leaves it with none. A
+    /// wait that returns with neither is taken again as the same halt
+    /// ([`late_tick::halt_goes_on`]). Written by the idle thread only, a
+    /// Relaxed load and store; read by a syscall on this CPU only
     /// (`SYS_SYSTEM_INFO`'s `IdleHalts`, [`idle_halts_since_mark`]), never by
     /// another CPU, and never reported whole: a caller learns only its
     /// difference between two of its own calls.
@@ -1752,6 +1754,22 @@ fn owed_wake_begin()
     unsafe { OWED_WAKE_PASS_ACTIVE = true };
     // SAFETY: CPU0-static idiom as above.
     unsafe { OWED_WAKE_PASS_COUNT = 0 };
+}
+
+/// Whether CPU `cpu`, this one, is part way through work that the watchdog spreads
+/// over the BSP's ticks: an owed-wake pass, or a sweep of the all-idle detector. The
+/// BSP keeps its tick until it is through (`idle_tick`), so a pass or a sweep takes no
+/// longer on an idle machine. After a report the detectors do nothing more.
+#[cfg(not(test))]
+fn watchdog_mid_scan(cpu: usize) -> bool
+{
+    use core::sync::atomic::Ordering::Relaxed;
+    cpu == 0
+        && !WATCHDOG_FIRED.load(Relaxed)
+        && (WATCHDOG_SWEEP_CURSOR.load(Relaxed) != AllIdleSweep::START.cursor
+            // SAFETY: CPU0-static idiom — single writer/reader (the owed-wake
+            // functions and this one, on the BSP, with interrupts disabled).
+            || unsafe { OWED_WAKE_PASS_ACTIVE })
 }
 
 /// End an owed-wake pass that found `suspects`: report the first that meets
@@ -3296,6 +3314,48 @@ fn holds_against_stop(cpu: usize) -> bool
         || crate::klog::signal_owed()
 }
 
+/// Halt this CPU, or where the monitored wait is available wait on its idle wake flag
+/// `wake`, and count the halt ([`CpuDiag::idle_halts`]). Returns with interrupts
+/// enabled; any pending wake interrupt has been recognised.
+///
+/// # Safety
+/// The idle thread of the CPU `wake` belongs to, with interrupts disabled;
+/// with the monitored wait, `begin_poll` has set the flag.
+#[cfg(not(test))]
+unsafe fn take_idle_halt(wake: &idle_wake::IdleWake)
+{
+    // Counted before it is taken: the interrupt that ends the halt can switch
+    // straight to the thread it woke, which must then read the halt in the count.
+    // A wait that returned with no interrupt and no wake is taken again as the
+    // same halt.
+    if !late_tick::halt_goes_on()
+    {
+        note_idle_halt();
+    }
+    // Stamped after the count, with interrupts still masked: the halt's start for
+    // a tick it delays (late_tick module docs).
+    late_tick::note_halt();
+    if crate::arch::current::cpu::idle_wait_available()
+    {
+        // SAFETY: interrupts are masked (contract), the wait's precondition; the
+        // word is this CPU's own, live for the boot.
+        unsafe {
+            crate::arch::current::cpu::wait_on_word(wake.word(), idle_wake::POLLING);
+        }
+        if wake.end_poll()
+        {
+            late_tick::end_halt();
+        }
+    }
+    else
+    {
+        halt_until_interrupt();
+    }
+    // From here a tick is taken in kernel mode, and the halt goes on unless an
+    // interrupt or a wake ended it.
+    late_tick::suspend_halt();
+}
+
 /// Entry function for idle threads.
 ///
 /// Runs at priority 0. Each iteration drains the sole-reference table, finishes the
@@ -3406,6 +3466,8 @@ fn idle_thread_entry(_cpu_id: u64) -> !
                 {
                     wake.end_poll();
                 }
+                // A thread runs next, so the next halt is another one.
+                late_tick::end_halt();
                 // A stop request reads as work, so a loop with none tests for
                 // it at no cost. The CPU stops here, where it holds nothing
                 // another CPU waits for and has done its duties, or on a later
@@ -3460,29 +3522,8 @@ fn idle_thread_entry(_cpu_id: u64) -> !
                 idle_cpu_set().enter(cpu);
             }
 
-            // Returns with interrupts enabled; any pending wake interrupt
-            // has been recognised. The halt is counted before it is
-            // taken: the interrupt that ends it can switch straight to the
-            // thread it woke, which must then read the halt in the count.
-            note_idle_halt();
-            // Stamped after the count, with interrupts still masked: the
-            // halt's start for a tick it delays (late_tick module docs).
-            late_tick::note_halt();
-            if monitored
-            {
-                // SAFETY: interrupts are masked (step 1), the wait's
-                // precondition; the word is this CPU's own, live for the boot.
-                unsafe {
-                    crate::arch::current::cpu::wait_on_word(wake.word(), idle_wake::POLLING);
-                }
-                wake.end_poll();
-            }
-            else
-            {
-                halt_until_interrupt();
-            }
-            // The halt is over: from here a tick is taken in kernel mode.
-            late_tick::end_halt();
+            // SAFETY: interrupts are masked (step 1); the flag is this CPU's own.
+            unsafe { take_idle_halt(wake) };
         }
 
         // Test mode: no real halt; the primitive is a host-side no-op.
@@ -4282,6 +4323,8 @@ pub(crate) unsafe fn quiesce_for_stop(cpu: usize)
     late_tick::forget_due();
     // SAFETY: this CPU's per-CPU pointer is installed (its idle thread runs).
     let sched = unsafe { crate::percpu::current_scheduler() };
+    // The timer starts again with its tick.
+    sched.clear_tick_stopped();
     if sched.leaves_idle_set()
     {
         idle_cpu_set().leave(cpu);
@@ -10499,6 +10542,14 @@ unsafe fn schedule_dispatch<const PASS: bool>(
     else
     {
         watchdog_mark_non_idle(cpu);
+        // The CPU leaves its idle thread: a stopped tick starts again before the
+        // thread runs, whose slice, run limit and duties are the tick's.
+        #[cfg(not(test))]
+        if outgoing_may_wait
+        {
+            // SAFETY: this CPU's scheduler, with interrupts disabled.
+            unsafe { idle_tick::restart(sched) };
+        }
     }
 
     // Update the kernel trap stack pointer so the next ring-3 → ring-0
@@ -11306,6 +11357,9 @@ pub unsafe fn timer_tick(times: late_tick::TickTimes)
         // queues it (try_push_to_idle).
         // SAFETY: Paired with lock_raw above.
         unsafe { sched.lock.unlock_raw(saved) };
+        // SAFETY: this CPU's timer_tick, interrupts disabled, no lock held, with
+        // the idle thread current.
+        unsafe { idle_tick::settle(sched, cpu, times) };
         return;
     }
     let reschedule = ticked == fair::Ticked::Expired;

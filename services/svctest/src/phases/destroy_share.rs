@@ -79,7 +79,7 @@ const MEMBERS: usize = 16;
 
 /// The level of the measuring thread: the top of svctest's band
 /// (svctest.svc's `sched_max`), above every fair thread.
-const MEASURE_LEVEL: u8 = 21;
+pub(super) const MEASURE_LEVEL: u8 = 21;
 
 /// How long the phase waits for the members to stop. A test wait bound.
 const STOP_WAIT: Duration = Duration::from_secs(30);

@@ -330,6 +330,27 @@ bounds these requests per client and per process tree as well
   loaded machine; its place is its own, and it holds one worker. The length is the server's word, so
   at most 4096 pages count (`FATAL_READ_PAGES_MAX`), and no file read holds a worker longer than 194
   s (`FATAL_READ_DEADLINE_MAX_MS`).
+- **A system sleep.** While the device phase of a sleep lasts, a healthy filesystem driver answers
+  nothing that needs its disk
+  ([docs/power-management.md](../../../docs/power-management.md#what-a-client-sees) § What a client
+  sees), so neither `FILE_CAP_CALL_TIMEOUT_MS` nor the deadline of a file read or an app's request
+  counts it. When one of them ends a call, procmgr asks devmgr whether a phase overlapped it, on the
+  `PHASE_QUERY` SEND of its bootstrap, waits an open phase out, and makes the call again, its bound
+  and the deadline counted from the phase's end (`process_table::app_read::call_through_phases`,
+  [shared/held-disk](../../../shared/held-disk/README.md)). The calls only read, and a session or an
+  open whose reply the driver could not deliver is ended by the driver, so each may be made twice. A
+  lookup that vfsd answers `Held` is made again after the phase too, and, when devmgr answers that
+  none is open, every 100 ms until its bound ends. The device phase says nothing of an account's
+  server, so the bounds of a capture stand.
+
+  procmgr calls devmgr nowhere else, and this call cannot keep a phase open. It is made only once a
+  bound has passed, one question for all of procmgr's threads, for 5 s at most
+  (`held_disk::ANSWER_TIMEOUT_MS`); past it procmgr takes no phase to be open and gives the file
+  server up. The worker that asks, and one that waits a phase out, serves a request that holds one
+  of the `WAITS_MAX` places, so a worker stays free, as while a server does not answer. What devmgr
+  asks of procmgr during a phase is a driver's end and the release of its memory, which take no
+  place; a driver's create, which does, is made once the phase is over. devmgr answers the question
+  from a record on a worker it keeps free of waiting requests, with no call of its own.
 - **Admission.** A request is admitted after its own checks, so a malformed or unauthorised one
   still gets its own refusal code, and before procmgr acts on any cap it carries. It stays counted
   until its handler is done with the sender's servers: every request but a capture leaves the count

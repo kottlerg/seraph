@@ -7,8 +7,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
-# `no_std`, no allocation: the rule by which a client that bounds its wait on a
-# server of files waits a system sleep's device phase out.
+# std: the threads of a client share one question to devmgr. The rule by which a
+# client that bounds its wait on a server of files waits a system sleep's device
+# phase out, and the sharing, are host-tested with a function in devmgr's place.
 [lib]
 doctest = false
 

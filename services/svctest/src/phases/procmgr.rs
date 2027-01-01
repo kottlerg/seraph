@@ -3254,10 +3254,12 @@ const UNDELIVERABLE_LOOKUP_FAILED: i32 = 2;
 /// Exit code: the create reply reached the child, or procmgr refused the
 /// create, instead of the reply transfer failing.
 const UNDELIVERABLE_REPLY_DELIVERED: i32 = 3;
-/// Exit code: a `QUERY_POOL_STATUS` call to memmgr failed.
+/// Exit code: a `QUERY_POOL_STATUS` or `QUERY_MEMORY_USAGE` call to memmgr
+/// failed.
 const UNDELIVERABLE_POOL_QUERY_FAILED: i32 = 4;
-/// Exit code: memmgr's free pool never returned to its level before the
-/// create, in any window, so the created child's pages stayed accounted.
+/// Exit code: the created child's charge never left this process's node, or
+/// memmgr's free pool never returned to its level before the create, in any
+/// window, so the created child's pages stayed accounted.
 const UNDELIVERABLE_NEVER_RECLAIMED: i32 = 5;
 /// Exit code: the `CREATE_FROM_FILE` call itself failed.
 const UNDELIVERABLE_CALL_FAILED: i32 = 6;
@@ -3267,16 +3269,18 @@ const UNDELIVERABLE_GRANT_FAILED: i32 = 7;
 /// Sample windows the child retries: memmgr's free-pool size is system-wide,
 /// and other processes (crasher shares the boot) can move it inside one.
 const UNDELIVERABLE_WINDOWS: u32 = 8;
-/// Pool queries per window while procmgr's teardown of the created child
-/// reaches memmgr. A test wait bound: it limits only how long a window polls.
-const UNDELIVERABLE_POLLS: u32 = 256;
+/// How often the child reads its descendants' charge while procmgr's teardown
+/// of the created child goes on.
+const UNDELIVERABLE_POLL: Duration = Duration::from_millis(1);
 
 /// Child role: exhaust this process's `CSpace`, its IPC receive reserve
 /// included, so procmgr's two-cap create reply cannot land, issue
 /// `CREATE_FROM_FILE`, and check that the reply transfer fails and that
-/// procmgr then destroys the child it created —
-/// memmgr's free pool returns to its level before the create, which it does
-/// not while the suspended child holds its pages. Runs without heap
+/// procmgr then destroys the child it created: its charge leaves this
+/// process's node, a charge nearer that a step of the wait
+/// ([`Progress::counting`]), and memmgr's free pool returns to its level before
+/// the create ([`super::memmgr::returns_in_window`]), which it does not while
+/// the suspended child holds its pages. Runs without heap
 /// allocation after the exhaustion, since a heap refill needs a free slot.
 fn undeliverable_reply_child_main() -> !
 {
@@ -3327,6 +3331,13 @@ fn undeliverable_reply_child_main() -> !
         }
     }
 
+    let children = || {
+        super::budget::memory_usage().map_or_else(
+            || std::process::exit(UNDELIVERABLE_POOL_QUERY_FAILED),
+            |(own, _, subtree)| subtree.saturating_sub(own),
+        )
+    };
+    let charge = children();
     for window in 0..UNDELIVERABLE_WINDOWS
     {
         if window > 0
@@ -3334,6 +3345,7 @@ fn undeliverable_reply_child_main() -> !
             // The slot the previous create freed takes the new file cap.
             file = lookup(programs, b"spawn-target").0;
         }
+        let deferred = super::memmgr::deferred_bytes();
         let Some(before) = std::os::seraph::memmgr_pool_free_bytes()
         else
         {
@@ -3352,14 +3364,30 @@ fn undeliverable_reply_child_main() -> !
             Ok(_) => std::process::exit(UNDELIVERABLE_REPLY_DELIVERED),
             Err(_) => std::process::exit(UNDELIVERABLE_CALL_FAILED),
         }
-        for _ in 0..UNDELIVERABLE_POLLS
+        let mut progress = Progress::counting();
+        loop
         {
+            super::memmgr::recheck_deferred();
+            if progress.nearing(children().saturating_sub(charge))
+            {
+                break;
+            }
+            if progress.over()
+            {
+                std::process::exit(UNDELIVERABLE_NEVER_RECLAIMED);
+            }
+            std::thread::sleep(UNDELIVERABLE_POLL);
+        }
+        let back = super::memmgr::returns_in_window(deferred, || {
             match std::os::seraph::memmgr_pool_free_bytes()
             {
-                Some(now) if now == before => std::process::exit(0),
-                Some(_) => std::thread::yield_now(),
+                Some(now) => now == before,
                 None => std::process::exit(UNDELIVERABLE_POOL_QUERY_FAILED),
             }
+        });
+        if back
+        {
+            std::process::exit(0);
         }
     }
     std::process::exit(UNDELIVERABLE_NEVER_RECLAIMED);

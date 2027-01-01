@@ -141,6 +141,7 @@ viewd/
 │   │   └── rendezvous.rs  # FS_BIND, FS_CONNECT, FS_MKFIFO, FS_OPEN_FIFO_READ, FS_OPEN_FIFO_WRITE
 │   ├── tree.rs            # The namespace backend of every view, the forwarded entries' caps
 │   ├── volumes.rs         # VOLUME_PLACER, ADD_VOLUME: the placer and the roots placed
+│   ├── bound.rs           # The bound on a request's waits for servers of files, over a sleep
 │   └── walk.rs            # The bounded walks to forwarded directories, made when absent
 └── tmpfs/                 # The trees of the tmpfs backend (host-tested)
     ├── Cargo.toml
@@ -164,6 +165,7 @@ viewd/
 | `viewd.namespace` | The namespace endpoint, received on and minted from, from sessiond's named rounds |
 | `viewd.tmpfs` | The tmpfs endpoint, received on and minted from, from sessiond's named rounds |
 | `viewd.apps` | The apps endpoint, received on and minted from, from sessiond's named rounds |
+| `viewd.phase` | A SEND on devmgr's registry that carries `PHASE_QUERY` alone, from sessiond's named rounds when sessiond holds one: the view service asks on it whether a system sleep holds the disks ([docs/view.md](docs/view.md) § A held disk) |
 | (namespace root) | The session's vfsd root: the sets and the stores are walked from it |
 | (`INIT` cap[0]) | A charge-only handle to the session-scratch node: `/temp`, `/runtime`, in-memory owner storage, the sessions' indexes |
 | (`INIT` cap[1]) | A charge-only handle to the jobs node: the leader's `/scratch` |

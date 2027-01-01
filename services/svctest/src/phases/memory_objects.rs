@@ -26,7 +26,7 @@
 //! default memory size.
 
 use std::os::seraph::{current_ipc_buf, startup_info};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ipc::badge::Rights;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
@@ -37,6 +37,7 @@ use crate::phases::heap_commit::{CHUNK_PAGES, expect_region_reply, own_usage, po
 use crate::phases::memmgr::{
     recheck_deferred, refuses_by_table, release_grant, try_request_contiguous,
 };
+use crate::phases::progress::Progress;
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -123,10 +124,13 @@ const CHILD_SHARED_WRITTEN: i32 = 8;
 /// Pages of the zero-object attachment: 16 chunks.
 const ZERO_PAGES: u64 = 16 * CHUNK_PAGES;
 /// How long the phase waits for the object's frames to leave svctest's
-/// charge once its last attachment goes. A test wait bound: a frame a dead
-/// child's mapping still reached waits on memmgr's deferred list until
-/// procmgr's teardown of the child ends.
-const RELEASE_TIMEOUT: Duration = Duration::from_secs(60);
+/// charge once its last attachment goes, with no step of it seen
+/// ([`Progress`]). A test wait bound: a frame a dead child's mapping still
+/// reached waits on memmgr's deferred list until procmgr's teardown of the
+/// child ends.
+const RELEASE_STALL: Duration = Duration::from_secs(60);
+/// How often that wait reads svctest's charge.
+const RELEASE_POLL: Duration = Duration::from_millis(1);
 
 /// Pages one leaf page table maps: 2 MiB of 4 KiB pages under every paging
 /// mode of both architectures.
@@ -642,23 +646,13 @@ fn release(handle: u64, sealed: u64, attached: Attached)
         2,
         "UNREGISTER_REGION of the private attachment",
     );
-    let start = Instant::now();
-    loop
-    {
-        recheck_deferred();
-        let own = own_usage();
-        if own <= want
-        {
-            break;
-        }
-        assert!(
-            start.elapsed() < RELEASE_TIMEOUT,
-            "memory_objects: svctest's usage is {own} pages {RELEASE_TIMEOUT:?} after its last \
-             attachment went, from {before}; the object's frames and the attachments' charge \
-             should have left {want}"
-        );
-        std::thread::yield_now();
-    }
+    own_usage_falls_to(want).unwrap_or_else(|why| {
+        panic!(
+            "memory_objects: svctest's usage, {before} pages before its last attachment went, did \
+             not fall to the {want} the object's frames and the attachments' charge should have \
+             left; {why}"
+        )
+    });
 }
 
 /// Run a `memory-object-child` with `arg` as its argv[2], if any, serving it a copy
@@ -1102,22 +1096,25 @@ fn large_object()
     );
     let _ = syscall::cap_delete(handle);
     let want = before.saturating_sub(pages);
-    let start = Instant::now();
-    loop
-    {
-        recheck_deferred();
-        let own = own_usage();
-        if own <= want
-        {
-            break;
-        }
-        assert!(
-            start.elapsed() < RELEASE_TIMEOUT,
-            "memory_objects: svctest's usage is {own} pages {RELEASE_TIMEOUT:?} after the large \
-             object's release, from {before}; its frames should have left {want}"
-        );
-        std::thread::yield_now();
-    }
+    own_usage_falls_to(want).unwrap_or_else(|why| {
+        panic!(
+            "memory_objects: svctest's usage, {before} pages before the large object's release, \
+             did not fall to the {want} its frames should have left; {why}"
+        )
+    });
+}
+
+/// Wait until svctest's own usage is `want` pages or less, each look after a
+/// recheck of memmgr's deferred list and a usage nearer `want` a step of the
+/// wait ([`Progress`]). `Err` says how near it came and why the wait ended.
+fn own_usage_falls_to(want: u64) -> Result<(), String>
+{
+    Progress::start()
+        .stalled_after(RELEASE_STALL)
+        .until_none(RELEASE_POLL, || {
+            recheck_deferred();
+            own_usage().saturating_sub(want)
+        })
 }
 
 /// Read each of the `pages` pages of the object `handle` names through

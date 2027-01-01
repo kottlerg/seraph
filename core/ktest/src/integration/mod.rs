@@ -59,6 +59,7 @@ pub mod handoff_pair_progress;
 pub mod idle_past_watchdog_threshold;
 pub mod idle_pull_starved_ready;
 pub mod idle_push_backlog;
+pub mod idle_tick_stops;
 pub mod ipc_receiver_order;
 pub mod irq_preserves_user_regs;
 pub mod irq_shared_line;
@@ -491,6 +492,7 @@ pub fn run_all(ctx: &TestContext)
         "integration::timed_sleep_each_cpu",
         timed_sleep_each_cpu::run(ctx)
     );
+    run_integration_test!("integration::idle_tick_stops", idle_tick_stops::run(ctx));
     run_integration_test!(
         "integration::cpu_stop_refusals",
         cpu_stop_restart::refusals(ctx)

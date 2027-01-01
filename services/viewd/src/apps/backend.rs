@@ -17,6 +17,7 @@ use namespace_protocol::{
 use viewd_apps::{AppNode, Kind, Miss};
 
 use super::Apps;
+use crate::bound::Bound;
 
 /// The rights a node cap on a file of an app tree carries at most: read
 /// and run.
@@ -61,6 +62,8 @@ const fn ns_error(miss: Miss) -> NsError
 pub(super) struct Backend<'a>
 {
     pub(super) apps: &'a Apps,
+    /// The bound of the request's reads of the store.
+    pub(super) bound: &'a Bound,
 }
 
 impl Backend<'_>
@@ -71,7 +74,10 @@ impl Backend<'_>
     fn tree(&self, node: NodeId) -> Result<(AppNode, std::sync::Arc<viewd_apps::Index>), NsError>
     {
         let node = AppNode::unpack(node.raw()).ok_or(NsError::NotFound)?;
-        let tree = self.apps.tree(node.app).ok_or(NsError::IoError)?;
+        let tree = self
+            .apps
+            .tree(node.app, self.bound)
+            .ok_or(NsError::IoError)?;
         Ok((node, tree))
     }
 }

@@ -25,21 +25,22 @@
 //! terminate code and waits its profile's grace first.
 //!
 //! It holds vfsd's and logd's session minters, seeded as `vfsd.sessions` and
-//! `logd.sessions`, `timed`'s endpoint, seeded as `timed`, which each
-//! session's leader and every process its view service installs are given by
-//! name (`process_abi::FLOOR_NAMES`) and without which it starts, its sessions then without a wall clock, and the
-//! session creator its recipe's `session_creator`
-//! key has svcmgr deliver (`procmgr_labels::SESSION_CREATOR`), on which it
-//! creates every leader, and does not start without them. On vfsd's minter
-//! (`vfsd`) it makes each session's vfsd endpoint and root, from which the
-//! session's view service composes its view, and revokes them at the
-//! session's end; it
-//! watches `/data/owners`, hangs up every session that holds owner storage
-//! when vfsd reports the mount there torn down, and starts no profile that
-//! uses owner storage until vfsd reports it mounted again. On logd's minter
-//! (`logd`) it opens each session's log endpoint, the log source procmgr
-//! mints the session's processes' log capabilities from, so logd shows each
-//! line with the session's origin, and ends it at the session's end.
+//! `logd.sessions`, `timed`'s endpoint, seeded as `timed`, which each session's
+//! leader and every process its view service installs are given by name
+//! (`process_abi::FLOOR_NAMES`) and without which it starts, its sessions then
+//! without a wall clock, a SEND to ask devmgr for the device phases of system
+//! sleeps, seeded as `devmgr.phase` (`sleeps`), of which each view service is
+//! given a copy, and the session creator its recipe's `session_creator` key has
+//! svcmgr deliver (`procmgr_labels::SESSION_CREATOR`), on which it creates
+//! every leader, and does not start without them. On vfsd's minter (`vfsd`) it
+//! makes each session's vfsd endpoint and root, from which the session's view
+//! service composes its view, and revokes them at the session's end; it watches
+//! `/data/owners`, hangs up every session that holds owner storage when vfsd
+//! reports the mount there torn down, and starts no profile that uses owner
+//! storage until vfsd reports it mounted again. On logd's minter (`logd`) it
+//! opens each session's log endpoint, the log source procmgr mints the
+//! session's processes' log capabilities from, so logd shows each line with the
+//! session's origin, and ends it at the session's end.
 //!
 //! sessiond is a stop source of the program class: on its stop endpoint, the
 //! one its recipe's `stop_endpoint` key has svcmgr create, it lists every
@@ -136,6 +137,7 @@ mod profiles;
 mod resolve;
 mod scratch;
 mod service;
+mod sleeps;
 mod spaces;
 mod state;
 mod statement;
@@ -192,11 +194,12 @@ const _: () = assert!(
 );
 
 /// The bootstrap slots sessiond asks svcmgr for: its service endpoint, its
-/// two session minters, `timed`'s endpoint, the usertest image's test seeds
+/// two session minters, `timed`'s endpoint, its SEND to ask devmgr for device
+/// phases, the usertest image's test seeds
 /// (`sessiond_labels::TEST_SEEDS`, under `TEST_SEEDS_ARG` alone), its
 /// session creator, its stop endpoint and its shutdown endpoint. Without the
-/// argument the last three follow `timed`'s, and the last slots are absent.
-const SLOTS_MAX: usize = 7 + ipc::sessiond_labels::TEST_SEEDS.len();
+/// argument the last three follow that SEND, and the last slots are absent.
+const SLOTS_MAX: usize = 8 + ipc::sessiond_labels::TEST_SEEDS.len();
 
 /// Ring entries of each death queue: procmgr posts each leader's end alone,
 /// since sessiond's `OBSERVE` asks for no stop or continue; a post a full
@@ -315,6 +318,9 @@ struct Slots
     logd_sessions: u64,
     /// `timed`'s endpoint; 0 when svcmgr did not resolve it.
     timed: u64,
+    /// The SEND on devmgr's registry that carries `devmgr_labels::PHASE_QUERY`
+    /// alone; 0 when svcmgr did not resolve it.
+    phase: u64,
     /// The usertest image's test seeds, in the order of
     /// `sessiond_labels::TEST_SEEDS`; each 0 when not seeded.
     test_seeds: [u64; sl::TEST_SEEDS.len()],
@@ -327,16 +333,20 @@ struct Slots
 /// session minters.
 const TIMED_SLOT: usize = 3;
 
-/// The slot of the first test seed, after `timed`'s endpoint.
-const FIRST_TEST_SEED_SLOT: usize = TIMED_SLOT + 1;
+/// The slot of the SEND that asks devmgr for device phases, after `timed`'s
+/// endpoint.
+const PHASE_SLOT: usize = TIMED_SLOT + 1;
+
+/// The slot of the first test seed, after that SEND.
+const FIRST_TEST_SEED_SLOT: usize = PHASE_SLOT + 1;
 
 impl Slots
 {
-    /// Place `slots`: the service endpoint, vfsd's and logd's session
-    /// minters, `timed`'s endpoint, `seeded` test seeds (all of them when the recipe's argument
-    /// is `sessiond_labels::TEST_SEEDS_ARG`, otherwise none), then the
-    /// session creator, the stop endpoint and the shutdown endpoint. A slot
-    /// past the end reads as 0.
+    /// Place `slots`: the service endpoint, vfsd's and logd's session minters,
+    /// `timed`'s endpoint, the device-phase SEND, `seeded` test seeds (all of
+    /// them when the recipe's argument is `sessiond_labels::TEST_SEEDS_ARG`,
+    /// otherwise none), then the session creator, the stop endpoint and the
+    /// shutdown endpoint. A slot past the end reads as 0.
     fn read(slots: &[u64], seeded: usize) -> Self
     {
         let slot = |index: usize| slots.get(index).copied().unwrap_or(0);
@@ -346,6 +356,7 @@ impl Slots
             vfsd_sessions: slot(1),
             logd_sessions: slot(2),
             timed: slot(TIMED_SLOT),
+            phase: slot(PHASE_SLOT),
             test_seeds: core::array::from_fn(|i| {
                 if i < seeded
                 {
@@ -551,7 +562,8 @@ fn main() -> !
     let test_seeds = arg.as_deref() == Some(sl::TEST_SEEDS_ARG);
     // Slot 0 is the service endpoint, then the recipe's seeds: vfsd's and
     // logd's session minters (`vfsd.sessions`, `logd.sessions`), timed's
-    // endpoint (`timed`), and under `TEST_SEEDS_ARG` the usertest image's
+    // endpoint (`timed`), the SEND that asks devmgr for device phases
+    // (`devmgr.phase`), and under `TEST_SEEDS_ARG` the usertest image's
     // test seeds after them
     // (`sessiond_labels::TEST_SEEDS`); the recipe takes no authority cap,
     // so the session creator follows, then the stop endpoint, and the shutdown
@@ -570,12 +582,14 @@ fn main() -> !
         vfsd_sessions,
         logd_sessions,
         timed,
+        phase,
         test_seeds: seeds,
         session_creator,
         stop,
         shutdown,
     } = slots;
     prepare_for_low_memory();
+    sleeps::learn(phase);
     let named = if hold
     {
         named::Named::held()
@@ -597,6 +611,7 @@ fn main() -> !
     let Some(sessiond) = named.and_then(|named| {
         Sessiond::start(
             (service, stop, shutdown, session_creator),
+            phase,
             (loaded, registry),
             (named, hold),
             vfsd,
@@ -651,12 +666,14 @@ impl Sessiond
     /// profiles in `loaded` and vfsd's state of `/data/owners`, the leaders'
     /// granted tables holding `named`, for the service endpoint's RECV
     /// `service`, the stop endpoint's `stop`, the shutdown endpoint's
-    /// `shutdown` and the session creator `session_creator`, under the services
+    /// `shutdown` and the session creator `session_creator`, the view services
+    /// given copies of `phase` (0 for none), under the services
     /// layer's `hold` or not; `None`, logged, when one of them cannot be made
     /// or the state cannot be read. Made on the heap and kept for the life of
     /// sessiond, so no copy of it is on `main`'s stack.
     fn start(
         (service, stop, shutdown, session_creator): (u64, u64, u64, u64),
+        phase: u64,
         (loaded, registry): (profiles::Loaded, sessiond_owners::Registry),
         (named, hold): (named::Named, bool),
         vfsd: vfsd::Vfsd,
@@ -726,7 +743,7 @@ impl Sessiond
         }
         restarts.extend(loaded.records.iter().map(statement::restarts_of));
         tables.restarts = restarts;
-        let view_rounds = view::ViewRounds::new(ends.clone())?;
+        let view_rounds = view::ViewRounds::new(ends.clone(), phase)?;
         let _ = tables.owners_read(vfsd::mount_of(&owners), owners.losses);
         if !owners.present
         {

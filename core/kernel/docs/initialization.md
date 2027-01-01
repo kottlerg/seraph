@@ -416,8 +416,9 @@ Architecture-specific hardware initialization; x86-64 and RISC-V diverge here.
    write `senvcfg` again with 0. Emit "shadow stacks: on"
 7. Configure SYSCALL/SYSRET: set EFER.SCE and clear EFER.LMSLE and EFER.UAIE; write LSTAR,
    STAR, SFMASK (clears IF, TF, DF, AC, NT and IOPL on entry)
-8. Configure the preemption timer at a fixed 1 ms period (`timer::init(1_000)`):
-   TSC-deadline mode where CPUID advertises it, periodic APIC timer otherwise
+8. Configure the preemption timer at a fixed 1 ms period (`timer::init` with
+   `sched::TICK_PERIOD_US`): TSC-deadline mode where CPUID advertises it, periodic APIC timer
+   otherwise
 9. Enable interrupts (STI)
 ```
 
@@ -533,8 +534,9 @@ other than the IPIs', sets its pending bit through `setipnum`, and waits up to 1
 identity's bit in the file's `eip` registers, then makes the source inactive and clears the bit. The
 kernel cannot read a supervisor-level domain's MSI address configuration, which the M-mode firmware
 programs, and the forward proves that it reaches the BSP's file. A domain whose forward does not
-arrive is logged as refused (`check=probe`) and implements no id; the boot halts when none is left,
-with a `FATAL:` line naming the first refused domain's base and check.
+arrive is logged as refused (`check=probe`), disabled, as a domain refused earlier is, and
+implements no id; a wake from a sleep disables it again. The boot halts when none is left, with a
+`FATAL:` line naming the first refused domain's base and check.
 
 Within the architecture hardware path, after interrupt and per-CPU setup and before the
 syscall entry and preemption timer are configured, the BSP checks the boot-gated paging
@@ -648,9 +650,9 @@ Phase 7, and `SYS_SYSTEM_SLEEP` has its platform answer.
    each extent into a slot of the region's descriptor array, the 32-byte slots past the header and
    the name table, extent i in slot i; more extents than slots halt the boot with "FATAL: drained
    RAM extents exceed the InitInfo descriptor capacity", the one check the in-place mint of step 3a
-   relies on. Every capability Phases 7 and 8 mint then has its descriptor written into that array,
+   relies on. Every capability Phase 7 mints then has its descriptor written into that array,
    in place, so no copy of it exists, and a boot whose capabilities outnumber the slots halts by
-   name in Phase 7 or 8 ("cap:
+   name in Phase 7 ("cap:
    boot capabilities exceed the InitInfo descriptor capacity"). Phase 9's capabilities reach init
    through InitInfo header fields instead. seed_reserve_bytes() is the boot footprint, sized with
    the region (about 250 KiB on the 512 MiB QEMU boots): the root CSpace slab, init's address-space
@@ -745,7 +747,8 @@ The SbiControl rights are defined in
 Init's reap-time donation of the reclaim caps is described in
 [process-lifecycle.md § Init reap](../../../docs/process-lifecycle.md#init-reap), and the
 sealed buddy in
-[userspace-memory-model.md § Ownership Boundaries](../../../docs/userspace-memory-model.md#ownership-boundaries).
+[userspace-memory-model.md § Ownership
+Boundaries](../../../docs/userspace-memory-model.md#ownership-boundaries).
 
 **Failure mode:** An allocation or insertion failure during CSpace construction halts
 through `fatal` with a message naming the failed site (for example "cannot allocate
@@ -951,7 +954,7 @@ calls `sched::enter()`.
       range added to the buddy ledger by `register_owned_range`) so init can
       donate the frames to memmgr on reap
    c. Write the InitInfo header's other fields in place in front of the CapDescriptor array
-      Phases 7 and 8 left in the contiguous region Phase 7 reserved (no copy of the header is
+      Phase 7 left in the contiguous region it reserved (no copy of the header is
       built on the stack), map every page of the region read-only at the chosen
       InitInfo VA (`choose_init_layout().init_info_va`), mint a reclaimable Memory cap per
       page into the root CSpace, and record the page count in the header's
@@ -994,12 +997,12 @@ calls `sched::enter()`.
       [§ Initial CSpace Population](capability-internals.md#initial-cspace-population))
    f. cspace: take the root CSpace pointer with `cap::take_root_cspace` (which clears
       ROOT_CSPACE) and store it, with its id and registry epoch, in the init TCB
-6. Zero every `BootInfo.reclaim_ranges` entry, late-flagged ones included, through the
-   direct map (`cap::scrub_reclaim_ranges`), so no page the bootloader wrote reaches init
-   with its contents intact: its transient page tables encode the slid kernel layout. The
-   last kernel read of the `BootInfo` page (the framebuffer geometry and the boot device record for
-   InitInfo in step 3c) precedes it. Entries are read by value and the pages holding the reclaim
-   array are zeroed last. Emit: "reclaim scrub: zeroed N pages over M ranges"
+6. Zero every `BootInfo.reclaim_ranges` entry through the direct map
+   (`cap::scrub_reclaim_ranges`), so no page the bootloader wrote reaches init with its contents
+   intact: its transient page tables encode the slid kernel layout. The last kernel read of the
+   `BootInfo` page (the framebuffer geometry and the boot device record for InitInfo in step 3c)
+   precedes it. Entries are read by value and the pages holding the reclaim array are zeroed last.
+   Emit: "reclaim scrub: zeroed N pages over M ranges"
 7. Build the reaper's thread and enqueue it on the BSP's run queue
    (`sched::reaper_thread::start`; [scheduling-internals.md](scheduling-internals.md) § Reaper
    Thread), then enqueue the init TCB there at INIT_PRIORITY, which outranks it

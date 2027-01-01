@@ -650,8 +650,10 @@ pub unsafe fn prepare_start(trampoline_pa: u64, cpu_idx: u32, entry_fn: u64, sta
 /// success is detected via `cpu_online::is_online` after this call.
 ///
 /// # Safety
-/// [`prepare_start`] must have written this AP's parameters into the page at
-/// `trampoline_pa`, which is mapped at its physical address.
+/// Ring 0 on any other online CPU, with its IDT loaded and its local APIC enabled,
+/// after `timer::init`. No other start is under way, and [`prepare_start`] wrote this
+/// AP's parameters into the page at `trampoline_pa`, which is mapped at its physical
+/// address.
 #[cfg(not(test))]
 pub unsafe fn start_ap(trampoline_pa: u64, apic_id: u32) -> bool
 {

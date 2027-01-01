@@ -2170,8 +2170,8 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     // tag-field width (RISC-V: a too-narrow ASID), aliasing address spaces —
     // a fatal heterogeneity. (`< num_tags` also covers a CPU with no tags at
     // all; on x86 enable_tagged_tlb returns 4096 or 0, so only 0 trips it.)
-    // SAFETY: ring 0 / S-mode; kernel root active; once per AP, before any
-    // tagged activate.
+    // SAFETY: ring 0 / S-mode; kernel root active; once in each start of this
+    // CPU, before its first tagged activate.
     let ap_hw_tags = unsafe { arch::current::paging::enable_tagged_tlb() };
     if mm::tag_allocator::tagging_enabled() && ap_hw_tags < mm::tag_allocator::num_tags()
     {

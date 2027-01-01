@@ -341,13 +341,13 @@ Orchestrated:
   the grant: the host stays locked until it clears the grant, and it can do that in any turn.
 - Run every build and boot under `nice -n 10` where the platform has it.
 - Sync onto `master` only when the orchestrator says `master quiet`, right before the validation
-  runs. A sync is a merge of `master`, never a rebase; its subject is
-  `<scope>: merge master into the <kind> branch`, `<kind>` being the branch's prefix.
-  docs/conventions.md § Syncing with `master` says what a sync owes: green CI and a `delta` run with
-  the reviewer at the synced head, always, and the validation set and an audit again only when the
-  merge resolved a conflict in code. Otherwise the validated head and the audit stand, and the body
-  needs no edit, unless the sync owes a proof run (below). A PR whose files `master` has not changed since its merge base, apart from Markdown
-  that may merge without a sync, merges without a sync when the other conditions of
+  runs. A sync is a merge of `master`, never a rebase; its subject is `<scope>: merge master into
+  the <kind> branch`, `<kind>` being the branch's prefix. docs/conventions.md § Syncing with
+  `master` says what a sync owes: green CI and a `delta` run with the reviewer at the synced head,
+  always, and the validation set and an audit again only when the merge resolved a conflict in code.
+  Otherwise the validated head and the audit stand, and the body needs no edit, unless the sync owes
+  a proof run (below). A PR whose files `master` has not changed since its merge base, apart from
+  Markdown that may merge without a sync, merges without a sync when the other conditions of
   docs/conventions.md § Syncing with `master` hold too: one merge base, GitHub's `MERGEABLE`, and a
   `master` tip that admits the merge (a green CI run, or a batch with room, docs/conventions.md § CI
   Gating). The gate names the condition that fails. A `gate-includes-master` refusal that asks for a
@@ -361,15 +361,14 @@ Standalone, there is no grant: the commands' launch rules are the whole protocol
 yourself before the validation runs.
 
 The validation set is what docs/testing.md § Coverage tiers, What a PR runs locally, says: no build
-or boot that CI makes is in it.
-Run the three coverage screens of § Coverage tiers on your own diff and state which local host
-runs they owe, each at `--runs 1`. An owed run that fails or hangs blocks: report it with the
-log before any re-run, apart from the one re-run alone above. The runs a sync can owe are the validation set after a
-conflict in code, and, with no conflict, a proof run whose harness the sync changed: `cargo xtask
-pr-check <N>` names it (`pr-proof-runs`), the run owes the runs report made again, and no audit
-(docs/conventions.md § Syncing with `master`). A PR that states a performance
-purpose (docs/testing.md § Benchmarks) owes that section's host-mode runs too, under a timing
-grant.
+or boot that CI makes is in it. Run the three coverage screens of § Coverage tiers on your own diff
+and state which local host runs they owe, each at `--runs 1`. An owed run that fails or hangs
+blocks: report it with the log before any re-run, apart from the one re-run alone above. The runs a
+sync can owe are the validation set after a conflict in code, and, with no conflict, a proof run
+whose harness the sync changed: `cargo xtask pr-check <N>` names it (`pr-proof-runs`), the run owes
+the runs report made again, and no audit (docs/conventions.md § Syncing with `master`). A PR that
+states a performance purpose (docs/testing.md § Benchmarks) owes that section's host-mode runs too,
+under a timing grant.
 
 ## Review
 

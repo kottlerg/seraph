@@ -2586,17 +2586,17 @@ files (`layers::Image`).
 
 The local fuzz runs a change owes are listed apart from the cells: no CI run of a pull request
 fuzzes, so its author runs each owed target at the default count (`cargo xtask fuzz <target>`), and
-`pr-check` looks for the run's record (`pr-fuzz-runs`; docs/testing.md § Fuzzing). A target fuzzes the crate its checked-in
-inputs lie in (`<crate>/fuzz/<target>/`) and each crate of the `xtask/fuzz/targets` manifest its
-source names by path (`<crate>::`); a target placed in no crate is owed by every change. A file the
-change alters in comment and blank lines alone owes none, unless a source embeds its text. Every
-target is owed by a change to an input of every build, to a file of `xtask/fuzz/targets` but its
-Markdown, to an input of the build of the engine or of the wrapper shim, or to
-`src/commands/fuzz.rs`, `src/fuzz_targets.rs` or `src/rust_src.rs`, which list, build and run them;
-and without a base. Otherwise each target is owed an input of whose crates' builds, theirs or a
-crate's they depend on, the change changes, and no target for any other change. The command prints
-`==> local fuzz runs owed:` with each target and the file that owes it, then the `run:` line of the
-command.
+`pr-check` looks for the run's record (`pr-fuzz-runs`; docs/testing.md § Fuzzing). A target fuzzes
+the crate its checked-in inputs lie in (`<crate>/fuzz/<target>/`) and each crate of the
+`xtask/fuzz/targets` manifest its source names by path (`<crate>::`); a target placed in no crate is
+owed by every change. A file the change alters in comment and blank lines alone owes none, unless a
+source embeds its text. Every target is owed by a change to an input of every build, to a file of
+`xtask/fuzz/targets` but its Markdown, to an input of the build of the engine or of the wrapper
+shim, or to `src/commands/fuzz.rs`, `src/fuzz_targets.rs` or `src/rust_src.rs`, which list, build
+and run them; and without a base. Otherwise each target is owed an input of whose crates' builds,
+theirs or a crate's they depend on, the change changes, and no target for any other change. The
+command prints `==> local fuzz runs owed:` with each target and the file that owes it, then the
+`run:` line of the command.
 
 The local proof runs a change owes (docs/testing.md § Bounded verification, Local sizing) are the
 harnesses it adds and those whose body, bounds, `kani::any` sizes or property it changes, between
@@ -2697,11 +2697,12 @@ Each file of a cell's two sysroots is compared by its format:
 | The bootloader bundle | Its header, its entry names in order, and each entry's parts as an image, named `entry <name>: <part>`; an entry's offset and size move with bytes no loader maps and are not compared |
 | Any other file, or an image whose headers do not parse | Its bytes, as the part `contents` |
 
-A file in one sysroot only is reported as `added` or `removed`. The symbol tables, the debug
-information, `.comment`, and a file's size are not compared. The disk image is not compared
-either: `xtask/src/disk.rs` packs it from the compared files, and a change to that code is under
-`xtask/`, whose lines, and those of the crates xtask's build compiles in, the class leaves to the
-coverage screens.
+A file in one sysroot only is reported as `added` or `removed`; `.built-from`, the record of the
+build itself (§ `cargo xtask runs-report`), is left out. The symbol tables, the debug information,
+`.comment`, and a file's size are not compared. The disk image is not compared either:
+`xtask/src/disk.rs` packs it from the compared files, and a change to that code is under `xtask/`,
+whose lines, and those of the crates xtask's build compiles in, the class leaves to the coverage
+screens.
 
 The command prints, for each cell, its file count and each difference as `<path>: <part>`, then
 the verdict line, and writes the same text to
@@ -3283,21 +3284,22 @@ and as it ends. For a boot it is the commit the image was built from, which `bui
 record in `sysroot/.built-from`: one commit for the whole image, each `--component` build and each
 pack included, with no tracked file changed, and a checkout that still holds the same build inputs
 when it boots. `compare-images` counts at its `--head`, and `bench-check` at the commit every log's
-trailer names. Markdown that no build embeds is no build input, so neither a commit nor an edit of it
-matters. A run that fails any of these counts at no commit: the command says why as it ends, and
+trailer names. Markdown that no build embeds is no build input, so neither a commit nor an edit of
+it matters. A run that fails any of these counts at no commit: the command says why as it ends, and
 `runs-report` names it on stderr and leaves it out.
 
 **The report.** It holds the runs that count at the branch's own commits, the first parents of the
 head that `origin/master` does not hold, grouped by launch: one command line on one image, as its
 build and pack commands made it. A launch lists every run at the newest commit it ran at, and counts
-those at earlier ones by outcome. A listed run is marked replaced where [docs/testing.md](../docs/testing.md)
-§ Coverage tiers, When the runs are owed, has another's outcome stand for it and the records show
-which: an `UNFINISHED` run and a `QEMU-CRASH` by any later run of the launch, and a `HANG` beside
-another QEMU by a later `--alone` one. Every other failure stands, one a later run passed included.
+those at earlier ones by outcome. A listed run is marked replaced where
+[docs/testing.md](../docs/testing.md) § Coverage tiers, When the runs are owed, has another's
+outcome stand for it and the records show which: an `UNFINISHED` run and a `QEMU-CRASH` by any later
+run of the launch, and a `HANG` beside another QEMU by a later `--alone` one. Every other failure
+stands, one a later run passed included.
 
 The last line, `Host runs digest:`, is a digest of the rows an audit judges, the boots, cases,
-benchmark and image comparisons, and each standing failure of any kind, or `none`. The audit's record
-states it (§ `cargo xtask review-ledger`), and the merge gate compares the two
+benchmark and image comparisons, and each standing failure of any kind, or `none`. The audit's
+record states it (§ `cargo xtask review-ledger`), and the merge gate compares the two
 (`gate-host-runs-unaudited`).
 
 ---

@@ -661,13 +661,13 @@ gives the PR-level linear view.
   [testing.md](testing.md#bounded-verification) § Bounded verification owes it, at a commit that
   holds the harness as the head does. That
   run is the PR's proof of the harness: no CI run of a pull request proves one (§ CI Gating).
-- Every PR whose change owes local fuzz runs, as `cargo xtask cells` lists them
-  (`==> local fuzz runs owed`, [testing.md](testing.md#fuzzing) § Fuzzing), MUST have in its
-  runs report a passing run of each owed target at the default count (`cargo xtask fuzz <target>`), at
-  a commit since which the PR's own change does not reach the target: no CI run of a pull request
-  fuzzes (§ CI Gating). A target whose run fails on a defect of `master` ([testing.md](testing.md#fuzzing)
-  § Fuzzing, Predating defects) is named in the prose with the Issue that records the defect.
-  `cargo xtask pr-check` checks both kinds of run.
+- Every PR whose change owes local fuzz runs, as `cargo xtask cells` lists them (`==> local fuzz
+  runs owed`, [testing.md](testing.md#fuzzing) § Fuzzing), MUST have in its runs report a passing
+  run of each owed target at the default count (`cargo xtask fuzz <target>`), at a commit since
+  which the PR's own change does not reach the target: no CI run of a pull request fuzzes (§ CI
+  Gating). A target whose run fails on a defect of `master` ([testing.md](testing.md#fuzzing) §
+  Fuzzing, Predating defects) is named in the prose with the Issue that records the defect. `cargo
+  xtask pr-check` checks both kinds of run.
 
 ## CI Gating
 

@@ -15,6 +15,8 @@ doctest = false
 
 [dependencies]
 crypto = { path = "../../../shared/crypto" }
+# The rule by which a wait counts only time in which no sleep holds the disks.
+held-disk = { path = "../../../shared/held-disk" }
 
 [lints]
 workspace = true

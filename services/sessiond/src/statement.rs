@@ -29,9 +29,9 @@
 //! node.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use death_set::DeathSet;
-use held_disk::Wait;
 use ipc::badge::{Badge, Kind, Rights};
 use ipc::bootstrap;
 use ipc::gate::gate;
@@ -44,6 +44,7 @@ use syscall_abi::SyscallError;
 
 use sessiond_config::profile::Start;
 use sessiond_table::Restarts;
+use sessiond_table::waits::until_ended;
 
 use crate::ends::Ends;
 use crate::profiles::{Machine, Record};
@@ -172,7 +173,7 @@ struct Rounds
     identity: u64,
 }
 
-/// The reader that runs, for the stop source.
+/// The reader that runs, for the stop source, until its stop or its end.
 #[derive(Clone, Copy, Default)]
 pub struct Running
 {
@@ -199,8 +200,9 @@ pub struct Reader
     /// What each run's SEND is made and ended through.
     ends: Ends,
     /// Set for each run's life. The stop thread destroys the reader under
-    /// it, and the run clears it before it deletes the handle, so no destroy
-    /// names a deleted slot.
+    /// it and clears it, so a stopped reader is no candidate, and the run
+    /// clears it before it deletes the handle, so no destroy names a deleted
+    /// slot.
     running: Mutex<Running>,
 }
 
@@ -347,9 +349,8 @@ impl Reader
             };
             calls::start(handle).map_err(Refusal::Unmade)?;
             // The run goes on over a sleep that holds what the reader reads.
-            let bound = crate::sleeps::wait(READER_DEADLINE_MS);
             let mut owed = Owed::of(opened, buffer);
-            let ended = wait(rounds, &bound, &mut owed);
+            let ended = wait(rounds, &mut owed);
             owed.delete();
             ended
         });
@@ -433,70 +434,80 @@ impl Owed
     }
 }
 
-/// Serve the reader's round on `rounds` from `owed` and wait for its end,
-/// until `bound` has passed: `Ok` on an exit of 0.
-fn wait(rounds: &Rounds, bound: &Wait<'_>, owed: &mut Owed) -> Result<(), Refusal>
+/// Serve the reader's round on `rounds` from `owed` and wait for its end, for
+/// at most [`READER_DEADLINE_MS`], a device phase not counted: `Ok` on an exit
+/// of 0. The round and the end are served during a phase too, so a reader that
+/// ends in one, oomd's stop included, is let go at once.
+fn wait(rounds: &Rounds, owed: &mut Owed) -> Result<(), Refusal>
+{
+    let mut reply = Reply::in_wait_set();
+    until_ended(
+        crate::sleeps::clock(),
+        Duration::from_millis(READER_DEADLINE_MS),
+        |left| turn(rounds, &mut reply, owed, left),
+    )
+    .unwrap_or(Err(Refusal::Deadline))
+}
+
+/// One turn of [`wait`], of at most `left`: send the `reply` the last turn
+/// owes, then wait for a request of the round and answer it, or for the reader's
+/// end, which the turn that sees it returns.
+fn turn(
+    rounds: &Rounds,
+    reply: &mut Reply,
+    owed: &mut Owed,
+    left: Duration,
+) -> Option<Result<(), Refusal>>
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let mut reply = Reply::in_wait_set();
-    loop
+    // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+    unsafe { reply.flush(rounds.endpoint, ipc_buf) };
+    let left = u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1);
+    match syscall::wait_set_wait_timeout(rounds.deaths.ws_cap(), left)
     {
-        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-        unsafe { reply.flush(rounds.endpoint, ipc_buf) };
-        let left = bound.left();
-        if left.is_zero()
+        Ok(WAKE_ROUND) =>
         {
-            if bound.goes_on()
+            // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+            if let Ok(msg) = unsafe { ipc::ipc_try_recv(rounds.endpoint, ipc_buf) }
             {
-                continue;
+                reply.set_or_delete_caps(owed.answer(&msg, rounds.identity));
             }
-            return Err(Refusal::Deadline);
         }
-        let left = u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1);
-        match syscall::wait_set_wait_timeout(rounds.deaths.ws_cap(), left)
+        Ok(WAKE_READER) =>
         {
-            Ok(WAKE_ROUND) =>
+            while let Some(death) = rounds.deaths.try_recv()
             {
-                // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-                if let Ok(msg) = unsafe { ipc::ipc_try_recv(rounds.endpoint, ipc_buf) }
+                let ended = ObserverEvent::decode(death.exit_reason)
+                    .filter(|event| event.event == OBSERVE_EVENT_END);
+                match ended
                 {
-                    reply.set_or_delete_caps(owed.answer(&msg, rounds.identity));
-                }
-            }
-            Ok(WAKE_READER) =>
-            {
-                while let Some(death) = rounds.deaths.try_recv()
-                {
-                    let ended = ObserverEvent::decode(death.exit_reason)
-                        .filter(|event| event.event == OBSERVE_EVENT_END);
-                    match ended
+                    Some(event) if death.correlator == rounds.identity =>
                     {
-                        Some(event) if death.correlator == rounds.identity =>
-                        {
-                            return if event.cause == OBSERVE_CAUSE_EXITED && event.code == 0
+                        return Some(
+                            if event.cause == OBSERVE_CAUSE_EXITED && event.code == 0
                             {
                                 Ok(())
                             }
                             else
                             {
                                 Err(Refusal::Reader(death.exit_reason))
-                            };
-                        }
-                        // An earlier run's end, or no end.
-                        Some(_) | None =>
-                        {}
+                            },
+                        );
                     }
+                    // An earlier run's end, or no end.
+                    Some(_) | None =>
+                    {}
                 }
             }
-            Ok(_) =>
-            {}
-            Err(e)
-                if e == SyscallError::Interrupted as i64
-                    || e == SyscallError::WouldBlock as i64 =>
-            {}
-            Err(e) => return Err(Refusal::Unmade(e.unsigned_abs())),
         }
+        Ok(_) =>
+        {}
+        Err(e) if e == SyscallError::Interrupted as i64 || e == SyscallError::WouldBlock as i64 =>
+        {
+        }
+        Err(e) => return Some(Err(Refusal::Unmade(e.unsigned_abs()))),
     }
+    None
 }
 
 /// The buffer: `BUFFER_PAGES` contiguous pages charged to the reader's

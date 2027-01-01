@@ -203,8 +203,10 @@ sessiond creates on the session's tree creator, or on the session creator for a 
 machine scope, once the session's vfsd root is minted, contained, in the session's services node and
 from `/system/services/viewd` (`src/view.rs`). sessiond creates its four endpoints, the request
 endpoint, the namespace endpoint, the tmpfs endpoint and the apps endpoint, and keeps their
-originals; gives it a copy of each at receive, send and grant rights, by name in one named round;
-installs the session's vfsd root as its namespace root; and starts it. The round is served on an
+originals; gives it a copy of each at receive, send and grant rights, and a copy of its
+`devmgr.phase` SEND when it holds one (§ A held disk), by name in named rounds of at most
+`MSG_CAP_SLOTS_MAX` (4) capabilities each, the last marked `DONE`;
+installs the session's vfsd root as its namespace root; and starts it. The rounds are served on an
 endpoint of its own, the view round endpoint, by a thread of its own, since the opening thread holds
 its caller's reply and a receive of its own would release that caller. Before it sends `INIT`,
 sessiond makes the session-scratch node under the jobs node, with a max of
@@ -404,9 +406,12 @@ the same file, a `RESOLVE_APP`. An `ADOPT_LEADER` is sent again with a new insta
 `ALREADY_ADOPTED` then means that the first was carried out. A view service whose `INIT` was not
 answered is destroyed and another is started, since the leader's root goes with the lost answer. The
 reader runs on. A `PATH_ROOT` or an `OWNER_ROOT` vfsd refuses `BUSY`, to keep a thread free in the
-phase, is sent again every 100 ms until vfsd admits it (`src/vfsd.rs`). No wait here keeps a phase
-open: pwrmgr asks sessiond for nothing during one, and a
-shutdown has a thread of its own.
+phase, is sent again every 100 ms until vfsd admits it or the refusals have lasted
+`ROOT_BUSY_WAIT_MS` (30000), counted as the bounds above, when the open fails (`src/vfsd.rs`): only
+devmgr's word extends the wait, never vfsd's answer alone. The reader's round and its end are
+watched during a phase too (`sessiond_table::waits`), so a stop or a crash of it ends its run at
+once. No wait here keeps a phase open: pwrmgr asks sessiond for nothing during one, and a shutdown
+has a thread of its own.
 
 ---
 
@@ -621,7 +626,8 @@ sessiond/
         ├── held.rs        # A session's parents on server-session endpoints, its named entries
         ├── identity.rs    # Clients' badge identities: a keyed permutation of a counter
         ├── slots/         # The growing slot table, with pins and retired entries
-        └── tables.rs      # The session and interface tables, quota, reserve, owners
+        ├── tables.rs      # The session and interface tables, quota, reserve, owners
+        └── waits.rs       # The waits that go on over a system sleep's device phase
 ```
 
 ---

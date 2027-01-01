@@ -17,8 +17,9 @@
 //! [`SESSION_KEY_BIT`], and a job's is the key procmgr's `LIST_JOBS` gave
 //! the job, drawn below bit 47, which never carries it. [`Page`] places the
 //! entries of a `LIST_CANDIDATES` walk on the page a cursor asks for.
-//! [`session_name`] is the name a session is listed under. Nothing here makes a
-//! syscall.
+//! [`session_name`] is the name a session is listed under. [`waits`] holds the
+//! waits that go on over the device phase of a system sleep. Nothing here makes
+//! a syscall.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -28,6 +29,7 @@ pub mod held;
 pub mod identity;
 pub mod slots;
 pub mod tables;
+pub mod waits;
 
 pub use slots::{Slots, Storage};
 pub use tables::{

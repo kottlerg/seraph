@@ -1687,10 +1687,10 @@ pub fn dispatch_for(object_type: ObjectType, size_arg: u64) -> Option<DispatchEn
         // Sub-page wrapper + state. The Notification debit is the ABI's
         // retype-cost constant, which userspace sizes its slab requests from;
         // the const assertions after this function pin it to the real
-        // `24 + size_of::<State>()`, so a field change breaks the build
+        // `32 + size_of::<State>()`, so a field change breaks the build
         // instead of drifting (a bin overflow is caught by the const-assert in
         // notification.rs).
-        // Notification: 24 wrapper + NotificationState → BIN_128.
+        // Notification: 32 wrapper + NotificationState → BIN_128.
         ObjectType::Notification => Some(DispatchEntry {
             raw_bytes: syscall::NOTIFICATION_RETYPE_BYTES,
             split: false,

@@ -12,6 +12,10 @@
 //!
 //! No dependency on the rest of the arch module.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use boot_protocol::MAX_APLICS;
+
 /// Largest APLIC interrupt source the RISC-V Advanced Interrupt Architecture
 /// allows (sources 1..=1023; source 0 is reserved).
 pub(super) const APLIC_MAX_SOURCES: u32 = 1023;
@@ -110,18 +114,14 @@ pub(super) enum DomainCheck
 
 impl DomainCheck
 {
-    /// Whether the kernel disables a domain this check refuses ([`disable`]): one
-    /// whose window passed and that is or can be enabled, by the firmware
-    /// (`Sources`, `IdSpace`, `Overlap`), which may have left it forwarding into
-    /// identities the kernel hands out, or by [`bring_up`] (`Probe`). Not one
-    /// whose window is unchecked (`Window`), nor one [`bring_up`] left disabled
-    /// (`MsiMode`).
+    /// Whether the kernel disables a domain this check refuses ([`disable`]), at the
+    /// refusal and at each wake from a sleep: every one whose window passed, which the
+    /// firmware may leave forwarding into identities the kernel hands out, at the boot
+    /// or before it resumes the hart. One whose window did not (`Window`) has no
+    /// registers the kernel can reach.
     pub(super) const fn disables(self) -> bool
     {
-        matches!(
-            self,
-            Self::Sources | Self::IdSpace | Self::Overlap | Self::Probe
-        )
+        !matches!(self, Self::Window)
     }
 
     /// The check's name, as a refusal's log line gives it.
@@ -181,6 +181,48 @@ pub(super) fn admit_domain(
     Ok(domain)
 }
 
+/// The domains refused and disabled at the boot ([`DomainCheck::disables`]), by their
+/// windows' physical bases, which a wake from a sleep disables again ([`bring_back`]).
+pub(super) struct RefusedDomains
+{
+    /// The bases, in the order of the refusals; 0, which no window that passed its check
+    /// has, past the last.
+    bases: [AtomicU64; MAX_APLICS],
+}
+
+impl RefusedDomains
+{
+    pub(super) const fn new() -> Self
+    {
+        Self {
+            bases: [const { AtomicU64::new(0) }; MAX_APLICS],
+        }
+    }
+
+    /// Keep the domain whose window is at `base`, which is not 0. At most `MAX_APLICS`
+    /// domains are reported and each is refused at most once, so there is room. Called
+    /// by the boot CPU alone, before any other runs.
+    pub(super) fn keep(&self, base: u64)
+    {
+        if let Some(free) = self
+            .bases
+            .iter()
+            .find(|kept| kept.load(Ordering::Relaxed) == 0)
+        {
+            free.store(base, Ordering::Relaxed);
+        }
+    }
+
+    /// The bases of the domains kept.
+    pub(super) fn bases(&self) -> impl Iterator<Item = u64> + '_
+    {
+        self.bases
+            .iter()
+            .map(|kept| kept.load(Ordering::Relaxed))
+            .take_while(|&base| base != 0)
+    }
+}
+
 /// The access to the registers of one APLIC domain.
 pub(super) trait DomainRegisters
 {
@@ -237,24 +279,39 @@ pub(super) unsafe fn disable(registers: &impl DomainRegisters)
     unsafe { registers.write(APLIC_DOMAINCFG, 0) };
 }
 
-/// Give a domain that kept its place at boot the state it had there, on the wake from
-/// a sleep that may have lost it or left anything in its registers: brought up
-/// ([`bring_up`]) with `sources` sources, or disabled where the boot probe refused
-/// it, which `sources` 0 says. False when a usable one does not take MSI delivery
-/// mode.
+/// Give every domain the state it had after the boot, on the wake from a sleep that may
+/// have lost it or left anything in its registers: each of `refused`, by base,
+/// disabled, then each of `admitted` brought up ([`bring_up`]), but for one the boot
+/// probe refused, whose `sources` are 0 and which `refused` names. `registers` gives
+/// the registers of the domain at a base.
+///
+/// # Errors
+/// The first admitted domain that does not take MSI delivery mode.
 ///
 /// # Safety
-/// As for [`bring_up`].
-pub(super) unsafe fn bring_back(registers: &impl DomainRegisters, sources: u32) -> bool
+/// `registers` gives a domain's for every base passed, one with the sources its
+/// `Domain` states, and interrupts are disabled.
+pub(super) unsafe fn bring_back<R: DomainRegisters>(
+    refused: impl IntoIterator<Item = u64>,
+    admitted: impl IntoIterator<Item = Domain>,
+    registers: impl Fn(u64) -> R,
+) -> Result<(), Domain>
 {
-    if sources == 0
+    for base in refused
     {
-        // SAFETY: the caller's contract is the callee's.
-        unsafe { disable(registers) };
-        return true;
+        // SAFETY: a domain's registers (contract).
+        unsafe { disable(&registers(base)) };
     }
-    // SAFETY: the caller's contract is the callee's.
-    unsafe { bring_up(registers, sources) }
+    for domain in admitted
+    {
+        // SAFETY: a domain's registers, with its sources; interrupts are disabled
+        // (contract).
+        if domain.sources != 0 && !unsafe { bring_up(&registers(domain.base), domain.sources) }
+        {
+            return Err(domain);
+        }
+    }
+    Ok(())
 }
 
 /// The number of the `count` domains `domain(0..count)`, sorted by `gsi_base`,
@@ -535,7 +592,7 @@ mod tests
             DomainCheck::Probe,
         ]
         .map(DomainCheck::disables);
-        assert_eq!(disabled, [false, true, true, true, false, true]);
+        assert_eq!(disabled, [false, true, true, true, true, true]);
     }
 
     /// A domain of `SOURCES` sources as a sleep can leave it: every source active and
@@ -563,7 +620,7 @@ mod tests
         }
     }
 
-    impl DomainRegisters for Registers
+    impl DomainRegisters for &Registers
     {
         unsafe fn read(&self, offset: u64) -> u32
         {
@@ -591,27 +648,51 @@ mod tests
         }
     }
 
-    // Defect caught: a domain the boot probe refused enabled again at a wake with the
-    // sources the sleep left in it, which then forward into identities the kernel gave
-    // to other lines, or a wake ended because such a domain does not take MSI delivery.
+    // Defect caught: a domain refused at the boot, by the admission or by the probe, left
+    // enabled at a wake, or enabled again, with the sources the sleep left in it, which
+    // then forward into identities the kernel gave to other lines.
     #[test]
-    fn a_wake_disables_a_refused_domain_and_brings_a_usable_one_up_quiet()
+    fn a_wake_disables_the_refused_domains_and_brings_the_others_up_quiet()
     {
-        // A domain that takes MSI delivery, and one whose Delivery Mode bit reads 0.
-        for (writable, comes_up) in [(DOMAINCFG_IE | DOMAINCFG_DM, true), (DOMAINCFG_IE, false)]
-        {
-            let refused = Registers::left_over(writable);
-            // SAFETY: a fake domain, with no source named.
-            assert!(unsafe { bring_back(&refused, 0) }, "writable={writable:#x}");
-            assert_eq!(refused.config.get(), 0, "writable={writable:#x}");
+        let msi = DOMAINCFG_IE | DOMAINCFG_DM;
+        // At bases 1 to 3: one the admission refused, one the probe refused, whose
+        // Delivery Mode bit reads 0, and a usable one.
+        let domains = [msi, DOMAINCFG_IE, msi].map(Registers::left_over);
+        let at = |base: u64| &domains[usize::try_from(base).unwrap() - 1];
+        let refused = RefusedDomains::new();
+        assert_eq!(refused.bases().count(), 0);
+        refused.keep(1);
+        refused.keep(2);
+        let admitted = [domain(2, 0, 0), domain(3, 96, SOURCES)];
 
-            let usable = Registers::left_over(writable);
-            // SAFETY: a fake domain of SOURCES sources.
-            assert_eq!(unsafe { bring_back(&usable, SOURCES) }, comes_up);
-            let config = if comes_up { writable } else { 0 };
-            assert_eq!(usable.config.get(), config, "writable={writable:#x}");
-            assert_eq!(*usable.sources.borrow(), [(0, false); SOURCES as usize]);
-        }
+        // SAFETY: fakes, each of SOURCES sources.
+        assert_eq!(unsafe { bring_back(refused.bases(), admitted, at) }, Ok(()));
+        assert_eq!(domains.each_ref().map(|d| d.config.get()), [0, 0, msi]);
+        assert_eq!(*at(3).sources.borrow(), [(0, false); SOURCES as usize]);
+    }
+
+    // Defect caught: a wake that goes on with a usable domain that forwards nothing,
+    // whose lines are then lost.
+    #[test]
+    fn a_wake_names_the_usable_domain_that_lost_msi_delivery()
+    {
+        let lost = Registers::left_over(DOMAINCFG_IE);
+        let usable = domain(1, 0, SOURCES);
+        // SAFETY: a fake of SOURCES sources.
+        let result = unsafe { bring_back([], [usable], |_| &lost) };
+        assert_eq!(result, Err(usable));
+        assert_eq!(lost.config.get(), 0);
+    }
+
+    // Defect caught: a refused domain dropped for want of room when every reported
+    // domain is refused, which a wake then leaves enabled.
+    #[test]
+    fn every_reported_domain_can_be_kept_as_refused()
+    {
+        let refused = RefusedDomains::new();
+        let bases = 1..=MAX_APLICS as u64;
+        bases.clone().for_each(|base| refused.keep(base));
+        assert!(refused.bases().eq(bases));
     }
 
     // Defect caught: an APLIC domain admitted with a source count outside the

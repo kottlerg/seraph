@@ -456,8 +456,8 @@ kernel code, per [arch-interface.md](arch-interface.md) § `cpu`.
    are below `ROOT_IRQ_COUNT` and disjoint from an admitted domain's; put each in MSI delivery
    mode with every source disabled and inactive, enable it, and keep it if it reads back MSI
    delivery mode. A domain refused after its window check passed is disabled (`domaincfg` written
-   0), so one the firmware left enabled forwards nothing. A refused domain is logged with its id
-   range and the check it failed
+   0), and again at each wake from a sleep (`aia::resume_domains`), so one the firmware left
+   enabled forwards nothing. A refused domain is logged with its id range and the check it failed
    (`aia: APLIC domain refused gsi-base=<gsi-base> sources=<sources> check=<check>`), its base on
    the serial port alone, and the domains the bootloader
    could not hand over are counted in a log line; the boot halts when no domain is admitted.
@@ -535,8 +535,8 @@ identity's bit in the file's `eip` registers, then makes the source inactive and
 kernel cannot read a supervisor-level domain's MSI address configuration, which the M-mode firmware
 programs, and the forward proves that it reaches the BSP's file. A domain whose forward does not
 arrive is logged as refused (`check=probe`), disabled, as a domain refused earlier is, and
-implements no id; a wake from a sleep disables it again. The boot halts when none is left, with a
-`FATAL:` line naming the first refused domain's base and check.
+implements no id. The boot halts when none is left, with a `FATAL:` line naming the first refused
+domain's base and check.
 
 Within the architecture hardware path, after interrupt and per-CPU setup and before the
 syscall entry and preemption timer are configured, the BSP checks the boot-gated paging

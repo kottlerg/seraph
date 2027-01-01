@@ -20,9 +20,10 @@
 //! located in them by a binary search (`aia_encoding::locate`). [`probe_domains`]
 //! then checks that each one forwards (§ Probe). A refused domain is logged
 //! with its id range and the check it failed, its base on the serial port
-//! alone, and implements no id; one refused after its window check passed is
-//! disabled, by the probe too, so it forwards into no identity the kernel hands
-//! out, and a wake disables it again ([`resume_domains`]). The boot halts when none is left.
+//! alone, and implements no id; one refused after its window check passed, by
+//! the probe too, is disabled, so it forwards into no identity the kernel hands
+//! out, and kept in [`REFUSED`], from which a wake disables it again
+//! ([`resume_domains`]). The boot halts when none is left.
 //!
 //! # Delivery
 //! The M-mode firmware delegates every wired source to a supervisor-level APLIC
@@ -127,10 +128,10 @@ use boot_protocol::MAX_APLICS;
 
 use super::aia_encoding::{
     APLIC_CLRIENUM, APLIC_MAX_HART_INDEX, Claimed, Domain, DomainCheck, DomainRegisters,
-    FIRST_DEVICE_EID, IMSIC_MAX_IDS, IPI_EID, SourceRoute, admit_domain, aplic_mode_is_level,
-    aplic_msi_target, aplic_source_mode, bring_back, bring_up, claimed, disable, domains_below,
-    id_limit, imsic_ids_valid, imsic_reg_words, ipi_message, locate, lowest_free_eid,
-    sourcecfg_offset,
+    FIRST_DEVICE_EID, IMSIC_MAX_IDS, IPI_EID, RefusedDomains, SourceRoute, admit_domain,
+    aplic_mode_is_level, aplic_msi_target, aplic_source_mode, bring_back, bring_up, claimed,
+    disable, domains_below, id_limit, imsic_ids_valid, imsic_reg_words, ipi_message, locate,
+    lowest_free_eid, sourcecfg_offset,
 };
 use crate::irq::{Slot, SlotEntry};
 use crate::mm::paging::phys_to_virt;
@@ -194,6 +195,10 @@ static DOMAINS: [DomainSlot; MAX_APLICS] = [const {
         sources: AtomicU32::new(0),
     }
 }; MAX_APLICS];
+
+/// The domains refused after their window check passed (module doc § Domains), written
+/// and read as [`DOMAINS`] is.
+static REFUSED: RefusedDomains = RefusedDomains::new();
 
 /// Number of admitted domains in [`DOMAINS`].
 static DOMAIN_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -410,7 +415,7 @@ pub unsafe fn init_bsp()
 
 /// Bring every usable domain up again on the wake from a sleep, over which the domains
 /// may have lost their state: MSI delivery mode, every source disabled and inactive.
-/// One the boot probe refused is disabled again instead ([`bring_back`]). The routed
+/// The refused ones are disabled again first ([`bring_back`]). The routed
 /// sources follow ([`restore_route`]). Halts naming the domain when a usable one does
 /// not take the mode it took at boot. The firmware restores what only it can write, the
 /// delegation and the MSI address configuration, before it resumes the hart.
@@ -420,26 +425,23 @@ pub unsafe fn init_bsp()
 #[cfg(not(test))]
 pub unsafe fn resume_domains()
 {
-    for index in 0..domain_count()
+    let admitted = (0..domain_count()).map(domain);
+    // SAFETY: the window of an admitted domain, and that of each one kept as refused,
+    // passed its check and lies in the direct map, an admitted one's holding its
+    // sources' registers; interrupts are disabled (contract).
+    if let Err(lost) = unsafe { bring_back(REFUSED.bases(), admitted, Window) }
     {
-        let resumed = domain(index);
-        // SAFETY: an admitted domain's window holds its sources' registers and lies
-        // in the direct map; interrupts are disabled (contract).
-        if !unsafe { bring_back(&Window(resumed.base), resumed.sources) }
-        {
-            crate::fatal_args(format_args!(
-                "aia: an APLIC domain lost MSI delivery mode over the sleep gsi-base={}",
-                resumed.gsi_base
-            ));
-        }
+        crate::fatal_args(format_args!(
+            "aia: an APLIC domain lost MSI delivery mode over the sleep gsi-base={}",
+            lost.gsi_base
+        ));
     }
 }
 
-/// Refuse `refused` for failing `check`: disable it where the check asks for it
-/// ([`DomainCheck::disables`]), then log its id range and the check, and its window's
-/// physical base on the serial port alone
-/// (core/kernel/docs/cross-boundary-disclosure.md § Kernel console
-/// diagnostics).
+/// Refuse `refused` for failing `check`: disable it, and keep it for a wake to disable
+/// again ([`REFUSED`]), where the check asks for it ([`DomainCheck::disables`]), then
+/// log its id range and the check, and its window's physical base on the serial port
+/// alone (core/kernel/docs/cross-boundary-disclosure.md § Kernel console diagnostics).
 ///
 /// # Safety
 /// Where the check disables it, `refused`'s window passed its check and lies in the
@@ -450,6 +452,7 @@ unsafe fn refuse(refused: Domain, check: DomainCheck)
     {
         // SAFETY: the window holds the domain's registers (contract).
         unsafe { disable(&Window(refused.base)) };
+        REFUSED.keep(refused.base);
     }
     crate::kprintln!(
         warn: "aia: APLIC domain refused gsi-base={} sources={} check={}",

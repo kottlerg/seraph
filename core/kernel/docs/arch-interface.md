@@ -531,7 +531,7 @@ pub fn unmask(irq: u32);
 /// controllers all CPUs share up again, every line masked, with what `init` found
 /// and allocated kept (x86-64: each I/O APIC, its entries masked; the 8259 pair needs
 /// nothing, since no entry and no local APIC takes its output. RISC-V: each usable APLIC
-/// domain, its sources inactive).
+/// domain, its sources inactive, once the refused ones are disabled).
 /// Called with no other CPU running, before `irq::restore_routes`.
 pub unsafe fn resume_controllers();
 /// Program routed line `irq` again as `route_device_irq` did, masked, from the

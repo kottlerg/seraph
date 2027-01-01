@@ -18,6 +18,7 @@ use process_abi::{PROCESS_ABI_VERSION, PROCESS_MAIN_TLS_MAX_PAGES, resolve_stack
 use process_layout::{ProcessLayout, choose_process_layout};
 pub use process_table::image_share::Sharing;
 use process_table::image_share::{self, ImageKey, SegmentSpan, ShareLayout};
+use process_table::teardowns::Turn;
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use syscall_abi::{
@@ -4539,30 +4540,41 @@ pub fn query_residency(
 const TEARDOWN_WAIT_PAUSE_MS: u64 = 1;
 
 /// How [`notify_memmgr_died`] goes on while memmgr replies `TEARDOWN_MORE`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Repeats
+#[derive(Debug)]
+pub(crate) enum Repeats<'a>
 {
-    /// After a turn in the fair class ([`give_way`]): the process ran, so its
-    /// client chose how many batches its record takes, by the memory it held and
-    /// by what others derived from its grants. Only on a teardown thread, for
-    /// which no request waits.
-    GivingWay,
+    /// Once the teardown thread, whose turn this is, has given way
+    /// ([`give_way`]): the process ran, so its client chose how many batches its
+    /// record takes, by the memory it held and by what others derived from its
+    /// grants. Only on a teardown thread, for which no request waits.
+    GivingWay(&'a mut Turn),
     /// At once, at the caller's level: the process never ran, so its record
     /// holds what its create charged to it and no more, and the caller may be
     /// a worker that serves requests.
     AtOnce,
 }
 
-/// Let the threads below procmgr's level have the CPU once: at
-/// [`ipc::sched_policy::RELEASE_PRIORITY`], every ready thread of a level above
-/// goes first, and a yield there every ready fair thread, for a turn each. It
-/// returns at once when none is ready. Called with no lock held
+/// Let the threads below procmgr's level have the CPU between two calls of a
+/// teardown: at [`ipc::sched_policy::RELEASE_PRIORITY`] every ready thread of a
+/// level above goes first. Once `turn` is over the thread yields there too, so
+/// that every ready fair thread goes first, and its next turn begins as it
+/// returns. So a thread of a level between waits for one call at most, and a
+/// fair one shares the CPU with the teardown as with a fair thread. It returns
+/// at once when no thread is ready. Called with no lock held
 /// ([`at_release_priority`]).
-fn give_way()
+fn give_way(turn: &mut Turn)
 {
+    let over = turn.is_over(crate::now_ns());
     at_release_priority(|| {
-        let _ = syscall::thread_yield();
+        if over
+        {
+            let _ = syscall::thread_yield();
+        }
     });
+    if over
+    {
+        *turn = Turn::begun(crate::now_ns());
+    }
 }
 
 /// Notify memmgr that a process died. Memmgr returns every memory cap attributed
@@ -4579,7 +4591,7 @@ pub(crate) fn notify_memmgr_died(
     memmgr_ep: u64,
     memmgr_badge: u64,
     ipc_buf: *mut u64,
-    repeats: Repeats,
+    mut repeats: Repeats<'_>,
 )
 {
     if memmgr_ep == 0 || memmgr_badge == 0
@@ -4599,11 +4611,9 @@ pub(crate) fn notify_memmgr_died(
                 if reply.label == memmgr_errors::SUCCESS
                     && reply.word(0) == memmgr_labels::TEARDOWN_MORE =>
             {
-                match repeats
+                if let Repeats::GivingWay(turn) = &mut repeats
                 {
-                    Repeats::GivingWay => give_way(),
-                    Repeats::AtOnce =>
-                    {}
+                    give_way(turn);
                 }
             }
             Ok(reply)

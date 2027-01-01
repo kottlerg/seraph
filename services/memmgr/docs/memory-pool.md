@@ -1787,7 +1787,7 @@ the record until then (see [`ipc-interface.md`](ipc-interface.md#label-4-process
    and `0` once it is gone or when the badge names no record, live or dying:
    the death notification is idempotent. procmgr calls again until the reply
    is `0`, after a pause when it is `TEARDOWN_WAIT`, and when it is
-   `TEARDOWN_MORE` after a turn in the fair class
+   `TEARDOWN_MORE` once it has given way in the fair class
    ([procmgr's README](../../procmgr/README.md#process-ends) § Process Ends):
    the number of batches is the client's choice, and memmgr and procmgr both
    run above every other service.

@@ -25,7 +25,7 @@ use crate::process::{
 use process_table::ends::End;
 use process_table::holds::{HoldEvent, KernelAnswer, Plan};
 use process_table::observers::Observer;
-use process_table::teardowns::Teardown;
+use process_table::teardowns::{Teardown, Turn};
 use process_table::{ProcessEntry, resync_exit_reason};
 use std::sync::MutexGuard;
 use syscall_abi::SyscallError;
@@ -407,21 +407,24 @@ pub fn retire_loop(tables: &Tables) -> !
 /// reaper.
 pub fn teardown_loop(ctx: &crate::ProcmgrCtx, ipc_buf: *mut u64) -> !
 {
+    let mut turn = Turn::begun(crate::now_ns());
     loop
     {
-        run_teardown(&ctx.tables, ctx.memmgr_ep, ipc_buf);
+        run_teardown(&ctx.tables, ctx.memmgr_ep, ipc_buf, &mut turn);
         crate::reap_checks(ctx);
     }
 }
 
-/// Wait for a teardown that may begin, and run it.
+/// Wait for a teardown that may begin, and run it. `turn` is the thread's, which
+/// goes on from one teardown to the next, so that the calls of several in a row
+/// count together.
 #[inline(never)]
-fn run_teardown(tables: &Tables, memmgr_ep: u64, ipc_buf: *mut u64)
+fn run_teardown(tables: &Tables, memmgr_ep: u64, ipc_buf: *mut u64, turn: &mut Turn)
 {
-    let (state, next) = await_teardown(tables);
+    let (state, next) = await_teardown(tables, turn);
     let badge = match next
     {
-        Teardown::Process(entry) => tear_down(state, entry, memmgr_ep, ipc_buf),
+        Teardown::Process(entry) => tear_down(state, entry, memmgr_ep, ipc_buf, turn),
         Teardown::Reclaim(held) =>
         {
             drop(state);
@@ -430,7 +433,7 @@ fn run_teardown(tables: &Tables, memmgr_ep: u64, ipc_buf: *mut u64)
                 held.memmgr_badge,
                 held.memmgr_send_cap,
                 ipc_buf,
-                Repeats::GivingWay,
+                Repeats::GivingWay(turn),
             );
             held.badge
         }
@@ -441,18 +444,26 @@ fn run_teardown(tables: &Tables, memmgr_ep: u64, ipc_buf: *mut u64)
 }
 
 /// Wait for a teardown that may begin, and return it with the table lock
-/// still held from its take.
+/// still held from its take. A wait leaves the CPU, so `turn` begins again
+/// after it.
 #[inline(never)]
-fn await_teardown(tables: &Tables) -> (MutexGuard<'_, TableState>, Teardown)
+fn await_teardown<'a>(tables: &'a Tables, turn: &mut Turn)
+-> (MutexGuard<'a, TableState>, Teardown)
 {
+    let mut waited = false;
     let mut state = tables.lock();
     loop
     {
-        match state.table.next_teardown()
+        if let Some(next) = state.table.next_teardown()
         {
-            Some(next) => return (state, next),
-            None => state = tables.wait_teardowns(state),
+            if waited
+            {
+                *turn = Turn::begun(crate::now_ns());
+            }
+            return (state, next);
         }
+        waited = true;
+        state = tables.wait_teardowns(state);
     }
 }
 
@@ -466,6 +477,7 @@ fn tear_down(
     entry: ProcessEntry,
     memmgr_ep: u64,
     ipc_buf: *mut u64,
+    turn: &mut Turn,
 ) -> u64
 {
     // Settled by its stop, which every teardown follows.
@@ -476,7 +488,7 @@ fn tear_down(
     let tail = teardown_entry(entry, end, &mut state);
     drop(state);
     at_release_priority(|| tail.objects.release());
-    tail.finish(memmgr_ep, ipc_buf, Repeats::GivingWay)
+    tail.finish(memmgr_ep, ipc_buf, Repeats::GivingWay(turn))
 }
 
 /// Destroy the child `badge` names whose create procmgr refuses after its
@@ -494,15 +506,7 @@ fn tear_down(
 pub fn destroy_created(badge: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables)
 {
     let tail = {
-        let mut state = tables.lock();
-        // A verb on its job may hold it meanwhile.
-        while state
-            .table
-            .entry(badge)
-            .is_some_and(|e| e.holds.in_flight())
-        {
-            state = tables.wait_holds(state);
-        }
+        let mut state = lock_unheld(badge, tables);
         let Some(entry) = state.table.take_refused(badge, delete_relay)
         else
         {
@@ -518,10 +522,24 @@ pub fn destroy_created(badge: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &T
     crate::job_control::post_job_end(&job_observers);
 }
 
+/// Lock the table with no verb on the job of the child `badge` holding it.
+fn lock_unheld(badge: u64, tables: &Tables) -> MutexGuard<'_, TableState>
+{
+    let mut state = tables.lock();
+    while state
+        .table
+        .entry(badge)
+        .is_some_and(|e| e.holds.in_flight())
+    {
+        state = tables.wait_holds(state);
+    }
+    state
+}
+
 /// Have memmgr reclaim the memory of the dead process `memmgr_badge`, its calls
 /// repeated as `repeats` says, then delete `send`, procmgr's badged memmgr SEND
 /// for it, `0` for none.
-fn reclaim(memmgr_ep: u64, memmgr_badge: u64, send: u64, ipc_buf: *mut u64, repeats: Repeats)
+fn reclaim(memmgr_ep: u64, memmgr_badge: u64, send: u64, ipc_buf: *mut u64, repeats: Repeats<'_>)
 {
     notify_memmgr_died(memmgr_ep, memmgr_badge, ipc_buf, repeats);
     if send != 0
@@ -737,7 +755,7 @@ impl TeardownTail
     /// holder that learns of the end finds the pages of the subtree a destroy
     /// ended back in memmgr's pool, unless held. A post to a full queue is
     /// dropped, as the kernel drops a death post.
-    fn finish(self, memmgr_ep: u64, ipc_buf: *mut u64, repeats: Repeats) -> u64
+    fn finish(self, memmgr_ep: u64, ipc_buf: *mut u64, repeats: Repeats<'_>) -> u64
     {
         // The child's index runs come down from procmgr before memmgr
         // reclaims its account, and the sets it held last go back.

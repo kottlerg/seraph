@@ -35,7 +35,11 @@
 # without it, without the _OSC grant and the routes it pushes, and on x86-64
 # without pwrmgr's shutdown and reboot, whose requests then fail after
 # pwrmgr's 30 s bound on each acpid call, and without the power button.
+#
+# `argv = acpid` names the process for procmgr's LIST_PROCESSES, through
+# which a debugger finds it.
 binary    = /system/services/acpid
+argv      = acpid
 priority  = 16
 restart   = on_failure
 critical  = no

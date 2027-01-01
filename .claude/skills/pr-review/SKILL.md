@@ -43,7 +43,7 @@ Give the reviewer, in addition:
   run with the reviewer reviewed, the path of that run's record, the fixes the round claims,
   and the merge bases at `since` and at the head (`git merge-base <sha> origin/master` for
   each). It judges only those fixes and the delta's own change (docs/conventions.md § Rounds),
-  and, when a sync owes the run, how the sync composes with the PR's change: say so;
+  and, when a sync lies in the delta, how the sync composes with the PR's change: say so;
 - for a release fix PR (docs/conventions.md § Release Production step 3), the list of defects it
   fixes, and that this run is the release fix verification.
 
@@ -55,6 +55,11 @@ on it as the audit that completes that run, not as the auditor-only run below: g
 of the reviewer-alone record, and save it as an `audit` record. A re-audit after such an audit
 failed completes the same run: run and save it the same way, with the same reviewer-alone
 record.
+
+When only syncs moved the head since a run whose audit passed, and none resolved a conflict in
+code, make the `delta` run each sync owes with `pr-reviewer` alone: the audit stands
+(docs/conventions.md § Syncing with `master`), and the gate reads it from its record. After a sync
+that resolved one, run both agents once the validation set has passed again.
 
 When docs/conventions.md § Auditor-only run allows it, the next run may be `pr-auditor` alone.
 Give it the PR number, the `since` head, the path of the last reviewer run's record, the fixes
@@ -80,7 +85,7 @@ Save both agents' prose as `target/xtask/review/pr<N>/<mode>-<head>.md` and the 
 with the reviewer, and `audit` for an auditor-only run, the audit that completes a run of the
 reviewer alone (a re-audit after it included), or a re-audit; a further run at the same head
 takes the suffix `-<n>`, counting from 2. `xtask/README.md` § `cargo xtask review-ledger`
-defines the record. Six points it leaves to you:
+defines the record. Seven points it leaves to you:
 
 - `stats.form` is `defects`, and each finding carries `file`, `line`, `status`, `issue`,
   `claim`, and `fix`, with no class or bucket.
@@ -95,10 +100,12 @@ defines the record. Six points it leaves to you:
   that run's record states it. In the `audit` record that completes a run of the reviewer alone,
   `verdict` and `findings` are that run's, as its record states them. In both, `recorded`,
   `ledgered` and `dropped` are empty.
-- A run of the reviewer alone, made while the PR body reports a run as pending, is a `full` or
-  `delta` record with `audit_verdict` `NOT RUN` and `audit` `null`. The gate still needs
-  `AUDIT PASS` in the last record at the head, so the audit it leaves owed is a later `audit`
-  record there.
+- A run of the reviewer alone is a `full` or `delta` record with `audit_verdict` `NOT RUN` and
+  `audit` `null`. When it was made over syncs that leave an earlier audit standing, it is
+  complete. When it was made while the PR body reports a run as pending, the audit it leaves owed
+  is a later `audit` record at the head.
+- The auditor's `Body wording` section is an entry of `audit.sections` with that name, each
+  finding an entry of its `items`; the gate counts them.
 
 Save each record file, the `.md` and the `.json`, as its own step: a plain file write with
 nothing else in it, never inside a script that also runs `review-ledger` or the gate. The
@@ -142,6 +149,8 @@ Handle a run's findings in one pass.
   --label <class> --milestone <current> --body-file <file>`.
 - `AUDIT FAIL`: fix each item with `gh pr edit`, `cargo xtask issue-edit`, or a commit, and
   re-run the audit.
+- A `Body wording` item of an audit that passed: correct the words with `gh pr edit`, changing no
+  fact the body states. It owes no new audit (docs/conventions.md § Pre-merge review).
 - A finding you dispute is contested: put it to the one docs/conventions.md § Contested
   findings names (a worker to its orchestrator, a standalone session to the maintainer), and
   resolve it as that section says. Never waive one. A finding that is not a defect as
@@ -156,15 +165,16 @@ copy in the same push.
 
 Once the fixes are pushed, run a `delta` run, without waiting for CI on either head, or the
 auditor-only run when § Auditor-only run allows it. Any later delta that changes anything
-but documentation or comments, or that holds a sync owing a reviewer run (docs/conventions.md
-§ Syncing with `master`), takes a run with the reviewer, its `since` the head of the last run
-with the reviewer.
+but documentation or comments, or that holds a sync (docs/conventions.md § Syncing with
+`master`), takes a run with the reviewer, its `since` the head of the last run with the reviewer.
 
 ## The merge condition
 
 The PR meets the merge condition of docs/conventions.md § Pre-merge review when
 `cargo xtask pr-check <N> --gate` passes. When it prints `gate-defects-recorded`, confirm that
-each defect a run recorded off the surface is on its Issue before the merge. For a PR whose
+each defect a run recorded off the surface is on its Issue before the merge. When it prints
+`gate-body-wording`, confirm that each wording finding is corrected and that no edit of the body
+since the audit changed a fact. For a PR whose
 records are of the earlier form, read its `gate-findings-recorded` warning, when it prints one,
 and confirm that each finding it counts is recorded and none is contested. For the
 release PR the command prints `gate-release-approval`: the maintainer approves the release at its
@@ -174,5 +184,5 @@ that the PR meets the condition and merges on their instruction. The merge comma
 `gh pr merge <N> --merge --delete-branch` (docs/conventions.md § Merge method).
 
 After the merge, the composition check of docs/conventions.md § Composition check is owed when
-the merge shares a file with another merge since the previous release tag: the orchestrator
-asks the PR's worker for it, and a standalone session runs it itself.
+the merge is not Markdown-only and shares a file with another merge since the previous release tag:
+the orchestrator asks the PR's worker for it, and a standalone session runs it itself.

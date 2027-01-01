@@ -159,9 +159,10 @@ pub(super) fn assert_sleep_lines(query: u64, since: u64, expected: [&str; 4], ph
     );
 }
 
-/// Assert, from logd's history after `since`, that the one IOMMU driver started
-/// since logged `expected` of its units, and that no interrupt was refused for
-/// want of a remapping entry. Nothing on a machine that runs no such driver.
+/// Assert, from logd's history after `since`, that the IOMMU driver logged
+/// `expected` of its units, in order and no more, and that no interrupt was
+/// refused for want of a remapping entry. Nothing on a machine that runs no such
+/// driver.
 pub(super) fn assert_iommu(caps: &Caps, since: u64, expected: &[&str], phase: &str)
 {
     if super::crash::badge_named(caps.debug_authority, IOMMU_NAME.as_bytes()).is_none()
@@ -186,7 +187,7 @@ pub(super) fn assert_iommu(caps: &Caps, since: u64, expected: &[&str], phase: &s
                 .iter()
                 .zip(expected)
                 .all(|(line, what)| line.contains(what)),
-        "{phase}: the next IOMMU driver logged {lines:?}, not {expected:?}"
+        "{phase}: the IOMMU driver logged {lines:?}, not {expected:?}"
     );
 }
 

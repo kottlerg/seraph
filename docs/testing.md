@@ -1471,8 +1471,8 @@ clock's alarm has passed. The alarm's line then owes an acknowledgement, so the 
 call ([power-management.md](power-management.md) § An event that arrives before the sleep) and
 pwrmgr must answer `INTERRUPTED`. Every driver withdrawn must serve again, the block and clock
 drivers must answer on the capabilities from before, no file may lose a byte, and the IOMMU driver
-must have found its units as they were. No machine sleeps, so the pass proves the same on both
-architectures: the way back from the last moment before the sleep.
+must be the one from before, which the way back leaves alone. No machine sleeps, so the pass proves
+the same on both architectures: the way back from the last moment before the sleep.
 
 It runs in the same boots as `system_sleep`, right before it, and cannot be run by itself either.
 The refusal a press of the power button causes is x86_64's alone

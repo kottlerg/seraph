@@ -22,7 +22,8 @@
 //! * every driver devmgr withdrew is served again and left no crash report, the
 //!   kept ones answer on the capabilities from before, and a thread that writes
 //!   and reads files throughout loses no byte;
-//! * the next IOMMU driver adopted its units, which no sleep reset.
+//! * the IOMMU driver is the one from before, and logged nothing of its units:
+//!   the way back touches neither.
 //!
 //! Nothing is asserted before pwrmgr's answer: the serial driver is withdrawn
 //! until then, so a failure's message would reach no console.
@@ -31,13 +32,14 @@ use std::time::{Duration, Instant};
 
 use ipc::{blk_errors, blk_labels, pwrmgr_errors};
 
+use super::crash::badge_named;
 use super::devmgr_sleep::{FileLoad, assert_serves, drivers_running, live, served_before};
+use super::process_kill::IOMMU_NAME;
 use super::procmgr::logd_newest_seq;
 use super::progress::Progress;
 use super::system_sleep::{
     SLEPT_AT_LEAST, assert_iommu, assert_served_again, assert_sleep_lines, suspend, time_of_day,
 };
-use crate::arch;
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
 use crate::suspend::Suspended;
@@ -65,7 +67,7 @@ pub fn phases() -> &'static [Phase]
 fn suspend_past_the_alarm(caps: &Caps, since: u64) -> (u64, Option<String>)
 {
     let authority = caps.debug_authority;
-    let acpid = super::crash::badge_named(authority, b"acpid")
+    let acpid = badge_named(authority, b"acpid")
         .unwrap_or_else(|| panic!("{PHASE}: LIST_PROCESSES lists no acpid"));
     let threads = super::swap::attach(authority, acpid, "acpid");
     let held = Suspended::new(&threads, PHASE);
@@ -94,6 +96,7 @@ fn abort_phase(caps: &Caps)
     let load = FileLoad::start();
     let before = served_before(caps);
     let drivers = drivers_running(caps.debug_authority);
+    let iommu = badge_named(caps.debug_authority, IOMMU_NAME.as_bytes());
     let since = logd_newest_seq(caps.logd_query);
     load.await_round();
 
@@ -129,7 +132,12 @@ fn abort_phase(caps: &Caps)
         ],
         PHASE,
     );
-    assert_iommu(caps, since, arch::current::IOMMU_ADOPTED, PHASE);
+    assert_eq!(
+        badge_named(caps.debug_authority, IOMMU_NAME.as_bytes()),
+        iommu,
+        "{PHASE}: the IOMMU driver after the sleep asked for, and before it"
+    );
+    assert_iommu(caps, since, &[], PHASE);
     let rounds = load.stop();
     assert_serves(
         block,

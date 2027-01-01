@@ -2020,8 +2020,8 @@ that the alarm is set, the phase lets acpid go on: the alarm has passed by then,
 acknowledgement, and the kernel refuses the call. pwrmgr must answer `INTERRUPTED`, with no more
 time gone by the clock than by the monotonic clock. acpid's line must say that it had prepared the
 sleep, and the RTC driver's that it found the alarm passed and its line signalled. The drivers, the
-capabilities from before and the files are checked as in `system_sleep`, and the next IOMMU driver
-must have adopted its units.
+capabilities from before and the files are checked as in `system_sleep`, and the IOMMU driver
+must be the one from before and have logged nothing of its units.
 
 The machine's sleep phase (`system_sleep`), which runs last of these, puts the machine to sleep
 through pwrmgr's `SUSPEND` and has the clock's alarm wake it 20 s later

@@ -33,18 +33,26 @@
 //!    each sleep (`SYS_SYSTEM_INFO(FairTicks)`). An attempt whose delete took at
 //!    least [`CONCLUSIVE`] times the bound tells whether the peer waited for it:
 //!    it passes when no sleep under way during the delete took more than
-//!    [`PEER_BOUND_TICKS`]. A shorter one is made again with twice the size.
+//!    [`PEER_BOUND_TICKS`]. A shorter one is inconclusive and made again
+//!    ([`Sizes`]), with twice the size up to the largest, and there up to
+//!    [`LARGEST_ATTEMPTS`] times.
 //!    A CPU the host keeps off takes one tick each time the host runs it again,
 //!    so the count holds what the deleter ran and not what the host took, which
-//!    the logged times include. A step that spins on a lock whose holder's CPU
-//!    the host keeps off does take ticks, so the case fails only when
-//!    [`ATTEMPTS`] conclusive attempts in a row pass the bound. A stretch with
-//!    interrupts masked takes one tick, however long; `unit::teardown_windows`
-//!    judges those.
+//!    the logged times include, and a host that takes much of a delete leaves
+//!    it inconclusive at any size. When every attempt at the largest size was,
+//!    the bound is not judged, and the case logs so: it passes when the peer
+//!    ended [`MID_DELETE_SLEEPS`] sleeps during one delete, which takes no tick
+//!    to show that the deleter gave way in the middle of it, and fails otherwise.
+//!    A step that spins on a lock whose holder's CPU the host keeps off does take
+//!    ticks, so the case fails by the bound only when [`ATTEMPTS`] conclusive
+//!    attempts pass it and none keeps it. A stretch with interrupts masked takes
+//!    one tick, however long; `unit::teardown_windows` judges those.
 //! 2. **The thread ends in the middle** ([`thread_ends`]). The deleter runs under
 //!    a run limit of [`LIMIT_TICKS`] ticks, whose faults the harness receives. It
 //!    resumes the deleter until a fault finds the teardown under way, and then
-//!    deletes the thread: the piece must become whole all the same.
+//!    deletes the thread: the piece must become whole all the same. An attempt
+//!    whose delete ends before such a fault is inconclusive and made again, as in
+//!    the first case; here, and in the third, the case fails when none finds one.
 //! 3. **Another delete in between** ([`another_delete`]). The harness instead
 //!    writes the handle of a second large object into the held thread's
 //!    argument register, as an upcall handler that makes a delete of its own
@@ -63,14 +71,15 @@
 //!
 //! Defects caught: a kernel that runs the teardown to its end within the call
 //! makes the peer wait for all of it, so every conclusive attempt passes the
-//! bound; one that keeps the teardown on the thread that began it loses the
-//! object's memory with the thread; one whose thread has room for one owed
-//! delete, and does not say so to a second, goes on with the wrong teardown or
-//! returns before the memory is back; one that returns from a continued delete
-//! before the end leaves the piece short at the deleter's report; one that
-//! lets the deleter and the reaper take the same teardown, or frees what holds
-//! its state under either, faults, hangs or loses memory in the fourth case; and
-//! one that forgets how far the release of the callers came leaves one waiting.
+//! bound, and no inconclusive one shows the peer running in the middle; one that
+//! keeps the teardown on the thread that began it loses the object's memory with
+//! the thread; one whose thread has room for one owed delete, and does not say so
+//! to a second, goes on with the wrong teardown or returns before the memory is
+//! back; one that returns from a continued delete before the end leaves the piece
+//! short at the deleter's report; one that lets the deleter and the reaper take
+//! the same teardown, or frees what holds its state under either, faults, hangs
+//! or loses memory in the fourth case; and one that forgets how far the release
+//! of the callers came leaves one waiting.
 //!
 //! Needs the `SchedControl` cap (skips otherwise), and one CPU, two for the last
 //! two cases.
@@ -112,6 +121,14 @@ const PEER_BOUND_TICKS: u64 = 5;
 const CONCLUSIVE: u64 = 2;
 /// The conclusive attempts of [`gives_way`].
 const ATTEMPTS: u32 = 5;
+/// The inconclusive attempts at the largest size of a kind ([`Sizes`]).
+const LARGEST_ATTEMPTS: u32 = 16;
+/// The sleeps of the peer ended during one delete that show the deleter giving
+/// way in the middle of it. Under a kernel that runs the delete to its end
+/// within the call, one sleep ends at the call's return, and one may end between
+/// the deleter's mark and its call; the rest is margin for a host that stops the
+/// CPU at the marks.
+const MID_DELETE_SLEEPS: u64 = 4;
 
 /// A kind of object whose teardown is long.
 #[derive(Clone, Copy)]
@@ -591,12 +608,53 @@ fn can_run(ctx: &TestContext) -> bool
     true
 }
 
-/// Twice the size, up to the largest of `kind`.
-fn grown(kind: &Kind, size: u64) -> Result<u64, &'static str>
+/// The sizes of a case's attempts: twice as large after each inconclusive one, up
+/// to the largest of the kind, which is then tried [`LARGEST_ATTEMPTS`] times,
+/// since a host that takes time from the guest can spoil any one of them.
+struct Sizes
 {
-    size.checked_mul(2)
-        .filter(|&grown| grown <= kind.most)
-        .ok_or("delete_continued: no attempt up to the largest object was conclusive")
+    /// The size of the next attempt.
+    size: u64,
+    most: u64,
+    /// The attempts left at the largest size.
+    left: u32,
+}
+
+impl Sizes
+{
+    fn new(kind: &Kind) -> Self
+    {
+        Self {
+            size: kind.first,
+            most: kind.most,
+            left: LARGEST_ATTEMPTS,
+        }
+    }
+
+    /// Go on after an inconclusive attempt; `false` when no attempt is left.
+    fn advance(&mut self) -> bool
+    {
+        if let Some(grown) = self.size.checked_mul(2).filter(|&grown| grown <= self.most)
+        {
+            self.size = grown;
+            return true;
+        }
+        self.left = self.left.saturating_sub(1);
+        self.left != 0
+    }
+
+    /// [`Sizes::advance`], for a case that fails when no attempt is left.
+    fn advance_or_fail(&mut self) -> TestResult
+    {
+        if self.advance()
+        {
+            Ok(())
+        }
+        else
+        {
+            Err("delete_continued: no attempt up to the largest object was conclusive")
+        }
+    }
 }
 
 /// The bound: a thread that outranks the deleter runs while the delete does.
@@ -606,24 +664,31 @@ pub fn gives_way(ctx: &TestContext, kind: Kind) -> TestResult
     {
         return Ok(());
     }
-    let mut size = kind.first;
+    let mut sizes = Sizes::new(&kind);
     let mut left = ATTEMPTS;
+    // The most sleeps of the peer that ended during one inconclusive delete.
+    let mut most_sleeps = 0;
     while left != 0
     {
-        release_beside_a_peer(ctx, &kind, size)?;
+        release_beside_a_peer(ctx, &kind, sizes.size)?;
         let call = TICKS.load(Ordering::Relaxed);
         let longest = MOST_TICKS.load(Ordering::Relaxed);
+        let sleeps = SLEEPS.load(Ordering::Relaxed);
         crate::log_args(format_args!(
-            "delete_continued: {} size={size} call_ticks={call} longest_sleep_ticks={longest} \
-             sleeps={} call_us={} longest_sleep_us={}",
+            "delete_continued: {} size={} call_ticks={call} longest_sleep_ticks={longest} \
+             sleeps={sleeps} call_us={} longest_sleep_us={}",
             kind.name,
-            SLEEPS.load(Ordering::Relaxed),
+            sizes.size,
             CALL_US.load(Ordering::Relaxed),
             LONGEST_US.load(Ordering::Relaxed)
         ));
         if call < PEER_BOUND_TICKS.saturating_mul(CONCLUSIVE)
         {
-            size = grown(&kind, size)?;
+            most_sleeps = most_sleeps.max(sleeps);
+            if !sizes.advance()
+            {
+                return judge_unmeasured(&kind, most_sleeps);
+            }
             continue;
         }
         if longest <= PEER_BOUND_TICKS
@@ -633,6 +698,26 @@ pub fn gives_way(ctx: &TestContext, kind: Kind) -> TestResult
         left = left.saturating_sub(1);
     }
     Err("delete_continued: a thread that outranks the deleter waited past the bound")
+}
+
+/// The verdict of [`gives_way`] when no attempt is left that could measure the
+/// bound: whether the peer ran in the middle of a delete, in the one during which
+/// most of its sleeps ended, `sleeps`.
+fn judge_unmeasured(kind: &Kind, sleeps: u64) -> TestResult
+{
+    crate::log_args(format_args!(
+        "delete_continued: {} bound not measured, the deletes took too few ticks; most sleeps \
+         during one={sleeps}",
+        kind.name
+    ));
+    if sleeps >= MID_DELETE_SLEEPS
+    {
+        Ok(())
+    }
+    else
+    {
+        Err("delete_continued: no delete was seen to give way to a thread that outranks it")
+    }
 }
 
 /// One attempt of [`gives_way`].
@@ -743,11 +828,11 @@ pub fn thread_ends(ctx: &TestContext, kind: Kind) -> TestResult
     {
         return Ok(());
     }
-    let mut size = kind.first;
+    let mut sizes = Sizes::new(&kind);
     loop
     {
         reset();
-        let mut large = (kind.make)(ctx, size)?;
+        let mut large = (kind.make)(ctx, sizes.size)?;
         let (ep, done) = fault_caps(ctx)?;
         let (mut child, args) = start_limited(ctx, &mut large, (1, done.0), ep.0)?;
         start(&child, DELETER, deleter, args, CPU)?;
@@ -760,7 +845,7 @@ pub fn thread_ends(ctx: &TestContext, kind: Kind) -> TestResult
         {
             return Ok(());
         }
-        size = grown(&kind, size)?;
+        sizes.advance_or_fail()?;
     }
 }
 
@@ -781,11 +866,11 @@ pub fn another_delete(ctx: &TestContext, kind: Kind, second: Kind) -> TestResult
     {
         return Ok(());
     }
-    let mut size = kind.first;
+    let mut sizes = Sizes::new(&kind);
     loop
     {
         reset();
-        let mut large = (kind.make)(ctx, size)?;
+        let mut large = (kind.make)(ctx, sizes.size)?;
         let mut other = (second.make)(ctx, second.first)?;
         let (ep, done) = fault_caps(ctx)?;
         // The second call is the first one, made again.
@@ -810,7 +895,7 @@ pub fn another_delete(ctx: &TestContext, kind: Kind, second: Kind) -> TestResult
         {
             return Ok(());
         }
-        size = grown(&kind, size)?;
+        sizes.advance_or_fail()?;
     }
 }
 

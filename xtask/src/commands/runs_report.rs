@@ -192,12 +192,14 @@ impl Report
     }
 
     /// The digest of the rows an audit judges: every launch of a host run,
-    /// and every fuzz or proof run that did not pass, at whichever commit and
-    /// whatever ran after it. An audit states it, so the gate can tell a block
-    /// that only gained passing fuzz and proof runs since from one the audit
-    /// has not read (docs/conventions.md § Pre-merge review). A pass can move
-    /// a launch in the list and take an earlier failure off it, so those two
-    /// kinds are read from the runs and not from the launches.
+    /// and every fuzz or proof run that failed, at whichever commit and
+    /// whatever ran after it. One left unfinished says nothing, so it is left
+    /// out, and `pr-check` misses the pass it owes. An audit states the
+    /// digest, so the gate can tell a block that only gained passing fuzz and
+    /// proof runs since from one the audit has not read (docs/conventions.md
+    /// § Pre-merge review). A pass can move a launch in the list and take an
+    /// earlier failure off it, so those two kinds are read from the runs and
+    /// not from the launches.
     pub fn digest(&self) -> String
     {
         let mut rows: Vec<String> = Vec::new();
@@ -208,7 +210,8 @@ impl Report
                 rows.extend(launch.lines());
             }
         }
-        let failed = |r: &&Record| !r.kind.is_host() && r.outcome != PASS;
+        let failed =
+            |r: &&Record| !r.kind.is_host() && r.outcome != PASS && r.outcome != UNFINISHED;
         rows.extend(self.runs.iter().filter(failed).map(|r| row(r, None)));
         if rows.is_empty()
         {
@@ -733,6 +736,10 @@ mod tests
             let mut record = ended(nanos, at, outcome);
             record.kind = Kind::Proof;
             record.command.push_str(target);
+            if outcome == UNFINISHED
+            {
+                UNFINISHED.clone_into(&mut record.outcome);
+            }
             record
         };
         let mut runs = vec![
@@ -741,6 +748,7 @@ mod tests
         ];
         let digest = of(&runs);
         for pass in [
+            proof(7, LINE[1], UNFINISHED, " b"),
             proof(3, LINE[1], PASS, " b"),
             proof(4, LINE[1], PASS, " a"),
             proof(5, LINE[0], PASS, " a"),

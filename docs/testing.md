@@ -1241,7 +1241,8 @@ names each such report, whether the log holds lines of it or none.
   carrying the block's id, and carrying the stack pointer the kernel's register dump of that line's
   thread prints, so the block read the thread that faulted. The `vm` block's `addr`, the fault
   message's address, must also be the faulting address that dump prints (`cr2` on x86_64, `stval` on
-  riscv64), so the dump names the access that faulted.
+  riscv64), so the dump names the access that faulted. Of those kernel lines, a value read inside a
+  stall span, or missing where a line torn in one may have held it, is held against nothing.
 - `--crash-reports none` reads a boot in which no crash service reports: the usertest boot, which
   runs no faulting fixture, and the `crash-endpoint` svctest boot, which stages no crashd. The log
   must hold no block, the check that the absent service changes nothing a fault does.

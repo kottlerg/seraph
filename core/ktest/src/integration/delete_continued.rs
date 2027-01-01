@@ -39,14 +39,16 @@
 //!    A CPU the host keeps off takes one tick each time the host runs it again,
 //!    so the count holds what the deleter ran and not what the host took, which
 //!    the logged times include, and a host that takes much of a delete leaves
-//!    it inconclusive at any size. When every attempt at the largest size was,
-//!    the bound is not judged, and the case logs so: it passes when the peer
-//!    ended [`MID_DELETE_SLEEPS`] sleeps during one delete, which takes no tick
-//!    to show that the deleter gave way in the middle of it, and fails otherwise.
+//!    it inconclusive at any size. When the attempts run out and none was
+//!    conclusive, the bound is not judged, and the case logs so: it passes when
+//!    the peer ended [`MID_DELETE_SLEEPS`] sleeps during one delete, which takes
+//!    no tick to show that the deleter gave way in the middle of it, and fails
+//!    otherwise.
 //!    A step that spins on a lock whose holder's CPU the host keeps off does take
-//!    ticks, so the case fails by the bound only when [`ATTEMPTS`] conclusive
-//!    attempts pass it and none keeps it. A stretch with interrupts masked takes
-//!    one tick, however long; `unit::teardown_windows` judges those.
+//!    ticks, so one attempt past the bound is followed by others: the case fails
+//!    by the bound when [`ATTEMPTS`] conclusive attempts pass it, or the attempts
+//!    run out after one did, and none keeps it. A stretch with interrupts masked
+//!    takes one tick, however long; `unit::teardown_windows` judges those.
 //! 2. **The thread ends in the middle** ([`thread_ends`]). The deleter runs under
 //!    a run limit of [`LIMIT_TICKS`] ticks, whose faults the harness receives. It
 //!    resumes the deleter until a fault finds the teardown under way, and then
@@ -685,11 +687,16 @@ pub fn gives_way(ctx: &TestContext, kind: Kind) -> TestResult
         if call < PEER_BOUND_TICKS.saturating_mul(CONCLUSIVE)
         {
             most_sleeps = most_sleeps.max(sleeps);
-            if !sizes.advance()
+            if sizes.advance()
+            {
+                continue;
+            }
+            if left == ATTEMPTS
             {
                 return judge_unmeasured(&kind, most_sleeps);
             }
-            continue;
+            // The bound was measured, and passed each time.
+            break;
         }
         if longest <= PEER_BOUND_TICKS
         {
@@ -700,7 +707,7 @@ pub fn gives_way(ctx: &TestContext, kind: Kind) -> TestResult
     Err("delete_continued: a thread that outranks the deleter waited past the bound")
 }
 
-/// The verdict of [`gives_way`] when no attempt is left that could measure the
+/// The verdict of [`gives_way`] when no attempt is left and none measured the
 /// bound: whether the peer ran in the middle of a delete, in the one during which
 /// most of its sleeps ended, `sleeps`.
 fn judge_unmeasured(kind: &Kind, sleeps: u64) -> TestResult

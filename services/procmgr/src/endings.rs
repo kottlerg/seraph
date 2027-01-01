@@ -416,12 +416,12 @@ pub fn teardown_loop(ctx: &crate::ProcmgrCtx, ipc_buf: *mut u64) -> !
 }
 
 /// Wait for a teardown that may begin, and run it. `turn` is the thread's, which
-/// goes on from one teardown to the next, so that the calls of several in a row
-/// count together.
+/// goes on from one teardown to the next, and over a wait for one: whoever
+/// wakes the thread may have had the CPU ahead of every fair thread that waits.
 #[inline(never)]
 fn run_teardown(tables: &Tables, memmgr_ep: u64, ipc_buf: *mut u64, turn: &mut Turn)
 {
-    let (state, next) = await_teardown(tables, turn);
+    let (state, next) = await_teardown(tables);
     let badge = match next
     {
         Teardown::Process(entry) => tear_down(state, entry, memmgr_ep, ipc_buf, turn),
@@ -444,26 +444,18 @@ fn run_teardown(tables: &Tables, memmgr_ep: u64, ipc_buf: *mut u64, turn: &mut T
 }
 
 /// Wait for a teardown that may begin, and return it with the table lock
-/// still held from its take. A wait leaves the CPU, so `turn` begins again
-/// after it.
+/// still held from its take.
 #[inline(never)]
-fn await_teardown<'a>(tables: &'a Tables, turn: &mut Turn)
--> (MutexGuard<'a, TableState>, Teardown)
+fn await_teardown(tables: &Tables) -> (MutexGuard<'_, TableState>, Teardown)
 {
-    let mut waited = false;
     let mut state = tables.lock();
     loop
     {
-        if let Some(next) = state.table.next_teardown()
+        match state.table.next_teardown()
         {
-            if waited
-            {
-                *turn = Turn::begun(crate::now_ns());
-            }
-            return (state, next);
+            Some(next) => return (state, next),
+            None => state = tables.wait_teardowns(state),
         }
-        waited = true;
-        state = tables.wait_teardowns(state);
     }
 }
 

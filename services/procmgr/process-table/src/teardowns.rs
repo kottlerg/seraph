@@ -63,8 +63,12 @@ pub const SESSION_PLACES: usize = TEARDOWN_THREADS - 1;
 /// exports neither number: were one changed there, only that share would change.
 pub const TEARDOWN_TURN_NS: u64 = RELEASE_PRIORITY as u64 * 1_000_000;
 
-/// A teardown thread's turn: when it last left its CPU to the fair class, by a
-/// yield there or by its wait for a teardown.
+/// A teardown thread's turn: when it last yielded in the fair class, or started.
+/// Only a yield puts it behind every fair thread that is ready, so nothing else
+/// begins a turn: after a wait for a teardown the thread may run again before any
+/// of them, and a client that ends one process after another would else keep
+/// them waiting. A thread that waited for longer than a turn yields before the
+/// second call it makes.
 #[derive(Clone, Copy, Debug)]
 pub struct Turn
 {
@@ -82,7 +86,7 @@ impl Turn
 
     /// Whether the turn has lasted [`TEARDOWN_TURN_NS`] at `now_ns`. All the
     /// time since it began counts: the thread's own, memmgr's for its calls, and
-    /// that of any thread that ran meanwhile.
+    /// that of any thread that ran while it waited.
     #[must_use]
     pub const fn is_over(self, now_ns: u64) -> bool
     {

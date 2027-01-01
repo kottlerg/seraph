@@ -617,12 +617,13 @@ threads below procmgr wait as they do for the release of the kernel objects:
 - It goes down to `RELEASE_PRIORITY` before every one of these calls, so every ready service runs
   first. A call is never split, so a service waits for one call at most of each teardown thread at
   such calls on its CPU.
-- It yields there once its turn is over, 20 ms after it last yielded or waited for a teardown
+- It yields there once its turn is over, 20 ms after it last yielded
   (`process_table::teardowns::TEARDOWN_TURN_NS`): the slice of a fair thread of that level
   ([scheduler.md](../../core/kernel/docs/scheduler.md) § Time Slice Policy). All the time since then
-  counts, memmgr's calls and the threads that ran between them included. Every ready fair thread
-  then goes first, so one waits for a turn and the call that ends it, as for a fair thread of level
-  20, of each such thread.
+  counts, whatever the thread did in it: the turn goes on over a wait for the next teardown, since a
+  client that ends one process after another would else begin it again each time. Every ready fair
+  thread then goes first, so one waits for a turn and the call that ends it, as for a fair thread of
+  level 20, of each such thread.
 
 With no thread ready the next call follows at once. The call itself is made at `PROCMGR_PRIORITY`,
 so that its reply waits for no fair thread. A child whose create is refused never ran, so its record

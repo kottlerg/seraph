@@ -144,7 +144,7 @@ use super::memmgr::{await_deferred_at_least, recheck_deferred, settled_deferred_
 use super::node_handle::{expect, handle_of, node_usage, notification};
 use super::progress::Progress;
 use super::unmount::{
-    OWNERS, TREE, assert_copies_end, assert_copies_end_apart, await_sessiond_mount,
+    LARGE_TREE, OWNERS, TREE, assert_copies_end, assert_copies_end_apart, await_sessiond_mount,
     await_sessiond_unmount, data_drivers, derive_copies, derive_many, force_unmount_data,
     fund_copies, is_live, mount_data, new_data_driver, set_cwd_to_owners,
 };
@@ -1056,11 +1056,6 @@ impl Holding
         }
     }
 }
-
-/// Copies the large session of [`end_behind_a_tree_phase`] derives: at least 256
-/// calls of the revoke, several timer ticks of the reaper's time, so the phase's
-/// thread, which wakes on a tick, looks while they are ending.
-const LARGE_TREE: usize = 4 * TREE;
 
 /// Copies between two of the large session's that the phase reads.
 const LARGE_STEP: usize = 1024;

@@ -1909,7 +1909,7 @@ fn assert_withdrawal_shares_the_cpu(fixture: u64, copies: Vec<u64>)
                 ipc::devmgr_errors::SUCCESS,
                 "{phase}: FIXTURE_EXIT status"
             );
-            left_at_first_end(&copies, phase)
+            left_at_first_end(&copies, None, phase)
         })
         .unwrap_or_else(|e| panic!("{phase}: spawning the reading thread ({e})"))
         .join()

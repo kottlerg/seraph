@@ -19,26 +19,29 @@
 //! ([`charge_holder_main`]) that takes a grant charged to the phase's node,
 //! lends the phase a copy of it, from which the phase derives many more, and
 //! exits holding it, whose death ends every copy and returns the charge, and
-//! leaves the only CPU of a one-CPU machine to a fair thread between two of
-//! procmgr's calls to memmgr for it; and a child created with
+//! leaves the only CPU of a one-CPU machine to the threads below procmgr
+//! meanwhile; and a child created with
 //! `CREATE_NODE_HANDLE`, never started, whose own node the phase charges
 //! a grant to, whose destroy signals the phase and leaves the charge on the
 //! node until the phase releases it.
 
 use std::os::seraph::startup_info;
-use std::time::Duration;
+use std::os::seraph::thread::BuilderExt;
+use std::time::{Duration, Instant};
 
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 
 use crate::bootstrap::Caps;
 use crate::phases::budget;
+use crate::phases::destroy_share::MEASURE_LEVEL;
 use crate::phases::memmgr::refuses_by_table;
 use crate::phases::node_handle::{
     call, expect, handle_copy, handle_of, node_usage, notification, release_refused,
 };
 use crate::phases::progress::Progress;
 use crate::phases::unmount::{
-    TREE, assert_copies_end, assert_end_shared_the_cpu, derive_many, fund_copies, left_at_first_end,
+    LARGE_TREE, assert_copies_end, assert_end_shared_the_cpu, derive_many, fund_copies,
+    left_at_first_end,
 };
 use crate::runner::Phase;
 
@@ -71,12 +74,20 @@ const DONATED_MAX: u64 = 16;
 const FIRST_PAGES: u32 = 4;
 /// Pages of each other charged grant.
 const GRANT_PAGES: u32 = 2;
-/// Copies between two that the phase reads of the [`TREE`] it derives from the
-/// one the holder lends it: the most one `SYS_CAP_REVOKE` ends
-/// (core/kernel/docs/syscalls.md § `SYS_CAP_REVOKE`). A `PROCESS_DIED` call
-/// makes one that does not end memmgr's revoke, so the teardown goes on with it
-/// over as many calls as the phase reads copies.
-const LENT_STEP: usize = 256;
+/// Copies between two that the phase reads of the [`LARGE_TREE`] it derives from
+/// the one the holder lends it. A `PROCESS_DIED` call makes one revoke that the
+/// kernel cuts short, after at most 256 capabilities
+/// (core/kernel/docs/syscalls.md § `SYS_CAP_REVOKE`), so the teardown takes four
+/// calls for each copy read.
+const LENT_STEP: usize = 1024;
+/// The pause between two looks of the reading thread above the fair class: each
+/// timer tick, so that the child and procmgr's calls below it have the CPU.
+const LOOK_PAUSE: Duration = Duration::from_millis(1);
+/// How long the copies' end must have taken for the fair thread's count to be
+/// judged: ten of the turns after which procmgr's teardown thread yields
+/// (`process_table::teardowns::TEARDOWN_TURN_NS`, 20 ms). A shorter end may fit
+/// into one turn, and the fair class then waits for all of it, as it may.
+const TEN_TURNS: Duration = Duration::from_millis(200);
 /// The bits the phase registers for the donation-end event.
 const DONATION_END_BIT: u64 = 1 << 6;
 /// How long the phase waits for an event or for the holder's call. A test
@@ -412,8 +423,8 @@ fn released_keeps_the_charge(top: u64, sig: u64)
 /// A `charge-holder` child takes a grant charged to a sub-node of `top`
 /// through the charge-only handle the phase hands it, reports it with a copy
 /// lent to the phase, and exits holding it: the charge is on the node while the
-/// child lives, and the child's death ends every one of the [`TREE`] the phase
-/// derived from its copy and returns the charge.
+/// child lives, and the child's death ends every one of the [`LARGE_TREE`] the
+/// phase derived from its copy and returns the charge.
 fn holder_death(top: u64, query: u64)
 {
     let what = "the charge-holder child";
@@ -474,23 +485,38 @@ fn holder_death(top: u64, query: u64)
 
 /// Answer the report of the `charge-holder` child `what`, whose process and
 /// thread `process` and `thread` name and which waits for the answer to exit,
-/// once [`TREE`] copies are derived from `lent`, its copy of its grant; then
-/// assert that it exited as it should, and that every copy ended with it.
+/// once [`LARGE_TREE`] copies are derived from `lent`, its copy of its grant;
+/// then assert that it exited as it should, and that every copy ended with it.
 ///
-/// A thread at svctest's own level, in the fair class as the child is, reads the
-/// copies from before the child exits. On one CPU it runs once the exit has begun
-/// only when procmgr and memmgr let a fair thread, so a teardown whose calls
-/// follow each other at their levels has ended every copy before the thread sees
-/// the first gone ([`assert_end_shared_the_cpu`]).
+/// Two threads read the copies from before the child exits, each counting what is
+/// left when it sees the first gone ([`assert_end_shared_the_cpu`]). On one CPU
+/// each runs once the teardown has begun only when procmgr and memmgr let a thread
+/// of its level. So a teardown whose calls follow each other at their levels has
+/// ended every copy by then, whatever the host does:
+///
+/// - One at [`MEASURE_LEVEL`], above the fair class, looks on each timer tick, and
+///   goes ahead of the call after it.
+/// - One at svctest's own level, in the fair class, looks without a pause. It
+///   waits for the teardown's turn, so its count is judged only where the end
+///   took [`TEN_TURNS`].
 #[inline(never)]
 fn end_holder(process: u64, thread: u64, lent: u64, what: &'static str)
 {
-    fund_copies(TREE, what);
-    let mut copies = derive_many(lent, syscall::RIGHTS_MEM_MAP, TREE, what);
+    fund_copies(LARGE_TREE, what);
+    let mut copies = derive_many(lent, syscall::RIGHTS_MEM_MAP, LARGE_TREE, what);
     let sample: Vec<u64> = copies.iter().copied().step_by(LENT_STEP).collect();
     let read = sample.len();
     copies.push(lent);
-    let reader = std::thread::spawn(move || left_at_first_end(&sample, what));
+    let looked = sample.clone();
+    let above = std::thread::Builder::new()
+        .spawn_at_priority(MEASURE_LEVEL, move || {
+            let standing = left_at_first_end(&looked, Some(LOOK_PAUSE), what);
+            let begun = Instant::now();
+            assert_copies_end(&looked, what);
+            (standing, begun.elapsed())
+        })
+        .unwrap_or_else(|e| panic!("{what}: spawning the reading thread ({e})"));
+    let fair = std::thread::spawn(move || left_at_first_end(&sample, None, what));
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
     unsafe { ipc::ipc_reply(&IpcMessage::new(memmgr_errors::SUCCESS), ipc_buf) }
@@ -504,10 +530,22 @@ fn end_holder(process: u64, thread: u64, lent: u64, what: &'static str)
          {HOLDER_NO_HANDLE}=no handle in the reply, {HOLDER_REFUSED}=the charged grant refused, \
          {HOLDER_REPORT_FAILED}=the copy or the report failed, a fault reason=the child was killed"
     );
-    let standing = reader
+    let (standing, took) = above
         .join()
         .unwrap_or_else(|_| panic!("{what}: the reading thread panicked"));
+    let fair_standing = fair
+        .join()
+        .unwrap_or_else(|_| panic!("{what}: the fair reading thread panicked"));
+    std::os::seraph::log!(
+        "{what}: its copies ended {} us after the first was seen gone; a fair thread saw \
+         {fair_standing} of {read} left",
+        took.as_micros()
+    );
     assert_end_shared_the_cpu(standing, read, "procmgr", what);
+    if took >= TEN_TURNS
+    {
+        assert_end_shared_the_cpu(fair_standing, read, "the strict-priority class", what);
+    }
     assert_copies_end(&copies, what);
 }
 

@@ -271,6 +271,11 @@ pub(super) fn derive_many(cap: u64, rights: u64, count: usize, phase: &str) -> V
 /// server's makes one.
 pub(super) const TREE: usize = 16_384;
 
+/// Copies a phase derives whose thread, which wakes on a timer tick, looks while
+/// they are ending: at least 256 calls of the revoke, several ticks of the time
+/// of whatever ends them.
+pub(super) const LARGE_TREE: usize = 4 * TREE;
+
 /// Slots a phase that derives [`TREE`] copies takes beside them.
 const CSPACE_MARGIN: u64 = 64;
 
@@ -358,11 +363,13 @@ pub(super) fn assert_copies_end_apart<T: 'static>(
 /// bound.
 const FIRST_END_WAIT: Duration = Duration::from_secs(60);
 
-/// Read `copies` without a pause until one has ended, and return how many
-/// stand then. The calling thread never blocks, so on a machine of one CPU it
-/// reads the first end as soon as whatever ends them lets a thread of its level
-/// run.
-pub(super) fn left_at_first_end(copies: &[u64], phase: &str) -> usize
+/// Read `copies` until one has ended, and return how many stand then. Between
+/// two reads the calling thread sleeps for `pause`. With none it never blocks, so
+/// on a machine of one CPU it reads the first end as soon as whatever ends them
+/// lets a thread of its level run; but it then keeps the levels below its own
+/// from that CPU, so a thread above the fair class that waits for one of these
+/// pauses.
+pub(super) fn left_at_first_end(copies: &[u64], pause: Option<Duration>, phase: &str) -> usize
 {
     let left = || copies.iter().filter(|&&copy| is_live(copy)).count();
     let begun = Instant::now();
@@ -378,6 +385,10 @@ pub(super) fn left_at_first_end(copies: &[u64], phase: &str) -> usize
             begun.elapsed() < FIRST_END_WAIT,
             "{phase}: no copy ended in {FIRST_END_WAIT:?}"
         );
+        if let Some(pause) = pause
+        {
+            std::thread::sleep(pause);
+        }
     }
 }
 

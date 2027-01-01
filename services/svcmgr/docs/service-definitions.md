@@ -70,7 +70,7 @@ seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount v
 | `seed` | no | Space-separated discovery-registry names, resolved positionally (cap[i] = i-th name; cap[i+1] for a `provides` service). Any number of names; slots past one bootstrap round's `MSG_CAP_SLOTS_MAX` (4) caps ride in further rounds; see [`seed`](#seed). |
 | `provides` | no | Space-separated entries, each a name alone or `name:<kind>[+<right>]...[:grant]`. svcmgr creates this service's endpoint, serves its RECV as bootstrap `cap[0]`, and publishes one badged SEND per entry into the discovery registry; an entry whose right the provider serves on its shutdown endpoint (sessiond's `shutdown`) has svcmgr create that endpoint too and serve its RECV in the last bootstrap slot. See [`provides`](#provides). |
 | `log_sink` | no | `yes` or `no` (default `no`). Marks the service as the system log sink (real-logd); svcmgr mints its bootstrap round from the reserved log-sink sources init endows. Mutually exclusive with `seed` and `provides`. See [`log_sink`](#log_sink). |
-| `shutdown_actuator` | no | One name of this recipe's `provides` list, of the client kind carrying a right (not `:grant`). Declares the service the system's shutdown actuator: svcmgr calls the shutdown request through that name when a `critical = yes` service is permanently down, and serves it a receive-only derivation of the core-death queue in the bootstrap slot after its `seed` caps and its authority slots. Needs `restart` other than `never`, and `reserve = yes`. See [`shutdown_actuator`](#shutdown_actuator). |
+| `shutdown_actuator` | no | One name of this recipe's `provides` list, of the client kind carrying the right that admits the shutdown request (not `:grant`). Declares the service the system's shutdown actuator: svcmgr calls the shutdown request through that name when a `critical = yes` service is permanently down, and serves it a receive-only derivation of the core-death queue in the bootstrap slot after its `seed` caps and its authority slots. Needs `restart` other than `never`, and `reserve = yes`. See [`shutdown_actuator`](#shutdown_actuator). |
 | `debug_authority` | no | `yes` or `no` (default `no`). Endows the service with procmgr's debug authority, a `DEBUG_AUTHORITY` `SEND\|GRANT` on procmgr, in the bootstrap slot after its `seed` caps. Mutually exclusive with `log_sink`. See [`debug_authority`](#debug_authority). |
 | `stop_authority` | no | `yes` or `no` (default `no`). Endows the service with svcmgr's stop authority, a stop-kind SEND (`stop_labels::STOP_BADGE`) on svcmgr's stop endpoint, in the bootstrap slot after its `seed` caps and its debug-authority slot. Mutually exclusive with `log_sink`. See [`stop_authority`](#stop_authority). |
 | `entropy_authority` | no | `yes` or `no` (default `no`). Endows the service with the kernel's entropy-contribution authority, an `EntropyControl` capability carrying `Contribute`, in the bootstrap slot after its `seed` caps and its debug- and stop-authority slots. One service holds it: the first recipe in launch order that sets it. Mutually exclusive with `log_sink`. A core role. See [`entropy_authority`](#entropy_authority). |
@@ -354,8 +354,8 @@ and rights of the provider's endpoint, which reads its badges in the kind and ri
 | `<kind>[+<right>]...[:grant]` | the kind and rights over identity `1` (`PROVIDED_IDENTITY`) | A kind and rights, each by the name the provider's row of svc-defs `PROVIDERS` gives it. `:grant` publishes the SEND with `GRANT`, so each recipe seeding the name receives `SEND\|GRANT`. e.g. `pwrmgr.shutdown:client+shutdown`, `sessiond.operator:client+operator+remote:grant`. |
 
 `PROVIDERS` has a row for acpid (`client`, right `power`), crashd (`client`, right `live-core`),
-pwrmgr (`client`, right `shutdown`), sessiond (`client`, rights `operator`, `shutdown`, `console`
-and `remote`), and stopsrc, swapd and timed (`client`, no named right).
+pwrmgr (`client`, rights `shutdown` and `suspend`), sessiond (`client`, rights `operator`,
+`shutdown`, `console` and `remote`), and stopsrc, swapd and timed (`client`, no named right).
 `<name>:client` mints badge `1`: the client kind, no rights, identity `1`, on which no label that
 needs a right is served. The parser refuses an entry that names a number (a raw bit position), the
 stop kind (`stop`, which svcmgr alone mints), a kind or right the provider does not define (a
@@ -458,20 +458,22 @@ log_sink  = yes
 
 `shutdown_actuator = <name>` declares the service the system's shutdown actuator, the one service
 that powers the platform off. `<name>` is one entry of the recipe's own [`provides`](#provides)
-list, of the client kind carrying a right (`provides::actuates`) and without `:grant`. When a
+list, of the client kind carrying the right that admits the shutdown request on the service's
+endpoint (`provides::actuates`; the provider's row of svc-defs `PROVIDERS` names it, and only
+pwrmgr's has one, `shutdown`) and without `:grant`. When a
 `critical = yes` service is permanently down, svcmgr derives a SEND stamped with that entry's
 badge, which carries the right the actuator's gate tests, from the actuator's own service
 endpoint, and calls
 [`pwrmgr_labels::SHUTDOWN`](../../../shared/ipc/src/pwrmgr_labels.rs), the request label the
 actuator serves, through it. It does not resolve `<name>` from the discovery registry, which keeps a
 name's first publisher: the registry's entry for `<name>` may be another service's endpoint, or,
-when the recipe also lists `<name>:client` first, the SEND that carries no right. svcmgr knows the
-actuator only by this key; its code names no service.
+when the recipe also lists `<name>:client` first, the SEND that carries no right. svcmgr picks the
+actuator only by this key.
 
 The actuator is restarted, and it is a reserve service, since a wake from a system sleep runs
 through it ([`reserve`](#reserve)): the parser rejects the key on a `restart = never` recipe, on one
 without `reserve = yes`, a name that is not one of the recipe's `provides` entries, an entry not of
-the client kind or carrying no right, a `:grant` entry, a value of more than one name, and a
+the client kind or not carrying that right, a `:grant` entry, a value of more than one name, and a
 repeated key. Only the first recipe that declares the key, in reconciliation's launch order, is the
 actuator; svcmgr logs each later one (`second shutdown_actuator ignored: <service>`) and launches it
 as an ordinary service. An actuator whose entry holds no service endpoint (one init spawned, which

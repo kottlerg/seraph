@@ -73,6 +73,7 @@ use logd_codec::settings::{
     SinkKind, SinkSettings,
 };
 use logd_codec::sink::SINK_STALL_MS;
+use logd_codec::wall::WallClock;
 use std::os::seraph::startup_info;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -160,7 +161,7 @@ struct BootCaps
     /// writing its lines itself.
     kernel_log: u64,
     /// The SEND of the `timed` publication, through which logd reads the
-    /// wall clock ([`read_wall_clock`]). Zero leaves the boot wall
+    /// wall clock ([`keep_wall_clock`]). Zero leaves the wall
     /// offset unknown.
     timed: u64,
     /// A signal-only Notification svcmgr waits on, which logd signals at each
@@ -3074,21 +3075,33 @@ fn start_kernel_reader(cap: u64) -> u64
     ntf
 }
 
-/// The boot wall offset (`services/logd/docs/sinks.md` § Wall time): the
-/// wall time, microseconds since 1970-01-01T00:00:00Z, less the uptime of
-/// the same instant; `u64::MAX` while it is not known. Set once, by
-/// [`read_wall_clock`].
-static WALL_OFFSET: AtomicU64 = AtomicU64::new(u64::MAX);
+/// What logd knows of the wall clock (`services/logd/docs/sinks.md` § Wall
+/// time). Its lock is a leaf, held for no call.
+static WALL_CLOCK: Mutex<WallClock> = Mutex::new(WallClock::new());
 
-/// The wall time of uptime `us`, `None` while the boot wall offset is not
+/// Signalled when a wake is first noted, which voids the offset that
+/// [`keep_wall_clock`] last read.
+static WOKE: Condvar = Condvar::new();
+
+/// The uptime at which the machine last woke, microseconds, 0 for never.
+fn woke_at_us() -> u64
+{
+    syscall::system_info(syscall_abi::SystemInfoType::WokeAtUs as u64).unwrap_or(0)
+}
+
+/// The wall time of uptime `us`, `None` while the offset of its time is not
 /// known.
 fn wall_of(us: u64) -> Option<u64>
 {
-    let offset = WALL_OFFSET.load(Ordering::Acquire);
-    (offset != u64::MAX).then(|| offset.saturating_add(us))
+    let mut clock = WALL_CLOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    if clock.note_wake(woke_at_us())
+    {
+        WOKE.notify_one();
+    }
+    clock.wall_of(us)
 }
 
-/// Start the thread that reads the wall clock ([`read_wall_clock`])
+/// Start the thread that reads the wall clock ([`keep_wall_clock`])
 /// through `timed`, the SEND of the `timed` publication. With no cap, or
 /// when the thread cannot be had, the offset stays unknown and the sinks
 /// show uptime.
@@ -3098,11 +3111,29 @@ fn start_wall_clock_reader(timed: u64)
     {
         return;
     }
-    let spawned = std::thread::Builder::new().spawn(move || read_wall_clock(timed));
+    let spawned = std::thread::Builder::new().spawn(move || keep_wall_clock(timed));
     if spawned.is_err()
     {
         let _ = syscall::cap_delete(timed);
         retain_own(LEVEL_WARN, b"wall clock reader spawn failed");
+    }
+}
+
+/// Read the wall clock through `timed` ([`read_wall_clock`]), and again after
+/// each sleep of the machine, once a sink has a line to show. Its own thread:
+/// timed's log calls are served by the owner thread, which waits on no call of
+/// logd's, so the calls cannot deadlock (`services/logd/docs/sinks.md` § Wall
+/// time).
+fn keep_wall_clock(timed: u64) -> !
+{
+    loop
+    {
+        let read = read_wall_clock(timed);
+        let clock = WALL_CLOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(
+            WOKE.wait_while(clock, |clock| clock.woke() <= read)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
     }
 }
 
@@ -3113,58 +3144,67 @@ const WALL_CLOCK_RETRIES: u32 = 10;
 const WALL_CLOCK_RETRY_PAUSE: Duration = Duration::from_secs(60);
 
 /// Read the wall clock through `timed` (`timed_labels::GET_WALL_TIME`,
-/// with no bound), store the boot wall offset, and retain the notice that
+/// with no bound), store the wall offset, and retain the notice that
 /// names the wall time and its uptime; `WALL_CLOCK_UNAVAILABLE` leaves the
 /// offset unknown, is retained at notice the first time, and is asked again
-/// at most [`WALL_CLOCK_RETRIES`] times. Its own thread: timed's log
-/// calls are served by the owner thread, which waits on no call of logd's,
-/// so the call cannot deadlock (`services/logd/docs/sinks.md` § Wall time).
-fn read_wall_clock(timed: u64)
+/// at most [`WALL_CLOCK_RETRIES`] times. Returns the last wake the answer
+/// counts, an uptime, 0 for none.
+fn read_wall_clock(timed: u64) -> u64
 {
     let ipc_buf = emit_ipc_buf();
     let msg = IpcMessage::new(ipc::timed_labels::GET_WALL_TIME);
+    let mut buf = SerialFmt::new();
     let mut retries = 0;
-    let (reply, uptime) = loop
+    loop
     {
+        let woke = woke_at_us();
+        let asked = elapsed_us();
         // SAFETY: ipc_buf is this thread's registered IPC buffer.
         let reply = capless(unsafe { ipc::ipc_call(timed, &msg, ipc_buf) });
-        let uptime = elapsed_us();
-        let absent =
-            matches!(&reply, Ok(r) if r.label == ipc::timed_errors::WALL_CLOCK_UNAVAILABLE);
-        if !absent || retries == WALL_CLOCK_RETRIES
+        match reply
         {
-            break (reply, uptime);
-        }
-        if retries == 0
-        {
-            retain_own(LEVEL_NOTICE, b"wall clock unavailable");
-        }
-        retries = retries.saturating_add(1);
-        std::thread::sleep(WALL_CLOCK_RETRY_PAUSE);
-    };
-    let _ = syscall::cap_delete(timed);
-    let mut buf = SerialFmt::new();
-    match reply
-    {
-        Ok(reply) if reply.label == ipc::timed_errors::SUCCESS =>
-        {
-            let wall = reply.word(0);
-            WALL_OFFSET.store(wall.saturating_sub(uptime), Ordering::Release);
-            let text = logd_codec::wall::wall_clock_text(wall, uptime);
-            retain_own(LEVEL_NOTICE, text.as_str().as_bytes());
-        }
-        // Retained at the first such answer.
-        Ok(reply) if reply.label == ipc::timed_errors::WALL_CLOCK_UNAVAILABLE =>
-        {}
-        Ok(reply) =>
-        {
-            let _ = write!(buf, "wall clock query failed err={:#x}", reply.label);
-            retain_own(LEVEL_WARN, buf.as_str().as_bytes());
-        }
-        Err(e) =>
-        {
-            let _ = write!(buf, "wall clock query failed err={e:#x}");
-            retain_own(LEVEL_WARN, buf.as_str().as_bytes());
+            Ok(reply) if reply.label == ipc::timed_errors::SUCCESS =>
+            {
+                let (wall, uptime) = (reply.word(0), elapsed_us());
+                let woke = woke_at_us();
+                let learnt = WALL_CLOCK
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .learn(asked, wall, uptime, woke);
+                // The machine slept since the question.
+                if !learnt
+                {
+                    continue;
+                }
+                let text = logd_codec::wall::wall_clock_text(wall, uptime);
+                retain_own(LEVEL_NOTICE, text.as_str().as_bytes());
+                return woke;
+            }
+            Ok(reply) if reply.label == ipc::timed_errors::WALL_CLOCK_UNAVAILABLE =>
+            {
+                if retries == 0
+                {
+                    retain_own(LEVEL_NOTICE, b"wall clock unavailable");
+                }
+                if retries == WALL_CLOCK_RETRIES
+                {
+                    return woke;
+                }
+                retries = retries.saturating_add(1);
+                std::thread::sleep(WALL_CLOCK_RETRY_PAUSE);
+            }
+            Ok(reply) =>
+            {
+                let _ = write!(buf, "wall clock query failed err={:#x}", reply.label);
+                retain_own(LEVEL_WARN, buf.as_str().as_bytes());
+                return woke;
+            }
+            Err(e) =>
+            {
+                let _ = write!(buf, "wall clock query failed err={e:#x}");
+                retain_own(LEVEL_WARN, buf.as_str().as_bytes());
+                return woke;
+            }
         }
     }
 }

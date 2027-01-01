@@ -3,9 +3,10 @@
 
 // services/logd/codec/src/wall.rs
 
-//! Wall time: an RFC 3339 UTC time from microseconds since the Unix epoch,
-//! as a sink shows an entry's wall time and logd's notice of the wall clock
-//! states it ([sinks.md](../../docs/sinks.md) § Wall time).
+//! Wall time: the wall time of an entry's uptime over the boot's sleeps
+//! ([`WallClock`]), and an RFC 3339 UTC time from microseconds since the Unix
+//! epoch, as a sink shows it and logd's notice of the wall clock states it
+//! ([sinks.md](../../docs/sinks.md) § Wall time).
 
 use core::fmt::Write;
 
@@ -141,10 +142,199 @@ pub fn wall_clock_text(wall_us: u64, uptime_us: u64) -> BoundedStr<64>
     text
 }
 
+/// The stretches between two sleeps whose offset a [`WallClock`] keeps.
+const SPANS: usize = 8;
+
+/// A stretch of uptime the machine did not sleep in, and its wall offset: the
+/// wall time less the uptime of the same instant, microseconds.
+#[derive(Clone, Copy, Debug)]
+struct Span
+{
+    from: u64,
+    /// The uptime of the sleep that ended it, `u64::MAX` while none has.
+    until: u64,
+    offset: u64,
+}
+
+impl Span
+{
+    /// One that holds no uptime.
+    const NONE: Self = Self {
+        from: 0,
+        until: 0,
+        offset: 0,
+    };
+}
+
+/// What a sink knows of the wall clock. The uptime stands while the machine
+/// sleeps (docs/power-management.md § The Monotonic Clock), so each sleep starts
+/// a stretch of uptime with an offset of its own, which has to be read from
+/// timed: until it is, the uptimes of that stretch have no wall time, and those
+/// before the sleep keep theirs.
+#[derive(Clone, Copy, Debug)]
+pub struct WallClock
+{
+    /// The latest stretches whose offset is known, the newest last.
+    spans: [Span; SPANS],
+    /// The uptime of the last wake noted, 0 for none.
+    woke: u64,
+}
+
+impl WallClock
+{
+    /// A clock no time is known of.
+    #[must_use]
+    pub const fn new() -> Self
+    {
+        Self {
+            spans: [Span::NONE; SPANS],
+            woke: 0,
+        }
+    }
+
+    /// Note that the last wake was at the uptime `woke`, 0 for none
+    /// (`SystemInfoType::WokeAtUs`): whether it is one not noted before, from which
+    /// on no wall time is known.
+    ///
+    /// The caller notes it before it takes the wall time of an entry. A wake
+    /// followed by another before any was noted goes unseen, and the entries
+    /// between the two keep the offset from before the first.
+    pub fn note_wake(&mut self, woke: u64) -> bool
+    {
+        if woke <= self.woke
+        {
+            return false;
+        }
+        self.woke = woke;
+        let [.., last] = &mut self.spans;
+        last.until = last.until.min(woke);
+        true
+    }
+
+    /// The uptime of the last wake noted, 0 for none.
+    #[must_use]
+    pub const fn woke(&self) -> u64
+    {
+        self.woke
+    }
+
+    /// Take timed's answer, the wall time `wall` at the uptime `uptime`, for the
+    /// stretch since the last wake, `woke`. `false`, and nothing taken, when that
+    /// wake came after the question was asked, at the uptime `asked`: the answer
+    /// and `uptime` can then lie on two sides of a sleep, and timed has to be asked
+    /// again.
+    pub fn learn(&mut self, asked: u64, wall: u64, uptime: u64, woke: u64) -> bool
+    {
+        self.note_wake(woke);
+        if self.woke != 0 && self.woke >= asked
+        {
+            return false;
+        }
+        let [.., last] = &self.spans;
+        if last.until != u64::MAX
+        {
+            self.spans.rotate_left(1);
+        }
+        let [.., last] = &mut self.spans;
+        *last = Span {
+            from: self.woke,
+            until: u64::MAX,
+            offset: wall.saturating_sub(uptime),
+        };
+        true
+    }
+
+    /// The wall time of the uptime `us`, `None` when the offset of its stretch is
+    /// not known, or no longer kept.
+    #[must_use]
+    pub fn wall_of(&self, us: u64) -> Option<u64>
+    {
+        self.spans
+            .iter()
+            .find(|span| (span.from..span.until).contains(&us))
+            .map(|span| span.offset.saturating_add(us))
+    }
+}
+
+impl Default for WallClock
+{
+    fn default() -> Self
+    {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
     use super::*;
+
+    // Defect caught: an entry from after a sleep dated by the offset before it, which
+    // is short by the time asleep, or one from before it that loses its time, or
+    // takes the new one.
+    #[test]
+    fn each_side_of_a_sleep_keeps_its_own_offset()
+    {
+        let mut clock = WallClock::new();
+        assert_eq!(clock.wall_of(5), None);
+        assert!(clock.learn(10, 1_010, 11, 0));
+        // The entries from before the answer are of the same stretch.
+        assert_eq!(clock.wall_of(0), Some(999));
+        assert_eq!(clock.wall_of(50), Some(1_049));
+
+        assert!(clock.note_wake(60));
+        assert!(!clock.note_wake(60), "noted already");
+        assert_eq!(clock.wall_of(59), Some(1_058));
+        assert_eq!(clock.wall_of(60), None);
+        assert!(clock.learn(70, 9_070, 70, 60));
+        assert_eq!(clock.wall_of(59), Some(1_058));
+        assert_eq!(clock.wall_of(60), Some(9_060));
+    }
+
+    // Defect caught: an offset taken from an answer on one side of a sleep and an
+    // uptime on the other.
+    #[test]
+    fn an_answer_a_sleep_came_after_the_question_of_is_refused()
+    {
+        let mut clock = WallClock::new();
+        assert!(!clock.learn(10, 1_010, 12, 11));
+        assert_eq!((clock.wall_of(12), clock.woke()), (None, 11));
+        assert!(clock.learn(13, 2_013, 13, 11));
+        assert_eq!(clock.wall_of(12), Some(2_012));
+        assert_eq!(
+            clock.wall_of(5),
+            None,
+            "before a sleep no answer was had for"
+        );
+    }
+
+    // Defect caught: an old stretch's offset left in place for the uptimes of a newer
+    // one once more sleeps were made than stretches are kept.
+    #[test]
+    fn the_oldest_stretch_goes_first()
+    {
+        let mut clock = WallClock::new();
+        let last = u64::try_from(SPANS).unwrap();
+        for sleep in 0..=last
+        {
+            let woke = sleep * 100;
+            assert!(clock.learn(woke + 1, woke * 10, woke, woke));
+        }
+        assert_eq!(clock.wall_of(50), None);
+        assert_eq!(clock.wall_of(150), Some(1_050));
+        assert_eq!(clock.wall_of(last * 100), Some(last * 1_000));
+    }
+
+    // Defect caught: a second answer in one stretch that takes a second place, and
+    // leaves the first to date its entries.
+    #[test]
+    fn a_later_answer_replaces_the_one_of_its_stretch()
+    {
+        let mut clock = WallClock::new();
+        assert!(clock.learn(1, 100, 1, 0));
+        assert!(clock.learn(2, 202, 2, 0));
+        assert_eq!(clock.wall_of(3), Some(203));
+    }
 
     fn rfc3339(wall_us: u64, precision: Precision) -> Option<String>
     {

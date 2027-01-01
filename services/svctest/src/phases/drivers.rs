@@ -606,14 +606,8 @@ fn hwrng_restart_phase(caps: &Caps)
             panic!("drivers hwrng restart: devmgr has not withdrawn the killed driver: {why}")
         });
 
-    // devmgr posts the restart in the hold that ends its count of the dead
-    // driver's withdrawal, so this query waits for the restart's settle.
     let next = ordinal.saturating_add(1);
-    // SAFETY: as above.
-    let driver =
-        unsafe { ipc::query_device(caps.hwrng_class, next, ipc_buf) }.unwrap_or_else(|e| {
-            panic!("drivers hwrng restart: no driver restarted at ordinal {next} ({e:?})")
-        });
+    let driver = super::devmgr::await_restarted(caps.hwrng_class, next, "drivers hwrng restart");
     let restarted = super::crash::badge_named(caps.debug_authority, HWRNG_NAME)
         .expect("drivers hwrng restart: LIST_PROCESSES lists no restarted entropy driver");
     assert_ne!(

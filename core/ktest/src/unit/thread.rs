@@ -96,7 +96,8 @@ const BALANCE_MAX_SPINNERS: usize = 8;
 /// Bound, in 4 ms sleeps, on `load_balancer_redistributes_skewed`'s wait for
 /// the balancer to move a spinner off CPU 0. Applied through
 /// [`crate::scaled_bound`], which stretches it past [`crate::UNSCALED_CPUS`]
-/// CPUs, where an idle CPU's balancer tick waits for a host core.
+/// CPUs, where CPU 0's tick, which makes the idle push, and the idle CPU that
+/// is to run the pushed spinner each wait for a host core.
 const BALANCE_CONVERGE_POLLS: u64 = 250;
 
 /// Per-spinner observed CPU index. Indexed by spinner id (0..N). Used by
@@ -1633,9 +1634,9 @@ fn balance_teardown(
 /// Spawns N = min(`cpu_count`, `BALANCE_MAX_SPINNERS`) spinners with hard
 /// affinity to CPU 0 (forcing them onto CPU 0's run queue), then relaxes
 /// affinity to `AFFINITY_ANY`.
-/// After a few ticks the balancer pulls work into the under-loaded CPUs,
-/// so at least two distinct CPUs should be observed across the
-/// `BALANCE_OBSERVED_CPU` array.
+/// After a few ticks CPU 0's idle push has moved queued spinners to idle CPUs
+/// (core/kernel/docs/scheduler.md § Load Balancing), so at least two distinct
+/// CPUs should be observed across the `BALANCE_OBSERVED_CPU` array.
 ///
 /// Requires SMP; skips otherwise.
 pub fn load_balancer_redistributes_skewed(ctx: &TestContext) -> TestResult

@@ -31,14 +31,16 @@
 //!
 //! The serial driver is withdrawn from the first steps to the phase's end, so
 //! no line reaches the console meanwhile: logd holds them and writes them when
-//! the driver is back. That holds for a failure in between too, since devmgr
-//! ends the phase of an owner that sends no step for
-//! `devmgr_labels::STEP_TIMEOUT_MS`.
+//! the driver is back. A panic shuts the machine down before that, its message
+//! unwritten, so the phase asserts nothing until the drivers withdrawn serve
+//! again, and [`FileLoad`] keeps its failure until then. After a step devmgr
+//! refused, the phase aborts and waits for them ([`await_back`]) before it
+//! fails.
 
 use std::cell::RefCell;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -275,6 +277,19 @@ pub(super) fn kept(before: &Before) -> bool
     false
 }
 
+/// Wait until a driver of the class of each of `before` is served, after a phase
+/// that devmgr may have refused: it starts again each one it withdrew, and the
+/// others serve on. The serial driver is the first, so a failure from there on
+/// reaches the console.
+pub(super) fn await_back(before: &[Before])
+{
+    for &Before { class, what, .. } in before
+    {
+        let (_, cap) = live(class, what);
+        let _ = syscall::cap_delete(cap);
+    }
+}
+
 /// Assert that the RTC driver logged, after the entry `since` of logd's
 /// history, that it set `alarm` and then what became of it, waited for while the
 /// system makes progress.
@@ -325,11 +340,15 @@ fn load_byte(round: u64, at: usize) -> u8
 /// requests under way: each round writes a file of [`LOAD_BYTES`] bytes on
 /// `/data`, syncs it, reads it back, and reads a part of a file of the root
 /// filesystem. Any error, and any byte that is not what it wrote or what the
-/// root's file held before, fails the run.
+/// root's file held before, ends the thread, which keeps the failure for
+/// [`Self::await_round`] and [`Self::stop`]: a panic of its own would end svctest
+/// with the serial driver withdrawn and nothing to print it. So both are called
+/// only while that driver serves.
 pub(super) struct FileLoad
 {
     rounds: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
+    failure: Arc<Mutex<Option<String>>>,
     thread: JoinHandle<()>,
 }
 
@@ -339,43 +358,57 @@ impl FileLoad
     {
         let rounds = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
+        let failure = Arc::new(Mutex::new(None));
         let thread = std::thread::spawn({
             let (rounds, stop) = (Arc::clone(&rounds), Arc::clone(&stop));
+            let failure = Arc::clone(&failure);
             move || {
-                let root = std::fs::read(ROOT_FILE)
-                    .unwrap_or_else(|e| panic!("{PHASE}: reading {ROOT_FILE}: {e}"));
-                assert!(!root.is_empty(), "{PHASE}: {ROOT_FILE} is empty");
-                while !stop.load(Ordering::Acquire)
+                if let Err(why) = Self::run(&rounds, &stop)
                 {
-                    Self::round(rounds.load(Ordering::Relaxed), &root);
-                    rounds.fetch_add(1, Ordering::Release);
+                    *failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
                 }
-                std::fs::remove_file(LOAD_FILE)
-                    .unwrap_or_else(|e| panic!("{PHASE}: removing {LOAD_FILE}: {e}"));
             }
         });
         Self {
             rounds,
             stop,
+            failure,
             thread,
         }
     }
 
-    fn round(round: u64, root: &[u8])
+    /// The thread: round after round until `stop` is set, each counted in
+    /// `rounds`; what failed, when something did.
+    fn run(rounds: &AtomicU64, stop: &AtomicBool) -> Result<(), String>
+    {
+        let root = std::fs::read(ROOT_FILE).map_err(|e| format!("reading {ROOT_FILE}: {e}"))?;
+        if root.is_empty()
+        {
+            return Err(format!("{ROOT_FILE} is empty"));
+        }
+        while !stop.load(Ordering::Acquire)
+        {
+            let round = rounds.load(Ordering::Relaxed);
+            Self::round(round, &root).map_err(|why| format!("round {round}: {why}"))?;
+            rounds.fetch_add(1, Ordering::Release);
+        }
+        std::fs::remove_file(LOAD_FILE).map_err(|e| format!("removing {LOAD_FILE}: {e}"))
+    }
+
+    fn round(round: u64, root: &[u8]) -> Result<(), String>
     {
         let written: Vec<u8> = (0..LOAD_BYTES).map(|at| load_byte(round, at)).collect();
-        let mut file = std::fs::File::create(LOAD_FILE)
-            .unwrap_or_else(|e| panic!("{PHASE}: round {round}: creating {LOAD_FILE}: {e}"));
+        let mut file =
+            std::fs::File::create(LOAD_FILE).map_err(|e| format!("creating {LOAD_FILE}: {e}"))?;
         file.write_all(&written)
             .and_then(|()| file.sync_all())
-            .unwrap_or_else(|e| panic!("{PHASE}: round {round}: writing {LOAD_FILE}: {e}"));
+            .map_err(|e| format!("writing {LOAD_FILE}: {e}"))?;
         drop(file);
-        let read = std::fs::read(LOAD_FILE)
-            .unwrap_or_else(|e| panic!("{PHASE}: round {round}: reading {LOAD_FILE}: {e}"));
-        assert!(
-            read == written,
-            "{PHASE}: round {round}: {LOAD_FILE} changed"
-        );
+        let read = std::fs::read(LOAD_FILE).map_err(|e| format!("reading {LOAD_FILE}: {e}"))?;
+        if read != written
+        {
+            return Err(format!("{LOAD_FILE} changed"));
+        }
 
         let parts = root.len().div_ceil(LOAD_BYTES);
         let part = usize::try_from(round)
@@ -393,12 +426,25 @@ impl FileLoad
                 file.seek(SeekFrom::Start(offset))?;
                 file.read_exact(&mut got)
             })
-            .unwrap_or_else(|e| panic!("{PHASE}: round {round}: reading {ROOT_FILE}: {e}"));
-        assert!(got == want, "{PHASE}: round {round}: {ROOT_FILE} changed");
+            .map_err(|e| format!("reading {ROOT_FILE}: {e}"))?;
+        if got != want
+        {
+            return Err(format!("{ROOT_FILE} changed"));
+        }
+        Ok(())
+    }
+
+    /// Why the thread ended, when something failed in it.
+    fn failed(&self) -> Option<String>
+    {
+        self.failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Wait until a whole round that began after this call is done, each round's
-    /// end being a step of the wait.
+    /// end being a step of the wait, and fail on a round that failed.
     pub(super) fn await_round(&self)
     {
         let mut ended = self.rounds.load(Ordering::Acquire);
@@ -413,17 +459,29 @@ impl FileLoad
                     ended = now;
                     progress.step();
                 }
-                (now >= done).then_some(())
+                self.failed().map(Err).or((now >= done).then_some(Ok(())))
             })
-            .unwrap_or_else(|why| panic!("{PHASE}: the files' round did not end: {why}"));
+            .unwrap_or_else(|why| panic!("{PHASE}: the files' round did not end: {why}"))
+            .unwrap_or_else(|why: String| panic!("{PHASE}: {why}"));
     }
 
-    /// End the thread, its last round done and its file removed.
+    /// End the thread, its last round done and its file removed, and fail on a
+    /// round that failed: how many were done.
     pub(super) fn stop(self) -> u64
     {
+        let failure = Arc::clone(&self.failure);
         self.stop.store(true, Ordering::Release);
-        // A failed round has ended the run from its own thread.
-        let _ = self.thread.join();
+        self.thread
+            .join()
+            .unwrap_or_else(|_| panic!("{PHASE}: the files' thread panicked"));
+        let failed = failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(why) = failed
+        {
+            panic!("{PHASE}: {why}");
+        }
         self.rounds.load(Ordering::Acquire)
     }
 }
@@ -519,7 +577,8 @@ enum End
 /// Take the whole phase and end it by `end`, with `load` under way: every kept
 /// driver suspends and serves again, a client of the block driver on `disk` sees
 /// it held and not failed, every driver withdrawn is served again, none left a
-/// crash report, and the RTC's `alarm` was set.
+/// crash report, and the RTC's `alarm` was set. Nothing is asserted before the
+/// drivers withdrawn serve again, whose failure the console would miss.
 fn whole_once(caps: &Caps, disk: u64, load: &FileLoad, alarm: Alarm, end: End)
 {
     let send = caps.devmgr_sleep;
@@ -532,9 +591,18 @@ fn whole_once(caps: &Caps, disk: u64, load: &FileLoad, alarm: Alarm, end: End)
 
     let delay_ms = alarm.delay_ms();
     let (taken, status) = steps(send, SLEEP_STEP, delay_ms);
+    if status != devmgr_errors::SUCCESS
+    {
+        // devmgr takes nothing but the abort after a step it refused.
+        let (_, ended) = steps(send, ABORT_STEP, 0);
+        await_back(&before);
+        panic!(
+            "{PHASE}: the step before the sleep after {taken} others: status {status:#x}, and the \
+             abort's {ended:#x}"
+        );
+    }
     let past_last = step(send, SLEEP_STEP, delay_ms);
     let rounds = load.rounds.load(Ordering::Acquire);
-    // Nothing is asserted before the end, whose failure the console would miss.
     let answers = held.ask(disk);
     std::thread::sleep(alarm.wait());
     let moved = load.rounds.load(Ordering::Acquire).saturating_sub(rounds);
@@ -546,12 +614,8 @@ fn whole_once(caps: &Caps, disk: u64, load: &FileLoad, alarm: Alarm, end: End)
     let first = step(send, label, 0);
     let crossed = step(send, other, 0);
     let (_, ended) = steps(send, label, 0);
+    let kept = before.iter().filter(|driver| kept(driver)).count();
 
-    assert_eq!(
-        status,
-        devmgr_errors::SUCCESS,
-        "{PHASE}: the last step before the sleep"
-    );
     assert_eq!(
         first,
         (devmgr_errors::SUCCESS, true),
@@ -582,7 +646,6 @@ fn whole_once(caps: &Caps, disk: u64, load: &FileLoad, alarm: Alarm, end: End)
         "{PHASE}: {taken} steps for {} drivers withdrawn and two kept",
         before.len()
     );
-    let kept = before.iter().filter(|driver| kept(driver)).count();
     assert_alarm(caps.logd_query, since, alarm);
     writer
         .join()

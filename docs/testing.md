@@ -1222,9 +1222,10 @@ Block Format § Delivery](../services/crashd/docs/block-format.md#delivery) says
 A line that is absent beyond those, or torn elsewhere, fails the check.
 
 A block may be incomplete when a line of svctest's names its id as not checked. On a host so slow
-that logd's restart outlasts crashd's bounds, crashd gives a report up, partway when the next logd
-came just before the bound, and `logd_restart` and `logd_crash_block` log that, with the id and the
-times they measured ([services/svctest/README.md](../services/svctest/README.md)). Each names one
+that logd's restart outlasts crashd's bounds, or that a logd which serves takes a report's lines
+more slowly than they allow, crashd gives a report up, perhaps partway. `logd_reserve`,
+`logd_restart` and `logd_crash_block` log that, with the id and the times they measured
+([services/svctest/README.md](../services/svctest/README.md)). Each names one
 report at the most, and a log with a further such line fails. crashd sends a block's lines in order
 and stops at the first the log does not take, so the block is excused its last lines alone. It fails
 when it has an end marker, when a required field is absent before the last field it holds, beyond

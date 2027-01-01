@@ -31,7 +31,7 @@
 //! check it (`crash_report::UNCHECKED_TAG`), since logd's restart took so long
 //! that crashd's bounds passed (services/svctest/README.md). The phase that wrote
 //! the line had measured the times, and the block then holds what crashd sent
-//! until it gave up. Two phases write the line ([`UNCHECKED_PHASES`]), each once
+//! until it gave up. Three phases write the line ([`UNCHECKED_PHASES`]), each once
 //! at the most, and a log with another of them fails. crashd sends a block's
 //! lines in order and stops at the first the log does not take, so such a block
 //! is excused its last lines and nothing else
@@ -67,7 +67,7 @@ const SVCTEST: &str = "svctest";
 
 /// The svctest phases that write that line, each about the one report it reads
 /// (`services/svctest/src/phases/crash_block.rs`).
-const UNCHECKED_PHASES: [&str; 2] = ["logd_restart", "logd_crash_block"];
+const UNCHECKED_PHASES: [&str; 3] = ["logd_reserve", "logd_restart", "logd_crash_block"];
 
 /// The kernel's decline line, up to its reason
 /// (`report_user_kill` in `core/kernel/src/ipc/fault.rs`).
@@ -1042,14 +1042,22 @@ mod tests
     }
 
     // Defect caught: a report crashd gave up partway within a slow restart of
-    // logd, which the svctest phase accepts, failing the boot as incomplete.
+    // logd, which the svctest phase accepts, failing the boot as incomplete: each
+    // phase that ends logd with a report under way may leave one.
     #[test]
     fn an_incomplete_block_svctest_did_not_check_passes_and_is_noted()
     {
-        let log = log_cut_after(12, &unchecked_line("svctest", 0xdd));
-        let summary = check_log(&log, CrashReportExpect::Reports).unwrap();
-        assert_eq!(summary.blocks, 4);
-        assert!(summary.note().unwrap().contains("00000000000000dd"));
+        for phase in ["logd_reserve", "logd_restart", "logd_crash_block"]
+        {
+            let said = unchecked_line_of("svctest", phase, "00000000000000dd");
+            let summary = check_log(&log_cut_after(12, &said), CrashReportExpect::Reports).unwrap();
+            assert_eq!(summary.blocks, 4);
+            let note = summary.note().unwrap();
+            assert!(
+                note.contains(&format!("00000000000000dd ({phase})")),
+                "{note}"
+            );
+        }
     }
 
     // Defect caught: a line the kernel's direct write tore within a report crashd

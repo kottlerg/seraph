@@ -607,6 +607,17 @@ service the image trusts gets a band that reaches that class. The caps of a cras
 gone are released the same way, on the crash decliner's thread (§ Concurrency), and so are the
 copies of an exited thread's cap, on the retire thread.
 
+**memmgr's part.** memmgr gives a process's memory back one bounded batch a call, at its own level
+([ipc-interface.md](../memmgr/docs/ipc-interface.md) § Label 4: `PROCESS_DIED`). How many calls that
+takes is a client's choice too: it grows with the memory the process held, and with what others
+derived from the grants it took through a charge-only node handle. So while memmgr answers
+`TEARDOWN_MORE`, the teardown thread yields once at `RELEASE_PRIORITY` before each next call
+(`process::give_way`): every ready service runs first, then every ready fair thread has a turn, and
+with none ready the next call follows at once. The call itself is made at `PROCMGR_PRIORITY`, so
+that its reply waits for no fair thread. A child whose create is refused never ran, so its record
+holds only what its create charged to it: its calls follow each other at once, on the create's
+worker.
+
 **A thread that exits in a process that runs on.** A sweep of the process's registry finds it, and
 deletes procmgr's cap. When an attach had handed copies of that cap out, a debugger chose how many
 capabilities lie below it, so the sweep only takes the thread off the list, and the **retire

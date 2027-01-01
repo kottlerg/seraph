@@ -61,7 +61,9 @@ client chose. So one rule holds for every service above the fair class: the few 
 makes itself are bounded, and it makes the rest at `ipc::sched_policy::RELEASE_PRIORITY` (20), the
 top of the fair class. This crate keeps the rule for its consumers, and procmgr, with threads of its
 own, for the capabilities of ended processes ([README.md](../../services/procmgr/README.md) §
-Process Ends).
+Process Ends). memmgr keeps it through procmgr. Its one receive thread for each CPU serves every
+page fault there, so it is never lowered: a call that tears down an ended process's record is one
+bounded batch at memmgr's own level, and procmgr gives way at `RELEASE_PRIORITY` before the next.
 
 **Where the thread runs.** In a server whose level is no higher than `RELEASE_PRIORITY` the thread
 stays at the server's level. In any other it makes the capability syscalls of each turn at

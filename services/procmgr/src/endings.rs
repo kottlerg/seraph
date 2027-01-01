@@ -19,7 +19,7 @@
 
 use crate::image_cache;
 use crate::process::{
-    TableState, Tables, at_release_priority, forward_death_to_logd, notify_memmgr_died,
+    Repeats, TableState, Tables, at_release_priority, forward_death_to_logd, notify_memmgr_died,
     release_registry,
 };
 use process_table::ends::End;
@@ -425,7 +425,13 @@ fn run_teardown(tables: &Tables, memmgr_ep: u64, ipc_buf: *mut u64)
         Teardown::Reclaim(held) =>
         {
             drop(state);
-            reclaim(memmgr_ep, held.memmgr_badge, held.memmgr_send_cap, ipc_buf);
+            reclaim(
+                memmgr_ep,
+                held.memmgr_badge,
+                held.memmgr_send_cap,
+                ipc_buf,
+                Repeats::GivingWay,
+            );
             held.badge
         }
     };
@@ -470,7 +476,7 @@ fn tear_down(
     let tail = teardown_entry(entry, end, &mut state);
     drop(state);
     at_release_priority(|| tail.objects.release());
-    tail.finish(memmgr_ep, ipc_buf)
+    tail.finish(memmgr_ep, ipc_buf, Repeats::GivingWay)
 }
 
 /// Destroy the child `badge` names whose create procmgr refuses after its
@@ -507,16 +513,17 @@ pub fn destroy_created(badge: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &T
         tail
     };
     tail.objects.release();
-    let _ = tail.finish(memmgr_ep, ipc_buf);
+    let _ = tail.finish(memmgr_ep, ipc_buf, Repeats::AtOnce);
     let job_observers = tables.lock().table.end_refused(badge);
     crate::job_control::post_job_end(&job_observers);
 }
 
-/// Have memmgr reclaim the memory of the dead process `memmgr_badge`, then
-/// delete `send`, procmgr's badged memmgr SEND for it, `0` for none.
-fn reclaim(memmgr_ep: u64, memmgr_badge: u64, send: u64, ipc_buf: *mut u64)
+/// Have memmgr reclaim the memory of the dead process `memmgr_badge`, its calls
+/// repeated as `repeats` says, then delete `send`, procmgr's badged memmgr SEND
+/// for it, `0` for none.
+fn reclaim(memmgr_ep: u64, memmgr_badge: u64, send: u64, ipc_buf: *mut u64, repeats: Repeats)
 {
-    notify_memmgr_died(memmgr_ep, memmgr_badge, ipc_buf);
+    notify_memmgr_died(memmgr_ep, memmgr_badge, ipc_buf, repeats);
     if send != 0
     {
         let _ = syscall::cap_delete(send);
@@ -715,7 +722,7 @@ impl TeardownTail
     /// no region attaches it, a parked reclaim's included; then post the
     /// child's end; then forward the death to logd. Returns the child's badge.
     /// Called with no lock held, once the child's kernel objects are released
-    /// ([`Objects::release`]).
+    /// ([`Objects::release`]), with `repeats` for the calls to memmgr.
     ///
     /// The end goes to the death relay as the entry `(exit_reason, 0)` and to
     /// the end queue as `(exit_reason, end_correlator)`, the entries a death
@@ -730,7 +737,7 @@ impl TeardownTail
     /// holder that learns of the end finds the pages of the subtree a destroy
     /// ended back in memmgr's pool, unless held. A post to a full queue is
     /// dropped, as the kernel drops a death post.
-    fn finish(self, memmgr_ep: u64, ipc_buf: *mut u64) -> u64
+    fn finish(self, memmgr_ep: u64, ipc_buf: *mut u64, repeats: Repeats) -> u64
     {
         // The child's index runs come down from procmgr before memmgr
         // reclaims its account, and the sets it held last go back.
@@ -741,7 +748,7 @@ impl TeardownTail
         crate::trust::release_sets(&self.freed_sets, memmgr_ep, ipc_buf);
         if let Some((memmgr_badge, memmgr_send_cap)) = self.reclaim
         {
-            reclaim(memmgr_ep, memmgr_badge, memmgr_send_cap, ipc_buf);
+            reclaim(memmgr_ep, memmgr_badge, memmgr_send_cap, ipc_buf, repeats);
         }
         image_cache::release(self.image_ref, ipc_buf);
         for (queue, tag) in [(self.relay, 0), (self.end_queue, self.end_correlator)]

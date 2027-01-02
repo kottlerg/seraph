@@ -693,9 +693,9 @@ Every fs driver is a namespace server that vfsd starts, and serves one storage u
   [#1963](https://github.com/kottlerg/seraph/issues/1963), which states how each rule applies and
   the review that can drop the proof requirement for these drivers' decoders). fatfs is such a
   driver. As built, a property, a fuzz target and proofs cover its decoders of the BPB, the FAT
-  entries, the short and long names and the slot scans ([threat-model.md](threat-model.md) § Disk
-  Images), and not those of the FSInfo sector, the directory walk, and the short names an insert
-  reads to choose a numeric tail ([#2882](https://github.com/kottlerg/seraph/issues/2882)).
+  entries and the short and long names, and its removal and free-run scans
+  ([threat-model.md](threat-model.md) § Disk Images). Its other decoders of a volume's bytes have
+  none yet; [#2882](https://github.com/kottlerg/seraph/issues/2882) lists them.
 
 Every filesystem that the system writes also owes the following. They are design intent, and no
 filesystem meets all of them yet; the Issues that build a filesystem's driver carry them for it,

@@ -236,7 +236,11 @@ client SEND caps from its registry; see
 [services/devmgr/docs/responsibilities.md](../devmgr/docs/responsibilities.md#responsibilities)
 § Responsibilities), acknowledges each interrupt delivery promptly when it holds a binding on a
 line devmgr may share, declares itself on the core path at startup when it is a block or an IOMMU
-driver, and reuses shared crates such as
+driver, follows the four rules for the inputs of a fatal service (its decoders, its waits, what it
+holds per client, and the replies it takes) when it is a block driver that can serve the root's
+disk, since its death is then system death
+([docs/supervision.md](../../docs/supervision.md) § Block Drivers That Can Serve the Root's Disk),
+and reuses shared crates such as
 [`virtio/core/`](virtio/core/README.md) for transport logic.
 
 ---
@@ -255,6 +259,7 @@ driver, and reuses shared crates such as
 | [docs/capability-model.md](../../docs/capability-model.md) | Capability types, rights, delegation |
 | [docs/console-model.md](../../docs/console-model.md) | Console output ownership; the serial driver's place in it |
 | [docs/coding-standards.md](../../docs/coding-standards.md) | Formatting, naming, safety rules |
+| [docs/supervision.md](../../docs/supervision.md) | Rules for the inputs of a block driver that can serve the root's disk |
 | [docs/storage.md](../../docs/storage.md) | Block-driver delegation chain via vfsd |
 
 ---

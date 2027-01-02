@@ -68,7 +68,24 @@ when it exits on its own.
    to write none
    ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Label 26: `DECLARE_NO_CORE`).
    vfsd, each filesystem driver and devmgr declare themselves the same way.
-7. A driver SHOULD use shared library crates (e.g. `services/drivers/virtio/core/`) where
+7. The author of a block driver MUST decide whether it can serve the root's disk: whether a boot
+   bundle can carry it as the driver of the root filesystem's disk. If it can, it follows the four
+   rules of [docs/supervision.md](../../../docs/supervision.md) § Block Drivers That Can Serve the
+   Root's Disk for every disk it serves:
+   - each decoder of a request, of a value the device writes or a register reads, and of a reply
+     lands with its property, fuzz target and proof harnesses
+     ([docs/testing.md](../../../docs/testing.md) § Fuzzing, Parser rule);
+   - each request to the device, and each other wait on it or on a less-trusted server, ends within
+     a stated bound, and a request whose wait expired is answered only once the device can no longer
+     reach the memory it named;
+   - each resource held for a client, and its share of the driver's turns, is counted against that
+     client, beneath a total;
+   - each reply of a less-trusted server is decoded before any part of it is used.
+
+   The code that meets each rule is listed in [docs/threat-model.md](../../../docs/threat-model.md)
+   § Devices. A driver that cannot serve the root's disk still follows the parser rule of
+   docs/testing.md.
+8. A driver SHOULD use shared library crates (e.g. `services/drivers/virtio/core/`) where
    applicable rather than duplicating transport logic.
 
 ---

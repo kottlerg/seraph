@@ -131,9 +131,11 @@ enum Filled
     OwnersLost,
 }
 
-/// Log that an open of the session in `slot` has done `step`. Each call of an
-/// open to another server waits with no bound, so a line follows each: the last
-/// line of an open that stops names the call that never returned.
+/// Log that the making of the session in `slot` has done `step`. The calls it makes
+/// to memmgr, procmgr, vfsd and logd carry no timeout, so one that never returns
+/// stops it without a word: that call is among those between the step of its last
+/// line and the step of the line that would come next, which can be several. Its
+/// calls to the view service are bounded (`view::INIT_TIMEOUT_MS` and its like).
 #[inline(never)]
 fn log_step(slot: usize, step: &str)
 {

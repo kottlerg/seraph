@@ -70,7 +70,7 @@ pub const KANI_VERSION: &str = "0.68.0";
 /// 4 GB stay with the runner's own processes, so a harness that needs more
 /// fails with an out-of-memory error, which [`Judge`] reports by name, where
 /// without the limit the runner is shut down and the job reports nothing.
-const MEMORY_LIMIT_GIB: u64 = 12;
+pub(crate) const MEMORY_LIMIT_GIB: u64 = 12;
 
 /// The wall-clock time, in seconds, each harness's CBMC may run: Kani's
 /// `--harness-timeout`, which stops a harness's CBMC at the limit and goes on
@@ -834,14 +834,14 @@ const WEIGHT_SLACK_SECS: u32 = 30;
 
 /// A crate whose proof harnesses the command runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Harnessed
+pub(crate) struct Harnessed
 {
     /// Its package name, which `cargo kani -p` takes.
-    package: String,
+    pub(crate) package: String,
     /// Its directory, relative to the workspace root.
-    dir: String,
+    pub(crate) dir: String,
     /// How many harnesses its sources declare.
-    harnesses: usize,
+    pub(crate) harnesses: usize,
 }
 
 /// The `git grep -E` pattern of a line that declares a proof harness.
@@ -858,6 +858,10 @@ pub fn run(ctx: &BuildContext, args: &KaniArgs) -> Result<()>
     if args.plan
     {
         return plan(ctx, args);
+    }
+    if args.build_only
+    {
+        return crate::commands::kani_build::run(ctx, args);
     }
     let crates = match args.since.as_deref()
     {
@@ -1177,7 +1181,7 @@ fn harness_difference(
 
 /// The crates a run verifies: every crate that holds a harness, or the one
 /// `--component` names.
-fn selected(crates: Vec<Harnessed>, component: Option<&str>) -> Result<Vec<Harnessed>>
+pub(crate) fn selected(crates: Vec<Harnessed>, component: Option<&str>) -> Result<Vec<Harnessed>>
 {
     let Some(name) = component
     else
@@ -1202,7 +1206,7 @@ fn selected(crates: Vec<Harnessed>, component: Option<&str>) -> Result<Vec<Harne
 
 /// Why a crate was selected.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Reason
+pub(crate) enum Reason
 {
     /// The change touches this input of every crate's verification.
     BuildWide(String),
@@ -1221,7 +1225,7 @@ enum Reason
 impl Reason
 {
     /// The reason as the selection's report gives it for `crate_name`.
-    fn describe(&self, crate_name: &str) -> String
+    pub(crate) fn describe(&self, crate_name: &str) -> String
     {
         match self
         {
@@ -1322,16 +1326,7 @@ fn affected_since(
 ) -> Result<Vec<(Harnessed, Option<Reason>)>>
 {
     let changed = affected::changed_files(root, base)?;
-    let merge_base = affected::merge_base(root, base)?;
-    let moved = |file: &str, harnessed: &Harnessed| -> Result<bool> {
-        let then = affected::git(root, &["show", &format!("{merge_base}:{file}")]).ok();
-        let now = std::fs::read_to_string(root.join(file)).ok();
-        let view = |text: Option<String>| {
-            text.map(|text| share(file, &text, &harnessed.package).ok_or(text))
-        };
-        Ok(view(then) != view(now))
-    };
-    let picked = affected_crates(crates, &Workspace::load(root)?, &changed, &moved)?;
+    let picked = affected_by(root, crates, &Workspace::load(root)?, base, &changed)?;
     eprintln!(
         "==> Kani: the crates the change since {base} can affect ({} file(s) changed)",
         changed.len()
@@ -1349,6 +1344,30 @@ fn affected_since(
         );
     }
     Ok(picked.into_iter().map(|(h, r)| (h, Some(r))).collect())
+}
+
+/// The crates of `crates` the files `changed`, of the change from `base` to
+/// the working tree, can affect in `workspace`, each with why
+/// ([`affected_crates`]), a crate's share of a file of [`SHARED`] compared
+/// between the merge base and the working tree.
+pub(crate) fn affected_by(
+    root: &Path,
+    crates: Vec<Harnessed>,
+    workspace: &Workspace,
+    base: &str,
+    changed: &[String],
+) -> Result<Vec<(Harnessed, Reason)>>
+{
+    let merge_base = affected::merge_base(root, base)?;
+    let moved = |file: &str, harnessed: &Harnessed| -> Result<bool> {
+        let then = affected::git(root, &["show", &format!("{merge_base}:{file}")]).ok();
+        let now = std::fs::read_to_string(root.join(file)).ok();
+        let view = |text: Option<String>| {
+            text.map(|text| share(file, &text, &harnessed.package).ok_or(text))
+        };
+        Ok(view(then) != view(now))
+    };
+    affected_crates(crates, workspace, changed, &moved)
 }
 
 /// The line `affected_since` prints when the change to `changed` selects
@@ -1537,7 +1556,7 @@ fn plan_output(units: &[(String, Shard)]) -> String
 /// build (`cargo kani list --format json`), under the memory limit. Kani
 /// writes the list to `kani-list.json` in its working directory, which is a
 /// directory of the package's own under `target/xtask/kani/`.
-fn listed_harnesses(root: &Path, package: &str) -> Result<Vec<String>>
+pub(crate) fn listed_harnesses(root: &Path, package: &str) -> Result<Vec<String>>
 {
     let dir = root.join("target/xtask/kani/list").join(package);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -2518,7 +2537,7 @@ fn install_hint() -> String
 
 /// The release `cargo kani --version` names; fails unless it is the pinned
 /// release.
-fn check_version(root: &Path) -> Result<String>
+pub(crate) fn check_version(root: &Path) -> Result<String>
 {
     let output = Command::new("cargo")
         .args(["kani", "--version"])
@@ -2575,7 +2594,7 @@ fn version_mismatch(output: &str) -> Option<String>
 /// source that declares one, so a harness needs no registration to be run.
 /// Fails when such a source lies in no crate, or in a crate whose manifest
 /// names no package, since no run could verify it.
-fn harnessed(root: &Path) -> Result<Vec<Harnessed>>
+pub(crate) fn harnessed(root: &Path) -> Result<Vec<Harnessed>>
 {
     let output = Command::new("git")
         .args(["grep", "-c", "-E", HARNESS_PATTERN, "--", "*.rs"])

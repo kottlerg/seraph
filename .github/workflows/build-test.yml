@@ -7,9 +7,10 @@
 # architecture x profile x harness boots, the one-CPU svctest boots and the
 # benchmark cell the change owes, which the select job computes (docs/build-system.md § Continuous
 # Integration; docs/testing.md § Coverage tiers). The summary job is the one
-# check branch protection requires. It holds no Kani and no fuzz job:
-# kani-fuzz.yml runs them on master and gates nothing (docs/conventions.md
-# § CI Gating).
+# check branch protection requires. The kani-build job of a pull request's
+# run, when the change owes it, builds proof crates under Kani and proves
+# nothing: kani-fuzz.yml runs the proofs and the fuzz tier on master and gates
+# nothing (docs/conventions.md § CI Gating).
 
 name: build-test
 
@@ -61,6 +62,8 @@ jobs:
       bench: ${{ steps.cells.outputs.bench }}
       bench-owed: ${{ steps.cells.outputs.bench-owed }}
       ktest-bench: ${{ steps.cells.outputs.ktest-bench }}
+      kani-build-owed: ${{ steps.cells.outputs.kani-build-owed }}
+      base: ${{ steps.cells.outputs.base }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -923,6 +926,58 @@ jobs:
             target/xtask/bench/ENV
           if-no-files-found: ignore
 
+  kani-build:
+    # A build under Kani of each crate that holds a proof harness and that the
+    # change can affect, listing its harnesses and proving none, so a change
+    # that breaks a crate's proof build is found before it merges
+    # (docs/conventions.md § CI Gating). Not on a push to master, whose
+    # kani-fuzz.yml run builds the crates it proves. The cargo cache
+    # restores the kani-verifier binaries; what `cargo kani setup` downloads
+    # takes about 10 s and is not cached. It runs beside the cells, which take
+    # longer, so it adds nothing to the run's length; docs/testing.md
+    # § Bounded verification (Proof builds) gives its time. The timeout is a
+    # backstop.
+    needs: select
+    if: ${{ github.event_name != 'push' && needs.select.outputs.kani-build-owed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # The crates are selected by the diff from the base commit, which a
+          # depth of 1 leaves out.
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-10
+
+      - name: Cache cargo and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: kani
+          # The entry is that of kani.yml's prove jobs on master.
+          save-if: false
+
+      # As kani.yml's prove job installs it.
+      - name: Install the pinned Kani release
+        run: |
+          version=$(cargo xtask kani --pin)
+          cd "$RUNNER_TEMP"
+          cargo install --locked kani-verifier --version "$version"
+          cargo kani setup
+
+      - name: Build the proof crates
+        shell: bash
+        env:
+          BASE: ${{ needs.select.outputs.base }}
+        run: |
+          # The select job's base, so the crates are those its log names;
+          # every crate when it found none.
+          if [ -n "$BASE" ]; then since=(--since "$BASE"); else since=(); fi
+          cargo xtask kani --build-only "${since[@]}"
+
   summary:
     # The one check branch protection requires (docs/conventions.md § Branch
     # protection): it fails when a job failed or was cancelled, or was
@@ -930,7 +985,7 @@ jobs:
     # change owes it nothing passes. A check that never reports blocks a
     # merge, so the cells, which run only when owed, are not required
     # checks themselves.
-    needs: [select, host-tests, qemu-debs, build, validate, one-cpu, bench]
+    needs: [select, host-tests, qemu-debs, build, validate, one-cpu, bench, kani-build]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -942,6 +997,7 @@ jobs:
           ONE_CPU_OWED: ${{ needs.select.outputs.one-cpu-owed }}
           BUILD_OWED: ${{ needs.select.outputs.build-owed }}
           BENCH_OWED: ${{ needs.select.outputs.bench-owed }}
+          KANI_BUILD_OWED: ${{ github.event_name != 'push' && needs.select.outputs.kani-build-owed }}
         run: |
           failed=0
           for job in $(jq -r 'keys[]' <<<"$NEEDS"); do
@@ -951,6 +1007,7 @@ jobs:
               one-cpu) owed=$ONE_CPU_OWED ;;
               build) owed=$BUILD_OWED ;;
               bench) owed=$BENCH_OWED ;;
+              kani-build) owed=$KANI_BUILD_OWED ;;
               *) owed=true ;;
             esac
             if [ "$result" = success ] || { [ "$result" = skipped ] && [ "$owed" != true ]; }; then

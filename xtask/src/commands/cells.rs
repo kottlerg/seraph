@@ -26,7 +26,10 @@
 //! The report also names the fuzz targets the change reaches by more than
 //! comments (docs/testing.md § Fuzzing) and the proof harnesses it adds or
 //! changes (`crate::proof_runs`, docs/testing.md § Bounded verification),
-//! each a local run a pull request owes. No `build-test` run holds a Kani or a fuzz job: `kani-fuzz.yml` runs them on `master`
+//! each a local run a pull request owes, and the crates whose build under Kani
+//! the change owes (`crate::commands::kani_build`), which the `kani-build` job
+//! of a pull request's run makes. No `build-test` run proves a harness or
+//! holds a fuzz job: `kani-fuzz.yml` runs them on `master`
 //! (docs/conventions.md § CI Gating).
 
 use std::fmt::Write as _;
@@ -34,7 +37,7 @@ use std::path::{Path, PathBuf};
 
 use crate::affected::{self, Workspace};
 use crate::cli::{CellsArgs, Tester};
-use crate::commands::pr_check;
+use crate::commands::{kani_build, pr_check};
 use crate::context::Context as BuildContext;
 use crate::error::{Context as _, Result, bail};
 use crate::fuzz_targets;
@@ -161,6 +164,10 @@ pub struct Selection
     /// The proof harnesses the change owes a local run of; none without a
     /// base, since each is owed for what a change does to it.
     pub proofs: Vec<proof_runs::Owed>,
+    /// The crates whose build under Kani the change owes
+    /// ([`kani_build::owed`]); `None`, every crate that holds a harness,
+    /// without a base.
+    pub kani_build: Option<Vec<kani_build::Owed>>,
 }
 
 /// The fuzz targets' package: its binaries, one per target, and its
@@ -385,10 +392,11 @@ fn target_crates(source: &str, deps: &[(String, String)], workspace: &Workspace)
 }
 
 /// The files of `changed`, the change from `base` ([`affected::changed_files`]),
-/// that can owe a local fuzz run: all but those it changes in comment and
-/// blank lines alone, for which docs/testing.md § Coverage tiers
-/// (Documentation-only and comment-only changes) owes none.
-fn fuzz_changed(root: &Path, base: &str, changed: &[String]) -> Result<Vec<String>>
+/// that can owe a local fuzz run or a build under Kani: all but those it
+/// changes in comment and blank lines alone, for which docs/testing.md
+/// § Coverage tiers (Documentation-only and comment-only changes) owes no fuzz
+/// run, and which change nothing Kani compiles.
+pub(crate) fn code_changed(root: &Path, base: &str, changed: &[String]) -> Result<Vec<String>>
 {
     let merge_base = affected::merge_base(root, base)?;
     let diff = affected::git(
@@ -515,15 +523,14 @@ fn select(root: &Path, base: Option<(String, String)>) -> Result<Selection>
             owed: EVERY_CELL,
             fuzz: FuzzOwed::every("no base"),
             proofs: Vec::new(),
+            kani_build: None,
         });
     };
     let changed = affected::changed_files(root, &commit)?;
     let workspace = Workspace::load(root)?;
-    let fuzz = fuzz_owed(
-        &workspace,
-        &fuzz_targets(root, &workspace)?,
-        &fuzz_changed(root, &commit, &changed)?,
-    )?;
+    let code = code_changed(root, &commit, &changed)?;
+    let fuzz = fuzz_owed(&workspace, &fuzz_targets(root, &workspace)?, &code)?;
+    let kani_build = kani_build::owed(root, &workspace, &commit, &code)?;
     let proofs = proof_runs::owed(root, &affected::merge_base(root, &commit)?, Tree::Work)?;
     let (placed, owed) = place_change(&workspace, changed, |file| {
         if root.join(file).exists()
@@ -541,6 +548,7 @@ fn select(root: &Path, base: Option<(String, String)>) -> Result<Selection>
         owed,
         fuzz,
         proofs,
+        kani_build: Some(kani_build),
     })
 }
 
@@ -873,6 +881,19 @@ fn report(selection: &Selection) -> String
             proof.command()
         );
     }
+    match selection.kani_build.as_deref()
+    {
+        None => out.push_str("==> kani-build job owed: every crate that holds a harness\n"),
+        Some([]) => out.push_str("==> kani-build job owed: no\n"),
+        Some(crates) =>
+        {
+            let _ = writeln!(out, "==> kani-build job owed: {} crate(s)", crates.len());
+            for owed in crates
+            {
+                let _ = writeln!(out, "  {}: {}", owed.package, owed.why);
+            }
+        }
+    }
     out
 }
 
@@ -919,8 +940,8 @@ pub fn build_trees(owed: Owed) -> Vec<(&'static str, &'static str, bool)>
 /// The workflow's outputs (`key=value` lines for `$GITHUB_OUTPUT`): the
 /// validate matrix, the one-CPU matrix, the build matrix of the trees their
 /// cells and the bench cell boot, and the bench matrix, as `include` lists, whether each is owed,
-/// whether the bench cell's ktest boots are, and the base commit the
-/// selection measured from, empty when there is none.
+/// whether the bench cell's ktest boots are, whether a build under Kani is,
+/// and the base commit the selection measured from, empty when there is none.
 fn github_output(selection: &Selection) -> String
 {
     let owed = selection.owed;
@@ -947,7 +968,8 @@ fn github_output(selection: &Selection) -> String
     format!(
         "validate={{\"include\":[{}]}}\nvalidate-owed={}\none-cpu={{\"include\":[{}]}}\n\
          one-cpu-owed={}\nbuild={{\"include\":[{}]}}\n\
-         build-owed={}\nbench={{\"include\":[{}]}}\nbench-owed={}\nktest-bench={}\nbase={}\n",
+         build-owed={}\nbench={{\"include\":[{}]}}\nbench-owed={}\nktest-bench={}\n\
+         kani-build-owed={}\nbase={}\n",
         validate.join(","),
         !validate.is_empty(),
         per_arch(owed.one_cpu()),
@@ -957,6 +979,10 @@ fn github_output(selection: &Selection) -> String
         per_arch(owed.bench),
         owed.bench,
         owed.ktest_bench,
+        selection
+            .kani_build
+            .as_ref()
+            .is_none_or(|crates| !crates.is_empty()),
         selection
             .base
             .as_ref()
@@ -999,6 +1025,7 @@ mod tests
             owed,
             fuzz: fuzz.map_or_else(FuzzOwed::default, FuzzOwed::every),
             proofs: Vec::new(),
+            kani_build: Some(Vec::new()),
         })
     }
 
@@ -1217,10 +1244,13 @@ mod tests
         assert!(upper.contains(r#"{"arch":"riscv64","profile":"release","tester":"usertest"}"#));
         assert!(!upper.contains("ktest\"}"), "{upper}");
         assert!(
-            upper.ends_with("bench-owed=true\nktest-bench=false\nbase=\n"),
+            upper.ends_with("bench-owed=true\nktest-bench=false\nkani-build-owed=false\nbase=\n"),
             "{upper}"
         );
-        assert!(none.ends_with("ktest-bench=false\nbase=\n"), "{none}");
+        assert!(
+            none.ends_with("ktest-bench=false\nkani-build-owed=false\nbase=\n"),
+            "{none}"
+        );
         let every = output(EVERY_CELL, None);
         assert_eq!(every.matches("\"tester\"").count(), 12, "{every}");
         assert!(every.starts_with(
@@ -1401,13 +1431,15 @@ mod tests
         );
     }
 
-    // Defect caught: a pull request's run or a push run of master holding a
-    // Kani or a fuzz job, which then holds every merge for its length; or the
+    // Defect caught: a pull request's run or a push run of master proving a
+    // harness or holding a fuzz job, which then holds every merge for its
+    // length; the build under Kani made where the change owes none, or on a
+    // push, or its skip passing where it is owed; or the
     // workflow that runs them on master missing a trigger, holding a schedule
     // (a run while the project is idle, too seldom while it moves), or
     // cancelling a tag's or a dispatched run.
     #[test]
-    fn no_gating_run_holds_a_kani_or_a_fuzz_job()
+    fn no_gating_run_proves_or_fuzzes()
     {
         let read = |name: &str| {
             std::fs::read_to_string(
@@ -1435,10 +1467,33 @@ mod tests
         {
             assert!(!gating.contains(held), "build-test.yml holds {held:?}");
         }
+        let build = gating
+            .split("\n  kani-build:\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n  summary:\n").next())
+            .unwrap();
+        assert!(
+            build.contains(
+                "github.event_name != 'push' && needs.select.outputs.kani-build-owed == 'true'"
+            ),
+            "{build}"
+        );
+        // Every run of the command there is a build or the pin.
+        for command in gating.split("cargo xtask kani ").skip(1)
+        {
+            assert!(
+                command.starts_with("--build-only ") || command.starts_with("--pin"),
+                "{command}"
+            );
+        }
         let summary = gating.split("\n  summary:\n").nth(1).unwrap();
         assert!(
+            summary.contains("kani-build) owed=$KANI_BUILD_OWED ;;"),
+            "{summary}"
+        );
+        assert!(
             summary.contains(
-                "needs: [select, host-tests, qemu-debs, build, validate, one-cpu, bench]\n"
+                "needs: [select, host-tests, qemu-debs, build, validate, one-cpu, bench, kani-build]\n"
             ),
             "{summary}"
         );
@@ -1516,7 +1571,7 @@ mod tests
         let build = job("build", "validate");
         let validate = job("validate", "one-cpu");
         let one_cpu = job("one-cpu", "bench");
-        let bench = job("bench", "summary");
+        let bench = job("bench", "kani-build");
         assert!(build.contains("${{ fromJSON(needs.select.outputs.build) }}"));
         assert!(build.contains("if: needs.select.outputs.build-owed == 'true'"));
         let tree = "name: tree-${{ matrix.arch }}-${{ matrix.profile }}\n";
@@ -1848,6 +1903,10 @@ mod tests
                 targets: vec![("elf".to_owned(), String::new())],
             },
             proofs: Vec::new(),
+            kani_build: Some(vec![kani_build::Owed {
+                package: "elf".to_owned(),
+                why: "shared/elf/src/lib.rs is an input of the crate".to_owned(),
+            }]),
         };
         assert!(
             report(&some)
@@ -1867,6 +1926,7 @@ mod tests
                 owed: NO_CELL,
                 fuzz: FuzzOwed::default(),
                 proofs,
+                kani_build: Some(Vec::new()),
             })
         };
         let proof = proof_runs::Owed {
@@ -1892,8 +1952,10 @@ mod tests
         let selection = select(Path::new("/nonexistent"), None).unwrap();
         assert_eq!(selection.owed, EVERY_CELL);
         assert_eq!(selection.fuzz.args(), "--all");
+        assert!(github_output(&selection).contains("\nkani-build-owed=true\n"));
         let report = report(&selection);
         assert!(report.contains("no base, so every cell is owed"));
+        assert!(report.contains("kani-build job owed: every crate that holds a harness\n"));
         assert!(report.contains("==> one-CPU cell owed, on x86_64 and riscv64: yes\n"));
     }
 }

@@ -325,11 +325,6 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         71,
     ),
     ("fatfs-parse", "proofs::every_short_name_is_encoded", 63),
-    (
-        "ipc",
-        "blk_location::proofs::every_sub_location_text_gives_one_in_its_ranges",
-        150,
-    ),
     ("ipc", "bootstrap::proofs::every_round_is_read_exactly", 79),
     (
         "ipc",

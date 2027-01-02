@@ -366,15 +366,16 @@ mod proofs
         property::blk::sub_location_words_hold(words);
     }
 
-    /// Every text of up to 7 bytes, which holds each kind's shortest, is judged,
-    /// and gives a sub-location in its ranges or none. That the text is then the
-    /// one the sub-location writes is the fuzz target's to check, since the proof
-    /// of it passes the memory a proof is given. The longest loop walks the text.
+    /// Every text of up to 8 bytes, which holds each kind's shortest (`scsi:0:0`
+    /// is the longest of them), is judged, and gives a sub-location in its ranges
+    /// or none. That the text is then the one the sub-location writes is the fuzz
+    /// target's to check, since the proof of it passes the memory a proof is given.
+    /// The longest loop walks the text.
     #[kani::proof]
-    #[kani::unwind(9)]
+    #[kani::unwind(10)]
     fn every_sub_location_text_gives_one_in_its_ranges()
     {
-        let text: [u8; 7] = kani::any();
+        let text: [u8; 8] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= text.len());
         property::blk::sub_location_text_holds(&text[..len]);

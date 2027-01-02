@@ -133,7 +133,7 @@ still to be visited:
 - The dataset the bookmark names is **not** in the queue, unless it has been put there again.
 - The queue does not hold all datasets that remain. A dataset enters it when its predecessor is
   finished (§ The Order of Datasets), so a dataset that is in neither the queue nor the bookmark is
-  done, or follows one that is in them.
+  done, follows one that is in them, or was made after the scan began.
 - The object's number can change whenever the state is saved: OpenZFS frees the ZAP and creates
   another. Only word 2 of the state says which one is valid.
 
@@ -207,8 +207,10 @@ There is one type, 0 (`zap`).
 - A block that has the dedup bit, and whose entry is in a class up to `scn_ddt_class_max`, is left
   out of the later phases: it has been visited here. The blocks below an indirect block are visited
   all the same.
-- At the end of all tables the words are class 3, type 0, checksum 0, cursor 0. In a pool without
-  tables this is reached in one step.
+- The phase is over when word 15 is above `scn_ddt_class_max`. The words are then class 3, type 0,
+  checksum 0, cursor 0 if no table of a higher class has an entry, which a pool without tables
+  reaches in one step. Otherwise they stand just after the first entry of such a class, which was
+  read and not visited. A reader tests the class only.
 
 The tables are out of scope. A writer without support for them MUST NOT continue a scan in a pool
 that has any (the directory keys that start with `DDT-`). In a pool that has none it stores the four
@@ -362,7 +364,8 @@ a level 0 bookmark:
 - the object set block, if nothing of the dataset has been visited: the dataset, then object 0,
   level 0, block 0. For the MOS that is all zeros, which means the same.
 
-A scan stops only at such a block, and never inside the accounting objects.
+A scan stops only at such a place, and never inside the accounting objects. It stops before it looks
+at the pointer, so the place can be a hole, and a reader MUST NOT take that for damage.
 
 To continue at the place P in its dataset:
 

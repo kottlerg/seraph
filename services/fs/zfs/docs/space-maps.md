@@ -546,9 +546,9 @@ The 12 integers of `org.openzfs:vdev_rebuild`, 0x60 (96) bytes:
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
 | 0x00 | 8 | `vrp_rebuild_state` | 0 none, 1 active, 2 canceled, 3 complete |
-| 0x08 | 8 | `vrp_last_offset` | Last vdev offset rebuilt, bytes |
-| 0x10 | 8 | `vrp_min_txg` | Lowest txg the rebuild covers |
-| 0x18 | 8 | `vrp_max_txg` | Highest txg the rebuild covers |
+| 0x08 | 8 | `vrp_last_offset` | The end of the last range known to be rebuilt, a vdev offset in bytes. More can be on the disk |
+| 0x10 | 8 | `vrp_min_txg` | The rebuild covers blocks born after this txg |
+| 0x18 | 8 | `vrp_max_txg` | And born before this one |
 | 0x20 | 8 | `vrp_start_time` | Seconds since 1970 |
 | 0x28 | 8 | `vrp_end_time` | Seconds since 1970 |
 | 0x30 | 8 | `vrp_scan_time_ms` | Run time, milliseconds |

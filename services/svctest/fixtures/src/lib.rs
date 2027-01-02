@@ -25,7 +25,8 @@
 //! the one phase that does: its staging writes [`PHASES_ENV`]`=crash_endpoint`
 //! into the recipe, and svctest then runs its startup and fixture-check
 //! phases and the phases that record names ([`Set::phases`],
-//! [`selects`]). The `fs-persist` set stages no crashd either and selects the
+//! [`selects`]). The `fs-persist` set stages no crashd either, nor
+//! logdisk ([`Set::stages_logdisk`]), and selects the
 //! two phases of `cargo xtask test fs-persist`, which alone stages it
 //! ([`persist`]). Whether crashd is staged follows from that record
 //! ([`crashd_staged`]), which svctest checks the image against too.
@@ -318,7 +319,7 @@ pub enum Set
     /// svctest as the crash service, which only a boot without crashd
     /// drives. Its staging selects the `crash_endpoint` phase.
     CrashEndpoint,
-    /// No fixture and no crashd: the two boots of `cargo xtask test
+    /// No fixture, no crashd and no logdisk: the two boots of `cargo xtask test
     /// fs-persist`, which alone stages it. It selects the `fs_persist_verify`
     /// and `fs_persist_write` phases ([`persist`]).
     FsPersist,
@@ -374,6 +375,16 @@ impl Set
             Set::FsPersist => Some("fs_persist_verify,fs_persist_write"),
             Set::Ci | Set::BurnIn | Set::None => None,
         }
+    }
+
+    /// Whether a staging of the set stages logdisk's svctest recipe, or no
+    /// logdisk. logdisk appends log lines to the root partition until the
+    /// power-off, which waits for no write of its, and the host checks that
+    /// volume after the first boot of `fs-persist`.
+    #[must_use]
+    pub const fn stages_logdisk(self) -> bool
+    {
+        !matches!(self, Set::FsPersist)
     }
 
     /// Whether a staging of the set stages crashd's svctest recipe.

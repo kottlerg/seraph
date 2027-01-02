@@ -2,7 +2,7 @@
 #
 # Recipe lives under /system/config/svcmgr/tests/, which svcmgr does NOT scan.
 # `cargo xtask mkdisk --svctest <set>` stages it over
-# /system/config/svcmgr/services/logdisk.svc for every set, so svctest's logdisk
+# /system/config/svcmgr/services/logdisk.svc for every set it takes, so svctest's logdisk
 # phase sees a rotation within the lines it logs. See docs/testing.md
 # § Gating.
 #

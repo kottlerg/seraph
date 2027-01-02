@@ -592,7 +592,7 @@ recipe with the fixtures of one named set, removes every other fixture's recipe 
 | `burn-in` | `memhog`, `reserve-creator`, `stopsrc` | those the four `crasher` fixtures and `initflood` drive | the burn-in svctest cell |
 | `none` | none | those any fixture drives | a boot of svctest alone |
 | `crash-endpoint` | none | every phase it does not select | the crash-endpoint boot: no crashd, and svctest runs only its startup phases, `svctest_fixtures` and `crash_endpoint` |
-| `fs-persist` | none | every phase it does not select | the two boots of the `fs-persist` case, which alone stages it (`mkdisk --svctest` does not take it): no crashd, and svctest runs only its startup phases, `svctest_fixtures`, `fs_persist_verify` and `fs_persist_write` ([Filesystem changes across a reboot](#filesystem-changes-across-a-reboot-fs-persist-case)) |
+| `fs-persist` | none | every phase it does not select | the two boots of the `fs-persist` case, which alone stages it (`mkdisk --svctest` does not take it): no crashd and no logdisk, and svctest runs only its startup phases, `svctest_fixtures`, `fs_persist_verify` and `fs_persist_write` ([Filesystem changes across a reboot](#filesystem-changes-across-a-reboot-fs-persist-case)) |
 
 svctest's `svctest_fixtures` phase, right after its startup phases, fails the run unless the image
 stages exactly the fixtures the record declares, naming each recipe that disagrees: a declared
@@ -605,10 +605,10 @@ staged` for one check of the phase.
 
 Every set stages oomd's test recipe, `tests/oomd.svc`, over the default one: the same service with
 `OOMD_COOLDOWN_MS=1000` in place of the default's 5000, the grace (2000 ms) and `OOMD_STOP=yes`
-unchanged. Every set also stages logdisk's test recipe, `tests/logdisk.svc`, over the default one:
-the same service with `LOGDISK_FILE_BYTES=32768` and `LOGDISK_FILES=64` in place of the default's
-1048576 and 4, so svctest's `logdisk` phase sees a rotation within the lines it logs and its restart
-of logdisk leaves the earlier file in place. The ubench staging removes logdisk's recipe, whose
+unchanged. Every set but `fs-persist` also stages logdisk's test recipe, `tests/logdisk.svc`, over
+the default one: the same service with `LOGDISK_FILE_BYTES=32768` and `LOGDISK_FILES=64` in place
+of the default's 1048576 and 4, so svctest's `logdisk` phase sees a rotation within the lines it
+logs and its restart of logdisk leaves the earlier file in place. The ubench staging removes logdisk's recipe, whose
 writes would run beside the measurements, and each profile that starts its session at boot, whose
 view service and leader would too. The `ci`, `burn-in` and `none` sets stage crashd's test
 recipe, `tests/crashd.svc`, over the default one: the same service with `CORE_DUMP=crashme`, so
@@ -620,8 +620,9 @@ before the hold times out, still longer than oomd's grace and cooldown together 
 authority for the live cores. The `crash-endpoint` set stages no crashd, so procmgr's crash endpoint
 is free for svctest's `crash_endpoint` phase; the set records `SVCTEST_PHASES=crash_endpoint` in
 svctest's recipe. The `fs-persist` set, whose phases drive no crash, stages no crashd either and
-records its own two phases. `svctest_fixtures` fails an image with crashd staged when that record is
-set, and one without crashd when it is not.
+records its own two phases; it stages no logdisk, which writes the log to the root partition until
+the power-off. `svctest_fixtures` fails an image with crashd staged when that record is set, and one
+without crashd when it is not.
 
 The usertest boot stages no crashd test recipe and runs no faulting fixture. Its testers are the 21
 under `/system/tests/programs/`, `hello`, `shell`, `log` and one per command-line tool
@@ -2151,9 +2152,11 @@ apart:
    others through `FS_READ_MEMORY`, and requires the same bytes and the same directory listings.
 
 Each boot must log the line of its own phase's work and not the other's, so a second boot that lost
-the marker, and would write the files again, fails. What the case does not show: the guest powers
-off in order after every write has been answered, so no write is cut short, and the host's cache of
-the image file is never dropped. See
+the marker, and would write the files again, fails. A power-off waits for no write in flight, so the
+case leaves none: svctest asks for it once each of its writes has been answered, and the image
+stages neither logdisk nor crashd, which write to the root partition whenever a line or a fault
+comes. The case therefore does not show what a write cut short leaves, and the host's cache of the
+image file is never dropped between the boots. See
 [xtask/README.md § The `fs-persist` case](../xtask/README.md#the-fs-persist-case) for the command.
 
 ### Block stall (`blk-stall` case)

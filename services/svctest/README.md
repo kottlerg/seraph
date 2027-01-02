@@ -10,21 +10,22 @@ set's fixtures, the test class files of `/system/config/devmgr/tests/` into
 `/system/config/devmgr/classes/`, and the set's `SVCTEST_FIXTURES` record into the recipe's
 environment, per [docs/testing.md § Gating](../../docs/testing.md#gating). The `svctest_fixtures`
 phase fails the run unless the image stages exactly the fixtures the record declares, and oomd and
-sessiond; a phase whose fixture the set does not declare skips and logs
-`phase=<phase> skipped: <recipe> not staged`. The same phase fails an image that stages crashd when
-the record selects phases, and one that does not when it selects none. Every set stages oomd's test
-recipe (`/system/config/svcmgr/tests/oomd.svc`) and logdisk's
-(`/system/config/svcmgr/tests/logdisk.svc`) over the default ones. The `ci`, `burn-in` and `none`
-sets stage crashd's test recipe (`/system/config/svcmgr/tests/crashd.svc`) over the default one; the
-`crash-endpoint` set stages no fixture and no crashd and records `SVCTEST_PHASES=crash_endpoint`,
-and svctest then runs only its startup phases, `svctest_fixtures` and `crash_endpoint`. The
-`fs-persist` set, which only `cargo xtask test fs-persist` stages, does the same with the phases
-`fs_persist_verify` and `fs_persist_write`, which no run makes unless its record names them
-([docs/testing.md](../../docs/testing.md#filesystem-changes-across-a-reboot-fs-persist-case)
-§ Filesystem changes across a reboot). The devmgr
-phases also need a boot with `cargo xtask run --test-devices`; a phase that finds the devices
-missing fails, naming the flag. Every svctest boot also passes `--suspend`: the `system_sleep_abort`
-and `system_sleep` phases ask for a sleep of the machine, and fail, naming the flag, without it.
+sessiond; a phase whose fixture the set does not declare skips and logs `phase=<phase> skipped:
+<recipe> not staged`. The same phase fails an image that stages crashd when the record selects
+phases, and one that does not when it selects none. Every set stages oomd's test recipe
+(`/system/config/svcmgr/tests/oomd.svc`), and every set but `fs-persist`, which stages no logdisk,
+logdisk's (`/system/config/svcmgr/tests/logdisk.svc`), over the default ones. The `ci`, `burn-in`
+and `none` sets stage crashd's test recipe (`/system/config/svcmgr/tests/crashd.svc`) over the
+default one; the `crash-endpoint` set stages no fixture and no crashd and records
+`SVCTEST_PHASES=crash_endpoint`, and svctest then runs only its startup phases, `svctest_fixtures`
+and `crash_endpoint`. The `fs-persist` set, which only `cargo xtask test fs-persist` stages, does
+the same with the phases `fs_persist_verify` and `fs_persist_write`, which no run makes unless its
+record names them
+([docs/testing.md](../../docs/testing.md#filesystem-changes-across-a-reboot-fs-persist-case) §
+Filesystem changes across a reboot). The devmgr phases also need a boot with `cargo xtask run
+--test-devices`; a phase that finds the devices missing fails, naming the flag. Every svctest boot
+but the `fs-persist` case's also passes `--suspend`: the `system_sleep_abort` and `system_sleep`
+phases ask for a sleep of the machine, and fail, naming the flag, without it.
 
 ---
 

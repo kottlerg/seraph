@@ -27,7 +27,8 @@
 //! it; crashd's svctest recipe over the default one, or, for a set that
 //! stages no crashd, no crashd recipe; oomd's svctest recipe, whose cooldown
 //! is shorter than the default's, over the default one; logdisk's svctest
-//! recipe, which rotates at a smaller size, over the default one; pwrmgr's
+//! recipe, which rotates at a smaller size, over the default one, or, for a
+//! set that stages no logdisk, no logdisk recipe; pwrmgr's
 //! and acpid's test recipes, which publish the no-authority `pwrmgr.deny` and
 //! `acpid.deny` the refusal phases resolve and the `pwrmgr.shutdown.test` and
 //! `acpid.power.test` svctest seeds, and timed's, which publishes the
@@ -834,7 +835,14 @@ pub fn stage(sysroot: &Path, set: Set) -> Result<()>
         remove_recipe(sysroot, CRASHD_RECIPE)?;
     }
     copy_recipe(sysroot, OOMD_RECIPE)?;
-    copy_recipe(sysroot, LOGDISK_RECIPE)?;
+    if set.stages_logdisk()
+    {
+        copy_recipe(sysroot, LOGDISK_RECIPE)?;
+    }
+    else
+    {
+        remove_recipe(sysroot, LOGDISK_RECIPE)?;
+    }
     copy_recipe(sysroot, PWRMGR_RECIPE)?;
     copy_recipe(sysroot, ACPID_RECIPE)?;
     copy_recipe(sysroot, TIMED_RECIPE)?;
@@ -1102,7 +1110,8 @@ mod tests
     // that selects the crash_endpoint phase, or none for a set of every phase;
     // or one that leaves oomd's default recipe, whose cooldown svctest's oomd
     // phases would wait out, or logdisk's, whose files the logdisk phase would
-    // fill too slowly to see a rotation.
+    // fill too slowly to see a rotation; or one that leaves logdisk writing the
+    // root partition the host checks after an fs-persist boot.
     #[test]
     fn each_set_stages_exactly_its_fixtures_and_crashd_and_records_them()
     {
@@ -1115,6 +1124,7 @@ mod tests
             {
                 fs::write(services.join(fixture.recipe()), "earlier").unwrap();
             }
+            fs::write(services.join(LOGDISK_RECIPE), "default logdisk").unwrap();
             stage(&root, set).unwrap();
             for fixture in Fixture::ALL
             {
@@ -1147,7 +1157,7 @@ mod tests
             );
             assert_eq!(
                 staged(&root, LOGDISK_RECIPE).as_deref(),
-                Some("test logdisk"),
+                (set != Set::FsPersist).then_some("test logdisk"),
                 "{set:?}"
             );
             assert_eq!(

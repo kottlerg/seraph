@@ -9,9 +9,9 @@ notation, the structure of a pool from a device to a file, and the index of the 
 
 The specification describes the format as **OpenZFS release `zfs-2.4.5`** reads and writes it: the
 tag `zfs-2.4.5` of https://github.com/openzfs/zfs, commit
-`443d76f01410fe4e9365039b6950292a6a1d6119`. Every "Source: OpenZFS ..." line of these documents names
-a path in that commit, every man page is the one in that commit, and "the reference release" means
-this one.
+`443d76f01410fe4e9365039b6950292a6a1d6119`. Every "Source: OpenZFS ..." line of these documents
+names a path in that commit, every man page is the one in that commit, and "the reference release"
+means this one.
 
 The specification is written under the provenance process that
 [services/fs/zfs/README.md](../README.md) § Provenance states. It is the only source for the
@@ -31,9 +31,9 @@ named.
 
 - **Requirement words** (MUST, SHOULD, MAY) have their RFC 2119 meaning. A writer's MUST is a
   condition for OpenZFS, or any other conforming reader, to accept the pool and lose nothing.
-- **Layout tables** give each field's offset from the start of its structure, in hexadecimal, and its
-  size in bytes. Bytes that no row covers, and bytes a table calls reserved or padding, are written as
-  zero and ignored on reading unless the table says otherwise.
+- **Layout tables** give each field's offset from the start of its structure, in hexadecimal, and
+  its size in bytes. Bytes that no row covers, and bytes a table calls reserved or padding, are
+  written as zero and ignored on reading unless the table says otherwise.
 - **Bit tables** number bits from 0, the least significant, in the value after its byte order is
   resolved. A range is written high:low and is inclusive.
 - **Integers** are unsigned unless a table says signed; signed ones are two's complement.
@@ -61,8 +61,8 @@ A pool is written in the byte order of the machine that writes it, and every blo
 | A packed nvlist | Its stream header; the XDR encoding is always big-endian ([labels.md](labels.md)) |
 | An integer inside a fat ZAP's key and value chunks | Always big-endian ([zap.md](zap.md)) |
 
-- x86-64 and riscv64 machines are little-endian, and so are the pools they write. In such a pool every
-  native field is little-endian.
+- x86-64 and riscv64 machines are little-endian, and so are the pools they write. In such a pool
+  every native field is little-endian.
 - A pool can hold blocks of both orders, when machines of both kinds wrote to it. A reader that
   supports the other order swaps a block by the class of its object's type ([dmu.md](dmu.md)) after
   the checksum is verified and the block is decompressed. One that does not refuses the block.
@@ -85,7 +85,8 @@ Source: OpenZFS `include/sys/spa.h`, `include/sys/uberblock_impl.h`, `module/zfs
 | Dnode slot | 512 bytes; a dnode is 1 to 32 slots |
 | Transaction group number | 64-bit, never reused; the first transaction group of a pool is 4 |
 
-Source: OpenZFS `include/sys/spa.h`, `include/sys/fs/zfs.h`, `include/sys/dnode.h`, `include/sys/txg.h`.
+Source: OpenZFS `include/sys/spa.h`, `include/sys/fs/zfs.h`, `include/sys/dnode.h`,
+`include/sys/txg.h`.
 
 ---
 
@@ -121,10 +122,12 @@ The path of a reader, and where each step is specified:
    ([features.md](features.md) § The Import Decision).
 3. Select the active uberblock from the rings of all labels ([labels.md](labels.md)).
 4. Follow its root block pointer to the MOS's object-set block. Each block is read by its pointer:
-   resolve a DVA to a device offset, read, verify, decompress ([block-pointers.md](block-pointers.md),
-   [checksums.md](checksums.md), [compression.md](compression.md)).
-5. In the MOS, object 1 is the object directory, a ZAP ([dmu.md](dmu.md), [zap.md](zap.md)). It names
-   the feature objects, the packed configuration and the root DSL directory ([dsl.md](dsl.md)).
+   resolve a DVA to a device offset, read, verify, decompress
+   ([block-pointers.md](block-pointers.md), [checksums.md](checksums.md),
+   [compression.md](compression.md)).
+5. In the MOS, object 1 is the object directory, a ZAP ([dmu.md](dmu.md), [zap.md](zap.md)). It
+   names the feature objects, the packed configuration and the root DSL directory
+   ([dsl.md](dsl.md)).
 6. Check the feature objects ([features.md](features.md)), then the vdev configuration of the MOS
    against the labels ([transaction-groups.md](transaction-groups.md)).
 7. Walk from the root DSL directory by child names to a dataset. Its dataset object holds the block
@@ -133,14 +136,14 @@ The path of a reader, and where each step is specified:
    attribute tables ([zpl.md](zpl.md)).
 9. A directory is a ZAP from names to object numbers. A file is an object: its attributes are in the
    dnode's bonus area and spill block, and its data in its blocks ([zpl.md](zpl.md)).
-10. When the dataset's object set holds an intent log with records newer than the last commit, they are
-    replayed before the dataset is used read-write ([intent-log.md](intent-log.md)).
+10. When the dataset's object set holds an intent log with records newer than the last commit, they
+    are replayed before the dataset is used read-write ([intent-log.md](intent-log.md)).
 
-A writer allocates from the space maps ([space-maps.md](space-maps.md)), writes every changed block to
-new space, from the leaves of the tree to its root, and makes the result current with the next
+A writer allocates from the space maps ([space-maps.md](space-maps.md)), writes every changed block
+to new space, from the leaves of the tree to its root, and makes the result current with the next
 uberblock ([transaction-groups.md](transaction-groups.md)).
 
-Source: OpenZFS `module/zfs/spa.c`, `module/zfs/dsl_pool.c`, `module/os/linux/zfs/zfs_vfsops_os.c`.
+Source: OpenZFS `module/zfs/spa.c`, `module/zfs/dsl_pool.c`, `module/os/linux/zfs/zfs_vfsops.c`.
 
 ---
 

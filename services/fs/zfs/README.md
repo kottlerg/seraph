@@ -38,8 +38,8 @@ zfs/
 ## Provenance
 
 The driver is a clean-room implementation under GPL-2.0-only. The process was adopted on
-[#1962](https://github.com/kottlerg/seraph/issues/1962), which states it in full; this section is its
-record in the tree.
+[#1962](https://github.com/kottlerg/seraph/issues/1962), which states it in full; this section is
+its record in the tree.
 
 Two roles are kept apart, and no person or agent holds both:
 

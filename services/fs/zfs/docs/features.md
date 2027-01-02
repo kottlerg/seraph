@@ -120,8 +120,8 @@ the feature's GUID:
   entry.
 - A snapshot takes the entries of its head dataset when it is created, and a clone those of its
   origin. Each copy adds 1 to the count.
-- Except for `zilsaxattr`, an entry is not removed while the dataset's contents remain, even when the
-  last block that used the feature is gone. Destroying the dataset subtracts 1 for each entry it
+- Except for `zilsaxattr`, an entry is not removed while the dataset's contents remain, even when
+  the last block that used the feature is gone. Destroying the dataset subtracts 1 for each entry it
   holds.
 - A dataset that holds the entry of a feature the reader does not support is refused as a dataset;
   the pool's own import decision does not change.
@@ -158,9 +158,10 @@ It decides in this order. Each step that refuses names the features at fault by 
 2. The version is 5000 and the label has no `features_for_read`, or names a feature outside the read
    set: refuse.
 3. Open the MOS. The version is 5000 and a required feature object is missing or damaged: refuse.
-4. An entry of `features_for_read` has a non-zero count and its GUID is outside the read set: refuse.
-5. An entry of either object has a non-zero count and its GUID is outside the write set: the pool may
-   be imported read-only and never read-write.
+4. An entry of `features_for_read` has a non-zero count and its GUID is outside the read set:
+   refuse.
+5. An entry of either object has a non-zero count and its GUID is outside the write set: the pool
+   may be imported read-only and never read-write.
 6. Otherwise the features allow a read-write import.
 
 An entry whose count is 0 never restricts an import, whether or not the reader knows the feature. A
@@ -201,8 +202,8 @@ The property's value:
 
 - A file that is missing, of a wrong size, or without the final newline is an error for the whole
   value.
-- OpenZFS treats an unknown word as an error in a file of the first directory (and in one named by an
-  absolute path) and as a warning in a file of the second.
+- OpenZFS treats an unknown word as an error in a file of the first directory (and in one named by
+  an absolute path) and as a warning in a file of the second.
 - The list does not have to be closed under dependencies, but enabling a feature enables its
   dependencies, so a file that omits one does not keep it out. A file SHOULD be closed.
 - The property restricts what is enabled from then on. It says nothing about which features the pool
@@ -236,8 +237,9 @@ Status values that need more than the slice:
   `edonr`, whose checksums are verified, and `longname`, whose directory entries are read. A pool in
   which one is active is imported read-only until the slice that writes it.
 - "refused" marks a feature no slice supports:
-  - `redacted_datasets`: a redacted dataset lacks blocks its pointers name, so its contents are never
-    served. The last slice refuses the dataset and not the pool; before it, the pool is refused.
+  - `redacted_datasets`: a redacted dataset lacks blocks its pointers name, so its contents are
+    never served. The last slice refuses the dataset and not the pool; before it, the pool is
+    refused.
   - `multi_vdev_crash_dump`: its active state says that a volume holds a system crash dump written
     past the normal write path. OpenZFS for Linux and FreeBSD enables the feature and never makes it
     active.
@@ -314,11 +316,11 @@ Every feature OpenZFS registers at the reference release, 47 in all.
 | `zpool_checkpoint` | `com.delphix:zpool_checkpoint` | none | yes | no | no | no | remaining features |
 | `zstd_compress` | `org.freebsd:zstd_compress` | `extensible_dataset` | no | no | no | yes | **core** |
 
-`dynamic_gang_header` is registered as not enabled by a general upgrade of a pool: OpenZFS enables it
-only when it is named, by a property or in a compatibility file.
+`dynamic_gang_header` is registered as not enabled by a general upgrade of a pool: OpenZFS enables
+it only when it is named, by a property or in a compatibility file.
 
-A feature that OpenZFS registers only on its development branch is not in the registry, and an active
-one is an unknown feature to § The Import Decision.
+A feature that OpenZFS registers only on its development branch is not in the registry, and an
+active one is an unknown feature to § The Import Decision.
 
 Source: OpenZFS `module/zcommon/zfeature_common.c`, `include/zfeature_common.h`, zpool-features(7).
 

@@ -260,8 +260,8 @@ pub enum Do
     /// The object of that event is on no CPU's list any more.
     Unlist,
     /// Look on for a partner for this thread, which is linked at the endpoint and
-    /// runs. A receive names the caller it answered.
-    Meet(Option<T>),
+    /// runs.
+    Meet(Partner),
     /// Commit the wait of this caller, which was over, or with a server, when it
     /// looked for one in a further hold.
     CommitQueued,
@@ -295,6 +295,18 @@ pub enum Do
     LinkEvicted(T),
     PollParked,
     Unlinked,
+}
+
+/// Whom a thread linked at the endpoint looks on for. The step names it, since an
+/// event that ends the thread's wait meanwhile leaves nothing in the wait that
+/// tells a call from a receive.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Partner
+{
+    /// A call looks for a server.
+    Server,
+    /// A receive looks for a caller. It names the caller it answered, if any.
+    Caller(Option<T>),
 }
 
 /// What tells two steps apart as kinds: beside the step, the queue it goes to,
@@ -842,14 +854,14 @@ const fn takes(step: Do) -> Option<On>
 {
     match step
     {
-        Do::Look(queue, _) | Do::LeaveQueue(_, queue) | Do::TryLeave(_, queue, _) =>
-        {
-            Some(queue.on())
-        }
-        Do::Peek(on) | Do::Detach(on) | Do::Drain(on) => Some(on),
-        Do::Announce => Some(On::Notification),
-        Do::Post(_) | Do::PollParked => Some(On::EventQueue),
-        Do::Call(_) | Do::Seek(..) | Do::TryReceive => Some(On::Endpoint),
+        Do::Look(queue, _)
+        | Do::LeaveQueue(_, queue)
+        | Do::TryLeave(_, queue, _)
+        | Do::Past(queue, _) => Some(queue.on()),
+        Do::Peek(on) | Do::Detach(on) | Do::Drain(on) | Do::PastInSet(on, _) => Some(on),
+        Do::Announce | Do::GoOn => Some(On::Notification),
+        Do::Post(_) | Do::PostLate(..) | Do::PostFull(..) | Do::PollParked => Some(On::EventQueue),
+        Do::Call(_) | Do::Seek(..) | Do::TryReceive | Do::Meet(_) => Some(On::Endpoint),
         _ => None,
     }
 }
@@ -1196,6 +1208,13 @@ impl Model
                 .iter()
                 .any(|th| th.linked == Some(queue) && th.phase == Phase::Waiting)
         };
+        // What a waiting thread could take there: of an endpoint, a call whose wait
+        // is not over.
+        let offered = |on| match on
+        {
+            On::Endpoint => linked(Queue::Send),
+            On::Notification | On::EventQueue | On::WaitSet => s.is_ready(on),
+        };
         for (at, th) in s.threads.iter().enumerate()
         {
             if th.run == Run::Ready
@@ -1219,8 +1238,8 @@ impl Model
                     .scene
                     .members
                     .iter()
-                    .any(|&on| s.objects[on as usize].member && s.is_ready(on)),
-                Wait::At(queue) => th.linked != Some(queue) || s.is_ready(queue.on()),
+                    .any(|&on| s.objects[on as usize].member && offered(on)),
+                Wait::At(queue) => th.linked != Some(queue) || offered(queue.on()),
                 Wait::Reply(_) => !s.threads.iter().any(|by| by.owes == Some(small(at))),
             };
             if late || came
@@ -1352,6 +1371,8 @@ impl State
         }
     }
 
+    /// Whether `on` has something to take, as a wait set finds it: an endpoint has
+    /// it while a caller is linked there, one whose wait is over included.
     fn is_ready(&self, on: On) -> bool
     {
         let object = &self.objects[on as usize];
@@ -1360,10 +1381,7 @@ impl State
             {
                 On::Notification | On::EventQueue => object.level != 0,
                 On::WaitSet => false,
-                On::Endpoint => self
-                    .threads
-                    .iter()
-                    .any(|th| th.linked == Some(Queue::Send) && th.phase == Phase::Waiting),
+                On::Endpoint => self.threads.iter().any(|th| th.linked == Some(Queue::Send)),
             }
     }
 
@@ -1416,5 +1434,34 @@ impl State
             .filter(|&at| self.threads[at].linked == Some(queue))
             .map(small)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::{Do, On, Partner, Queue, takes};
+
+    // Defect guarded: a step that goes on past waits that are over, in a further hold
+    // of its object's lock, was taken for one that holds none, so a scene without
+    // `WaitInTurn` or `TimerTakesNoLock` found the lock free there.
+    #[test]
+    fn a_step_past_waits_that_are_over_takes_its_objects_lock()
+    {
+        for (step, on) in [
+            (Do::Past(Queue::Notification, 0), On::Notification),
+            (Do::Past(Queue::Events, 0), On::EventQueue),
+            (Do::Past(Queue::Send, 0), On::Endpoint),
+            (Do::PastInSet(On::Notification, 0), On::Notification),
+            (Do::PastInSet(On::Endpoint, 0), On::Endpoint),
+            (Do::PostLate(0, 0), On::EventQueue),
+            (Do::PostFull(0, 0), On::EventQueue),
+            (Do::Meet(Partner::Server), On::Endpoint),
+            (Do::Meet(Partner::Caller(None)), On::Endpoint),
+            (Do::GoOn, On::Notification),
+        ]
+        {
+            assert_eq!(takes(step), Some(on), "{step:?}");
+        }
     }
 }

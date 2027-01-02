@@ -500,6 +500,10 @@ pub fn run_all(ctx: &TestContext)
     // Before the cells below, which then run on a machine that slept.
     run_integration_test!("integration::system_sleep_wakes", system_sleep::wakes(ctx));
     run_integration_test!(
+        "integration::system_sleep_counters_released",
+        system_sleep::counters_released(ctx)
+    );
+    run_integration_test!(
         "integration::system_sleep_rival_callers",
         system_sleep::rival_callers(ctx)
     );

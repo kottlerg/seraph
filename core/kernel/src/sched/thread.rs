@@ -233,13 +233,17 @@ unsafe impl Send for ExtendedState {}
 
 // ── IpcThreadState ────────────────────────────────────────────────────────────
 
-/// IPC blocking reason for a thread in the `Blocked` state.
+/// What a thread's last wait was for.
 ///
-/// Threads not involved in IPC have `None`.
+/// No wake clears it, so a thread that runs keeps the value of the wait it last
+/// made. It is meaningful only while the thread is `Blocked`, or while its wait
+/// word (`ThreadControlBlock::wait`) says that a queue links it or that a server
+/// has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpcThreadState
 {
-    /// Not blocked on IPC.
+    /// The last wait was for no IPC object (a plain sleep), or the thread has
+    /// never waited.
     None,
     /// Blocked waiting for a receiver to call `recv` on an endpoint.
     BlockedOnSend,
@@ -704,9 +708,10 @@ pub struct ThreadControlBlock
     /// store it, with interrupts masked, only when it holds no caller's turn,
     /// and before they publish the thread on a wait queue, in a
     /// parked-receiver slot or in a reply binding, or once the call has taken it
-    /// back off the send queue under the lock hold that queued it. While the
-    /// thread is unpublished no other CPU writes such a word; from the publish
-    /// on a bind may, though the thread has not blocked yet.
+    /// back off the send queue, in whatever hold of the endpoint's lock, with no
+    /// receive having bound it meanwhile. While the thread is unpublished no
+    /// other CPU writes such a word; from the publish on a bind may, though the
+    /// thread has not blocked yet.
     pub lent_turn: core::sync::atomic::AtomicU64,
 
     /// Hard CPU affinity (`AFFINITY_ANY` = `0xFFFF_FFFF` means no hard affinity).
@@ -908,8 +913,9 @@ pub struct ThreadControlBlock
     /// that receive joined, or an eviction moved it to, the endpoint's receive
     /// queue. Written by the thread itself before its publish, and by the
     /// eviction and the queue's push under the lock of the endpoint it is
-    /// parked on; read by a removal holding that lock and the thread's
-    /// `sched_lock` (the bare-field exception of docs/coding-standards.md
+    /// parked on; read by a removal under that lock alone, once it has read the
+    /// thread's binding under its `sched_lock`, which orders the read after the
+    /// thread's own write (the bare-field exception of docs/coding-standards.md
     /// § Concurrency). The slot's stamp word, not this field, decides a
     /// removal: a slot a claim has emptied, or that holds a later record, no
     /// longer names this thread.
@@ -1312,9 +1318,10 @@ pub struct ThreadControlBlock
     /// sleep-list entry: the CPU the parker ran on when it set its deadline
     /// (`sched::arm_sleep_deadline`), stored before `sleep_deadline`, so every
     /// edge that carries the deadline to a claimer carries it too. Every
-    /// operation on the entry (the add, a removal, a reply rebind, the pop)
-    /// locks that CPU's list. [`NO_SLEEP_CPU`] until the thread's first park,
-    /// and meaningful only while `sleep_deadline` is non-zero or the entry is
+    /// operation on the entry (the add, a removal, the pop) locks that CPU's
+    /// list. A reply rebind leaves the entry alone, and the thread's wait word
+    /// decides between it and the pop. [`NO_SLEEP_CPU`] until the thread's first
+    /// park, and meaningful only while `sleep_deadline` is non-zero or the entry is
     /// linked. See
     /// core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
     pub sleep_cpu: crate::sync::atomic::AtomicU32,

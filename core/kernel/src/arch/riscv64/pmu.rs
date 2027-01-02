@@ -195,10 +195,10 @@ fn release(mask: u64)
     {
         let index = u64::from(rest.trailing_zeros());
         rest &= rest.wrapping_sub(1);
-        // A counter the firmware already released answers an error, which
-        // leaves nothing to undo.
+        // A counter that is not claimed answers an error, which leaves nothing
+        // to undo.
         // SAFETY: PMU counter_stop takes a counter index, a mask and flags,
-        // names no address, and releases a counter this module claimed.
+        // names no address, and releases a counter only this module claims.
         let _ = unsafe { sbi_call(EXT_PMU, FID_COUNTER_STOP, index, 1, STOP_RESET) };
     }
 }
@@ -253,6 +253,10 @@ unsafe fn describe() -> Result<Layout, &'static str>
 /// Smcntrpmf it sets the filter of `cycle` and `instret` first
 /// (`reset_fixed`), the one a refused claim's write is undone to.
 ///
+/// The user counters are released in the firmware first. A hart that comes back from
+/// a system sleep gets here with the counters of its last configuration still claimed:
+/// the resume keeps the firmware's claims, and the CPU's record of them starts empty.
+///
 /// # Safety
 /// S-mode on the hart being initialised, with interrupts disabled.
 #[cfg(not(test))]
@@ -268,6 +272,7 @@ pub unsafe fn init(state: &mut ArchPmu) -> Info
     {
         return Info::NONE;
     }
+    release(layout.user);
     reset_fixed(PmuEvent::Cycles);
     reset_fixed(PmuEvent::Instructions);
     let mut events = 0;

@@ -144,6 +144,27 @@ const EVENT_QUEUE: &[Case] = &[
         },
         reached: &[],
     },
+    Case {
+        // The first post leaves its entry and goes past the take that is over; the
+        // second then finds an entry there and a thread that waits behind.
+        name: "two_posts_past",
+        scene: Scene {
+            cpus: 3,
+            ticks: &[2],
+            members: &[],
+            threads: &[
+                on(0, &[Act::Take { for_ticks: 1 }]),
+                on(0, &[TAKE]),
+                on(1, &[Act::Post(1)]),
+                on(2, &[Act::Post(2)]),
+            ],
+            runs: Runs::Drawn(2000),
+        },
+        reached: &[
+            &[&[TimedOut], &[Entry(1)], &[Done], &[Done]],
+            &[&[TimedOut], &[Entry(2)], &[Done], &[Done]],
+        ],
+    },
 ];
 
 const WAIT_SET: &[Case] = &[
@@ -172,6 +193,44 @@ const WAIT_SET: &[Case] = &[
             runs: Runs::Drawn(2000),
         },
         reached: &[&[&[TimedOut, Badge(0)], &[Done, Done]]],
+    },
+    Case {
+        // Another thread takes the bits before the send looks for a waiter.
+        name: "set_taken",
+        scene: Scene {
+            cpus: 3,
+            ticks: &[],
+            members: &[On::Notification],
+            threads: &[
+                on(0, &[ANY]),
+                on(1, &[Act::TryWait]),
+                on(2, &[Act::Send(1)]),
+            ],
+            runs: WHOLE,
+        },
+        reached: &[
+            &[&[], &[Bits(1)], &[Done]],
+            &[&[Badge(0)], &[Empty], &[Done]],
+        ],
+    },
+    Case {
+        // A call whose wait is over is still linked at the endpoint, which the set
+        // then finds ready.
+        name: "set_call_over",
+        scene: Scene {
+            cpus: 2,
+            ticks: &[0, 2],
+            members: &[On::Endpoint],
+            threads: &[
+                on(0, &[ANY, Act::TryReceive]),
+                on(1, &[Act::Call { for_ticks: 1 }]),
+            ],
+            runs: Runs::Drawn(2000),
+        },
+        reached: &[
+            &[&[Badge(0), Empty], &[TimedOut]],
+            &[&[Badge(0), Call(512)], &[TimedOut]],
+        ],
     },
     Case {
         name: "set_call",
@@ -709,6 +768,24 @@ const OBJECT_DEATHS: &[Case] = &[
             &[&[NoReceiver], &[Done], &[NoReceiver]],
             &[&[Call(768)], &[Done], &[]],
         ],
+    },
+    Case {
+        // The receive goes past a call that is over, and the endpoint has no receiver
+        // left at its next hold. Few runs get there: about one in 4000.
+        name: "drop_endpoint_past",
+        scene: Scene {
+            cpus: 2,
+            ticks: &[2],
+            members: &[],
+            threads: &[
+                on(0, &[Act::Call { for_ticks: 1 }]),
+                on(0, &[Act::Call { for_ticks: 2 }]),
+                on(0, &[RECEIVE]),
+                on(1, &[Act::Drop(On::Endpoint)]),
+            ],
+            runs: Runs::Drawn(6000),
+        },
+        reached: &[&[&[TimedOut], &[TimedOut], &[NoReceiver], &[Done]]],
     },
 ];
 

@@ -562,8 +562,11 @@ pub fn set_due(due: u64)
 /// stopped tick's deadline already past, and the write of the timer took that
 /// deadline away: when it is a period or more past, the restart records it as the
 /// tick would have, in kernel mode. Called as [`set_due`] is.
+///
+/// Returns how far `now` is past that deadline ([`past_due`]): time the next tick's
+/// `due` no longer shows as lateness.
 #[cfg(not(test))]
-pub fn restart(now: u64, next: u64)
+pub fn restart(now: u64, next: u64) -> u64
 {
     let state = &super::this_cpu_diag().late_ticks;
     let due = state.armed.load(Relaxed);
@@ -573,6 +576,19 @@ pub fn restart(now: u64, next: u64)
     {
         record(state, now, due, period, 0, None);
     }
+    past_due(now, due)
+}
+
+/// How far clock `now` is past the deadline `due`: 0 when it has not passed, or when
+/// there was none (`due` 0).
+#[inline]
+const fn past_due(now: u64, due: u64) -> u64
+{
+    if due == 0
+    {
+        return 0;
+    }
+    now.saturating_sub(due)
 }
 
 /// Whether a tick at clock `entry` that was due at `due`, 0 when none was, comes a
@@ -708,6 +724,17 @@ mod tests
         assert!(!overdue(5_000, 9_000, 1_000));
         assert!(!overdue(5_999, 5_000, 1_000));
         assert!(overdue(6_000, 5_000, 1_000));
+    }
+
+    // Defect guarded: a restart with its deadline still to come, or with none armed,
+    // that reports time past it.
+    #[test]
+    fn a_restart_is_past_only_a_deadline_that_was_armed_and_came()
+    {
+        assert_eq!(past_due(5_000, 0), 0);
+        assert_eq!(past_due(5_000, 9_000), 0);
+        assert_eq!(past_due(5_000, 5_000), 0);
+        assert_eq!(past_due(5_400, 5_000), 400);
     }
 
     // Defect guarded: a tick taken between two waits of one idle halt, where the

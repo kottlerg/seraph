@@ -16,8 +16,8 @@
 
 use super::super::stand::{On, Told};
 use super::{
-    Aim, Broken, CPUS, Do, LATE, Mode, Owed, Phase, Place, Queue, Rule, Run, Step, Switch, T,
-    THREADS, TRIES, Taken, Taking, Thread, Wait, Whose, small, takes,
+    Aim, Broken, CPUS, Do, LATE, Mode, Owed, Partner, Phase, Place, Queue, Rule, Run, Step, Switch,
+    T, THREADS, TRIES, Taken, Taking, Thread, Wait, Whose, small, takes,
 };
 
 /// The most waits that are over one hold takes off a queue: the least, for the
@@ -117,9 +117,10 @@ impl Taking<'_>
     }
 
     /// Take a wait that is over off `queue`, as one outcome each, and `go_on`
-    /// with the threads still to look at. False when there is none. One that is not
-    /// in `seen` was linked after the event came: a thread can be linked again
-    /// before each further hold, so an event that goes past such a one has no end.
+    /// with the threads still to look at. False when there is none to take off. One
+    /// that is not in `seen` was linked after the event came: a thread can be
+    /// linked again before each further hold, so an event that goes past such a one
+    /// has no end.
     pub fn take_off(
         &mut self,
         queue: Queue,
@@ -138,6 +139,19 @@ impl Taking<'_>
             return Err(Broken::Unbounded);
         }
         let here: u8 = self.s.linked(queue).into_iter().map(bit).sum();
+        // A thread that is about to leave takes one of the places of the hold too, so
+        // an event that meets one first may go on in another hold with all it has to
+        // look at.
+        let leaves = |at: T| self.s.threads[usize::from(at)].leaving && seen & bit(at) != 0;
+        if self.model.keeps(Rule::SpareLeaving)
+            && (seen & here).count_ones() > 1
+            && self.s.linked(queue).into_iter().any(leaves)
+        {
+            let before = self.s;
+            go_on(self, seen & here)?;
+            self.done();
+            self.s = before;
+        }
         for &at in &over
         {
             let before = self.s;
@@ -325,6 +339,33 @@ impl Taking<'_>
             }
             Ok(())
         })
+    }
+
+    /// A post that finds a thread that waits hands it an entry, as one outcome each:
+    /// one that is at the queue, with the post's own left in its place, or the
+    /// post's own when none is. False when no thread waits.
+    pub fn post_one(&mut self, entry: u8) -> Result<bool, Broken>
+    {
+        let (queue, on) = (Queue::Events, Queue::Events.on() as usize);
+        let offers = self.offers(queue.on());
+        if offers.is_empty()
+        {
+            return self.release_one(queue, Told::Entry(u16::from(entry)), &[]);
+        }
+        let waiters = self.waiting(queue);
+        for &at in &waiters
+        {
+            for &(left, told) in &offers
+            {
+                let before = self.s;
+                self.s.objects[on].level = left | bit(entry);
+                self.release(at, told)?;
+                self.then(&[Do::Wake(at, Place::Any)]);
+                self.done();
+                self.s = before;
+            }
+        }
+        Ok(!waiters.is_empty())
     }
 
     fn post_late(&mut self, entry: u8, seen: u8) -> Result<bool, Broken>
@@ -519,7 +560,7 @@ impl Taking<'_>
         self.take_off(Queue::Receive, ALL, |s, rest| {
             s.link(me, Queue::Send, for_ticks)?;
             s.th(me).seen = rest;
-            s.then(&[Do::Meet(None)]);
+            s.then(&[Do::Meet(Partner::Server)]);
             Ok(())
         })
     }
@@ -530,42 +571,30 @@ impl Taking<'_>
         self.take_off(Queue::Send, ALL, |s, rest| {
             s.link(me, Queue::Receive, for_ticks)?;
             s.th(me).seen = rest;
-            s.then(&[Do::Meet(answered)]);
+            s.then(&[Do::Meet(Partner::Caller(answered))]);
             Ok(())
         })
     }
 
     /// This thread is linked at the endpoint, and runs. While no event has ended
-    /// its wait or taken its call, give it a partner of the threads it has still
-    /// to look at, or go on past one whose wait is over. With a partner, or with
-    /// none left, it goes on as one whose first hold found that.
-    fn meet(&mut self, answered: Option<T>) -> Result<bool, Broken>
+    /// its wait or taken its call, and the endpoint has receivers, give it a partner
+    /// of the threads it has still to look at, or go on past one whose wait is over.
+    /// With a partner, or with none left, it goes on as one whose first hold found
+    /// that.
+    fn meet(&mut self, partner: Partner) -> Result<bool, Broken>
     {
         let me = self.me();
         let th = *self.th(me);
-        let calls = !matches!(th.wait, Wait::At(Queue::Receive));
-        let commit = if calls
+        let (commit, other) = match partner
         {
-            Do::CommitQueued
-        }
-        else
-        {
-            Do::ParkReceive(answered)
+            Partner::Server => (Do::CommitQueued, Queue::Receive),
+            Partner::Caller(answered) => (Do::ParkReceive(answered), Queue::Send),
         };
-        let Some(queue) = th.linked.filter(|_| th.phase == Phase::Waiting)
-        else
+        if !self.s.receivers || th.linked.is_none() || th.phase != Phase::Waiting
         {
             self.then(&[commit]);
             return Ok(true);
-        };
-        let other = if queue == Queue::Send
-        {
-            Queue::Receive
         }
-        else
-        {
-            Queue::Send
-        };
         let mut met = false;
         for at in self.waiting(other)
         {
@@ -574,17 +603,20 @@ impl Taking<'_>
                 continue;
             }
             let before = self.s;
-            if calls
+            match partner
             {
-                self.claim(at)?;
-                self.th(at).linked = None;
-                let ticks = self.take_back(me)?;
-                self.go_bind(at, ticks);
-            }
-            else
-            {
-                self.take_back(me)?;
-                self.receive(me, at, answered)?;
+                Partner::Server =>
+                {
+                    self.claim(at)?;
+                    self.th(at).linked = None;
+                    let ticks = self.take_back(me)?;
+                    self.go_bind(at, ticks);
+                }
+                Partner::Caller(answered) =>
+                {
+                    self.take_back(me)?;
+                    self.receive(me, at, answered)?;
+                }
             }
             self.done();
             self.s = before;
@@ -592,14 +624,14 @@ impl Taking<'_>
         }
         let past = self.take_off(other, th.seen, |s, rest| {
             s.th(me).seen = rest;
-            s.then(&[Do::Meet(answered)]);
+            s.then(&[Do::Meet(partner)]);
             Ok(())
         })?;
         if met || past
         {
             return Ok(false);
         }
-        if calls
+        if partner == Partner::Server
         {
             return self.stay_queued(me);
         }
@@ -656,7 +688,7 @@ impl Taking<'_>
             Do::PostLate(entry, seen) => return self.post_late(entry, seen),
             Do::PostFull(entry, seen) => return self.post_full(entry, seen),
             Do::Unlist => self.s.listed_late = false,
-            Do::Meet(answered) => return self.meet(answered),
+            Do::Meet(partner) => return self.meet(partner),
             Do::Own(caller, number, taken) => self.own(caller, number, taken)?,
             Do::Strike(at, number, aim) => self.strike(at, number, aim)?,
             Do::Recall(at) => self.recall(at)?,

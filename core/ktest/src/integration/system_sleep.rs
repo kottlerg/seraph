@@ -14,6 +14,9 @@
 //!   `WokeAtUs` names that clock's value at the sleep, and a thread's vector
 //!   registers survive. Before them, where the machine has an operand it ignores, a
 //!   sleep with that ends with `NotSupported` and leaves `WokeAtUs`.
+//! - [`counters_released`]: a wake releases the boot CPU's user counters, which the
+//!   firmware can keep claimed over the sleep (core/kernel/docs/perfmon.md): after as
+//!   many sleeps as would use them up otherwise, they configure again.
 //! - [`rival_callers`]: two threads that ask for a sleep at once get one attempt each,
 //!   and a caller whose thread is deleted in one keeps no later caller out. Each
 //!   attempt stops every CPU and is refused at the last check, over a line that owes
@@ -25,6 +28,8 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use pmu::client::Pmu;
+use pmu::{PmuEvent, PmuMode};
 use syscall::{
     cap_delete, irq_ack, irq_register, irq_route, notification_send, notification_try_wait,
     notification_wait_timeout, system_info, thread_set_affinity, thread_sleep,
@@ -178,6 +183,125 @@ pub fn wakes(ctx: &TestContext) -> TestResult
         wake_once(ctx, last, cpus)?;
     }
     wake_once(ctx, 0, cpus)
+}
+
+// ── The counters ─────────────────────────────────────────────────────────────
+
+/// Sleep with the boot CPU's user counters configured, as many times as would use them
+/// up if a wake left the configured ones claimed, and configure them again.
+pub fn counters_released(ctx: &TestContext) -> TestResult
+{
+    if !sleep::can_sleep(ctx)
+    {
+        crate::log("system_sleep_counters_released SKIP (the machine offers no sleep)");
+        return Ok(());
+    }
+    let counters = BootCounters::new(ctx)?;
+    if counters.count == 0
+    {
+        crate::log("system_sleep_counters_released: no counters");
+        return Ok(());
+    }
+    let authority = sleep::authority(ctx).ok_or("system_sleep: ktest holds no authority")?;
+    let operand = sleep::wake_operand(ctx)?;
+    for _ in 0..counters.sleeps()
+    {
+        counters.configure()?;
+        let alarm = sleep::Alarm::new(ctx)?;
+        let line = Line::bound(ctx, sleep::Alarm::LINE, sleep::Alarm::MODE)?;
+        line.acknowledge()?;
+        sleep_until_alarm(&alarm, &line, authority, operand)?;
+        line_after_wake(&alarm, &line)?;
+    }
+    counters.configure()
+}
+
+/// The boot CPU's user counters, configured over the sleeps and released when this
+/// drops.
+struct BootCounters<'a>
+{
+    ctx: &'a TestContext,
+    pmu: Pmu,
+    /// The user counters the CPU has, 0 for none.
+    counters: usize,
+    /// The events configured: the first `count`, as many as the CPU counts at once.
+    events: [PmuEvent; PmuEvent::ALL.len()],
+    count: usize,
+}
+
+impl<'a> BootCounters<'a>
+{
+    /// Describe the boot CPU's counters, and find the events it counts at once.
+    fn new(ctx: &'a TestContext) -> Result<Self, &'static str>
+    {
+        let _pinned = Pinned::to(ctx, 0)?;
+        let mut boot = Self {
+            ctx,
+            pmu: Pmu::new(ctx.pmu_control_cap),
+            counters: 0,
+            events: PmuEvent::ALL,
+            count: 0,
+        };
+        let Ok(info) = boot.pmu.info()
+        else
+        {
+            return Ok(boot);
+        };
+        boot.counters = usize::from(info.counters);
+        let supported = PmuEvent::ALL
+            .into_iter()
+            .filter(|&event| info.supports(event))
+            .take(boot.counters);
+        for (place, event) in boot.events.iter_mut().zip(supported)
+        {
+            *place = event;
+            boot.count = boot.count.saturating_add(1);
+        }
+        // A hart can have a counter that counts only some of its events.
+        while boot.count != 0 && boot.program().is_err()
+        {
+            boot.count = boot.count.saturating_sub(1);
+        }
+        Ok(boot)
+    }
+
+    /// After how many sleeps too few counters are left for the configuration, if each
+    /// leaves those of the one before it claimed.
+    fn sleeps(&self) -> usize
+    {
+        self.counters.checked_div(self.count).unwrap_or(0)
+    }
+
+    /// Configure the counters, which a configuration before the last sleep held.
+    fn configure(&self) -> TestResult
+    {
+        let _pinned = Pinned::to(self.ctx, 0)?;
+        self.program()
+            .map_err(|_| "system_sleep: the boot CPU's counters did not configure again")
+    }
+
+    /// Configure the counters from the boot CPU. Nothing when `count` is 0.
+    fn program(&self) -> Result<(), i64>
+    {
+        let Some(events) = self.events.get(..self.count).filter(|e| !e.is_empty())
+        else
+        {
+            return Ok(());
+        };
+        self.pmu.configure(events, PmuMode::User).map(drop)
+    }
+}
+
+impl Drop for BootCounters<'_>
+{
+    fn drop(&mut self)
+    {
+        if self.count != 0
+            && let Ok(_pinned) = Pinned::to(self.ctx, 0)
+        {
+            self.pmu.release().ok();
+        }
+    }
 }
 
 /// A sleep with `operand`, which the machine ignores, ends with `NotSupported` and

@@ -547,27 +547,30 @@ Kernel-mode preemption exists only at a slice-expiry or marked-thread tick with 
 (a wake preemption is decided only at a return to user mode; [scheduler.md § Kernel-Mode Preemption
 Points](scheduler.md#kernel-mode-preemption-points)), and every kernel window that enables
 interrupts — shootdown ack-waits, the teardown gates, the Thread dealloc's wait until nothing names
-the thread for its wait (`wait_until_unnamed`), a thread's own such wait after a wait that ended
-from outside (`ipc::finish_wait`), the contended `pt_lock` path, the register-access wait
-(`with_held_frame`), the idle-stack depth sample (`stack_depth::idle_used_bytes`), the page-pool
-seeding and teardown windows between batches, the dealloc cascade's windows between two teardowns, a
-dying `CSpace`'s windows in its release pass, its arena-page pass and its kept-page sort and
-release, the windows of a death-observer chain's release, of an address space's frame release, of an
-`Mmio` object's mapping withdrawal and of an `IoPort` object's binding withdrawal, the windows of an
-exiting thread's death posts, the windows between the 2 MiB pieces of `SYS_MEM_MAP`,
-`SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, the windows between a registry walk's batches
-(`thread_registry::for_each`) and between a multi-waiter drain's batches (`ipc::drain_in_batches`,
-`ipc::endpoint::release_waiters`), the windows between the batches of a `SYS_MEMORY_ZERO`, a
-`SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY` (`syscall::long_call`), the windows between the batches of
-retype's free clear (`FreedClear` in `cap/retype.rs`), the windows between the batches of an
-event-queue creation's ring and observer pool (`zero_event_queue_ring`), and the windows between the
-teardown drain's derivation-lock holds and those of a revoke that waits for other CPUs' releases
-(`Releases::wait` in `cap/owed/mod.rs`; all are `interrupt_window` of `cap/object/mod.rs`) — runs
-preempt-disabled and returns to the saved interrupt state through `restore_interrupts`, which writes
-that state whatever the current one; the contract is stated in
+the thread for its wait (`wait_until_unnamed`), the contended `pt_lock` path, the register-access
+wait (`with_held_frame`), the idle-stack depth sample (`stack_depth::idle_used_bytes`), the
+page-pool seeding and teardown windows between batches, the dealloc cascade's windows between two
+teardowns, a dying `CSpace`'s windows in its release pass, its arena-page pass and its kept-page
+sort and release, the windows of a death-observer chain's release, of an address space's frame
+release, of an `Mmio` object's mapping withdrawal and of an `IoPort` object's binding withdrawal,
+the windows of an exiting thread's death posts, the windows between the 2 MiB pieces of
+`SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, the windows between a registry
+walk's batches (`thread_registry::for_each`) and between a multi-waiter drain's batches
+(`ipc::drain_in_batches`, `ipc::endpoint::release_waiters`), the windows between the batches of a
+`SYS_MEMORY_ZERO`, a `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY` (`syscall::long_call`), the windows
+between the batches of retype's free clear (`FreedClear` in `cap/retype.rs`), the windows between
+the batches of an event-queue creation's ring and observer pool (`zero_event_queue_ring`), and the
+windows between the teardown drain's derivation-lock holds and those of a revoke that waits for
+other CPUs' releases (`Releases::wait` in `cap/owed/mod.rs`; all are `interrupt_window` of
+`cap/object/mod.rs`) — runs preempt-disabled and returns to the saved interrupt state through
+`restore_interrupts`, which writes that state whatever the current one; the contract is stated in
 [arch-interface.md](arch-interface.md). A window that left interrupts enabled behind it would make
-the rest of the syscall preemptible, and a lock taken there could be descheduled mid-hold. A holder
-MUST NOT park, and MUST NOT wait for another CPU to reach the scheduler while holding one of them.
+the rest of the syscall preemptible, and a lock taken there could be descheduled mid-hold. A
+thread's own wait until nothing names it for a wait that ended from outside (`ipc::finish_wait`)
+opens no window: it spins with interrupts masked, for no longer than the stretches of
+[wait-protocol.md § Waits for Another CPU](wait-protocol.md#waits-for-another-cpu), so the CPU it
+waits for MUST NOT wait in such a stretch for an IPI of this one. A holder MUST NOT park, and MUST
+NOT wait for another CPU to reach the scheduler while holding one of them.
 `check_lock_hold_preemptible` enforces the rule at every acquisition of these locks: an acquisition
 with interrupts and preemption both enabled by any thread other than the idle thread is reported
 once per lock kind, a debug build halts, and the idle exemption asserts the zero slice it rests on.
@@ -1852,6 +1855,7 @@ Consumer side (`idle_thread_entry`, `core/kernel/src/sched/mod.rs`):
 0. sole_reference::drain()                         // interrupts enabled
    while sole_reference::work_pending()
          && !has_runnable() { sole_reference::drain() }  // unmasked; a hint only
+   interrupt_signals::finish()
 1. Mask interrupts;
    duties_done = !dispatches_thread();             // a stop request (cpu-stop.md) is no thread
    if duties_done { idle_duties() }                // scheduler.md § Idle Thread
@@ -1868,7 +1872,10 @@ Consumer side (`idle_thread_entry`, `core/kernel/src/sched/mod.rs`):
        continue;
    }
 3a. if !duties_done                                // another CPU took the thread since step 1
-       || sole_reference::work_pending() || a watchdog dump is owed here {
+       || sole_reference::work_pending()
+       || holds_against_stop() {                   // a watchdog dump owed here, an interrupt's
+                                                   // signal to finish, or the one owed to the
+                                                   // kernel log's reader
        if monitored: idle_wake.end_poll();
        enable interrupts; continue;
    }
@@ -2245,7 +2252,7 @@ the ordering choice is required for correctness; relaxations would introduce a r
 
 | Atomic | Location | Set ordering | Read ordering | Pairing rationale |
 |---|---|---|---|---|
-| `non_empty` (per PerCpuScheduler) | `core/kernel/src/sched/run_queue.rs` (decl in `PerCpuScheduler`; writes in `enqueue` and `enqueue_at_head` (their shared `link`), `dequeue_highest`, `remove_from_queue`, `relink`, and, for the stop request's bit, `request_stop` and `end_stop_request`; read in `has_runnable`, `backlog`, `stop_requested` and `outranked`) | Release on `link.fetch_or`, `request_stop.fetch_or`, `end_stop_request.fetch_and`, `dequeue_highest.fetch_and`, `remove_from_queue.fetch_and`, and `relink`'s `fetch_or` of the new queue's bit before its `fetch_and` of the old one's | Acquire on `has_runnable.load` and `backlog.load`; Relaxed on `outranked`'s load | Release publishes the queue-mutation stores, `backlog_episode` among them; the lockless idle-loop Acquire is the only synchronisation edge with cross-CPU enqueues on RVWMO, and `backlog`'s Acquire orders its read of `backlog_episode` after the link whose bit it saw. `outranked`'s load only decides whether to enter `schedule()`, which reads the queues under their lock; its freshness is invariant 1's (§ Wake Protocol Invariants). |
+| `non_empty` (per PerCpuScheduler) | `core/kernel/src/sched/run_queue.rs` (decl in `PerCpuScheduler`; writes in `enqueue` and `enqueue_at_head` (their shared `link`), `dequeue_highest`, `remove_from_queue`, `relink`, and, for the stop request's bit, `request_stop` and `end_stop_request`; read in `has_runnable`, `dispatches_thread`, `has_queued_thread`, `stop_requested` and `outranked`, among the readers of § Lock-free readers of a CPU's run queues) | Release on `link.fetch_or`, `request_stop.fetch_or`, `end_stop_request.fetch_and`, `dequeue_highest.fetch_and`, `remove_from_queue.fetch_and`, and `relink`'s `fetch_or` of the new queue's bit before its `fetch_and` of the old one's | Acquire on `has_runnable.load`; Relaxed on every other load, that of `backlog` (through `has_queued_thread`) among them, which is made under `lock` | Release publishes the queue-mutation stores, `backlog_episode` among them; the lockless idle-loop Acquire is the only synchronisation edge with cross-CPU enqueues on RVWMO. `outranked`'s load only decides whether to enter `schedule()`, which reads the queues under their lock; its freshness is invariant 1's (§ Wake Protocol Invariants). |
 | `IdleWake` word (per CPU, `AtomicU32`, alone in its cache line of the `IDLE_WAKES` slab) | `core/kernel/src/sched/idle_wake.rs` (decl); `core/kernel/src/sched/mod.rs` (slab `IDLE_WAKES_PTR`, read through `idle_wake_for`); set by `begin_poll` and cleared by `end_poll` in `idle_thread_entry`, cleared by `wake` in `wake_idle_cpu`; watched by `arch::current::cpu::wait_on_word` | AcqRel `swap(POLLING)` (`begin_poll`) and `swap(0)` (`end_poll`), by the CPU's idle thread; Release `fetch_and(!POLLING)` (`wake`), by any CPU | Relaxed load in `wake` before its `fetch_and` (a filter only); Relaxed re-read in `wait_on_word` after the arm (on riscv64 the `lr.w`); `debug_assert` Relaxed load in `schedule()` | Every write is a read-modify-write of the one word, so each reads its predecessor in the word's modification order: a waker whose `fetch_and` reads the flag set sends no IPI, and its Release, read by the idle thread's next `swap` (Acquire), orders its link's `non_empty` publication before the check that follows. The re-read after the arm only decides whether to wait; a clear it misses ends the wait. § Wake Protocol Invariants, invariant 4. |
 | `queued_on` (per TCB, `AtomicI16`) | `core/kernel/src/sched/thread.rs` (decl); writes in `PerCpuScheduler::enqueue` and `enqueue_at_head` (their shared `link`; set to priority), `relink` (set to the new priority, the link staying on its CPU), `dequeue_highest` / `remove_from_queue` (set to `-1`); read in the double-link guard of that shared `link`, `schedule()`'s `already_queued` requeue guard, and the debug tripwire of the commit of a wait | Relaxed `store` | Relaxed `load` | The global single-link tag (#244/#289). Every load-bearing access — set, clear, and the guard reads — is performed under the owning `scheduler.lock` (the `schedule()` guard read under the current CPU's run-queue lock), which supplies all required ordering; the atomic type exists only so a cross-CPU `enqueue_and_wake` guard read of a TCB linked on *another* CPU is well-defined, not for lock-free synchronisation. A `>= 0` value means linked, on the run queue of that level, on the CPU that set it. That tripwire reads it Relaxed under `(*tcb).sched_lock` with no run-queue lock — sound because every `-1 → >= 0` writer either classifies the target not-live under that same `sched_lock` (`enqueue_and_wake`, `enqueue_ready_thread` via its not-live caller contract) or runs as / while holding the same lock as the waiting thread itself (`schedule()`'s requeue arms and its deferred-dispatch re-link, `relocate_ready_thread`), all excluded while the thread executes its own commit. (The softlockup-watchdog dump also reads the field, under the walked thread's `sched_lock`; diagnostic-only, not load-bearing.) |
 | `context_saved` (per TCB) | `core/kernel/src/sched/thread.rs` (decl) | Release store of `1` inside `context::switch`, after the rsp/sp swap onto the incoming thread's kstack; **Relaxed clears to `0`** in a wait's commit that blocks (`commit_wait`, `commit_named`; a wait that runs on leaves it `1`) and in `schedule()`'s switch-away / cross-affinity arms, each performed under the thread's `sched_lock` while the thread is `current` on the storing CPU | Acquire on the remote-dequeue spin-loop and in `schedule()`'s dispatch-flip read that defers an unpublished `next` when the outgoing thread is not idle (step 3.5); **also Acquire** in the load-balancer liveness gate (`pull_unpinned_ready` / `migrate_ready_thread`, step 11) and the address-space hold's settle check and release (`held_settled`, `start_ready_to_link`) and the register-access gate (`with_held_frame`) | Closes the partial-`SavedState`-visibility race on RVWMO, and (step 11) gates cross-CPU relocation/resume on a committed save — `cs == 1` ⇒ switched out and `current` nowhere; see [Cross-CPU TCB Ownership](#cross-cpu-tcb-ownership) (steps 5/6/9/11) for the full sequence. The Relaxed `0`-clears are sufficient: every consumer reaches the cleared value transitively through a lock release/acquire chain (the waker/relocator hold `sched_lock` and the run-queue lock). |
@@ -2257,7 +2264,7 @@ the ordering choice is required for correctness; relaxations would introduce a r
 | `send_nonempty` (per Endpoint, `AtomicU32`) | `core/kernel/src/ipc/endpoint.rs` (decl); `SeqCst` `store` in `EndpointState::refresh_send_ready` (called under `ep.lock` at every send-queue mutation); Acquire `load` in `Source::is_ready` and in `endpoint_recv`'s choice of a lock-free park; `SeqCst` `load` in `endpoint_recv`'s park after its publish | `SeqCst` `store` under `ep.lock` | Acquire `load` (lockless) as a wait on the endpoint's wait set pops its entry, and before a park; `SeqCst` `load` (lockless) after a park's publish | Atomic shadow of send-queue non-emptiness. The wait on a wait set reads it *without* `ep.lock` (taking `ep.lock` there would invert the `ep.lock → ws.lock` order `waitset_notify` uses and deadlock); the store's release pairs with that Acquire. A read that finds the level from before a call drops an older entry of the member, and the call's `waitset_notify` queues it again ([ipc-internals.md](ipc-internals.md) § Wait Path). The store and the park's load after its publish are two of the four `SeqCst` accesses of the lock-free park's rendezvous with a queuing call, whose single total order keeps a caller and a receiver from both missing each other ([ipc-internals.md](ipc-internals.md) § Wait Queues, Ordering). |
 | `count` (per EventQueue, `AtomicU32`) | `core/kernel/src/ipc/event_queue.rs` (decl); Release `fetch_add` in `event_queue_post` and Release `fetch_sub` in `pop_entry_locked` (called by `event_queue_recv` and `event_queue_try_recv`), both under `eq.lock`; Acquire `load` in `Source::is_ready` | Release `fetch_add`/`fetch_sub` under `eq.lock` | Acquire `load` (lockless) | Current ring occupancy. Same discipline and rationale as `send_nonempty`: the wait on a wait set Acquire-loads it without `eq.lock` (which it cannot take — it would invert `eq.lock → ws.lock`), and the Release stores publish the level to the lockless `Source::is_ready` reader. Mirrors `NotificationState::bits`. (In-`lock` occupancy checks in `event_queue_post`/`recv` read it Relaxed — the lock orders those.) |
 | `ipc_wait_queue` (per TCB, `AtomicPtr<WaitQueue>`) | `core/kernel/src/sched/thread.rs` (decl); written in `ipc::WaitQueue::push` and its unlink; read in `WaitQueue::contains` | Relaxed `store` of the queue address (push) or null (unlink), under the lock of the source whose queue links the TCB | Relaxed `load` under any source lock, as a membership test of that lock's own queue | No pairing needed: a load that decides an outcome holds source lock L and compares the tag only with L's queue address, which only L's holders store, so L orders every store that matters to it; a store made under another lock never equals L's address. The atomic type only makes those cross-lock reads well-defined. |
-| Parked-receiver table slots (per CPU, `PerCpuData::recv_parked`: each slot's `queue`, `receiver` and `stamp`, and the table's `last_stamp`), and each endpoint's slot hints | `core/kernel/src/ipc/recv_park/mod.rs` | The owning CPU, interrupts masked: Relaxed stores of `queue` and `receiver`, then a `SeqCst` store of `stamp` in the tentative state (the publish), after a `SeqCst` read-modify-write of its two hint bits, and a Release store of the live stamp, or of 0, that settles it; its `compare_exchange` of a live stamp to the transit state (an eviction), a Release store of a linked transit's taken state under the evicted endpoint's lock, and a Release store of 0 ending a local claim's pin. Any CPU: an AcqRel `compare_exchange` of a live stamp to 0 (a claim, a withdrawal) or to the pinning state (the owning CPU's local claim), and of an untaken transit to the taken state under the lock of the endpoint it names | Acquire loads of `stamp` before the `queue` and `receiver` words (a removal, the local claim, a park's choice); `SeqCst` loads of `stamp` and of the hints in a call's or the drain's scan and in the drain's wait for a transit | A claim's AcqRel `compare_exchange` of the stamp it read is the only act on the words read: it fails once the slot holds another record, and its acquire pairs with the publish's release, so the winner sees the record's words. The publish, the hint's update, the scans' loads of stamp and hints, the park's loads of `send_nonempty`, of `receivers` and of its capability's slot header (`SlotHeader::load_rendezvous`), `refresh_send_ready`'s store, the `receivers` decrement, and the fence with which `interrupt_receives` follows the free's change of that header are `SeqCst`: their single total order is the lock-free park's rendezvous with a queuing call, with the drain, and with the free of its capability ([ipc-internals.md](ipc-internals.md) § Wait Queues, Ordering), which the host model in `ipc/recv_park/model.rs` checks under store buffering. The Release end of a pin pairs with a removal's Acquire load, so a removal that waited out the pin sees the wait ended in the thread's word. The drain's wait for a transit reads the stamp alone: the publish that ends the transit is ordered after the evicting CPU's release of the evicted endpoint's lock, and the `queue` word is not. |
+| Parked-receiver table slots (per CPU, `PerCpuData::recv_parked`: each slot's `queue`, `receiver` and `stamp`, and the table's `last_stamp`), and each endpoint's slot hints | `core/kernel/src/ipc/recv_park/mod.rs` | The owning CPU, interrupts masked: Relaxed stores of `queue` and `receiver`, then a `SeqCst` store of `stamp` in the tentative state (the publish), after a `SeqCst` read-modify-write of its two hint bits, and a Release store of the live stamp, or of 0, that settles it; its `compare_exchange` of a live stamp to the transit state (an eviction, which waits out a pin and tries again when the record was put back), and a Release store of a linked transit's taken state under the evicted endpoint's lock. A claimant, which is a call on the owning CPU with no lock, interrupts masked, or any holder of the lock of the endpoint the record names, on any CPU: an AcqRel `compare_exchange` of a live stamp to the pinning state, and its Release store that ends the pin, of 0, or of the live stamp when the receiver is leaving. A holder of that lock, on any CPU: an AcqRel `compare_exchange` of a live stamp to 0 (a removal) and of an untaken transit to the taken state, and its Release store that puts the transit it took back to untaken when the receiver is leaving | Acquire loads of `stamp` before the `queue` and `receiver` words (a removal, the local claim, a park's choice, an eviction); `SeqCst` loads of `stamp` and of the hints in a call's or the drain's scan and in the drain's wait for a transit | A claim's AcqRel `compare_exchange` of the stamp it read is the only act on the words read: it fails once the slot holds another record, and its acquire pairs with the publish's release, so the winner sees the record's words. The publish, the hint's update, the scans' loads of stamp and hints, the park's loads of `send_nonempty`, of `receivers` and of its capability's slot header (`SlotHeader::load_rendezvous`), `refresh_send_ready`'s store, the `receivers` decrement, and the fence with which `cut_receives` follows the free's change of that header are `SeqCst`: their single total order is the lock-free park's rendezvous with a queuing call, with the drain, and with the free of its capability ([ipc-internals.md](ipc-internals.md) § Wait Queues, Ordering), which the host model in `ipc/recv_park/model.rs` checks under store buffering. The Release end of a pin pairs with a removal's Acquire load, so a removal that waited out the pin sees the wait ended in the thread's word. The drain's wait for a transit reads the stamp alone: the publish that ends the transit is ordered after the evicting CPU's release of the evicted endpoint's lock, and the `queue` word is not. |
 | `BOOT_TRANSIENT_ACTIVE` | `core/kernel/src/sched/mod.rs` (decl) | Release on `init_storage` (set true) and `sched::enter` (set false) | Acquire on every `timer_tick` entry | Single-writer (BSP). The Release/Acquire pair gates `timer_tick` against firing during Phase 4–9 when the run queue and scheduler state have not yet stabilised. |
 | `load` (per `PerCpuScheduler`, `AtomicU32`) | `core/kernel/src/sched/run_queue.rs` (decl in `PerCpuScheduler`; ops `increment_load` / `decrement_load` / `current_load`) | Relaxed `fetch_add` / `fetch_sub` in `increment_load` / `decrement_load` | Relaxed on `current_load` | Advisory: `select_target_cpu` and the periodic load balancer consult this; transient inconsistency does not violate correctness. A lock-free read can see `schedule()`'s momentary count of a requeue of the running thread before its dequeue, so the balancer's pull re-decides its rule on both CPUs' loads under their two run-queue locks, where every change has completed ([scheduler.md § Load Balancing](scheduler.md#load-balancing)). The counter MUST track queue occupancy: every `enqueue` increments, every `dequeue_highest` / `remove_from_queue` decrements, the idle thread's link on the idle queue (by the idle loop's `schedule(Requeue::Always)`) and its dequeue included, so a CPU that left its idle thread for another counts it until it next runs it. |
 | `tick_backlog` (per `PerCpuScheduler`, `AtomicU32`) | `core/kernel/src/sched/run_queue.rs` (decl in `PerCpuScheduler`; ops `confirm_backlog`, called from `idle_push_due`, and `forget_backlog`, called from `try_push_to_idle`) | Relaxed `store`, by the owning CPU's `timer_tick` only | Relaxed `load`, by the owning CPU's `timer_tick` only | Single-CPU state: one CPU writes and reads it, so no ordering edge is needed. |
@@ -2317,11 +2324,19 @@ the ordering choice is required for correctness; relaxations would introduce a r
 A CPU's run queues, its `non_empty` mask and its `backlog_episode` are written only under its
 `scheduler.lock`, by four writers: `link` (behind `enqueue` and `enqueue_at_head`),
 `dequeue_highest`, `remove_from_queue` and `relink`. (`queued_on`, which the same writers set,
-is ordered by the lock alone, as its row above says, and no reader below reads it.) These readers
-take no lock:
+is ordered by the lock alone, as its row above says, and no reader below reads it.) The mask's bit
+`STOP_QUEUE` names no queue. It is the CPU's stop request ([cpu-stop.md](cpu-stop.md)), set by
+`request_stop` and cleared by `end_stop_request`, under the same lock, and neither changes a queue
+or the episode. These readers take no lock:
 
 - `has_runnable` (Acquire): the owning CPU's idle loop, as a hint before it masks interrupts and
-  as the masked check before it halts.
+  as the masked check before it halts. A stop request reads as work.
+- `dispatches_thread` (Relaxed): the owning CPU's idle loop, with interrupts masked, to leave its
+  duties to the tick when its next dispatch takes a queued thread.
+- `stop_requested` (Relaxed): the owning CPU's idle loop, with interrupts masked and after
+  `has_runnable`, before it stops; and the softlockup watchdog's idle sample
+  (`sched::cpu_has_no_work`), of any CPU, since a CPU asked to stop runs none of the threads queued
+  on it.
 - `backlog` (Relaxed loads of the mask and the episode): the owning CPU's tick, under its lock, so
   no sample but an exact read.
 - `outranked` (Relaxed): the owning CPU alone, with interrupts masked, at a return to user mode
@@ -2350,14 +2365,17 @@ Four invariants make their samples sound:
    setting one, `relink`, and `dequeue_highest` or `remove_from_queue` clearing the bit of the
    queue they leave empty) makes it Release, after its stores to the queues and, in `link` and
    `remove_from_queue`, to the episode, so an Acquire reader that reads the value such a write made
-   sees those stores. The Relaxed readers learn the bits alone and read nothing behind them.
-2. **No false empty.** A bit for a queue holding a thread other than the idle thread is cleared
-   only by `dequeue_highest` or `remove_from_queue` taking that queue's last thread. `relink`,
-   which moves a thread between the CPU's queues, sets the destination's bit before it clears the
-   source's; both are read-modify-writes of one atomic by one CPU, so every value of the mask, in
-   its modification order, names at least one queue while the thread stays queued. A sample that
-   reads no queued-thread bit therefore read a value written while no thread but the idle thread
-   was queued.
+   sees those stores. The writes of the stop request's bit are Release too, and keep that value's
+   edge, since each is a read-modify-write of the same atomic. The Relaxed readers learn the bits
+   alone and read nothing behind them.
+2. **No false empty.** The stop request's bit says nothing of the queues, so a reader that asks
+   whether a thread is queued masks it out. A bit for a queue holding a thread other than the idle
+   thread is cleared only by `dequeue_highest` or `remove_from_queue` taking that queue's last
+   thread. `relink`, which moves a thread between the CPU's queues, sets the destination's bit
+   before it clears the source's; both are read-modify-writes of one atomic by one CPU, so every
+   value of the mask, in its modification order, names at least one queue while the thread stays
+   queued. A sample that reads no queued-thread bit therefore read a value written while no thread
+   but the idle thread was queued.
 3. **Episodes.** The episode changes only at `link` into queues holding no thread but the idle
    thread (an even count two on, an odd one back to the even count before it) and at a
    `remove_from_queue` that leaves no such thread queued (the count one lower, odd). `backlog`, read
@@ -2367,25 +2385,31 @@ Four invariants make their samples sound:
 4. **What a sample decides.** The readers that gate on queued work act on a sample only where a
    later step closes it. The idle loop's masked check is closed by program order for the CPU's own
    links and, for a link on another CPU, by the wake IPI that invariant 1 of § Wake Protocol
-   Invariants orders after it, or by the idle wake flag's clear (invariant 4); `outranked` is closed
-   the same way, the IPI's own return to user mode reading again, and `schedule()` decides under the
-   lock; the idle push re-reads its target's `has_no_work` and its own load under both CPUs' locks.
-   A stale sample costs them a halt the IPI ends, a return to user mode the IPI's return re-decides,
-   a futile lock round, or one of the idle push's attempts, never a lost thread. The `outranked`
-   sample of `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY` between batches decides
-   only whether the entry ends as a continuation: a link it misses is read again after the wake IPI,
-   taken in the next window, at the next batch's test, or at the syscall's own return, which runs
-   the full decision, so a miss costs at most a batch; a false hit, a stale level, ends the entry
-   early, and the next entry makes the rest of the call. `has_no_work`'s consumers act on one sample
-   with no locked step after it: a missed thread makes the watchdog count the tick idle and restart
-   its stall clock (§ Softlockup Watchdog states the cost), and makes the core spread count the
-   sibling idle ([scheduler.md § SMT Awareness](scheduler.md#smt-awareness)). `ranks`' consumer acts
-   on one sample too: a missed thread, or a level the CPU has since left, places an RT wake behind a
-   thread it does not outrank (§ Wake Protocol Invariants, "The RT rule"). The RT push's consumer
-   re-reads the target's ranks under its lock, so a stale sample costs it a futile lock round, save
-   a running level the target records after its lock release, which costs the push's bound again (§
-   ThreadState Transitions, "The RT push"). Invariant 2 keeps `relink` from making any reader miss a
-   thread that stays queued.
+   Invariants orders after it, or by the idle wake flag's clear (invariant 4); a stop request on
+   another CPU is closed by the wake its caller makes after it, in the same way. `dispatches_thread`
+   is closed by that masked check, which follows it. `stop_requested` in the idle loop is closed by
+   the next pass when it misses a request, and, when it reads one that has ended, by
+   `cpu_stop::stop_this_cpu`, which stops only a CPU that its stop word or an asked sleep still
+   names. `outranked` is closed the same way, the IPI's own return to user mode reading again, and
+   `schedule()` decides under the lock; the idle push re-reads its target's `has_no_work` and its
+   own load under both CPUs' locks. A stale sample costs them a halt the IPI ends, a return to user
+   mode the IPI's return re-decides, a futile lock round, or one of the idle push's attempts, never
+   a lost thread. The `outranked` sample of `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and
+   `SYS_MEMORY_COPY` between batches decides only whether the entry ends as a continuation: a link
+   it misses is read again after the wake IPI, taken in the next window, at the next batch's test,
+   or at the syscall's own return, which runs the full decision, so a miss costs at most a batch; a
+   false hit, a stale level, ends the entry early, and the next entry makes the rest of the call.
+   `has_no_work`'s consumers, and `stop_requested`'s in the watchdog, act on one sample with no
+   locked step after it: a missed thread, or a request that has just ended, has the watchdog count
+   the tick idle and restart its stall clock (§ Softlockup Watchdog states the cost), and a missed
+   thread has the core spread count the sibling idle ([scheduler.md § SMT
+   Awareness](scheduler.md#smt-awareness)). `ranks`' consumer acts on one sample too: a missed
+   thread, or a level the CPU has since left, places an RT wake behind a thread it does not outrank
+   (§ Wake Protocol Invariants, "The RT rule"). The RT push's consumer re-reads the target's ranks
+   under its lock, so a stale sample costs it a futile lock round, save a running level the target
+   records after its lock release, which costs the push's bound again (§ ThreadState Transitions,
+   "The RT push"). Invariant 2 keeps `relink` from making any reader miss a thread that stays
+   queued.
 
 A new writer of a CPU's run queues MUST keep all four: in particular, it moves a queued thread
 with `relink`, never by an unlink and a re-link, which can show the queues empty to a reader
@@ -2734,7 +2758,10 @@ bound. What each detector depends on:
   (`watched_ticks`, host-tested): one tick when the BSP ticks each period, and the length of the
   interval when it did not. How late the host delivered the interrupt is not counted, so the counter
   runs slow when the host starves the BSP, and the all-idle threshold and the scans' cadence stretch
-  with it.
+  with it. A dispatch can also restart the stopped tick with its deadline past already and its
+  interrupt not taken ([scheduler.md](scheduler.md) § Late Ticks). The restart then moves the entry
+  the next advance counts from on by the time past that deadline (`idle_tick::restart`), so the
+  counter leaves that time out too.
 - *The scans' cadence* (2 and 3) is a due time in that counter (`scan_due`), since a counter that
   moves by more than one can pass any single value.
 - *A pass or a sweep under way* (1 above 128 CPUs, and 2) moves on one step per timer interrupt of

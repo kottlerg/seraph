@@ -1243,9 +1243,10 @@ pub struct PerCpuScheduler
     /// Owned by `lock`.
     queues: UnsafeCell<[RunQueue; NUM_RUN_QUEUES]>,
 
-    /// Bitmask: bit N is set iff `queues[N]` is non-empty.
-    /// Enables O(1) selection of the highest non-empty queue. A `u32` holds
-    /// one bit per run queue (`NUM_RUN_QUEUES` is 13).
+    /// Bitmask: bit N, below `NUM_RUN_QUEUES` (13), is set iff `queues[N]` is
+    /// non-empty. Enables O(1) selection of the highest non-empty queue. Bit
+    /// [`STOP_QUEUE`] names no queue: it is set while this CPU is asked to stop
+    /// ([`request_stop`](Self::request_stop)).
     ///
     /// Atomic so the idle loop can read it without acquiring the lock; the
     /// Release/Acquire pairing is specified in
@@ -2361,7 +2362,8 @@ impl PerCpuScheduler
             unsafe { self.remove_from_queue(self.idle(), IDLE_PRIORITY) };
             return self.idle();
         }
-        // Invariant: the `non_empty` bit is set iff the queue is non-empty.
+        // Invariant: the `non_empty` bit of a run queue is set iff the queue is
+        // non-empty.
         // If desynchronised, heal the stale bit and fall back to idle rather
         // than panicking the whole kernel.
         debug_assert!(false, "non_empty bit set but queue {q} is empty");
@@ -2913,14 +2915,17 @@ impl PerCpuScheduler
         unsafe { self.lock.unlock_raw(flags) };
     }
 
-    /// Return `true` if any thread is ready to run (non-empty run queues).
+    /// Return `true` if a run queue links a thread or this CPU is asked to stop
+    /// ([`request_stop`](Self::request_stop)): the idle loop has something to take
+    /// up. Whether its dispatch takes a queued thread is
+    /// [`dispatches_thread`](Self::dispatches_thread).
     ///
     /// Lockless. Acquire pairs with the Release `fetch_or` in `link`
     /// (`enqueue` / `enqueue_at_head`), and the Release `fetch_and` in
     /// `remove_from_queue`/dequeue paths:
-    /// observing a set bit means the queue-entry stores from the enqueueing
-    /// CPU are visible; observing a clear bit means the dequeue that cleared
-    /// it is visible. Used by the idle loop without holding `self.lock`.
+    /// observing a run queue's bit set means the queue-entry stores from the
+    /// enqueueing CPU are visible; observing it clear means the dequeue that
+    /// cleared it is visible. Used by the idle loop without holding `self.lock`.
     pub fn has_runnable(&self) -> bool
     {
         self.non_empty.load(Ordering::Acquire) != 0
@@ -3401,8 +3406,9 @@ impl PerCpuScheduler
     }
 
     /// Record that this CPU is out of the idle-CPU set, and return whether it
-    /// was in it: the caller then removes it. Called only by this CPU's
-    /// `timer_tick`.
+    /// was in it: the caller then removes it. Called only by this CPU, with
+    /// interrupts masked: by its `timer_tick` and by its stop
+    /// (`quiesce_for_stop`).
     #[cfg(not(test))]
     pub fn leaves_idle_set(&self) -> bool
     {

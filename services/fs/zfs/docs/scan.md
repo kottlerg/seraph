@@ -110,7 +110,7 @@ object set, object, level, block id. It occurs in the scan state, in the block-t
 | A block of an intent log chain | As above | 0 | -2 | Its sequence number ([intent-log.md](intent-log.md) § Log Blocks) |
 | A block that a write record of a log names | As above | The file's object | -2 | The record's offset divided by the block's LSIZE |
 
-Observed pools hold places of the first kind, and of the third for the user object only. Every other
+Observed pools hold places of the first kind and of the fourth, the object set block. Every other
 kind: (unobserved).
 
 Two values of the whole have a meaning of their own in the scan state:

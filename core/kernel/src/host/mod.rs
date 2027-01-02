@@ -45,8 +45,8 @@ mod world;
 use proof as world;
 #[cfg(kani)]
 pub use proof::{
-    atomic, before_lock, before_look, before_release, before_serving, before_ticket, before_try,
-    one_cpu, own, spin_loop,
+    World, atomic, before_lock, before_look, before_release, before_serving, before_ticket,
+    before_try, one_cpu, own, spin_loop,
 };
 
 #[cfg(not(kani))]

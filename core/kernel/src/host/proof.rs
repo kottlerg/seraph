@@ -23,6 +23,19 @@ pub use core::sync::atomic;
 /// none of them runs there.
 pub fn one_cpu() {}
 
+/// The world a test enters without exploring it, so that the test is compiled
+/// into a proof's build too.
+pub struct World;
+
+impl World
+{
+    /// No proof has a world: a harness that comes here fails.
+    pub fn enter(_cpus: usize) -> &'static Self
+    {
+        panic!("a world in a proof");
+    }
+}
+
 /// The static itself: a proof has no world to keep a value of its own.
 pub fn own<A>(shared: &A) -> &A
 {

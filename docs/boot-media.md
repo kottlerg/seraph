@@ -326,4 +326,5 @@ The model sets these constraints for work it does not design. Each is met by the
 
 [System Bootstrap](bootstrap.md), [Build System](build-system.md),
 [Driver Binding](driver-binding.md), [Process Lifecycle](process-lifecycle.md),
-[Signing and Chain of Trust](signing.md), [Supervision](supervision.md)
+[Signing and Chain of Trust](signing.md), [Storage](storage.md),
+[Supervision](supervision.md)

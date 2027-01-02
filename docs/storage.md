@@ -169,11 +169,16 @@ capability its holder uses.
 - **It is restartable, and vfsd supervises it.** vfsd starts it from the boot bundle for the root
   mount and from its installed path at every later start, as it starts fs drivers (§ First-mount
   structural constraint), and restarts it by revoke and re-resolve within a restart budget. Its
-  death costs no transfer and no mount, the root's included. While it restarts, and for good once
-  its budget is spent, a request that needs a partition (`MOUNT`, `GET_SWAP_PARTITION`) fails
-  with a stated error within a bounded time, and every mount goes on serving. A restart can work
-  at all because the data path bypasses the service: the new instance loads its image through the
-  root filesystem, whose transfers the dead one never carried.
+  death ends no transfer and no mount, the root's included: every mount whose driver lives goes on
+  serving. Three operations need a partition from it, and so need it alive: `MOUNT`,
+  `GET_SWAP_PARTITION`, and the restart of an fs driver. While it restarts, the two requests fail
+  with a stated error within a bounded time. The restart of an fs driver waits for the next
+  instance, within a bound, and the wait charges nothing to the unit's budget; until it ends, a
+  lookup into the unit's mounts is answered `IoError`, as during any restart. When the bound passes,
+  or once the block layer's own budget is spent, the restart has failed and the unit is torn down (§
+  Failure and Revocation Invariants). A restart of the block layer can work at all because the data
+  path bypasses it: the new instance loads its image through the root filesystem, whose transfers
+  the dead one never carried.
 - **Partition tables are parsed in it, and not in vfsd.** vfsd reads fixed-size partition records
   from it and decides every role over them (§ GPT Role-GUID Discovery). vfsd is a fatal service
   and the block layer is less-trusted to it, so vfsd decodes the records, and bounds its waits,
@@ -640,12 +645,12 @@ Who decides that a filesystem is mounted, and what its clients may do in it:
 
 - **A medium takes no role and no path of its own accord.** Labels and properties on it ask for
   nothing, and its type GUIDs give a role on the boot disk alone.
-- **A mount has one ceiling, set by policy and never by the medium** (design intent; not yet
-  implemented, [#1958](https://github.com/kottlerg/seraph/issues/1958)). The ceiling is a set of
-  namespace rights. Every capability vfsd mints on the mount's root, a session's included,
+- **A mount has one ceiling, set by policy and by nothing on the medium it mounts** (design intent;
+  not yet implemented, [#1958](https://github.com/kottlerg/seraph/issues/1958)). The ceiling is a
+  set of namespace rights. Every capability vfsd mints on the mount's root, a session's included,
   carries at most the ceiling, so each lookup beneath it narrows from there
-  ([namespace-model.md](namespace-model.md) § Per-Entry Rights and Visibility). On-disk
-  attributes and properties narrow further beneath it and widen nothing.
+  ([namespace-model.md](namespace-model.md) § Per-Entry Rights and Visibility). On-disk attributes
+  and properties narrow further beneath it and widen nothing.
 - **A system mount's ceiling is the `rights` of its signed line** (design intent; not yet
   implemented, [#1958](https://github.com/kottlerg/seraph/issues/1958)), and every right when the
   line gives none or the mount has no line. The protected paths are applied beside it, and no
@@ -653,10 +658,18 @@ Who decides that a filesystem is mounted, and what its clients may do in it:
   data volume read-only by policy, and one taken from a property of the medium would let the
   medium decide.
 
-The ceiling and the unit's access word bound different parties. The ceiling bounds the clients of
-one mount, and two mounts of one unit may differ. The access word bounds the driver, which a
-ceiling does not: a driver may write on its own account, to replay a log or record an access
-time. The root capability of a mount of an `ro` unit carries neither `WRITE` nor `MUTATE_DIR`.
+The ceiling and the unit's access word bound different parties (design intent; not yet implemented,
+[#1958](https://github.com/kottlerg/seraph/issues/1958)). The ceiling bounds the clients of one
+mount, and two mounts of one unit may differ. The access word bounds the driver, which a ceiling
+does not: a driver may write on its own account, to replay a log or record an access time. The root
+capability of a mount of an `ro` unit carries neither `WRITE` nor `MUTATE_DIR`.
+
+Both hold only while the statement is read. A writer of the root disk can delete or corrupt the
+statement and cannot forge one. The roles it gave to other disks are then not taken, but the boot
+disk's own data partition mounts by its type GUID, read-write and with no ceiling, whatever the
+statement said of it ([threat-model.md](threat-model.md) § Disk Images, Gaps).
+[#1958](https://github.com/kottlerg/seraph/issues/1958), which implements the two restrictions,
+decides whether a missing or refused statement is to fail closed.
 
 ---
 
@@ -674,23 +687,32 @@ Every fs driver is a namespace server that vfsd starts, and serves one storage u
   [#1958](https://github.com/kottlerg/seraph/issues/1958)).
 - **Its block authority is its unit's.** The partitions of its unit are the only block
   capabilities it holds, and it reaches no device and no other unit.
-- **A driver that can serve the root follows the four rules of a fatal service** for its
-  decoders, waits, per-client resources and replies, since its death is system death
+- **A driver that can serve the root follows the four rules of a fatal service** for its decoders,
+  waits, per-client resources and replies, since its death is system death
   ([supervision.md](supervision.md) § Fatal Services; design intent, not yet implemented,
   [#1963](https://github.com/kottlerg/seraph/issues/1963), which states how each rule applies and
   the review that can drop the proof requirement for these drivers' decoders). fatfs is such a
-  driver, and its decoders of on-disk bytes carry a property, a fuzz target and proofs as built
-  ([threat-model.md](threat-model.md) § Disk Images).
+  driver. As built, a property, a fuzz target and proofs cover its decoders of the BPB, the FAT
+  entries, the short and long names and the slot scans ([threat-model.md](threat-model.md) § Disk
+  Images), and not those of the FSInfo sector, the directory walk, and the short names an insert
+  reads to choose a numeric tail ([#2882](https://github.com/kottlerg/seraph/issues/2882)).
 
-Every filesystem that the system writes also owes the following (design intent; not yet
-implemented for every filesystem, [#149](https://github.com/kottlerg/seraph/issues/149)):
+Every filesystem that the system writes also owes the following. They are design intent, and no
+filesystem meets all of them yet; the Issues that build a filesystem's driver carry them for it,
+those of exFAT ([#1971](https://github.com/kottlerg/seraph/issues/1971)), ext4
+([#1992](https://github.com/kottlerg/seraph/issues/1992)) and ZFS
+([#2005](https://github.com/kottlerg/seraph/issues/2005)) among them:
 
-- a consistency checker, or a scrub where the format checksums every block;
-- a property, a fuzz target and proofs on every decoder of on-disk bytes;
-- a documented account of what a crash at each point of a write leaves;
+- a consistency checker ([#1961](https://github.com/kottlerg/seraph/issues/1961)), or a scrub where
+  the format checksums every block ([#2006](https://github.com/kottlerg/seraph/issues/2006));
+- a property, a fuzz target and proofs on every decoder of on-disk bytes (for FAT,
+  [#2882](https://github.com/kottlerg/seraph/issues/2882));
+- a documented account of what a crash at each point of a write leaves, as FAT has ([Crash
+  Safety](../services/fs/fat/docs/crash-safety.md));
 - a test that what one boot wrote survives into the next
   ([#86](https://github.com/kottlerg/seraph/issues/86));
-- the host's own tools for the format as an independent oracle in CI.
+- the host's own tools for the format as an independent oracle in CI, over the images a run leaves
+  ([#1961](https://github.com/kottlerg/seraph/issues/1961)).
 
 ---
 
@@ -832,8 +854,9 @@ The supported failure-handling primitives are:
   [#1957](https://github.com/kottlerg/seraph/issues/1957)) is the loss of the block device for
   every holder above it, and is handled as that loss is.
 - **The block layer's death** (design intent; not yet implemented,
-  [#1957](https://github.com/kottlerg/seraph/issues/1957)) costs no transfer and no mount (§
-  Block Layer).
+  [#1957](https://github.com/kottlerg/seraph/issues/1957)) ends no transfer and no mount. An fs
+  driver that dies while the block layer is down restarts once it is back, within a bound (§ Block
+  Layer).
 - **Device loss.** vfsd watches devmgr's `block` class and, on each
   change and each driver death, asks devmgr whether each disk it holds
   is still served. A disk devmgr withdrew is marked removed, its

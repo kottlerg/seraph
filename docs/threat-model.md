@@ -1075,15 +1075,24 @@ Issue that lands it, and its decoders, limits and gaps are listed here when it d
   [storage.md](storage.md) § Block Layer) takes the partition-table decoder out of vfsd, a fatal
   service, into a process that restarts. It holds the whole-disk capability of every disk, so an
   attacker who takes it over through a table reaches every block of every disk, as one who takes
-  over vfsd does now. What changes is that a table which only crashes its decoder no longer ends
-  the system. vfsd decodes the block layer's records as a reply from a less-trusted server.
+  over vfsd does now. What changes is that a table which only crashes its decoder no longer ends the
+  system. vfsd decodes the block layer's records as a reply from a less-trusted server.
+- **Driver selection** ([#884](https://github.com/kottlerg/seraph/issues/884);
+  [storage.md](storage.md) § Driver selection and attach). The block layer compares a bounded window
+  of a partition with the content signatures the installed fs drivers declare, and decodes nothing
+  in it. Whoever writes a partition that has a role therefore chooses which of the installed, signed
+  drivers decodes it, or that none does and it is not mounted. The bytes choose no partition, path
+  or ceiling.
 - **Each fs driver's decoders of on-disk bytes** run in the driver's own process, whose block
-  capabilities are the partitions of one storage unit ([storage.md](storage.md) § Storage Units
-  and the Statement). One taken over reaches every mount of its unit, every dataset of a pool
-  included, and no other unit's blocks, overlapping partitions (below) aside.
-- **Pool labels** ([#2005](https://github.com/kottlerg/seraph/issues/2005)) are read by the
-  pool's driver alone, and only on members a signed line names. They cannot add a member or start
-  a driver. A written member can make its pool refuse to open.
+  capabilities are the partitions of one storage unit ([storage.md](storage.md) § Storage Units and
+  the Statement). As built that is one partition; with units of several
+  ([#1958](https://github.com/kottlerg/seraph/issues/1958)), one taken over reaches every mount of
+  its unit, every dataset of a pool included, and no other unit's blocks, overlapping partitions
+  (below) aside.
+- **Pool labels** ([#2005](https://github.com/kottlerg/seraph/issues/2005)) are decoded by the
+  pool's driver alone, and only on members a signed line names; the block layer compares the
+  signature within them and decodes none. They cannot add a member. A written member can make its
+  pool refuse to open.
 - **The root unit's entry** in the boot bundle
   ([#2012](https://github.com/kottlerg/seraph/issues/2012)) is signed, and the bootloader
   verifies it, so nothing written on a disk changes which partitions the root unit has. It binds
@@ -1092,9 +1101,9 @@ Issue that lands it, and its decoders, limits and gaps are listed here when it d
   in a process that holds a read-only grant, before the volume's driver starts.
 - **Attributes on a medium this attacker writes**
   ([#1996](https://github.com/kottlerg/seraph/issues/1996)) only narrow or hide, beneath the
-  mount's ceiling, which no medium sets ([storage.md](storage.md) § Mount Policy, § Rights
-  Metadata). A forged one denies access within its own mount, or leaves out a restriction the
-  owner had set.
+  mount's ceiling, which nothing on the mounted medium sets ([storage.md](storage.md) § Mount
+  Policy, § Rights Metadata). A forged one denies access within its own mount, or leaves out a
+  restriction the owner had set.
 - **The protected-path table** ([#1997](https://github.com/kottlerg/seraph/issues/1997)) is
   compiled into vfsd and verified with it, so no written block opens a protected path
   ([storage.md](storage.md) § Protected Paths).
@@ -1119,6 +1128,12 @@ Issue that lands it, and its decoders, limits and gaps are listed here when it d
   namespaces or units behind one controller) denies it, skipped and logged, and the boot goes on. A
   statement signed earlier at a security version the machine still admits verifies, and names what
   it named ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
+- The storage statement has no index, so its removal is not detected. Deleting or corrupting it
+  takes from other disks the roles it gave them, and every role then resolves on the boot disk. It
+  would also lift a restriction the statement puts on the boot disk's own data partition, which then
+  mounts by its type GUID, read-write with every right: `ro` on a unit and `rights=` on a mount
+  (design intent; not yet implemented, [#1958](https://github.com/kottlerg/seraph/issues/1958),
+  which decides whether a missing statement fails closed; [storage.md](storage.md) § Mount Policy).
 - Two disks at the boot controller's location that both carry the boot ESP (two namespaces or
   units behind one controller), or, with a controller that reports no PCI location, a copy of the
   boot disk anywhere, leave no boot disk, and the boot halts: a driver of such a controller

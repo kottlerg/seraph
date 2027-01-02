@@ -606,22 +606,22 @@ staged` for one check of the phase.
 Every set stages oomd's test recipe, `tests/oomd.svc`, over the default one: the same service with
 `OOMD_COOLDOWN_MS=1000` in place of the default's 5000, the grace (2000 ms) and `OOMD_STOP=yes`
 unchanged. Every set but `fs-persist` also stages logdisk's test recipe, `tests/logdisk.svc`, over
-the default one: the same service with `LOGDISK_FILE_BYTES=32768` and `LOGDISK_FILES=64` in place
-of the default's 1048576 and 4, so svctest's `logdisk` phase sees a rotation within the lines it
-logs and its restart of logdisk leaves the earlier file in place. The ubench staging removes logdisk's recipe, whose
-writes would run beside the measurements, and each profile that starts its session at boot, whose
-view service and leader would too. The `ci`, `burn-in` and `none` sets stage crashd's test
-recipe, `tests/crashd.svc`, over the default one: the same service with `CORE_DUMP=crashme`, so
+the default one: the same service with `LOGDISK_FILE_BYTES=32768` and `LOGDISK_FILES=64` in place of
+the default's 1048576 and 4, so svctest's `logdisk` phase sees a rotation within the lines it logs
+and its restart of logdisk leaves the earlier file in place. The ubench staging removes logdisk's
+recipe, whose writes would run beside the measurements, and each profile that starts its session at
+boot, whose view service and leader would too. The `ci`, `burn-in` and `none` sets stage crashd's
+test recipe, `tests/crashd.svc`, over the default one: the same service with `CORE_DUMP=crashme`, so
 crashd writes a core of each `crashme` death, `CORE_DIR_BYTES=4194304`, a core directory svctest's
 `crash_origin` phase fills past one owner's share, and `CRASHD_OOM_STALL_MS=5000`, which svctest's
-`crashd_oom_hold` phase reads as the least time a fault memmgr has no memory for is held
-before the hold times out, still longer than oomd's grace and cooldown together (3000 ms); svctest's
-`crashd_*` phases check them ([Crash reports](#crash-reports)), and its `crashd.core` seed is the
-authority for the live cores. The `crash-endpoint` set stages no crashd, so procmgr's crash endpoint
-is free for svctest's `crash_endpoint` phase; the set records `SVCTEST_PHASES=crash_endpoint` in
-svctest's recipe. The `fs-persist` set, whose phases drive no crash, stages no crashd either and
-records its own two phases; it stages no logdisk, which writes the log to the root partition until
-the power-off. `svctest_fixtures` fails an image with crashd staged when that record is set, and one
+`crashd_oom_hold` phase reads as the least time a fault memmgr has no memory for is held before the
+hold times out, still longer than oomd's grace and cooldown together (3000 ms); svctest's `crashd_*`
+phases check them ([Crash reports](#crash-reports)), and its `crashd.core` seed is the authority for
+the live cores. The `crash-endpoint` set stages no crashd, so procmgr's crash endpoint is free for
+svctest's `crash_endpoint` phase; the set records `SVCTEST_PHASES=crash_endpoint` in svctest's
+recipe. The `fs-persist` set, whose phases drive no crash, stages no crashd either and records its
+own two phases; it stages no logdisk, which writes the log to the root partition until the
+power-off. `svctest_fixtures` fails an image with crashd staged when that record is set, and one
 without crashd when it is not.
 
 The usertest boot stages no crashd test recipe and runs no faulting fixture. Its testers are the 21

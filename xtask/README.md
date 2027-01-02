@@ -2141,7 +2141,8 @@ reads, on either arch. `cargo xtask test fs-persist [--arch A]`:
 
 1. Copy `sysroot/` to `target/xtask/fs-persist/sysroot/`, stage svctest there with the `fs-persist`
    fixture set, which holds no logdisk and no crashd, and the trust request every svctest boot
-   takes, and pack a single image, `target/xtask/fs-persist/disk.img`. The checkout's sysroot and images are not written.
+   takes, and pack a single image, `target/xtask/fs-persist/disk.img`. The checkout's sysroot and
+   images are not written.
 2. Boot it headless to `[svctest] ALL TESTS PASSED` and on to QEMU's exit at the guest's power-off.
    The log must hold `fs_persist_write: every file written`.
 3. Copy the image to `after-boot-1.img` beside it, and check the copy: the FAT volumes as [§ The

@@ -154,14 +154,14 @@ images and the layer rules above are unchanged.
   session's view for the creates whose seal procmgr reads from such a tree. The svctest and ubench
   images' sessions are started by sessiond from the services layer's profiles and image policy,
   which their staging puts over the image's, and are led by the `leader` fixture, but for those
-  [services/sessiond/README.md](../services/sessiond/README.md) § Role lists; the ubench staging
-  drops each profile that starts its session at boot, with its image grants. The job-leader fixture
-  app, the fixtures set's hidden entry, leads a session of the services layer's `job-leader`
-  profile, and svctest's phases that start an app child start it through it: the leader binds a
-  socket in its view's `/runtime`, which svctest reaches through the session's view root (sessiond's
-  `HOLD_ROOTS`), makes the procmgr requests svctest sends there as its own, and has the session's
-  view service launch each child it creates (`JOB_BADGE`, `LAUNCH_VIEW`), or a job's first process
-  it launched does so as a member of its job
+  [services/sessiond/README.md](../services/sessiond/README.md) § Role lists; the ubench staging and
+  the `fs-persist` set's drop each profile that starts its session at boot, with its image grants.
+  The job-leader fixture app, the fixtures set's hidden entry, leads a session of the services
+  layer's `job-leader` profile, and svctest's phases that start an app child start it through it:
+  the leader binds a socket in its view's `/runtime`, which svctest reaches through the session's
+  view root (sessiond's `HOLD_ROOTS`), makes the procmgr requests svctest sends there as its own,
+  and has the session's view service launch each child it creates (`JOB_BADGE`, `LAUNCH_VIEW`), or a
+  job's first process it launched does so as a member of its job
   ([services/svctest/README.md](../services/svctest/README.md) § Fixtures). svctest shows a
   program-role `CREATE_PROCESS` relayed through the job leader refused `SIGNATURE_REFUSED`. No
   fixture holds a session creator: sessiond is the kind's one holder, which the image check holds
@@ -592,7 +592,7 @@ recipe with the fixtures of one named set, removes every other fixture's recipe 
 | `burn-in` | `memhog`, `reserve-creator`, `stopsrc` | those the four `crasher` fixtures and `initflood` drive | the burn-in svctest cell |
 | `none` | none | those any fixture drives | a boot of svctest alone |
 | `crash-endpoint` | none | every phase it does not select | the crash-endpoint boot: no crashd, and svctest runs only its startup phases, `svctest_fixtures` and `crash_endpoint` |
-| `fs-persist` | none | every phase it does not select | the two boots of the `fs-persist` case, which alone stages it (`mkdisk --svctest` does not take it): no crashd and no logdisk, and svctest runs only its startup phases, `svctest_fixtures`, `fs_persist_verify` and `fs_persist_write` ([Filesystem changes across a reboot](#filesystem-changes-across-a-reboot-fs-persist-case)) |
+| `fs-persist` | none | every phase it does not select | the two boots of the `fs-persist` case, which alone stages it (`mkdisk --svctest` does not take it): no crashd, no logdisk and no session started at boot, and svctest runs only its startup phases, `svctest_fixtures`, `fs_persist_verify` and `fs_persist_write` ([Filesystem changes across a reboot](#filesystem-changes-across-a-reboot-fs-persist-case)) |
 
 svctest's `svctest_fixtures` phase, right after its startup phases, fails the run unless the image
 stages exactly the fixtures the record declares, naming each recipe that disagrees: a declared
@@ -621,8 +621,9 @@ the live cores. The `crash-endpoint` set stages no crashd, so procmgr's crash en
 svctest's `crash_endpoint` phase; the set records `SVCTEST_PHASES=crash_endpoint` in svctest's
 recipe. The `fs-persist` set, whose phases drive no crash, stages no crashd either and records its
 own two phases; it stages no logdisk, which writes the log to the root partition until the
-power-off. `svctest_fixtures` fails an image with crashd staged when that record is set, and one
-without crashd when it is not.
+power-off, and no profile that starts its session at boot, whose owner's directories vfsd makes on
+the data partition. `svctest_fixtures` fails an image with crashd staged when that record is set,
+and one without crashd when it is not.
 
 The usertest boot stages no crashd test recipe and runs no faulting fixture. Its testers are the 21
 under `/system/tests/programs/`, `hello`, `shell`, `log` and one per command-line tool
@@ -2155,9 +2156,10 @@ Each boot must log the line of its own phase's work and not the other's, so a se
 the marker, and would write the files again, fails. A power-off waits for no write in flight, so the
 case leaves none: svctest asks for it once each of its writes has been answered, and the image
 stages neither logdisk nor crashd, which write to the root partition whenever a line or a fault
-comes. The case therefore does not show what a write cut short leaves, and the host's cache of the
-image file is never dropped between the boots. See
-[xtask/README.md § The `fs-persist` case](../xtask/README.md#the-fs-persist-case) for the command.
+comes, nor a profile that starts its session at boot, for whose owner vfsd makes directories on the
+data partition. The case therefore does not show what a write cut short leaves, and the host's cache
+of the image file is never dropped between the boots. See [xtask/README.md § The `fs-persist`
+case](../xtask/README.md#the-fs-persist-case) for the command.
 
 ### Block stall (`blk-stall` case)
 

@@ -26,9 +26,9 @@
 //! into the recipe, and svctest then runs its startup and fixture-check
 //! phases and the phases that record names ([`Set::phases`],
 //! [`selects`]). The `fs-persist` set stages no crashd either, nor
-//! logdisk ([`Set::stages_logdisk`]), and selects the
-//! two phases of `cargo xtask test fs-persist`, which alone stages it
-//! ([`persist`]). Whether crashd is staged follows from that record
+//! logdisk, nor a profile that starts a session at boot
+//! ([`Set::stages_disk_writers`]), and selects the two phases of
+//! `cargo xtask test fs-persist`, which alone stages it ([`persist`]). Whether crashd is staged follows from that record
 //! ([`crashd_staged`]), which svctest checks the image against too.
 //!
 //! The crate performs no IPC and issues no syscalls, so it stays host-testable
@@ -319,8 +319,8 @@ pub enum Set
     /// svctest as the crash service, which only a boot without crashd
     /// drives. Its staging selects the `crash_endpoint` phase.
     CrashEndpoint,
-    /// No fixture, no crashd and no logdisk: the two boots of `cargo xtask test
-    /// fs-persist`, which alone stages it. It selects the `fs_persist_verify`
+    /// No fixture, no crashd, no logdisk and no session started at boot: the two
+    /// boots of `cargo xtask test fs-persist`, which alone stages it. It selects the `fs_persist_verify`
     /// and `fs_persist_write` phases ([`persist`]).
     FsPersist,
 }
@@ -377,12 +377,14 @@ impl Set
         }
     }
 
-    /// Whether a staging of the set stages logdisk's svctest recipe, or no
-    /// logdisk. logdisk appends log lines to the root partition until the
-    /// power-off, which waits for no write of its, and the host checks that
-    /// volume after the first boot of `fs-persist`.
+    /// Whether a staging of the set keeps what writes to the disk beside
+    /// svctest: logdisk, which appends log lines to the root partition, and the
+    /// image profiles that start a session at boot, for whose owners vfsd makes
+    /// directories on the data partition. A power-off waits for no write of
+    /// theirs, and the host checks both volumes after the first boot of
+    /// `fs-persist`.
     #[must_use]
-    pub const fn stages_logdisk(self) -> bool
+    pub const fn stages_disk_writers(self) -> bool
     {
         !matches!(self, Set::FsPersist)
     }

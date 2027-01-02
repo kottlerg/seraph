@@ -20,7 +20,7 @@ the default one; the `crash-endpoint` set stages no fixture and no crashd and re
 `SVCTEST_PHASES=crash_endpoint`, and svctest then runs only its startup phases, `svctest_fixtures`
 and `crash_endpoint`. The `fs-persist` set, which only `cargo xtask test fs-persist` stages, does
 the same with the phases `fs_persist_verify` and `fs_persist_write`, which no run makes unless its
-record names them
+record names them, and keeps no profile that starts its session at boot
 ([docs/testing.md](../../docs/testing.md#filesystem-changes-across-a-reboot-fs-persist-case)
 § Filesystem changes across a reboot). The devmgr phases also need a boot with
 `cargo xtask run --test-devices`; a phase that finds the devices missing fails, naming the flag.

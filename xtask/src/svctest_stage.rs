@@ -28,7 +28,9 @@
 //! stages no crashd, no crashd recipe; oomd's svctest recipe, whose cooldown
 //! is shorter than the default's, over the default one; logdisk's svctest
 //! recipe, which rotates at a smaller size, over the default one, or, for a
-//! set that stages no logdisk, no logdisk recipe; pwrmgr's
+//! set that stages no writer of the disk beside svctest
+//! ([`Set::stages_disk_writers`]), no logdisk recipe and no profile that starts
+//! its session at boot ([`drop_boot_sessions`]); pwrmgr's
 //! and acpid's test recipes, which publish the no-authority `pwrmgr.deny` and
 //! `acpid.deny` the refusal phases resolve and the `pwrmgr.shutdown.test` and
 //! `acpid.power.test` svctest seeds, and timed's, which publishes the
@@ -307,8 +309,10 @@ pub fn stage_ubench(sysroot: &Path) -> Result<()>
 /// Remove from the staged image profiles each one that starts its session at
 /// boot, with its image grants file, whose name is the profile's: sessiond
 /// starts such a session after it serves, with a view service and a leader
-/// of its own, and their work would run beside the measurements, whose first
-/// windows it reaches when sessiond serves late. A profile that does not
+/// of its own. Their work would run beside ubench's measurements, whose first
+/// windows it reaches when sessiond serves late, and vfsd would make their
+/// owners' directories on the data partition the `fs-persist` case checks,
+/// which a power-off can cut short. A profile that does not
 /// decode stays: sessiond refuses it and starts no session of it.
 ///
 /// # Errors
@@ -835,13 +839,14 @@ pub fn stage(sysroot: &Path, set: Set) -> Result<()>
         remove_recipe(sysroot, CRASHD_RECIPE)?;
     }
     copy_recipe(sysroot, OOMD_RECIPE)?;
-    if set.stages_logdisk()
+    if set.stages_disk_writers()
     {
         copy_recipe(sysroot, LOGDISK_RECIPE)?;
     }
     else
     {
         remove_recipe(sysroot, LOGDISK_RECIPE)?;
+        drop_boot_sessions(sysroot)?;
     }
     copy_recipe(sysroot, PWRMGR_RECIPE)?;
     copy_recipe(sysroot, ACPID_RECIPE)?;
@@ -1076,6 +1081,22 @@ mod tests
         root
     }
 
+    /// Put two test profiles with their grants in `root`: `booted`, which starts
+    /// its session at boot, and `asked`, which does not.
+    fn plant_sessions(root: &Path)
+    {
+        let tests = root.join(TEST_SESSIOND_DIR);
+        let profile = |start: &str| {
+            format!(
+                "leader = app test.seraph.leader leader\nsets = /system/tests/apps/fixtures.set\nstart = {start}\n"
+            )
+        };
+        fs::write(tests.join("booted.profile"), profile("boot")).unwrap();
+        fs::write(tests.join("booted.grants"), "grants").unwrap();
+        fs::write(tests.join("asked.profile"), profile("open")).unwrap();
+        fs::write(tests.join("asked.grants"), "grants").unwrap();
+    }
+
     /// The names of the files staged in [`PROFILES_DIR`], sorted.
     fn staged_profiles(root: &Path) -> Vec<String>
     {
@@ -1111,7 +1132,9 @@ mod tests
     // or one that leaves oomd's default recipe, whose cooldown svctest's oomd
     // phases would wait out, or logdisk's, whose files the logdisk phase would
     // fill too slowly to see a rotation; or one that leaves logdisk writing the
-    // root partition the host checks after an fs-persist boot.
+    // root partition, or a boot session whose owner's directories vfsd makes on
+    // the data partition, which the host checks after an fs-persist boot; or one
+    // that drops the boot sessions svctest's session phases drive.
     #[test]
     fn each_set_stages_exactly_its_fixtures_and_crashd_and_records_them()
     {
@@ -1125,6 +1148,7 @@ mod tests
                 fs::write(services.join(fixture.recipe()), "earlier").unwrap();
             }
             fs::write(services.join(LOGDISK_RECIPE), "default logdisk").unwrap();
+            plant_sessions(&root);
             stage(&root, set).unwrap();
             for fixture in Fixture::ALL
             {
@@ -1160,6 +1184,17 @@ mod tests
                 (set != Set::FsPersist).then_some("test logdisk"),
                 "{set:?}"
             );
+            let booted = set != Set::FsPersist;
+            let profiles = staged_profiles(&root);
+            assert_eq!(
+                profiles.contains(&"booted.profile".to_string()),
+                booted,
+                "{set:?}"
+            );
+            assert!(profiles.contains(&"asked.profile".to_string()), "{set:?}");
+            let grants = root.join(GRANTS_DIR);
+            assert_eq!(grants.join("booted.grants").exists(), booted, "{set:?}");
+            assert!(grants.join("asked.grants").exists(), "{set:?}");
             assert_eq!(
                 staged(&root, PWRMGR_RECIPE).as_deref(),
                 Some("test pwrmgr"),
@@ -1325,16 +1360,7 @@ mod tests
     fn a_ubench_staging_drops_the_boot_sessions_and_their_grants()
     {
         let root = sysroot("ubench-boot-sessions");
-        let tests = root.join(TEST_SESSIOND_DIR);
-        let profile = |start: &str| {
-            format!(
-                "leader = app test.seraph.leader leader\nsets = /system/tests/apps/fixtures.set\nstart = {start}\n"
-            )
-        };
-        fs::write(tests.join("booted.profile"), profile("boot")).unwrap();
-        fs::write(tests.join("booted.grants"), "grants").unwrap();
-        fs::write(tests.join("asked.profile"), profile("open")).unwrap();
-        fs::write(tests.join("asked.grants"), "grants").unwrap();
+        plant_sessions(&root);
         stage_ubench(&root).unwrap();
         let profiles = staged_profiles(&root);
         assert!(

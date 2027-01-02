@@ -83,7 +83,7 @@ Source: OpenZFS `include/sys/spa.h`, `include/sys/uberblock_impl.h`, `module/zfs
 | Largest logical block with `large_blocks` | 16,777,216 bytes (16 MiB) |
 | Copies of a block one pointer can name | 3 |
 | Dnode slot | 512 bytes; a dnode is 1 to 32 slots |
-| Transaction group number | 64-bit, never reused; the first transaction group of a pool is 4 |
+| Transaction group number | 64-bit; the first transaction group of a pool is 4 |
 
 Source: OpenZFS `include/sys/spa.h`, `include/sys/fs/zfs.h`, `include/sys/dnode.h`,
 `include/sys/txg.h`.

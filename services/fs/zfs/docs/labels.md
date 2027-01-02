@@ -700,9 +700,10 @@ Higher numbers never reach the disk. A reader that meets one treats the label as
 
 **Export.** The label of an exported pool is a full label. The export marks every top-level vdev
 changed, so that each leaf's four labels are rewritten, with `state` 1; a destroy does the same with
-`state` 2. All other keys and the uberblock keep their usual form. OpenZFS lets up to three more
-transaction groups commit after the state is set, so the `txg` of an exported label can be below the
-newest uberblock's.
+`state` 2. All other keys and the uberblock keep their usual form. An export can
+commit another transaction group after the one that sets the state
+([transaction-groups.md](transaction-groups.md) § Exporting a Pool), so the `txg` of an exported
+label can be below the newest uberblock's.
 
 **Import for writing.** An import marks every top-level vdev changed, so the labels of all members
 are rewritten with `state` 0 and the `hostid` and `hostname` of the importing host. A writer MUST do

@@ -11,8 +11,9 @@ use std::fmt;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
+use blk_server::Geometry;
 use driver_power::Failed;
-use virtio_blk::{Geometry, LineBinding, LineCalls};
+use virtio_blk::{LineBinding, LineCalls};
 use virtio_core::bootstrap::DeviceInterrupt;
 use virtio_core::pci::{ConfigError, PciTransport};
 use virtio_core::virtqueue;
@@ -126,7 +127,7 @@ pub fn negotiate(
         }
     };
     let (capacity, blk_size) = config().map_err(BringUpError::Config)?;
-    let geometry = Geometry::new(capacity, blk_size)
+    let geometry = virtio_blk::geometry(capacity, blk_size)
         .ok_or(BringUpError::BlockSize(blk_size.unwrap_or(512)))?;
     if !transport.route_config(Some(interrupt))
     {

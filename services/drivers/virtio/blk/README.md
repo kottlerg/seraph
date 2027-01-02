@@ -17,11 +17,8 @@ virtio/blk/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── lib.rs                 # Geometry, transfer-length bound, grant table, region table
-    │                          #   (fresh identifiers, badges, correlators, region states and
-    │                          #   bound), sweep queues, outcome-to-reply mapping, request timing
-    │                          #   (host-tested)
-    ├── jobs.rs                # The queue of the devmgr thread's work (host-tested)
+    ├── lib.rs                 # The device's geometry and sectors, a request's outcome, the
+    │                          #   driver's own labels, request timing (host-tested)
     ├── line.rs                # The binding of a wired line, given up for a system sleep
     │                          #   (host-tested)
     ├── sleep.rs               # The hold of a system sleep, and the control thread's side of it
@@ -159,8 +156,8 @@ phase is lost, for the 60 s devmgr waits for its next step (§ System Sleep).
 ## Grants and regions
 
 A partition grant is one registration of a range, named by its identity. The driver keeps the
-grants and the regions registered through them in one model, `virtio_blk::Grants`,
-which its host tests drive:
+grants and the regions registered through them in one model, `blk_server::Grants` of
+[`shared/blk-server`](../../../../shared/blk-server/README.md), whose host tests drive it:
 
 - A grant is **registered** from the `REGISTER_PARTITION` that makes it until the
   `BLK_RETIRE_PARTITION` sent on its grant cap, then **retired**.

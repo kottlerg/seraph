@@ -30,6 +30,10 @@ mod dma;
 mod headroom;
 mod io;
 
+use blk_server::{
+    Delivery, Geometry, Grants, Mapping, Placement, Post, Region, RegionAccess, RegionId,
+    RegionRefusal, Report, Scope, SweepQueues,
+};
 use cap_reaper::{End, Reap};
 use ipc::badge::Badge;
 use ipc::blk_labels::Op;
@@ -41,10 +45,7 @@ use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 use syscall_abi::PAGE_SIZE;
-use virtio_blk::{
-    Geometry, Grants, Hold, IoOutcome, Mapping, OwnOp, Placement, Post, Region, RegionAccess,
-    RegionId, RegionRefusal, Relay, Relayed, Report, RequestTiming, Scope, SweepQueues,
-};
+use virtio_blk::{Hold, IoOutcome, OwnOp, Relay, Relayed, RequestTiming};
 use virtio_core::bootstrap::{DeliveredDevice, DeviceInterrupt};
 use virtio_core::pci::PciTransport;
 use virtio_core::virtqueue::{self, SplitVirtqueue};
@@ -757,11 +758,11 @@ fn next_turn(
     // any request is served.
     let delivery = if reply.undelivered()
     {
-        virtio_blk::Delivery::Lost
+        Delivery::Lost
     }
     else
     {
-        virtio_blk::Delivery::Delivered
+        Delivery::Delivered
     };
     if let Some((badge, endpoint)) = rt.grants.settle_delivery(delivery)
     {
@@ -1294,7 +1295,7 @@ fn start_reaper() -> Arc<Reaper>
 
 /// Take what the reaper thread has done, so each region it finished with whose
 /// client has dropped its liveness cap is charged to that client no more, and each
-/// grant with no such region left counts against [`virtio_blk::MAX_GRANTS`] no
+/// grant with no such region left counts against [`blk_server::MAX_GRANTS`] no
 /// more.
 fn settle_reaped(rt: &mut BlkRuntime)
 {
@@ -1357,7 +1358,7 @@ fn handle_register_region(msg: &Request<'_>, rt: &mut BlkRuntime, out: &mut Repl
 /// ones before it, and every refusal for want of room is `REGION_LIMIT`. The
 /// driver keeps `mem_cap` while the region stands.
 ///
-/// [`RegionTable`]: virtio_blk::RegionTable
+/// [`RegionTable`]: blk_server::RegionTable
 fn register_region(msg: &Request<'_>, mem_cap: u64, rt: &mut BlkRuntime)
 -> Result<(u64, u64), u64>
 {
@@ -1576,9 +1577,7 @@ fn region_transfer(msg: &Request<'_>, rt: &mut BlkRuntime, dir: io::IoDirection)
     };
     // The run's first LBA is below the capacity, so its sector fits.
     let sector = resolve_run(region.partition, lba, block_count, rt).and_then(|absolute| {
-        rt.geometry
-            .device_sector(absolute)
-            .ok_or(ipc::blk_errors::OUT_OF_BOUNDS)
+        virtio_blk::device_sector(rt.geometry, absolute).ok_or(ipc::blk_errors::OUT_OF_BOUNDS)
     });
     let sector = match sector
     {
@@ -1622,7 +1621,7 @@ fn region_transfer(msg: &Request<'_>, rt: &mut BlkRuntime, dir: io::IoDirection)
         waits,
     };
     log_if_slow(&transfer, &timing);
-    outcome.reply_label()
+    outcome.outcome().reply_label()
 }
 
 /// Handle a `BLK_UNREGISTER_REGION` request on a region cap (README § Label
@@ -1741,7 +1740,7 @@ fn handle_mapped(msg: &Admitted<'_, OwnOp>, rt: &mut BlkRuntime, out: &mut Reply
 /// already made, or one made now at the capacity [`SweepQueues::place`]
 /// asks for, from the driver's own memory, and added to the sweeper's wait
 /// set with its capability as its badge. `None`, with nothing made, when the
-/// driver holds [`virtio_blk::MAX_SWEEP_QUEUES`] full queues, or the queue
+/// driver holds [`blk_server::MAX_SWEEP_QUEUES`] full queues, or the queue
 /// cannot be funded, added or recorded; the registration is then refused
 /// `REGION_LIMIT`.
 fn sweep_queue(rt: &mut BlkRuntime) -> Option<u64>
@@ -1791,12 +1790,12 @@ fn sweep_queue(rt: &mut BlkRuntime) -> Option<u64>
 /// badged [`virtio_blk::SWEEPER_BADGE`], so every change to the region table
 /// is made on the service loop's thread and no lock is held across a device
 /// wait. The set holds
-/// [`virtio_blk::MAX_SWEEP_QUEUES`] members. Returns the set; exits when
+/// [`blk_server::MAX_SWEEP_QUEUES`] members. Returns the set; exits when
 /// the set, the SEND or the thread cannot be made, since a region would then
 /// outlive its client.
 fn start_sweeper(service_ep: u64) -> u64
 {
-    let members = virtio_blk::MAX_SWEEP_QUEUES;
+    let members = blk_server::MAX_SWEEP_QUEUES;
     let set = std::os::seraph::object_slab_retype(
         std::os::seraph::wait_set_retype_bytes(u64::from(members)),
         |slab| syscall::wait_set_create(slab, members).ok(),

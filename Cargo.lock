@@ -43,6 +43,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "blk-server"
+version = "0.1.9"
+dependencies = [
+ "ipc",
+ "syscall-abi",
+]
+
+[[package]]
 name = "boot"
 version = "0.1.9"
 dependencies = [
@@ -1688,6 +1696,7 @@ dependencies = [
 name = "virtio-blk"
 version = "0.1.9"
 dependencies = [
+ "blk-server",
  "byte-size",
  "cap-reaper",
  "driver-binding",

@@ -16,7 +16,9 @@ use core::time::Duration;
 use driver_power::{Failed, Kept, Suspend};
 use ipc::{blk_errors, driver_power_labels};
 
-use crate::{Mapping, RESUME, SUSPEND};
+use blk_server::Mapping;
+
+use crate::{RESUME, SUSPEND};
 
 /// Whether the service loop holds its device's requests: from the `SUSPEND`
 /// it took until a `RESUME` that set the device up.
@@ -158,7 +160,7 @@ impl<C: FnMut(u64, Option<Duration>) -> Relayed> Kept for Relay<C>
 mod tests
 {
     use super::*;
-    use crate::MapRefusal;
+    use blk_server::MapRefusal;
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::sync::{Arc, Mutex};
     use std::thread;

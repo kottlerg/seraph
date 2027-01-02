@@ -84,6 +84,7 @@ members = [
     "shared/aml",
     "shared/ansi",
     "shared/bench",
+    "shared/blk-server",
     "shared/boot-policy",
     "shared/byte-size",
     "shared/cap-reaper",

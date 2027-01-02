@@ -700,7 +700,7 @@ service executes as built, since procmgr verified it.
   [services/procmgr/README.md](../services/procmgr/README.md) § Process Ends), what the holder of a
   partition has of the block driver, its regions with the ended ones whose clean-up is not done
   (`MAX_REGIONS_PER_PARTITION` and `MAX_UNSETTLED_REGIONS` in
-  `services/drivers/virtio/blk/src/lib.rs`), one request served in turn
+  `shared/blk-server/src/regions.rs`), one request served in turn
   with every other holder's and after vfsd's (`next_turn` in
   `services/drivers/virtio/blk/src/main.rs`), and one step of the clean-up of each region or
   grant it ended in turn with every other's (`Reaper` in

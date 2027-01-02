@@ -744,11 +744,22 @@ attributes of their own.
 - A writer that sets a user attribute under one of the two forms of its name removes the other.
 - A name that fits no row is preserved.
 - The value of the two POSIX ACL attributes is the one the Linux kernel's own extended attribute
-  interface uses. Not established: its byte layout, which OpenZFS leaves to the kernel.
+  interface uses, in little-endian order whatever the pool's: a 4-byte version, 2, then entries of 8
+  bytes to the end of the value.
+
+  | Offset in the entry | Size | Meaning |
+  |---|---|---|
+  | 0x00 | 2 | Who: 0x01 the file's owner, 0x02 a user, 0x04 the file's group, 0x08 a group, 0x10 the mask, 0x20 everyone else |
+  | 0x02 | 2 | Permissions: 4 read, 2 write, 1 execute |
+  | 0x04 | 4 | The id of the user or group. 0xFFFFFFFF for the other four kinds |
+
+  The entries are in ascending order of the first field. An ACL has one entry for
+  each of 0x01, 0x04 and 0x20, and one for 0x10 if it has any for 0x02 or 0x08.
 
 Source: OpenZFS `module/zfs/zfs_sa.c`, `include/sys/zfs_sa.h`, `include/sys/nvpair.h`,
 `module/os/linux/zfs/zpl_xattr.c`, `module/os/linux/zfs/zfs_dir.c`,
-`module/os/freebsd/zfs/zfs_vnops_os.c`.
+`module/os/freebsd/zfs/zfs_vnops_os.c`; for the ACL value, the Linux user interface headers
+`linux/posix_acl_xattr.h` and `linux/posix_acl.h`, acl(5), and a pool of OpenZFS 2.4.5, observed.
 
 ---
 

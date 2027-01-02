@@ -248,12 +248,9 @@ nothing.
 The number in the pointer gives the level asked of the compressor, 1 for number 5 to 9 for number
 13. OpenZFS can use a hardware compressor instead, so equal input does not always give equal output.
 
-Not established: the zlib container on Linux from the source of its kernel's own zlib, which is not
-part of OpenZFS. OpenZFS calls that library's plain initialisation, for which the zlib container is
-the documented default, and the same pools are read by the builds that use the ordinary library.
-
 Source: OpenZFS `module/zfs/gzip.c`, `module/os/linux/spl/spl-zlib.c`,
-`module/os/freebsd/spl/spl_zlib.c`; RFC 1950, RFC 1951.
+`module/os/freebsd/spl/spl_zlib.c`; RFC 1950, RFC 1951. Observed: the container, in a pool that
+OpenZFS 2.4.5 wrote on Linux.
 
 ---
 

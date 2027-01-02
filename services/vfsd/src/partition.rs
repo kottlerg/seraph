@@ -45,6 +45,7 @@ use gpt::{
     BlockRead, DiskGpt, GptCopy, GptEntry, GptFault, PartitionList, Patience, read_gpt_waiting,
 };
 use ipc::blk_region::{self, Mapped, Seen};
+use ipc::blockd_labels::PartitionRecord;
 use ipc::devmgr_labels::PciLocation;
 use ipc::{
     ClassCallError, IpcMessage, blk_labels, devmgr_errors, memmgr_errors, memmgr_labels, reply,
@@ -229,10 +230,10 @@ pub struct Disk
     /// `REGISTER_PARTITION` for a partition of this disk goes here. 0 once
     /// the disk is removed.
     pub blk_ep: u64,
-    /// Every used GPT entry of this disk, parsed once when the disk was
+    /// Every used partition of this disk's GPT, parsed once when the disk was
     /// found; empty when its GPT could not be read or validated, and once the
     /// disk is removed, so no role lookup finds a partition of it.
-    pub partitions: Vec<GptEntry>,
+    pub partitions: Vec<PartitionRecord>,
     /// The `block` class ordinal devmgr serves the disk's driver at, which
     /// [`probe`] asks about.
     pub ordinal: u64,
@@ -610,12 +611,12 @@ impl Discovery
     }
 
     /// Whether a disk not read yet may be the boot disk that the firmware
-    /// reported at `location` ([`gpt::is_candidate`]).
+    /// reported at `location` ([`roles::is_candidate`]).
     pub fn may_hold_boot_disk(&self, location: Option<&PciLocation>) -> bool
     {
         self.unread
             .iter()
-            .any(|disk| gpt::is_candidate(location, disk.location.as_ref()))
+            .any(|disk| roles::is_candidate(location, disk.location.as_ref()))
     }
 
     /// Give back the disks a run found, which the caller could not hold; the next
@@ -911,7 +912,7 @@ fn used_entries(
     ordinal: u64,
     location: Option<PciLocation>,
     read: Result<DiskGpt, [GptFault; 2]>,
-) -> Vec<GptEntry>
+) -> Vec<PartitionRecord>
 {
     let gpt = match read
     {
@@ -944,5 +945,19 @@ fn used_entries(
         gpt.entries.len(),
         gpt.header.num_parts
     );
-    gpt.entries
+    gpt.entries.iter().map(record_of).collect()
+}
+
+/// The record of `entry`. The parser gives no entry a record cannot hold: a used
+/// one has a type GUID, a number from 1 and a range inside the 64-bit blocks.
+fn record_of(entry: &GptEntry) -> PartitionRecord
+{
+    PartitionRecord {
+        type_guid: entry.type_guid,
+        unique_guid: entry.uuid,
+        first_lba: entry.first_lba,
+        length_lba: entry.length_lba,
+        attributes: entry.attributes,
+        number: entry.number,
+    }
 }

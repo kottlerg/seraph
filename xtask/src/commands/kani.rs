@@ -4784,7 +4784,7 @@ CBMC timed out. You may want to rerun your proof with a larger timeout or       
                     harnesses: 5,
                 },
                 Harnessed {
-                    package: "vfsd-gpt".to_owned(),
+                    package: "blockd-gpt".to_owned(),
                     dir: "services/blockd/gpt".to_owned(),
                     harnesses: 15,
                 },
@@ -4792,11 +4792,11 @@ CBMC timed out. You may want to rerun your proof with a larger timeout or       
         };
         assert_eq!(selected(crates(), None).unwrap(), crates());
         assert_eq!(
-            selected(crates(), Some("vfsd-gpt")).unwrap(),
+            selected(crates(), Some("blockd-gpt")).unwrap(),
             [crates().remove(1)]
         );
         let refused = selected(crates(), Some("elf")).unwrap_err().to_string();
-        assert!(refused.contains("kernel, vfsd-gpt"), "{refused}");
+        assert!(refused.contains("kernel, blockd-gpt"), "{refused}");
     }
 
     // Defect caught: a run that turned the unwinding assertions off, so a

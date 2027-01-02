@@ -19,8 +19,8 @@
 
 #![cfg_attr(not(test), no_std)]
 
-use gpt::{GptLookupError, PartitionLocation};
 use grant::{GrantOps, Registration};
+use roles::{LookupError, PartitionLocation};
 
 /// The operations a hand-out runs, which vfsd carries out with IPC and capability syscalls:
 /// those of a cut-off ([`GrantOps`]), and these.
@@ -30,11 +30,11 @@ pub trait SwapOps: GrantOps
     /// by type and priority (`docs/storage.md` § GPT Role-GUID Discovery).
     ///
     /// # Errors
-    /// [`GptLookupError::NotFound`] when there is none, [`GptLookupError::WrongType`] when the
-    /// named partition is not a swap partition, [`GptLookupError::Elsewhere`] when it is not on
-    /// the disk the statement binds it to, [`GptLookupError::DuplicateTie`] when two or more
+    /// [`LookupError::NotFound`] when there is none, [`LookupError::WrongType`] when the
+    /// named partition is not a swap partition, [`LookupError::Elsewhere`] when it is not on
+    /// the disk the statement binds it to, [`LookupError::DuplicateTie`] when two or more
     /// answer equally.
-    fn lookup(&mut self) -> Result<PartitionLocation, GptLookupError>;
+    fn lookup(&mut self) -> Result<PartitionLocation, LookupError>;
 
     /// Register `location` with its disk's block driver and return the two caps of the grant,
     /// or `None` when the registration fails.
@@ -104,10 +104,11 @@ impl SwapPartition
         }
         let location = ops.lookup().map_err(|e| match e
         {
-            GptLookupError::NotFound
-            | GptLookupError::WrongType
-            | GptLookupError::Elsewhere { .. } => HandOutError::NoPartition,
-            GptLookupError::DuplicateTie => HandOutError::Ambiguous,
+            LookupError::NotFound | LookupError::WrongType | LookupError::Elsewhere { .. } =>
+            {
+                HandOutError::NoPartition
+            }
+            LookupError::DuplicateTie => HandOutError::Ambiguous,
         })?;
         let made = ops.register(&location).ok_or(HandOutError::Register)?;
         self.kept = made.grant;
@@ -133,7 +134,7 @@ mod tests
     /// each holder registered through its grant.
     struct Model
     {
-        lookup: Result<PartitionLocation, GptLookupError>,
+        lookup: Result<PartitionLocation, LookupError>,
         /// The steps that fail: `"register"`, `"retire"`.
         fails: Vec<&'static str>,
         /// The driver is dead: devmgr revoked its endpoint and everything derived from it.
@@ -157,7 +158,7 @@ mod tests
             Self::with_lookup(Ok(LOCATION))
         }
 
-        fn with_lookup(lookup: Result<PartitionLocation, GptLookupError>) -> Self
+        fn with_lookup(lookup: Result<PartitionLocation, LookupError>) -> Self
         {
             Model {
                 lookup,
@@ -257,7 +258,7 @@ mod tests
 
     impl SwapOps for Model
     {
-        fn lookup(&mut self) -> Result<PartitionLocation, GptLookupError>
+        fn lookup(&mut self) -> Result<PartitionLocation, LookupError>
         {
             self.step("lookup");
             self.lookup
@@ -286,7 +287,7 @@ mod tests
     fn no_swap_partition_answers_no_partition_and_registers_nothing()
     {
         let mut swap = SwapPartition::new();
-        let mut ops = Model::with_lookup(Err(GptLookupError::NotFound));
+        let mut ops = Model::with_lookup(Err(LookupError::NotFound));
         for _ in 0..2
         {
             assert_eq!(swap.hand_out(&mut ops), Err(HandOutError::NoPartition));
@@ -302,11 +303,11 @@ mod tests
     fn a_named_partition_of_another_type_answers_no_partition()
     {
         let mut swap = SwapPartition::new();
-        let mut ops = Model::with_lookup(Err(GptLookupError::WrongType));
+        let mut ops = Model::with_lookup(Err(LookupError::WrongType));
         assert_eq!(swap.hand_out(&mut ops), Err(HandOutError::NoPartition));
         // Defect caught: a named partition seen off the disk its statement
         // binds it to handed to swapd from there.
-        let mut moved = Model::with_lookup(Err(GptLookupError::Elsewhere { disk: 1 }));
+        let mut moved = Model::with_lookup(Err(LookupError::Elsewhere { disk: 1 }));
         assert_eq!(swap.hand_out(&mut moved), Err(HandOutError::NoPartition));
         assert_eq!(swap.kept(), 0);
         assert_eq!(ops.grants, Vec::new());
@@ -316,7 +317,7 @@ mod tests
     fn a_tie_answers_ambiguous_and_registers_nothing()
     {
         let mut swap = SwapPartition::new();
-        let mut ops = Model::with_lookup(Err(GptLookupError::DuplicateTie));
+        let mut ops = Model::with_lookup(Err(LookupError::DuplicateTie));
         assert_eq!(swap.hand_out(&mut ops), Err(HandOutError::Ambiguous));
         assert_eq!(swap.kept(), 0);
         assert_eq!(ops.grants, Vec::new());

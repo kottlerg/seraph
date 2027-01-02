@@ -239,7 +239,7 @@ fn log_boot_device(device: &ipc::vfsd_bootstrap::BootDevice)
 
 /// The boot disk among `disks`, the disks held at startup: the one at the
 /// location the firmware reported, compared whole, that carries the boot ESP
-/// its device path describes (`gpt::find_boot_disk`). With none, logs why,
+/// its device path describes (`roles::find_boot_disk`). With none, logs why,
 /// with what the firmware reported and where each held disk sits, and
 /// returns `None`: then no role resolves on any disk, and the root
 /// self-mount fails.
@@ -248,7 +248,7 @@ fn identify_boot_disk(
     disks: &[partition::Disk],
 ) -> Option<BootDisk>
 {
-    let esp = device.esp.map(|esp| gpt::PartitionDescriptor {
+    let esp = device.esp.map(|esp| roles::PartitionDescriptor {
         type_guid: role_guids::EFI_SYSTEM_PARTITION,
         unique_guid: esp.partition_guid,
         number: esp.partition_number,
@@ -263,7 +263,7 @@ fn identify_boot_disk(
             let held = disks
                 .iter()
                 .map(|d| (d.location.as_ref(), d.partitions.as_slice()));
-            gpt::find_boot_disk(device.location.as_ref(), esp, held)
+            roles::find_boot_disk(device.location.as_ref(), esp, held)
                 .map(|index| BootDisk { index, esp: *esp })
                 .map_err(|e| e.to_string())
         }
@@ -655,7 +655,7 @@ impl VfsdRuntime
 pub struct BootDisk
 {
     pub index: usize,
-    pub esp: gpt::PartitionDescriptor,
+    pub esp: roles::PartitionDescriptor,
 }
 
 // ── Service loop ───────────────────────────────────────────────────────────
@@ -958,7 +958,7 @@ impl grant::GrantOps for SwapIo<'_>
 
 impl swap::SwapOps for SwapIo<'_>
 {
-    fn lookup(&mut self) -> Result<gpt::PartitionLocation, gpt::GptLookupError>
+    fn lookup(&mut self) -> Result<roles::PartitionLocation, roles::LookupError>
     {
         // The role resolves as a mount role does (docs/storage.md § GPT
         // Role-GUID Discovery): the partition the statement names, on any
@@ -968,7 +968,7 @@ impl swap::SwapOps for SwapIo<'_>
         resolve_role(self.rt, Want::Swap)
     }
 
-    fn register(&mut self, location: &gpt::PartitionLocation) -> Option<grant::Registration>
+    fn register(&mut self, location: &roles::PartitionLocation) -> Option<grant::Registration>
     {
         // The lookup ran over `rt.disks`, so its index is in range; a disk
         // removed since holds no cap, and the registration fails.
@@ -1098,17 +1098,20 @@ impl core::fmt::Display for Want<'_>
 
 /// The place a statement's disk field binds a partition to, in the
 /// locations devmgr reports for the held disks.
-fn bound_disk(disk: storage_statement::Disk) -> gpt::BoundDisk<ipc::vfsd_bootstrap::PciLocation>
+fn bound_disk(disk: storage_statement::Disk) -> roles::BoundDisk<ipc::vfsd_bootstrap::PciLocation>
 {
     match disk
     {
-        storage_statement::Disk::Boot => gpt::BoundDisk::Boot,
-        storage_statement::Disk::Pci(at) => gpt::BoundDisk::At(ipc::vfsd_bootstrap::PciLocation {
-            segment: at.segment,
-            bus: at.bus,
-            device: at.device,
-            function: at.function,
-        }),
+        storage_statement::Disk::Boot => roles::BoundDisk::Boot,
+        storage_statement::Disk::Pci(at) =>
+        {
+            roles::BoundDisk::At(ipc::vfsd_bootstrap::PciLocation {
+                segment: at.segment,
+                bus: at.bus,
+                device: at.device,
+                function: at.function,
+            })
+        }
     }
 }
 
@@ -1122,8 +1125,8 @@ impl core::fmt::Display for Bound
     {
         match bound_disk(self.0)
         {
-            gpt::BoundDisk::Boot => f.write_str("the boot disk"),
-            gpt::BoundDisk::At(at) => core::fmt::Display::fmt(&Where(Some(at)), f),
+            roles::BoundDisk::Boot => f.write_str("the boot disk"),
+            roles::BoundDisk::At(at) => core::fmt::Display::fmt(&Where(Some(at)), f),
         }
     }
 }
@@ -1132,7 +1135,7 @@ impl core::fmt::Display for Bound
 /// Role-GUID Discovery). With no boot disk nothing resolves. The root resolves
 /// on the boot disk by type and priority, `/esp` is the boot ESP on the boot
 /// disk, and a role the statement names resolves to the named partition on the
-/// disk the statement binds it to only (`gpt::resolve_named`: the boot disk, or
+/// disk the statement binds it to only (`roles::resolve_named`: the boot disk, or
 /// the disks at a PCI location); a role not named resolves on the boot disk by
 /// type and priority. A disk neither the boot disk nor named takes no role.
 /// Logs the partition it resolved, with its disk's location, or why none: for a
@@ -1140,13 +1143,13 @@ impl core::fmt::Display for Bound
 fn resolve_role(
     rt: &VfsdRuntime,
     want: Want<'_>,
-) -> Result<gpt::PartitionLocation, gpt::GptLookupError>
+) -> Result<roles::PartitionLocation, roles::LookupError>
 {
     let Some(boot) = rt.boot_disk
     else
     {
         std::os::seraph::log!(warn: "{want}: no partition, no boot disk");
-        return Err(gpt::GptLookupError::NotFound);
+        return Err(roles::LookupError::NotFound);
     };
     let named = want
         .named(rt.statement())
@@ -1157,13 +1160,13 @@ fn resolve_role(
         .map_or(&[][..], |d| d.partitions.as_slice());
     let found = match (want, named)
     {
-        (Want::Esp, _) if boot.esp.on(on_boot) => Ok(gpt::PartitionLocation {
+        (Want::Esp, _) if boot.esp.on(on_boot) => Ok(roles::PartitionLocation {
             disk: boot.index,
             first_lba: boot.esp.first_lba,
             length_lba: boot.esp.length_lba,
         }),
-        (Want::Esp, _) => Err(gpt::GptLookupError::NotFound),
-        (_, Some((disk, guid))) => gpt::resolve_named(
+        (Want::Esp, _) => Err(roles::LookupError::NotFound),
+        (_, Some((disk, guid))) => roles::resolve_named(
             &want.type_guid(),
             &guid,
             &bound_disk(disk),
@@ -1172,7 +1175,7 @@ fn resolve_role(
                 .iter()
                 .map(|d| (d.location.as_ref(), d.partitions.as_slice())),
         ),
-        (_, None) => gpt::lookup_on_disk(boot.index, &want.type_guid(), on_boot),
+        (_, None) => roles::lookup_on_disk(boot.index, &want.type_guid(), on_boot),
     };
     let held = found.map(|location| {
         let disk = disks.get(location.disk);
@@ -1185,7 +1188,7 @@ fn resolve_role(
     // The disk outside its place a named partition was seen on.
     let seen = match held
     {
-        Err(gpt::GptLookupError::Elsewhere { disk }) =>
+        Err(roles::LookupError::Elsewhere { disk }) =>
         {
             disks.get(disk).map(|d| (d.ordinal, d.location))
         }
@@ -1216,10 +1219,10 @@ fn resolve_role(
         {
             let why = match e
             {
-                gpt::GptLookupError::NotFound => "none found",
-                gpt::GptLookupError::DuplicateTie => "tied",
-                gpt::GptLookupError::WrongType => "wrong type",
-                gpt::GptLookupError::Elsewhere { .. } => "on another disk",
+                roles::LookupError::NotFound => "none found",
+                roles::LookupError::DuplicateTie => "tied",
+                roles::LookupError::WrongType => "wrong type",
+                roles::LookupError::Elsewhere { .. } => "on another disk",
             };
             match (bound, seen)
             {
@@ -1974,7 +1977,7 @@ fn find_partition(
     ipc_buf: *mut u64,
     want: Want<'_>,
     discover: Discover,
-) -> Result<gpt::PartitionLocation, u64>
+) -> Result<roles::PartitionLocation, u64>
 {
     if discover == Discover::First
     {

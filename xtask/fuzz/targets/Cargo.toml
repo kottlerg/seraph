@@ -40,6 +40,7 @@ bin = [
     { name = "sessiond-records", path = "src/bin/sessiond-records.rs", test = false },
     { name = "storage-statement", path = "src/bin/storage-statement.rs", test = false },
     { name = "svcmgr-defs", path = "src/bin/svcmgr-defs.rs", test = false },
+    { name = "vfsd-roles", path = "src/bin/vfsd-roles.rs", test = false },
     { name = "viewd-apps", path = "src/bin/viewd-apps.rs", test = false },
     { name = "virtio-core", path = "src/bin/virtio-core.rs", test = false },
 ]
@@ -62,6 +63,7 @@ elf = { path = "../../../shared/elf" }
 fatfs-parse = { path = "../../../services/fs/fat/fat-parse" }
 firmware-tables = { path = "../../../shared/firmware-tables" }
 fuzz-engine = { path = "../engine" }
+blockd-gpt = { path = "../../../services/blockd/gpt" }
 hwrng-protocol = { path = "../../../shared/hwrng-protocol" }
 init-protocol = { path = "../../../abi/init-protocol" }
 ipc = { path = "../../../shared/ipc" }
@@ -73,7 +75,7 @@ sessiond-config = { path = "../../../services/sessiond/config" }
 sessiond-owners = { path = "../../../services/sessiond/owners" }
 storage-statement = { path = "../../../shared/storage-statement" }
 svcmgr-defs = { path = "../../../services/svcmgr/svc-defs" }
-vfsd-gpt = { path = "../../../services/blockd/gpt" }
+vfsd-roles = { path = "../../../services/vfsd/roles" }
 viewd-apps = { path = "../../../services/viewd/apps" }
 virtio-core = { path = "../../../services/drivers/virtio/core" }
 

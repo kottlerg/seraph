@@ -1601,7 +1601,7 @@ mod tests
                 ),
                 package("fuzz-engine", FUZZ_ENGINE, &[]),
                 package("seraph-wrapper-shim", FUZZ_SHIM, &[]),
-                package("vfsd-gpt", "services/blockd/gpt", &["shared/crc"]),
+                package("blockd-gpt", "services/blockd/gpt", &["shared/crc"]),
                 package("logd-codec", "services/logd/codec", &[]),
                 package("crc", "shared/crc", &[]),
                 package("kernel", "core/kernel", &[]),

@@ -57,7 +57,7 @@ use std::path::Path;
 use std::process::Command;
 
 use boot_protocol::role_guids;
-use vfsd_gpt::{GptEntry, PartitionList};
+use gpt_parser::{GptEntry, PartitionList};
 
 use crate::arch::Arch;
 use crate::argparse::ValueEnum as _;
@@ -557,13 +557,13 @@ fn installed_list(
 fn partitions(file: &mut File, image: &Path, block: u64) -> Result<Vec<GptEntry>>
 {
     let header_block = read_at(file, block, block)?;
-    let Ok(header) = vfsd_gpt::parse_header(&header_block, 1)
+    let Ok(header) = gpt_parser::parse_header(&header_block, 1)
     else
     {
         bail!("{} has a GPT header vfsd's parser refuses", image.display());
     };
     let mut list = PartitionList::reserve().context("no memory for the partition list")?;
-    let read = vfsd_gpt::collect_partitions(&header, &mut list, |lba, buf| {
+    let read = gpt_parser::collect_partitions(&header, &mut list, |lba, buf| {
         lba.checked_mul(block)
             .and_then(|at| read_at(file, at, block).ok())
             .filter(|bytes| bytes.len() == buf.len())

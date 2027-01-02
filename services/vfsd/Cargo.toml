@@ -16,9 +16,7 @@ boot-protocol = { path = "../../abi/boot-protocol" }
 # The thread that ends the endpoints the filesystem drivers serve.
 cap-reaper = { path = "../../shared/cap-reaper" }
 # Pure GPT-format parser; vfsd wraps it with block-device I/O in partition.rs.
-# Package is `vfsd-gpt`, which names whose parser it is; the `gpt` dependency
-# key keeps the in-crate path short.
-gpt = { path = "../blockd/gpt", package = "vfsd-gpt" }
+gpt = { path = "../blockd/gpt", package = "blockd-gpt" }
 # Pure host-tested cut-off of a partition grant (revoke, retire, delete).
 grant = { path = "grant", package = "vfsd-grant" }
 # The rule by which a wait on a filesystem driver lets a system sleep's device
@@ -30,6 +28,9 @@ namespace-protocol = { path = "../../shared/namespace-protocol" }
 ns-client = { path = "../../shared/ns-client" }
 # The default `RecvGuard` diagnostic hook (`log_recv_failure`).
 recv-pool = { path = "../../shared/recv-pool" }
+# Pure host-tested choice of the partition that takes a role; the `roles` key
+# keeps the in-crate path short.
+roles = { path = "roles", package = "vfsd-roles" }
 # Pure host-tested synthetic-root tree (`VfsdRootBackend`); the `root_backend`
 # key keeps the in-crate path the module name it replaced.
 root_backend = { path = "root-backend", package = "vfsd-root-backend" }

@@ -1022,7 +1022,7 @@ mod tests
                     "services/vfsd",
                     &["shared/svcshared", "services/blockd/gpt"],
                 ),
-                package("vfsd-gpt", "services/blockd/gpt", &[]),
+                package("blockd-gpt", "services/blockd/gpt", &[]),
                 package("shell", "apps/shell", &["shared/svcshared", "abi/syscall"]),
                 package("xtask", "xtask", &["services/blockd/gpt"]),
                 package("targets", "xtask/fuzz/targets", &["shared/fuzzonly"]),

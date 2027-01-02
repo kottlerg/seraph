@@ -1084,7 +1084,7 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
 
 **Fuzz targets and proof harnesses.**
 
-- `gpt` (`xtask/fuzz/targets/src/bin/gpt.rs`) drives `vfsd_gpt::property::gpt_holds` over a header
+- `gpt` (`xtask/fuzz/targets/src/bin/gpt.rs`) drives `blockd_gpt::property::gpt_holds` over a header
   block and a whole disk, from the seeds in `services/blockd/gpt/fuzz/gpt/seeds/`; a pull request
   whose change can affect it runs it locally (`cargo xtask fuzz gpt`), `kani-fuzz.yml`'s `fuzz`
   job runs it on each push to `master`, and the campaign for 30 minutes.

@@ -8,8 +8,8 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-gpt = { path = "../../blockd/gpt", package = "vfsd-gpt" }
 grant = { path = "../grant", package = "vfsd-grant" }
+roles = { path = "../roles", package = "vfsd-roles" }
 
 [dev-dependencies]
 # The block driver's reply codes, for the model of its retire.

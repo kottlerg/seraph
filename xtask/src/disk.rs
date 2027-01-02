@@ -1461,13 +1461,13 @@ mod tests
     fn read_partitions(path: &Path, block_size: BlockSize) -> Vec<(u64, Guid)>
     {
         let size = block_size.bytes();
-        let Ok(header) = vfsd_gpt::parse_header(&read_range(path, size, size), 1)
+        let Ok(header) = gpt_parser::parse_header(&read_range(path, size, size), 1)
         else
         {
-            panic!("vfsd-gpt refused the GPT header of {}", path.display());
+            panic!("the parser refused the GPT header of {}", path.display());
         };
-        let mut list = vfsd_gpt::PartitionList::reserve().unwrap();
-        let read = vfsd_gpt::collect_partitions(&header, &mut list, |lba, buf| {
+        let mut list = gpt_parser::PartitionList::reserve().unwrap();
+        let read = gpt_parser::collect_partitions(&header, &mut list, |lba, buf| {
             buf.copy_from_slice(&read_range(path, lba * size, size));
             true
         });
@@ -1772,9 +1772,9 @@ mod tests
         create_foreign_image(&foreign, Arch::X86_64, BlockSize::B512, 0xFFFF).unwrap();
         let entries = |path: &Path| {
             let size = BlockSize::B512.bytes();
-            let header = vfsd_gpt::parse_header(&read_range(path, size, size), 1).unwrap();
-            let mut list = vfsd_gpt::PartitionList::reserve().unwrap();
-            vfsd_gpt::collect_partitions(&header, &mut list, |lba, buf| {
+            let header = gpt_parser::parse_header(&read_range(path, size, size), 1).unwrap();
+            let mut list = gpt_parser::PartitionList::reserve().unwrap();
+            gpt_parser::collect_partitions(&header, &mut list, |lba, buf| {
                 buf.copy_from_slice(&read_range(path, lba * size, size));
                 true
             })

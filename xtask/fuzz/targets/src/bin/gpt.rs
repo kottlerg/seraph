@@ -15,7 +15,7 @@ fn main()
         // A 4096-byte-block disk's protective MBR, header and four array
         // blocks.
         max_len: 6 * 4096,
-        property: vfsd_gpt::property::gpt_holds,
+        property: blockd_gpt::property::gpt_holds,
     })
 }
 

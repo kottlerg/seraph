@@ -120,6 +120,9 @@ pub enum GptError
     /// header), or its `num_parts * entry_size` bytes reach into the usable
     /// range, where partitions lie, or past the header itself.
     InvalidEntryArray,
+    /// The header's own block lies in the usable range it declares, where a
+    /// partition could cover it.
+    UsableHeader,
 }
 
 impl core::fmt::Display for GptError
@@ -136,6 +139,7 @@ impl core::fmt::Display for GptError
             GptError::InvalidEntrySize => "invalid entry size",
             GptError::InvalidBlockSize => "unsupported logical block size",
             GptError::InvalidEntryArray => "entry array outside the space the GPT spec gives it",
+            GptError::UsableHeader => "header inside its own usable LBAs",
         })
     }
 }
@@ -154,11 +158,14 @@ impl core::fmt::Display for GptError
 /// `entry_size` divides the block, and `parse_entry` reads 56 bytes per
 /// entry.
 ///
-/// Last, it checks that the entry array starts at LBA 2 or later and ends by
+/// Then it checks that the entry array starts at LBA 2 or later and ends by
 /// `first_usable_lba`, where the primary's array lies, or starts after
 /// `last_usable_lba` and ends by the header's own LBA, where the backup's
 /// does; so a `num_parts` that disagrees with the header's own layout is
-/// refused rather than walked. The array's own CRC32 is checked by
+/// refused rather than walked. Last, that the header's own LBA lies outside
+/// `first_usable_lba..=last_usable_lba`, which an array before that range does
+/// not show of a backup: so no partition inside the range covers the header
+/// or the array it was read from. The array's own CRC32 is checked by
 /// [`collect_partitions`], which reads it.
 ///
 /// # Errors
@@ -167,8 +174,9 @@ impl core::fmt::Display for GptError
 /// is absent, [`GptError::InvalidHeaderSize`], [`GptError::InvalidHeaderCrc`]
 /// or [`GptError::MisplacedHeader`] when the header's size, CRC32 or
 /// `MyLBA` fails its check, [`GptError::InvalidEntrySize`] when
-/// `entry_size` is not `128 * 2^n` or exceeds the block, or
-/// [`GptError::InvalidEntryArray`] when the entry array lies elsewhere.
+/// `entry_size` is not `128 * 2^n` or exceeds the block,
+/// [`GptError::InvalidEntryArray`] when the entry array lies elsewhere, or
+/// [`GptError::UsableHeader`] when the usable range holds the header.
 pub fn parse_header(block: &[u8], lba: u64) -> Result<GptHeader, GptError>
 {
     header_fields(block, lba, header_crc(block))
@@ -260,6 +268,10 @@ fn header_fields(block: &[u8], lba: u64, crc: u32) -> Result<GptHeader, GptError
     if !array_fits
     {
         return Err(GptError::InvalidEntryArray);
+    }
+    if (first_usable_lba..=last_usable_lba).contains(&my_lba)
+    {
+        return Err(GptError::UsableHeader);
     }
     Ok(GptHeader {
         part_entry_lba,
@@ -1508,6 +1520,26 @@ mod tests
             parse_header(&s, 1033).err(),
             Some(GptError::InvalidEntryArray)
         );
+    }
+
+    // Defect caught: a backup whose array lies before the usable range, as a
+    // primary's does, and whose usable range holds the header itself, so a
+    // partition covers the header its disk was read by.
+    #[test]
+    fn parse_header_rejects_a_header_inside_its_own_usable_range()
+    {
+        for (lba, refusal) in [
+            (1000, Some(GptError::UsableHeader)),
+            (34, Some(GptError::UsableHeader)),
+            (1001, None),
+            (33, None),
+        ]
+        {
+            let mut s = header_sector(*b"EFI PART", 2, 4, 128);
+            s[24..32].copy_from_slice(&u64::to_le_bytes(lba));
+            seal(&mut s);
+            assert_eq!(parse_header(&s, lba).err(), refusal, "{lba}");
+        }
     }
 
     fn entry_bytes(tg: u8, first: u64, last: u64, attrs: u64) -> [u8; 128]

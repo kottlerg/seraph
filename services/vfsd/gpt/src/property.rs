@@ -184,7 +184,7 @@ pub(crate) fn header_holds(block: &[u8], lba: u64)
 /// fail names the refusal; and a header taken holds the block's own fields,
 /// an entry size that tiles the block, and an entry array from LBA 2 or later
 /// that ends by the first usable LBA, or starts after the last usable LBA and
-/// ends by the header's own.
+/// ends by the header's own, which lies outside the usable range.
 pub(crate) fn header_contract(block: &[u8], lba: u64, crc: u32)
 {
     let result = header_fields(block, lba, crc);
@@ -252,6 +252,11 @@ pub(crate) fn header_contract(block: &[u8], lba: u64, crc: u32)
     assert!(
         end <= first_usable || (start > last_usable && end <= u128::from(lba)),
         "an entry array in the usable range or past its header was accepted"
+    );
+    let own = u128::from(lba);
+    assert!(
+        own < first_usable || own > last_usable,
+        "a header in its own usable range was accepted"
     );
 }
 

@@ -3559,11 +3559,11 @@ per edge and compare tracing) and, where the host target supports it, AddressSan
   parser breaks its contract on the input, and asserts that contract, not only that the parser
   returns:
   for the GPT parser (`services/vfsd/gpt`), that an accepted header's CRC32 and `MyLBA` match
-  and its entry array lies outside the usable range, that the partition walk reads exactly the
-  array's blocks inside the disk and judges the array's CRC32 rightly, that an accepted array's
-  partitions lie inside the usable range and share no block, that a disk's partitions come from the
-  primary GPT or, when it fails, the backup, and that each decoded entry re-encodes to its own
-  bytes.
+  and the header and its entry array lie outside the usable range, that the partition walk reads
+  exactly the array's blocks inside the disk and judges the array's CRC32 rightly, that an accepted
+  array's partitions lie inside the usable range and share no block, that a disk's partitions come
+  from the primary GPT or, when it fails, the backup, and that each decoded entry re-encodes to its
+  own bytes.
 - Its checked-in inputs, under `<crate>/fuzz/<target>/`: `seeds/`, inputs that reach the parser's
   paths, and `regressions/`, each failing input a fuzz run found, minimized, added by the PR that
   fixes it. A `#[cfg(test)]` test of the crate runs the property on every one, so

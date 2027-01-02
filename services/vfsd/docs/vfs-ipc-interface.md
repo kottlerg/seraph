@@ -320,14 +320,14 @@ Hand the swap service a raw cap on the swap partition, the partition of the `SER
 ([docs/storage.md](../../../docs/storage.md#gpt-role-guid-discovery)). vfsd never mounts it and runs
 no filesystem driver on it: the cap is a partition-badged `SEND_GRANT` on the block driver of the
 disk that holds the partition, through which its holder reads and writes the partition's blocks, and
-no block outside it ([services/drivers/virtio/blk/README.md](../../drivers/virtio/blk/README.md)).
+no block outside it ([shared/blk-server/README.md](../../../shared/blk-server/README.md)).
 The caller's badge MUST be a client badge carrying `SWAP_AUTHORITY`.
 
 Every request hands the caller the partition cap of a grant of its own. One holder at a time reaches
 the partition: a request first cuts off the grant the previous one made, if one stands (retire the
 grant, which ends the previous holder's cap and the block regions registered through it, and after
 which no request of that holder is served; delete the kept grant cap;
-[virtio-blk README](../../drivers/virtio/blk/README.md#grants-and-regions) § Grants and regions).
+[shared/blk-server](../../../shared/blk-server/README.md#grants-and-regions) § Grants and regions).
 The request then resolves the role (the
 same resolution as `MOUNT`: the statement's `swap` line, else the boot disk by type GUID and
 priority), registers the partition's range with that disk's block driver as a new grant, keeps

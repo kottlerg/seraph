@@ -221,6 +221,8 @@ pub mod blk_labels;
 
 pub mod blk_region;
 
+pub mod blk_location;
+
 pub mod serial_labels;
 
 pub mod serial_errors;

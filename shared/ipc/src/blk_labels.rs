@@ -3,7 +3,8 @@
 
 // shared/ipc/src/blk_labels.rs
 
-//! IPC labels for block device drivers.
+//! IPC labels of the block contract, which every block server serves, a device's
+//! driver first among them (`shared/blk-server/README.md`).
 //!
 //! A driver's request gate admits a request by [`TABLE`] and refuses any
 //! other with [`crate::gate::REQUEST_REFUSED`], deleting its capabilities. A
@@ -47,7 +48,7 @@ pub const REGION: Kind = Kind::new::<1>();
 
 /// The kind of the badges a block driver keeps for its own threads' calls to
 /// its service endpoint, whose labels are the driver's own
-/// (`services/drivers/virtio/blk/README.md` § Internal labels). It
+/// (`services/drivers/virtio/blk/README.md` § Internal labels, for virtio-blk). It
 /// carries no right, no other process holds a cap of it, and [`TABLE`]
 /// serves nothing on it.
 pub const DRIVER: Kind = Kind::new::<2>();
@@ -58,6 +59,31 @@ pub const DRIVER: Kind = Kind::new::<2>();
 /// alone, so whoever registered the partition retires it and no holder of the
 /// partition cap does.
 pub const GRANT: Kind = Kind::new::<3>();
+
+/// The whole-disk badge of disk `number` of a driver that serves several, counted
+/// from 0: a client badge carrying [`MOUNT_AUTHORITY`] over the identity `number`
+/// past devmgr's, so disk 0's is the badge devmgr mints
+/// (`devmgr_labels::driver_badge`). `None` past the identity field.
+#[must_use]
+pub fn disk_badge(number: u64) -> Option<u64>
+{
+    let identity = crate::devmgr_labels::DRIVER_CLIENT_IDENTITY.checked_add(number)?;
+    Badge::new(Kind::CLIENT, MOUNT_AUTHORITY, identity).map(Badge::raw)
+}
+
+/// The number of the disk whose whole-disk badge `badge` is ([`disk_badge`]);
+/// `None` for every other badge.
+#[must_use]
+pub fn disk_number(badge: u64) -> Option<u64>
+{
+    if !is_whole_disk(badge)
+    {
+        return None;
+    }
+    Badge::from_raw(badge)
+        .identity()
+        .checked_sub(crate::devmgr_labels::DRIVER_CLIENT_IDENTITY)
+}
 
 /// Whether `badge` is a whole-disk badge: a client badge carrying
 /// [`MOUNT_AUTHORITY`].
@@ -102,13 +128,13 @@ pub fn region_badge(identity: u64) -> Option<u64>
 /// the grant cap, which retires it. Each registration is a new grant under an
 /// identity no earlier registration had, until [`BLK_RETIRE_PARTITION`].
 ///
-/// Request: `data[0]` = the range's first LBA and `data[1]` its length, in
-/// logical blocks; no capability. The caller's badge must carry
-/// [`MOUNT_AUTHORITY`]. The driver derives both caps itself because
-/// [`MOUNT_AUTHORITY`] caps are badged and the kernel rejects re-badging of a
-/// badged source. The registrant hands the partition cap to the partition's
-/// holder and keeps the grant cap. Specified, with its replies, in
-/// `services/drivers/virtio/blk/README.md` § Label 2: `REGISTER_PARTITION`.
+/// Request: `data[0]` = the range's first LBA and `data[1]` its length, in logical blocks, and
+/// `data[2]` what the partition cap may do for its life, [`PARTITION_READ_ONLY`] or
+/// [`PARTITION_READ_WRITE`]; no capability. The range is on the disk the caller's badge names,
+/// which must carry [`MOUNT_AUTHORITY`]. The driver derives both caps itself because
+/// [`MOUNT_AUTHORITY`] caps are badged and the kernel rejects re-badging of a badged source. The
+/// registrant hands the partition cap to the partition's holder and keeps the grant cap. Specified,
+/// with its replies, in `shared/blk-server/README.md` § Label 2: `REGISTER_PARTITION`.
 pub const REGISTER_PARTITION: u64 = 2;
 // Labels 3 and 4 name no request: every transfer moves through a registered
 // region (`BLK_READ_REGION`, `BLK_WRITE_REGION`), with no Memory cap on the
@@ -121,7 +147,7 @@ pub const REGISTER_PARTITION: u64 = 2;
 /// `data[0]` = logical block size in bytes (a power of two, 512 to 4096),
 /// `data[1]` = length in blocks; `OUT_OF_BOUNDS` for a badge the driver
 /// registered no range for.
-/// Specified in `services/drivers/virtio/blk/README.md` § Label 5:
+/// Specified in `shared/blk-server/README.md` § Label 5:
 /// `BLK_GET_GEOMETRY`.
 pub const BLK_GET_GEOMETRY: u64 = 5;
 /// Register a staging buffer with the driver, which maps it for the device
@@ -145,7 +171,7 @@ pub const BLK_GET_GEOMETRY: u64 = 5;
 /// [`REGION_REFUSED_LIMIT`] or [`REGION_REFUSED_FAULT`], and until then answers a
 /// transfer `REGION_PENDING`. A client waits for it with
 /// [`crate::blk_region::mapped`], which also ends when the driver dies.
-/// Specified, with its replies, in `services/drivers/virtio/blk/README.md` §
+/// Specified, with its replies, in `shared/blk-server/README.md` §
 /// Label 6:
 /// `BLK_REGISTER_REGION`.
 pub const BLK_REGISTER_REGION: u64 = 6;
@@ -153,10 +179,12 @@ pub const BLK_REGISTER_REGION: u64 = 6;
 /// region cap: `data[0]` = LBA within the partition, `data[1]` = block count,
 /// `data[2]` = byte offset in the region, a multiple of the logical block size;
 /// no capability. The driver makes no call to devmgr. Specified in
-/// `services/drivers/virtio/blk/README.md` § Label 7: `BLK_READ_REGION`.
+/// `shared/blk-server/README.md` § Label 7: `BLK_READ_REGION`.
 pub const BLK_READ_REGION: u64 = 7;
 /// Write blocks of the region cap's partition from the region: the words of
-/// [`BLK_READ_REGION`]. Specified in `services/drivers/virtio/blk/README.md`
+/// [`BLK_READ_REGION`], then `data[3]` = the write's flags ([`WRITE_FUA`]), a bit
+/// that names none refused with `UNKNOWN_FLAG`. Refused with `READ_ONLY` on a
+/// region of a read-only partition grant. Specified in `shared/blk-server/README.md`
 /// § Label 8: `BLK_WRITE_REGION`.
 pub const BLK_WRITE_REGION: u64 = 8;
 /// Unregister the region the region cap names, sent on it with no data word and
@@ -173,7 +201,7 @@ pub const BLK_WRITE_REGION: u64 = 8;
 /// devmgr's hold keeps them out of the pool until the device reaches none of them.
 /// The client then deletes its liveness cap; until it has, the region counts
 /// against its partition's bound. Specified in
-/// `services/drivers/virtio/blk/README.md` § Label 9:
+/// `shared/blk-server/README.md` § Label 9:
 /// `BLK_UNREGISTER_REGION`.
 pub const BLK_UNREGISTER_REGION: u64 = 9;
 /// Retire the partition grant whose grant cap it is sent on, with no data word
@@ -185,7 +213,7 @@ pub const BLK_UNREGISTER_REGION: u64 = 9;
 /// every copy of the partition cap and of its region caps, once it has signalled
 /// each of them. To grant the range again its registrant
 /// registers it again. Specified
-/// in `services/drivers/virtio/blk/README.md` § Label 10:
+/// in `shared/blk-server/README.md` § Label 10:
 /// `BLK_RETIRE_PARTITION`.
 pub const BLK_RETIRE_PARTITION: u64 = 10;
 /// Ask how the region the region cap names stands, sent on it with no data word
@@ -196,8 +224,37 @@ pub const BLK_RETIRE_PARTITION: u64 = 10;
 /// has ended. The call reaches neither devmgr nor the device. A client that
 /// waits for a signal sends it between two waits ([`crate::blk_region`]): it
 /// fails once the driver has died. Specified in
-/// `services/drivers/virtio/blk/README.md` § Label 11: `BLK_REGION_STATE`.
+/// `shared/blk-server/README.md` § Label 11: `BLK_REGION_STATE`.
 pub const BLK_REGION_STATE: u64 = 11;
+/// Make every write the server had completed when it received this request
+/// durable, then reply. Sent on a partition or whole-disk cap, with no data word
+/// and no capability.
+///
+/// It covers the whole disk, whoever wrote, and says nothing of a write still in
+/// flight: a client that needs an order waits for its writes, sends this, and
+/// sends the later writes after the reply. Refused with `READ_ONLY` on a read-only
+/// partition cap, and with `NO_FLUSH` by a server whose storage cannot say when a
+/// write is durable. Specified in `shared/blk-server/README.md` § Label 12:
+/// `BLK_FLUSH`.
+pub const BLK_FLUSH: u64 = 12;
+/// Ask a driver that serves several disks for one of them: `data[0]` = its number,
+/// from 0; no capability. Sent on the whole-disk cap devmgr mints, which is disk
+/// 0's. Reply: `data[0..3]` = where the disk sits beneath the driver's controller
+/// ([`crate::blk_location::SubLocation`]), and, for a disk past the first,
+/// `caps[0]` = its whole-disk cap, a `SEND_GRANT` on the service endpoint
+/// ([`disk_badge`]); `OUT_OF_BOUNDS` past the last disk. Specified in
+/// `shared/blk-server/README.md` § Label 13: `BLK_GET_DISK`.
+pub const BLK_GET_DISK: u64 = 13;
+/// [`REGISTER_PARTITION`] access: the partition cap serves reads alone. Every
+/// write on a region of it and every [`BLK_FLUSH`] on it is refused.
+pub const PARTITION_READ_ONLY: u64 = 1;
+/// [`REGISTER_PARTITION`] access: the partition cap serves reads, writes and the
+/// flush.
+pub const PARTITION_READ_WRITE: u64 = 3;
+/// [`BLK_WRITE_REGION`] flag: the write is durable before its reply (forced unit
+/// access). It says nothing of any other write. Refused with `NO_FLUSH` as
+/// [`BLK_FLUSH`] is, and nothing is then written.
+pub const WRITE_FUA: u64 = 1 << 0;
 /// [`BLK_REGISTER_REGION`] access: the device only reads the region, so
 /// the region serves [`BLK_WRITE_REGION`] alone.
 pub const REGION_DEVICE_READS: u64 = 1;
@@ -250,7 +307,7 @@ pub const REGION_NOT_WITHDRAWN: u64 = 1 << 4;
 pub const BLK_ANSWER_TIMEOUT_MS: u32 = 60_000;
 
 /// Every code a block driver refuses a request with.
-pub const REFUSALS: [u64; 8] = {
+pub const REFUSALS: [u64; 11] = {
     use crate::blk_errors as e;
     [
         e::DEVICE_STATUS_IOERR,
@@ -261,6 +318,9 @@ pub const REFUSALS: [u64; 8] = {
         e::DEVICE_FAULT,
         e::REGION_LIMIT,
         e::REGION_PENDING,
+        e::READ_ONLY,
+        e::NO_FLUSH,
+        e::UNKNOWN_FLAG,
     ]
 };
 
@@ -286,6 +346,10 @@ pub enum Op
     RetirePartition,
     /// [`BLK_REGION_STATE`].
     RegionState,
+    /// [`BLK_FLUSH`].
+    Flush,
+    /// [`BLK_GET_DISK`].
+    GetDisk,
 }
 
 /// A row of the block protocol: `op` on the whole label `opcode`.
@@ -306,7 +370,7 @@ const fn row(op: Op, opcode: u64, kind: Kind, rights: Need, words: u8, caps: Cou
 /// and write of a filesystem sends, first. A label sent on a partition cap or a
 /// whole-disk cap asks no right, since a partition badge carries none; whether
 /// the badge names a range that stands is the driver's to check.
-const ROWS: [Row<Op>; 8] = {
+const ROWS: [Row<Op>; 10] = {
     let none = Count::exactly(0);
     let mount = Need::Every(MOUNT_AUTHORITY);
     [
@@ -323,9 +387,10 @@ const ROWS: [Row<Op>; 8] = {
             BLK_WRITE_REGION,
             REGION,
             Need::Nothing,
-            3,
+            4,
             none,
         ),
+        row(Op::Flush, BLK_FLUSH, Kind::CLIENT, Need::Nothing, 0, none),
         row(
             Op::GetGeometry,
             BLK_GET_GEOMETRY,
@@ -355,9 +420,10 @@ const ROWS: [Row<Op>; 8] = {
             REGISTER_PARTITION,
             Kind::CLIENT,
             mount,
-            2,
+            3,
             none,
         ),
+        row(Op::GetDisk, BLK_GET_DISK, Kind::CLIENT, mount, 1, none),
         row(
             Op::RetirePartition,
             BLK_RETIRE_PARTITION,
@@ -382,7 +448,7 @@ const ROWS: [Row<Op>; 8] = {
 pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
 
 /// Every label a block driver's endpoints serve its clients.
-pub const LABELS: [u64; 8] = [
+pub const LABELS: [u64; 10] = [
     REGISTER_PARTITION,
     BLK_GET_GEOMETRY,
     BLK_REGISTER_REGION,
@@ -391,6 +457,8 @@ pub const LABELS: [u64; 8] = [
     BLK_UNREGISTER_REGION,
     BLK_RETIRE_PARTITION,
     BLK_REGION_STATE,
+    BLK_FLUSH,
+    BLK_GET_DISK,
 ];
 
 const _: () = core::assert!(
@@ -459,6 +527,36 @@ mod tests
         }
     }
 
+    // Defect caught: a later disk's badge that another disk's or a grant's is, so a
+    // holder reaches blocks of a disk it was not given; or devmgr's badge naming
+    // another disk than the first.
+    #[test]
+    fn each_disks_badge_names_it_alone()
+    {
+        assert_eq!(
+            disk_badge(0),
+            Some(crate::devmgr_labels::driver_badge(MOUNT_AUTHORITY))
+        );
+        for number in [0, 1, 7]
+        {
+            let badge = disk_badge(number).unwrap();
+            assert!(is_whole_disk(badge));
+            assert_eq!(disk_number(badge), Some(number));
+            assert_ne!(Some(badge), partition_badge(number + 1));
+        }
+        assert_eq!(disk_badge(crate::badge::IDENTITY_MASK), None);
+        for badge in [
+            0,
+            partition_badge(7).unwrap(),
+            region_badge(7).unwrap(),
+            grant_badge(7).unwrap(),
+            Badge::new(Kind::CLIENT, MOUNT_AUTHORITY, 0).unwrap().raw(),
+        ]
+        {
+            assert_eq!(disk_number(badge), None, "badge {badge:#x}");
+        }
+    }
+
     // Defect caught: a partition retired by its holder; a transfer served on a
     // partition or whole-disk cap, or a partition label on a region cap, whose
     // identity is another namespace's; a partition minted without the mount
@@ -478,7 +576,7 @@ mod tests
                 Op::RegisterPartition,
                 &[whole][..],
                 region,
-                2,
+                3,
                 0,
             ),
             (
@@ -498,7 +596,9 @@ mod tests
                 1,
             ),
             (BLK_READ_REGION, Op::ReadRegion, &[region], partition, 3, 0),
-            (BLK_WRITE_REGION, Op::WriteRegion, &[region], whole, 3, 0),
+            (BLK_WRITE_REGION, Op::WriteRegion, &[region], whole, 4, 0),
+            (BLK_FLUSH, Op::Flush, &[whole, partition], region, 0, 0),
+            (BLK_GET_DISK, Op::GetDisk, &[whole], region, 1, 0),
             (
                 BLK_UNREGISTER_REGION,
                 Op::UnregisterRegion,
@@ -542,10 +642,22 @@ mod tests
                 assert_eq!(decide(refused, words, caps), Err(Refusal::WrongKind));
             }
         }
-        assert_eq!(
-            TABLE.admit(REGISTER_PARTITION, partition, 2, 0),
-            Err(Refusal::MissingRight)
-        );
+        for (label, words) in [(REGISTER_PARTITION, 3), (BLK_GET_DISK, 1)]
+        {
+            assert_eq!(
+                TABLE.admit(label, partition, words, 0),
+                Err(Refusal::MissingRight)
+            );
+        }
+        // A request without its access or its flags word is refused, never read as
+        // some access.
+        for (label, badge, words) in [
+            (REGISTER_PARTITION, whole, 2),
+            (BLK_WRITE_REGION, region, 3),
+        ]
+        {
+            assert_eq!(TABLE.admit(label, badge, words, 0), Err(Refusal::WordCount));
+        }
         for label in [3, 4]
         {
             assert_eq!(TABLE.admit(label, whole, 0, 0), Err(Refusal::UnknownLabel));

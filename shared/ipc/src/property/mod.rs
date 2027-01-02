@@ -46,6 +46,7 @@ use crate::svcmgr_labels::{NAME_MAX, NAME_WORDS};
 use crate::{IpcMessage, blk_labels, fs_errors, iommu_errors, name_block};
 
 pub(crate) mod acpid;
+pub(crate) mod blk;
 pub(crate) mod bootstrap;
 pub(crate) mod crashd;
 pub(crate) mod devmgr;
@@ -230,6 +231,7 @@ pub fn ipc_holds(input: &[u8])
     let input = Input::read(input, &mut words);
     shared_holds(&input);
     acpid::holds(&input);
+    blk::holds(&input);
     bootstrap::holds(&input);
     crashd::holds(&input);
     devmgr::holds(&input);

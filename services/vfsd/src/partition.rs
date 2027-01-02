@@ -838,7 +838,7 @@ fn register_scratch(
 /// region cap `region`) and delete that cap and `liveness`: when the call
 /// fails, logged, the deletion of the liveness cap ends
 /// the region as the client's lease end does
-/// (services/drivers/virtio/blk/README.md § Label 6). The driver answers before the
+/// (shared/blk-server/README.md § Label 6). The driver answers before the
 /// device's access has ended, and vfsd does not wait for that end, nor does the
 /// answer decide anything: the page goes back to memmgr either way, which grants it
 /// to no one while the device may reach it ([`Scratch::give_back`]).

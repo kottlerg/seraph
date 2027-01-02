@@ -86,7 +86,7 @@ sessions, capability slots and nodes of each client and refuses a request past t
 
 | Crate | Filesystem | Status |
 |---|---|---|
-| [`fat/`](fat/README.md) | Read/write FAT16/FAT32 (write-through, no fsync) | Working |
+| [`fat/`](fat/README.md) | Read/write FAT16/FAT32 (write-through, flushed before each reply) | Working |
 
 ---
 

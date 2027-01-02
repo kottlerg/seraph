@@ -2235,7 +2235,9 @@ enum WriteOutcome
 /// the new first cluster and size. When the entry cannot take them, the
 /// clusters the write allocated are given back, unless the device may hold the
 /// entry that names them ([`dir::UpdateFailure::entry_may_be_new`]): they then
-/// stay claimed (services/fs/fat/docs/crash-safety.md § Write ordering).
+/// stay claimed (services/fs/fat/docs/crash-safety.md § Write ordering). What was
+/// written is durable when this returns, on a device that flushes
+/// ([`PageCache::flush`]).
 ///
 /// # Errors
 /// The `fs_errors` code to reply.
@@ -2273,6 +2275,8 @@ fn write_file(
         }
         nodes.update_size_and_cluster(node_id, cluster, size);
     }
+    // The entry's write made the data before it durable; without one, this does.
+    cache.flush(ipc_buf).map_err(FatError::fs_code)?;
     Ok(
         if written.whole
         {

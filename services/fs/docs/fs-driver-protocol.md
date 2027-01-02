@@ -1424,7 +1424,7 @@ bound on every block transfer. vfsd keeps the grant cap of the same
 grant for the mount, with which it retires the grant and so ends this cap. See
 [`services/vfsd/docs/vfs-ipc-interface.md`](../../vfsd/docs/vfs-ipc-interface.md)
 § Label 10: `MOUNT` for the registration step and
-[`services/drivers/virtio/blk/README.md`](../../drivers/virtio/blk/README.md).
+[`shared/blk-server/README.md`](../../../shared/blk-server/README.md).
 The retire ends the driver's region caps too
 ([Loss of the block device](#loss-of-the-block-device)).
 
@@ -1435,6 +1435,29 @@ nothing of the block driver
 
 ---
 
+## Durability
+
+A block device may hold a completed write in a volatile cache, and land the writes it holds in any
+order, until it is asked to make them durable
+([shared/blk-server/README.md § Durability](../../../shared/blk-server/README.md#durability)). A
+driver that changes its volume:
+
+- MUST have made every block the request wrote durable before it replies success, on a device that
+  serves the flush. A request that could not is answered `IO_ERROR`, or as its label's section says
+  of a failed block access; the change may then be on the device or not. The requests that write are
+  `FS_WRITE`, `FS_WRITE_MEMORY`, `FS_CREATE`, `FS_REMOVE`, `FS_MKDIR`, `FS_RENAME` and
+  `FS_TRUNCATE`; `FS_UNMOUNT` writes hints alone, and replies success whether they landed or not.
+- MUST keep the order of writes its own consistency rests on across the device's cache, by a flush
+  or a durable write between two it orders (the FAT driver's:
+  [crash-safety.md](../fat/docs/crash-safety.md) § Order on the device).
+- Serves on a device that refuses the flush (`NO_FLUSH`), and logs that once per mount: its
+  answered writes are then as durable as the device makes them.
+
+A client therefore needs no request of its own to have its data kept over a loss of power, and there
+is no label for one.
+
+---
+
 ## Loss of the block device
 
 The driver loses its block device for good when vfsd retires the partition (`BLK_RETIRE_PARTITION`,
@@ -1442,7 +1465,7 @@ at an unmount, a restart, or any other cut-off) or the block driver dies. Either
 device capability and the driver's region caps, and the driver does the same in both cases: it does
 not learn which one it was, and has no use for the device in either. A request it had queued when
 the partition was retired fails once virtio-blk has revoked those capabilities
-([services/drivers/virtio/blk/README.md](../../drivers/virtio/blk/README.md)
+([shared/blk-server/README.md](../../../shared/blk-server/README.md)
 § Label 10: `BLK_RETIRE_PARTITION`). It tells
 that loss from a failure that passes by asking the kernel about the cap the failed `SYS_IPC_CALL`
 was sent on (the region cap, for a transfer) and about the block device capability (`SYS_CAP_INFO`,
@@ -1515,7 +1538,8 @@ destruction of a driver that an unmount found still running
 | [docs/namespace-model.md](../../../docs/namespace-model.md) | Cap-as-namespace principles |
 | [docs/ipc-design.md](../../../docs/ipc-design.md) | IPC message format, cap transfer |
 | [services/vfsd/docs/namespace-composition.md](../../vfsd/docs/namespace-composition.md) | How vfsd composes the system root from per-mount caps |
-| [services/drivers/virtio/blk/README.md](../../drivers/virtio/blk/README.md) | Block device IPC, partition badges |
+| [shared/blk-server/README.md](../../../shared/blk-server/README.md) | The block contract: partition badges, regions, the flush |
+| [services/drivers/virtio/blk/README.md](../../drivers/virtio/blk/README.md) | The block driver: the order it serves its clients in, slow requests |
 
 ---
 

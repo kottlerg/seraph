@@ -29,7 +29,7 @@ use core::time::Duration;
 /// device's logical block size (UEFI 2.10 §5.3: the header sits at LBA 1 and
 /// every LBA it names is in that unit), which the caller reads from the
 /// device; 4096 is the largest the block driver serves
-/// (`virtio_blk::MAX_BLOCK_SIZE`), and one buffer of it lives on the stack
+/// (`blk_server::MAX_BLOCK_SIZE`), and one buffer of it lives on the stack
 /// during [`collect_partitions`].
 pub const MAX_BLOCK_SIZE: usize = 4096;
 

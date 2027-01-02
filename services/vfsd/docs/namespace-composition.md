@@ -554,14 +554,14 @@ which vfsd ends through the record's `grant`: it retires the grant
 grant's regions and its endpoint, revoking the driver's partition cap and
 region caps, and serves no request of the driver whenever it was sent; then
 vfsd deletes `grant`
-([virtio-blk README](../../drivers/virtio/blk/README.md#grants-and-regions)
+([shared/blk-server](../../../shared/blk-server/README.md#grants-and-regions)
 § Grants and regions). A partition granted again is registered again, a
 new grant; a restart and each swap hand-out do so. The
 block driver's death makes the retire fail with the grant already gone. A
 retire answered `OUT_OF_BOUNDS` on `grant` finds the grant already
 retired, by an earlier retire whose reply was lost, and completes the
 cut-off
-([virtio-blk README](../../drivers/virtio/blk/README.md#label-10-blk_retire_partition)
+([shared/blk-server](../../../shared/blk-server/README.md#label-10-blk_retire_partition)
 § Label 10). Any other failure is logged, and vfsd then keeps the cap: the
 driver may still reach the partition. vfsd grants a partition to a
 mount only through its ledger of grants (`src/grants.rs`), which allows one

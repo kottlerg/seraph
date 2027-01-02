@@ -116,9 +116,10 @@ kind: (unobserved).
 Two values of the whole have a meaning of their own in the scan state:
 
 - All four words 0: the scan starts with the MOS.
-- Object set all ones, 0xFFFFFFFFFFFFFFFF (unobserved): no dataset is being visited, and what is
-  left is in the queue. A writer that saves the state between two datasets stores this and MUST NOT
-  store zeros, which would start the scan again at the MOS.
+- Object set all ones, 0xFFFFFFFFFFFFFFFF: no dataset is being visited, and what is left is in the
+  queue. Observed pools hold it in scans that have ended; in one that still runs: (unobserved). A
+  writer that saves the state between two datasets stores this and MUST NOT store zeros, which would
+  start the scan again at the MOS.
 
 Source: OpenZFS `include/sys/zio.h`, `include/sys/dmu.h`, `module/zfs/dsl_scan.c`.
 

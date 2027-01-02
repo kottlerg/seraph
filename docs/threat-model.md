@@ -1017,9 +1017,12 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
 - The GUID Partition Table is decoded by a pure crate, `services/vfsd/gpt`: `parse_header` checks a
   header's signature, size, CRC32 and `MyLBA`, and refuses a block size, an entry size, or an entry
   array that neither starts at LBA 2 or later and ends by `first_usable_lba` nor starts after
-  `last_usable_lba` and ends by the header's own LBA, for either copy; `parse_entry` refuses an
-  inverted or overflowing range; `collect_partitions` checks exactly the header's entry count and
-  the array's CRC32, stops at a failed read, and refuses an array of more used entries than
+  `last_usable_lba` and ends by the header's own LBA, for either copy, and a header whose own LBA
+  lies in `first_usable_lba..=last_usable_lba`; `parse_entry` refuses an inverted or overflowing
+  range; `collect_partitions` checks exactly the header's entry count and the array's CRC32, stops
+  at a failed read, refuses an array in which a used entry leaves the header's
+  `first_usable_lba..=last_usable_lba` or two used entries share a block (`placement_fault`), so no
+  block of a disk is in two partitions, and refuses an array of more used entries than
   `MAX_PARTITIONS` (256), so a disk's partition list on vfsd's heap stays within 16 KiB, reserved
   before the disk is read, so no role is resolved over a list cut short by a failed allocation;
   `read_gpt` reads the backup GPT at the disk's last LBA only when the primary fails. A CRC32
@@ -1076,10 +1079,10 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   whose change can affect it runs it locally (`cargo xtask fuzz gpt`), `kani-fuzz.yml`'s `fuzz`
   job runs it on each push to `master`, and the campaign for 30 minutes.
 - The `proofs` module of `services/vfsd/gpt/src/lib.rs` proves the property's check of a header and
-  of an entry over every input, the choice between the two copies, and, by induction, the CRC32, the
-  entry-array walk and the lookup ([testing.md](testing.md) § Bounded verification); CI's
-  `kani` jobs run them, and the boot-disk lookup and the named resolution over every disk
-  set they bound.
+  of an entry over every input, the choice between the two copies, the check of the partitions'
+  places over every list of up to 4 entries, and, by induction, the CRC32, the entry-array walk and
+  the lookup ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them, and the
+  boot-disk lookup and the named resolution over every disk set they bound.
 - `storage-statement` (`xtask/fuzz/targets/src/bin/storage-statement.rs`) drives
   `storage_statement::property::storage_statement_holds` from the seeds in
   `shared/storage-statement/fuzz/storage-statement/seeds/`, and the `proofs` module of
@@ -1099,9 +1102,10 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
 
 - A header's fields bound one another: `first_usable_lba` bounds the entry array the same header
   places, so an attacker who sets both, and recomputes the CRC32s, lengthens the entry walk to the
-  entries `num_parts` declares, which the device's capacity then bounds.
-- No check compares one partition entry with another, so two partitions can overlap, and a
-  filesystem driver given one reaches the other's blocks in the overlap.
+  entries `num_parts` declares, which the device's capacity then bounds. The usable range that
+  bounds the partitions is the same header's claim: it leaves out that header and its array, and
+  can take in the blocks of the disk's other copy, so a partition can cover that copy, and a
+  filesystem driver given it can rewrite it.
 - A named partition is bound to the PCI location the statement names for its disk, which the
   machine's topology sets and no disk proves. A disk placed at that location while the named disk is
   absent (not attached, removed, or not yet served) that carries the named unique GUID and type,

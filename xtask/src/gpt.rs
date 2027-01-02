@@ -194,9 +194,20 @@ fn entry(p: &Partition<'_>, last_lba: u64) -> Result<Vec<u8>>
     Ok(e)
 }
 
+/// Whether two partitions of a [`Table`] may share a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overlaps
+{
+    /// No: [`encode`] refuses the table, as vfsd refuses the disk.
+    Refused,
+    /// Yes: the hostile table of the `storage-roles` case alone.
+    Written,
+}
+
 /// The partition-entry array of `table`, refusing a partition outside the usable
-/// range, an empty one, or one that overlaps another.
-fn entry_array(table: &Table<'_>, geo: &Geometry) -> Result<Vec<u8>>
+/// range, an empty one, or, unless `overlaps` writes it, one that overlaps
+/// another.
+fn entry_array(table: &Table<'_>, geo: &Geometry, overlaps: Overlaps) -> Result<Vec<u8>>
 {
     ensure!(
         table.partitions.len() <= ENTRY_COUNT as usize,
@@ -224,6 +235,7 @@ fn entry_array(table: &Table<'_>, geo: &Geometry) -> Result<Vec<u8>>
         }
         if let Some((first, end)) = ranges
             .iter()
+            .filter(|_| overlaps == Overlaps::Refused)
             .find(|&&(first, end)| p.first_lba <= end && first <= last)
         {
             bail!(
@@ -280,13 +292,13 @@ fn header(
 /// # Errors
 /// Fails when the block size is not a power of two of at least 512 bytes, the disk is too
 /// small to hold both tables and one usable block, there are more partitions than entries, a
-/// partition has no blocks, lies outside the usable LBAs or overlaps another, or a name is
-/// longer than the entry's name field.
-pub fn encode(table: &Table<'_>) -> Result<Vec<Region>>
+/// partition has no blocks, lies outside the usable LBAs or overlaps another where `overlaps`
+/// refuses that, or a name is longer than the entry's name field.
+pub fn encode(table: &Table<'_>, overlaps: Overlaps) -> Result<Vec<Region>>
 {
     let geo = geometry(table.block_size, table.total_blocks)?;
     let block = usize::try_from(table.block_size).context("GPT block size exceeds usize")?;
-    let array = entry_array(table, &geo)?;
+    let array = entry_array(table, &geo, overlaps)?;
     let entries_crc = crc32(&array);
     let at = |lba: u64| {
         lba.checked_mul(table.block_size)
@@ -382,7 +394,7 @@ mod tests
     fn image(table: &Table<'_>) -> Vec<u8>
     {
         let mut disk = vec![0u8; usize::try_from(table.block_size * table.total_blocks).unwrap()];
-        for r in encode(table).unwrap()
+        for r in encode(table, Overlaps::Refused).unwrap()
         {
             let at = usize::try_from(r.offset).unwrap();
             disk[at..at + r.bytes.len()].copy_from_slice(&r.bytes);
@@ -592,12 +604,16 @@ mod tests
         for (i, (block_size, total, parts)) in cases.into_iter().enumerate()
         {
             assert!(
-                encode(&table(block_size, total, parts)).is_err(),
+                encode(&table(block_size, total, parts), Overlaps::Refused).is_err(),
                 "case {i}"
             );
         }
         // The last usable LBA of a 200-block disk at 512 bytes is 166, which 8 blocks from 160
         // pass and 7 reach.
-        encode(&table(512, 200, &[ok(160, 7)])).unwrap();
+        encode(&table(512, 200, &[ok(160, 7)]), Overlaps::Refused).unwrap();
+        // Asked for, an overlap is written, and nothing else that is refused.
+        let overlap = [ok(40, 10), ok(49, 2)];
+        encode(&table(512, 200, &overlap), Overlaps::Written).unwrap();
+        encode(&table(512, 200, &[ok(33, 2)]), Overlaps::Written).unwrap_err();
     }
 }

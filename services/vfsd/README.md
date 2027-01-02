@@ -200,9 +200,10 @@ vfsd/
   aside unread with its page and region, and each later discovery reads it once its driver serves
   reads), keeping every used entry of each header's `num_parts`-entry array, at most
   `gpt::MAX_PARTITIONS` (256), from the primary GPT or, when the primary fails its CRC32 or `MyLBA`
-  checks or holds more used entries than that, the backup at the disk's last LBA (a disk neither of
-  whose GPT copies can be read and validated contributes none). The list's room is reserved before
-  the disk is read; without the memory for it, discovery ends there and the next one reads the disk.
+  checks, holds more used entries than that, or holds an entry outside the header's usable range or
+  two that share a block, the backup at the disk's last LBA (a disk neither of whose GPT copies can
+  be read and validated contributes none). The list's room is reserved before the disk is read;
+  without the memory for it, discovery ends there and the next one reads the disk.
   While a disk set aside sits at the boot disk's location, startup repeats the discovery, logging
   the wait each minute, until the disk is read or its driver refuses or fails: with no boot disk
   there is no root filesystem, so a devmgr that never answers holds vfsd's startup, and the log

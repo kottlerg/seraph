@@ -39,7 +39,7 @@ use crate::built_from::{self, Rootfs};
 use crate::bundle::Harness;
 use crate::context::Context as BuildContext;
 use crate::fat;
-use crate::gpt::{self, Guid, guid};
+use crate::gpt::{self, Guid, Overlaps, guid};
 use crate::layers::{self, Image, Role};
 use crate::signing::sign_for_harness;
 use crate::sysroot::ImageHarness;
@@ -690,6 +690,58 @@ pub fn create_foreign_image(
     )
 }
 
+/// Author at `path` a copy of `data_image`, the split layout's `disk-data.img`
+/// of `block_size` blocks, whose GPT, in both copies, ends DATA one block
+/// later, in the first block of SWAP, and is valid otherwise. The partitions keep
+/// the unique GUIDs the storage statement names ([`statement`]), and DATA its
+/// volume, so vfsd takes neither role only when it refuses the table.
+///
+/// # Errors
+/// Fails when the image cannot be copied or written.
+pub fn create_overlapping_data_image(
+    data_image: &Path,
+    path: &Path,
+    block_size: BlockSize,
+) -> Result<()>
+{
+    fs::copy(data_image, path).with_context(|| {
+        format!(
+            "failed to copy {} to {}",
+            data_image.display(),
+            path.display()
+        )
+    })?;
+    let volume = |name, type_guid, unique_guid, bytes| Volume {
+        name,
+        type_guid,
+        unique_guid,
+        bytes,
+        attributes: 0,
+        contents: Contents::Raw,
+    };
+    let data = |bytes| volume("DATA", role_guids::SERAPH_DATA, DATA_UNIQUE_GUID, bytes);
+    let swap = || {
+        volume(
+            "SWAP",
+            role_guids::SERAPH_SWAP,
+            SWAP_UNIQUE_GUID,
+            SWAP_PARTITION_SIZE,
+        )
+    };
+    let (starts, image_size) = plan(&[data(DATA_PARTITION_SIZE), swap()], block_size)?;
+    let longer = DATA_PARTITION_SIZE
+        .checked_add(block_size.bytes())
+        .context("disk image layout exceeds u64")?;
+    write_gpt(
+        path,
+        block_size,
+        image_size,
+        DATA_DISK_GUID,
+        (&[data(longer), swap()], &starts),
+        Overlaps::Written,
+    )
+}
+
 /// The storage statement the split layout stages for `disk-data.img` at
 /// `at`, at `storage_statement::PATH` on the root partition: the data
 /// partition at `/data/owners` and the swap partition, each by its unique GUID,
@@ -812,7 +864,14 @@ fn write_image(
         f.set_len(image_size).context("failed to set image size")?;
     }
 
-    write_gpt(path, block_size, image_size, disk_guid, volumes, &starts)?;
+    write_gpt(
+        path,
+        block_size,
+        image_size,
+        disk_guid,
+        (volumes, &starts),
+        Overlaps::Refused,
+    )?;
 
     for (volume, start_lba) in volumes.iter().zip(&starts)
     {
@@ -983,14 +1042,15 @@ fn seraph_root_type(arch: Arch) -> Guid
 
 /// Write the protective MBR and a GPT carrying `disk_guid` and holding
 /// `volumes` as partitions 1, 2, … at `starts`, with their deterministic unique
-/// GUIDs, into the image at `image_path`.
+/// GUIDs, into the image at `image_path`; `overlaps` says whether two may share a
+/// block.
 fn write_gpt(
     image_path: &Path,
     block_size: BlockSize,
     image_size: u64,
     disk_guid: Guid,
-    volumes: &[Volume],
-    starts: &[u64],
+    (volumes, starts): (&[Volume], &[u64]),
+    overlaps: Overlaps,
 ) -> Result<()>
 {
     let partitions: Vec<gpt::Partition<'_>> = volumes
@@ -1005,13 +1065,14 @@ fn write_gpt(
             attributes: volume.attributes,
         })
         .collect();
-    let regions = gpt::encode(&gpt::Table {
+    let table = gpt::Table {
         block_size: block_size.bytes(),
         total_blocks: block_size.blocks(image_size),
         disk_guid,
         partitions: &partitions,
-    })
-    .with_context(|| format!("failed to lay out the GPT of {}", image_path.display()))?;
+    };
+    let regions = gpt::encode(&table, overlaps)
+        .with_context(|| format!("failed to lay out the GPT of {}", image_path.display()))?;
 
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -1731,6 +1792,60 @@ mod tests
             );
             assert_eq!(their.attributes >> 48, 0xFFFF);
             assert!(ours.iter().all(|o| o.uuid != their.uuid));
+        }
+    }
+
+    // Defect caught: a table of the storage-roles case's overlap boot that
+    // vfsd refuses for anything but the overlap (a stale CRC32, another
+    // partition's GUID, one copy alone), so the boot passes without the check.
+    #[test]
+    fn the_overlapping_data_image_differs_from_the_data_image_in_the_overlap_alone()
+    {
+        for block_size in [BlockSize::B512, BlockSize::B4096]
+        {
+            let scratch = Scratch::new("overlap");
+            let data_image = scratch.0.join("disk-data.img");
+            let overlapping = scratch.0.join("overlap.img");
+            author_images(
+                &scratch.0.join("disk.img"),
+                &data_image,
+                Arch::X86_64,
+                DiskLayout {
+                    block_size,
+                    data: DataPlacement::SecondImage(DataDisk::Slot),
+                },
+                &scratch.sources(),
+            )
+            .unwrap();
+            create_overlapping_data_image(&data_image, &overlapping, block_size).unwrap();
+            let size = block_size.bytes();
+            let blocks = fs::metadata(&data_image).unwrap().len() / size;
+            assert_eq!(fs::metadata(&overlapping).unwrap().len() / size, blocks);
+            let read = |path: &Path| {
+                let mut list = vfsd_gpt::PartitionList::reserve().unwrap();
+                let size = usize::try_from(size).unwrap();
+                vfsd_gpt::read_gpt(size, blocks, &mut list, |lba, buf| {
+                    buf.copy_from_slice(&read_range(
+                        path,
+                        lba * block_size.bytes(),
+                        buf.len() as u64,
+                    ));
+                    true
+                })
+            };
+            let overlap = vfsd_gpt::GptFault::Array(vfsd_gpt::ScanStop::Overlap {
+                first: 1,
+                second: 2,
+            });
+            assert_eq!(read(&overlapping).err(), Some([overlap, overlap]));
+            // With DATA's last LBA put back, in the entry's bytes 40 to 47, the
+            // entry array is disk-data.img's.
+            let array = |path: &Path| read_range(path, 2 * size, 16 * 1024);
+            let (ours, mut theirs) = (array(&data_image), array(&overlapping));
+            let last = |bytes: &[u8]| u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+            assert_eq!(last(&theirs), last(&ours) + 1);
+            theirs[40..48].copy_from_slice(&ours[40..48]);
+            assert!(ours == theirs, "another field of the table differs");
         }
     }
 

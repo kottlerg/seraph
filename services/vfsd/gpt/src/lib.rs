@@ -70,10 +70,12 @@ pub struct GptEntry
 /// `u32` widths of `num_parts` and `entry_size` are the UEFI GPT header's
 /// own field widths; [`parse_header`] has checked the header's CRC32, and
 /// that the `num_parts * entry_size`-byte array lies outside the usable
-/// range the header declares (§ [`parse_header`]). `block_size` is the
-/// length of the block the header was parsed from, the unit of every LBA
-/// here; `entries_crc` is the CRC32 the header gives its array, which
-/// [`collect_partitions`] checks.
+/// range the header declares (§ [`parse_header`]). That range is
+/// `first_usable_lba..=last_usable_lba`, which [`collect_partitions`] holds
+/// every partition to; it holds no block when the first is past the last.
+/// `block_size` is the length of the block the header was parsed from, the
+/// unit of every LBA here; `entries_crc` is the CRC32 the header gives its
+/// array, which [`collect_partitions`] checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GptHeader
 {
@@ -82,6 +84,8 @@ pub struct GptHeader
     pub entry_size: u32,
     pub block_size: u32,
     pub entries_crc: u32,
+    pub first_usable_lba: u64,
+    pub last_usable_lba: u64,
 }
 
 /// The least `HeaderSize` the UEFI spec permits, the bytes of the header's
@@ -116,6 +120,9 @@ pub enum GptError
     /// header), or its `num_parts * entry_size` bytes reach into the usable
     /// range, where partitions lie, or past the header itself.
     InvalidEntryArray,
+    /// The header's own block lies in the usable range it declares, where a
+    /// partition could cover it.
+    UsableHeader,
 }
 
 impl core::fmt::Display for GptError
@@ -132,6 +139,7 @@ impl core::fmt::Display for GptError
             GptError::InvalidEntrySize => "invalid entry size",
             GptError::InvalidBlockSize => "unsupported logical block size",
             GptError::InvalidEntryArray => "entry array outside the space the GPT spec gives it",
+            GptError::UsableHeader => "header inside its own usable LBAs",
         })
     }
 }
@@ -150,11 +158,14 @@ impl core::fmt::Display for GptError
 /// `entry_size` divides the block, and `parse_entry` reads 56 bytes per
 /// entry.
 ///
-/// Last, it checks that the entry array starts at LBA 2 or later and ends by
+/// Then it checks that the entry array starts at LBA 2 or later and ends by
 /// `first_usable_lba`, where the primary's array lies, or starts after
 /// `last_usable_lba` and ends by the header's own LBA, where the backup's
 /// does; so a `num_parts` that disagrees with the header's own layout is
-/// refused rather than walked. The array's own CRC32 is checked by
+/// refused rather than walked. Last, that the header's own LBA lies outside
+/// `first_usable_lba..=last_usable_lba`, which an array before that range does
+/// not show of a backup: so no partition inside the range covers the header
+/// or the array it was read from. The array's own CRC32 is checked by
 /// [`collect_partitions`], which reads it.
 ///
 /// # Errors
@@ -163,8 +174,9 @@ impl core::fmt::Display for GptError
 /// is absent, [`GptError::InvalidHeaderSize`], [`GptError::InvalidHeaderCrc`]
 /// or [`GptError::MisplacedHeader`] when the header's size, CRC32 or
 /// `MyLBA` fails its check, [`GptError::InvalidEntrySize`] when
-/// `entry_size` is not `128 * 2^n` or exceeds the block, or
-/// [`GptError::InvalidEntryArray`] when the entry array lies elsewhere.
+/// `entry_size` is not `128 * 2^n` or exceeds the block,
+/// [`GptError::InvalidEntryArray`] when the entry array lies elsewhere, or
+/// [`GptError::UsableHeader`] when the usable range holds the header.
 pub fn parse_header(block: &[u8], lba: u64) -> Result<GptHeader, GptError>
 {
     header_fields(block, lba, header_crc(block))
@@ -257,12 +269,18 @@ fn header_fields(block: &[u8], lba: u64, crc: u32) -> Result<GptHeader, GptError
     {
         return Err(GptError::InvalidEntryArray);
     }
+    if (first_usable_lba..=last_usable_lba).contains(&my_lba)
+    {
+        return Err(GptError::UsableHeader);
+    }
     Ok(GptHeader {
         part_entry_lba,
         num_parts,
         entry_size,
         block_size,
         entries_crc,
+        first_usable_lba,
+        last_usable_lba,
     })
 }
 
@@ -349,7 +367,7 @@ pub fn parse_entry(entry: &[u8], number: u32) -> Option<GptEntry>
     })
 }
 
-/// Why [`collect_partitions`] did not list the whole verified array.
+/// Why [`collect_partitions`] refused a copy's entry array.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScanStop
 {
@@ -366,6 +384,18 @@ pub enum ScanStop
     /// ended at the first past it, the list holds the ones before it, and the
     /// array is unverified.
     TooManyPartitions,
+    /// The array's CRC32 matches, and partition `number` has a block outside
+    /// the usable range the header declares.
+    OutsideUsable
+    {
+        number: u32
+    },
+    /// The array's CRC32 matches, and partitions `first` and `second`, in
+    /// the array's order, share a block.
+    Overlap
+    {
+        first: u32, second: u32
+    },
 }
 
 /// A list of a disk's used partitions, in on-disk order, with room for
@@ -498,9 +528,60 @@ impl Iterator for ArrayWalk
     }
 }
 
+/// The last LBA of `entry`, or `None` for a length of 0 or one that runs
+/// past `u64::MAX`, which [`parse_entry`] gives no entry.
+fn last_lba(entry: &GptEntry) -> Option<u64>
+{
+    entry
+        .first_lba
+        .checked_add(entry.length_lba.checked_sub(1)?)
+}
+
+/// Why the partitions `entries`, in their array's order, cannot all be
+/// partitions of a disk whose usable range is
+/// `first_usable_lba..=last_usable_lba`, or `None` when they can: each lies
+/// whole inside that range, which UEFI 2.10 § 5.3.2 (Table 5-5) defines as the
+/// LBAs a partition entry may use, and no two share a block, since each is
+/// granted to a client of its own, which the block driver holds to its range.
+///
+/// The fault named is the one of the first entry at fault: that it leaves the
+/// range, before that it meets an earlier entry, the lowest-numbered such.
+/// Each entry is compared with each one before it, so a list of
+/// [`MAX_PARTITIONS`] takes at most 32640 comparisons, and nothing is
+/// allocated or reordered.
+fn placement_fault(
+    entries: &[GptEntry],
+    first_usable_lba: u64,
+    last_usable_lba: u64,
+) -> Option<ScanStop>
+{
+    entries.iter().enumerate().find_map(|(at, entry)| {
+        let Some(last) = last_lba(entry)
+            .filter(|&last| entry.first_lba >= first_usable_lba && last <= last_usable_lba)
+        else
+        {
+            return Some(ScanStop::OutsideUsable {
+                number: entry.number,
+            });
+        };
+        entries
+            .iter()
+            .take(at)
+            .find(|earlier| {
+                earlier.first_lba <= last
+                    && last_lba(earlier).is_none_or(|end| entry.first_lba <= end)
+            })
+            .map(|earlier| ScanStop::Overlap {
+                first: earlier.number,
+                second: entry.number,
+            })
+    })
+}
+
 /// Walk the partition-entry array `header` describes, put every used entry,
 /// up to [`MAX_PARTITIONS`], in `list`, emptied first, and check the array's
-/// CRC32.
+/// CRC32, then that the entries lie inside the header's usable range and
+/// share no block (`placement_fault`).
 ///
 /// `read_block(lba, buf)` fills `buf`, `header.block_size` bytes long, with
 /// the logical block at `lba` and returns whether the read succeeded. The
@@ -512,9 +593,9 @@ impl Iterator for ArrayWalk
 /// entry past [`MAX_PARTITIONS`] ends the walk. Nothing is allocated.
 ///
 /// # Errors
-/// What ended the walk or left the array unverified. `list` then holds the
-/// used entries before that point, which are not the array's: a caller
-/// resolves no role over them. A header whose block size or entry size
+/// What ended the walk, left the array unverified, or is wrong with the
+/// place of its partitions. `list` then holds the used entries before that
+/// point, all of them in the last case: a caller resolves no role over them. A header whose block size or entry size
 /// [`parse_header`] would refuse is [`ScanStop::ReadFailed`] at its first
 /// LBA, with nothing read.
 pub fn collect_partitions(
@@ -559,14 +640,11 @@ pub fn collect_partitions(
             return Err(ScanStop::TooManyPartitions);
         }
     }
-    if !crc == header.entries_crc
+    if !crc != header.entries_crc
     {
-        Ok(())
+        return Err(ScanStop::ChecksumMismatch);
     }
-    else
-    {
-        Err(ScanStop::ChecksumMismatch)
-    }
+    placement_fault(&list.0, header.first_usable_lba, header.last_usable_lba).map_or(Ok(()), Err)
 }
 
 /// Which copy of a disk's GPT [`read_gpt`] read its partitions from.
@@ -587,8 +665,10 @@ pub enum GptFault
     Header(GptError),
     /// The copy's array could not be read whole
     /// ([`ScanStop::ReadFailed`]), its CRC32 did not match
-    /// ([`ScanStop::ChecksumMismatch`]), or it holds more used entries than
-    /// the parser takes ([`ScanStop::TooManyPartitions`]).
+    /// ([`ScanStop::ChecksumMismatch`]), it holds more used entries than
+    /// the parser takes ([`ScanStop::TooManyPartitions`]), or a partition
+    /// leaves the usable range or overlaps another
+    /// ([`ScanStop::OutsideUsable`], [`ScanStop::Overlap`]).
     Array(ScanStop),
     /// The disk has no LBA past LBA 1 to hold a backup header: it is two
     /// blocks long or shorter.
@@ -617,6 +697,14 @@ impl core::fmt::Display for GptFault
                     f,
                     "entry array holds more than {MAX_PARTITIONS} used entries"
                 )
+            }
+            GptFault::Array(ScanStop::OutsideUsable { number }) =>
+            {
+                write!(f, "partition {number} outside the usable LBAs")
+            }
+            GptFault::Array(ScanStop::Overlap { first, second }) =>
+            {
+                write!(f, "partitions {first} and {second} overlap")
             }
         }
     }
@@ -1434,6 +1522,26 @@ mod tests
         );
     }
 
+    // Defect caught: a backup whose array lies before the usable range, as a
+    // primary's does, and whose usable range holds the header itself, so a
+    // partition covers the header its disk was read by.
+    #[test]
+    fn parse_header_rejects_a_header_inside_its_own_usable_range()
+    {
+        for (lba, refusal) in [
+            (1000, Some(GptError::UsableHeader)),
+            (34, Some(GptError::UsableHeader)),
+            (1001, None),
+            (33, None),
+        ]
+        {
+            let mut s = header_sector(*b"EFI PART", 2, 4, 128);
+            s[24..32].copy_from_slice(&u64::to_le_bytes(lba));
+            seal(&mut s);
+            assert_eq!(parse_header(&s, lba).err(), refusal, "{lba}");
+        }
+    }
+
     fn entry_bytes(tg: u8, first: u64, last: u64, attrs: u64) -> [u8; 128]
     {
         let mut e = [0u8; 128];
@@ -1649,6 +1757,8 @@ mod tests
             entry_size,
             block_size: 512,
             entries_crc: 0,
+            first_usable_lba: 34,
+            last_usable_lba: u64::MAX,
         }
     }
 
@@ -1882,6 +1992,87 @@ mod tests
             reads,
             (2..=66).collect::<Vec<u64>>(),
             "the walk read past the refused entry"
+        );
+    }
+
+    /// Why [`collect_partitions`] refuses an array whose slots hold
+    /// `ranges`, each `(first LBA, last LBA)`, under a header whose usable
+    /// range is LBAs 34 to 1000 and whose CRC32 matches.
+    fn refusal_of(ranges: &[(u64, u64)]) -> Option<ScanStop>
+    {
+        let mut array = Vec::new();
+        for &(first, last) in ranges
+        {
+            array.extend_from_slice(&entry_bytes(0xAA, first, last, 0));
+        }
+        array.resize(array.len().next_multiple_of(512), 0);
+        let h = GptHeader {
+            last_usable_lba: 1000,
+            ..header_of(&array, u32::try_from(ranges.len()).unwrap(), 128)
+        };
+        scan_of(&h, reader(&array, None, &mut Vec::new())).stop
+    }
+
+    // Defect caught: two partitions that share a block are both listed, so a
+    // filesystem driver granted one reaches the other's blocks
+    // (docs/threat-model.md § Disk Images).
+    #[test]
+    fn collect_refuses_partitions_that_share_a_block_in_any_order()
+    {
+        let overlap = |first, second| Some(ScanStop::Overlap { first, second });
+        // Adjacent: one ends at the block before the next starts.
+        assert_eq!(refusal_of(&[(100, 199), (200, 299), (40, 99)]), None);
+        // One block shared, a containment, one block inside, and two identical
+        // ranges, each in either order.
+        for (a, b) in [
+            ((100, 200), (200, 299)),
+            ((100, 299), (150, 160)),
+            ((100, 299), (299, 299)),
+            ((100, 199), (100, 199)),
+        ]
+        {
+            assert_eq!(refusal_of(&[a, b]), overlap(1, 2), "{a:?} {b:?}");
+            assert_eq!(refusal_of(&[b, a]), overlap(1, 2), "{b:?} {a:?}");
+            assert_eq!(
+                refusal_of(&[a, (400, 499), (34, 39), b]),
+                overlap(1, 4),
+                "{a:?} {b:?} apart in the array"
+            );
+        }
+    }
+
+    // Defect caught: a partition over the GPT header or the entry array, whose
+    // mount rewrites the table the next boot reads.
+    #[test]
+    fn collect_refuses_a_partition_outside_the_usable_range()
+    {
+        let outside = |number| Some(ScanStop::OutsideUsable { number });
+        assert_eq!(refusal_of(&[(34, 99), (100, 1000)]), None);
+        assert_eq!(refusal_of(&[(34, 1000)]), None);
+        assert_eq!(refusal_of(&[(100, 199), (33, 99)]), outside(2));
+        assert_eq!(refusal_of(&[(100, 199), (200, 1001)]), outside(2));
+        assert_eq!(refusal_of(&[(1, 1)]), outside(1));
+        assert_eq!(refusal_of(&[(1001, 1033)]), outside(1));
+    }
+
+    #[test]
+    fn collect_judges_max_partitions_entries_against_each_other()
+    {
+        // Disjoint and adjacent, in descending order on the disk; then the
+        // last slot's partition one block longer, which meets the one before.
+        let slots = u64::try_from(MAX_PARTITIONS).unwrap();
+        let mut ranges: Vec<(u64, u64)> = (0..slots)
+            .map(|i| 34 + 3 * (slots - 1 - i))
+            .map(|first| (first, first + 2))
+            .collect();
+        assert_eq!(refusal_of(&ranges), None);
+        ranges.last_mut().unwrap().1 += 1;
+        assert_eq!(
+            refusal_of(&ranges),
+            Some(ScanStop::Overlap {
+                first: 255,
+                second: 256
+            })
         );
     }
 
@@ -2432,6 +2623,28 @@ mod tests
         assert_eq!(gpt.entries, intact);
     }
 
+    // Defect caught: a copy refused for its partitions' places stands, or
+    // takes the disk's other copy with it.
+    #[test]
+    fn read_gpt_turns_to_the_backup_when_the_primary_overlaps()
+    {
+        let good = disk_image(&[(0xE5, 34, 99, 0), (0xDA, 100, 199, 0)]);
+        let bad = disk_image(&[(0xE5, 34, 100, 0), (0xDA, 100, 199, 0)]);
+        let overlap = GptFault::Array(ScanStop::Overlap {
+            first: 1,
+            second: 2,
+        });
+        // The overlapping primary, LBAs 0 to 33, before the good backup.
+        let mut disk = good.clone();
+        disk[..34 * 512].copy_from_slice(&bad[..34 * 512]);
+        let gpt = read_disk(&disk, &[]).expect("backup GPT");
+        assert_eq!(gpt.copy, GptCopy::Backup);
+        assert_eq!(gpt.primary_fault, Some(overlap));
+        assert_eq!(gpt.entries, discover(&good));
+        assert_eq!(read_disk(&bad, &[]).err(), Some([overlap, overlap]));
+        assert_eq!(overlap.to_string(), "partitions 1 and 2 overlap");
+    }
+
     // Defect caught: a parser change that breaks its contract on an input
     // the fuzz target once found or started from; `cargo xtask test` replays
     // every checked-in input of fuzz/gpt/ on each change.
@@ -2658,7 +2871,7 @@ mod tests
     // for (a header CRC32 left stale by an edit of the seed, say), so the
     // fuzz target starts from the refusals alone.
     #[test]
-    fn the_512_byte_seeds_reach_the_primary_and_the_backup_gpt()
+    fn the_512_byte_seeds_reach_both_copies_and_each_refusal_of_a_place()
     {
         let seeds = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/gpt/seeds");
         let primary = read_disk(&std::fs::read(seeds.join("disk-512")).unwrap(), &[]).expect("GPT");
@@ -2671,6 +2884,34 @@ mod tests
             Some(GptFault::Header(GptError::InvalidHeaderCrc))
         );
         assert_eq!(backup.entries.len(), 1);
+        for (seed, fault) in [
+            (
+                "disk-overlap-512",
+                ScanStop::Overlap {
+                    first: 1,
+                    second: 2,
+                },
+            ),
+            (
+                "disk-containment-512",
+                ScanStop::Overlap {
+                    first: 1,
+                    second: 3,
+                },
+            ),
+            (
+                "disk-entry-over-header-512",
+                ScanStop::OutsideUsable { number: 1 },
+            ),
+        ]
+        {
+            let faults = read_disk(&std::fs::read(seeds.join(seed)).unwrap(), &[]).err();
+            assert_eq!(
+                faults.map(|[primary, _]| primary),
+                Some(GptFault::Array(fault)),
+                "{seed}"
+            );
+        }
     }
 
     // Defect caught: the boot disk or a role resolved from anything but the
@@ -2683,12 +2924,9 @@ mod tests
         // the root; a copy of it sits at another location; the data disk
         // carries the partition the statement names (unique GUID 0x10 too,
         // as its own image's first partition) and a hostile root.
-        let boot = discover(&disk_image(&[(0xE5, 34, 99, 0), (0x77, 2048, 4095, 0)]));
+        let boot = discover(&disk_image(&[(0xE5, 34, 99, 0), (0x77, 100, 199, 0)]));
         let copy = boot.clone();
-        let data = discover(&disk_image(&[
-            (0xDA, 34, 999, 0),
-            (0x77, 2048, 4095, 0xFFFF),
-        ]));
+        let data = discover(&disk_image(&[(0xDA, 34, 899, 0), (0x77, 900, 999, 0xFFFF)]));
         assert_eq!(boot[1].number, 2);
         let here: Loc = (0, 0, 3, 0);
         let (two, four): (Loc, Loc) = ((0, 0, 2, 0), (0, 0, 4, 0));
@@ -2708,7 +2946,7 @@ mod tests
         assert_eq!(boot_disk, 1);
         assert_eq!(
             lookup_on_disk(boot_disk, &[0x77; 16], located[boot_disk].1),
-            Ok(at(1, 2048, 2048))
+            Ok(at(1, 100, 100))
         );
         assert_eq!(
             resolve_named(
@@ -2718,7 +2956,7 @@ mod tests
                 boot_disk,
                 located
             ),
-            Ok(at(0, 34, 966))
+            Ok(at(0, 34, 866))
         );
         // Bound to the boot disk, the partition of that unique GUID there is
         // its ESP, not a data partition.
@@ -2755,6 +2993,10 @@ mod tests
 ///   `crc32_matches_the_ieee_check_value` pins that map to IEEE 802.3's;
 /// - the partition-array walk is a run of `ArrayWalk` steps from the state
 ///   an accepted header starts;
+/// - the check of the partitions' places judges each entry by itself and
+///   against each one before it, and carries nothing from one to the next, so
+///   its harness runs it whole over lists of up to 4 entries, which hold a
+///   pair in every position the check's two loops give one;
 /// - the lookup of a role on one disk is a run of `Pick::consider` steps
 ///   from `Pick::default()`;
 /// - the boot-disk search is a run of `BootDiskPick::consider` steps from
@@ -2780,7 +3022,7 @@ mod proofs
         GptEntry, GptError, GptFault, GptLookupError, MAX_BLOCK_SIZE, Matches, NamedPick,
         NamedSeen, PartitionDescriptor, PartitionLocation, Pick, ScanStop, choose_copy,
         crc32_update, header_fields, in_place, is_block_size, is_candidate, is_entry_size,
-        property,
+        placement_fault, property,
     };
 
     /// The header contract holds on the first `len` bytes of any
@@ -3127,6 +3369,88 @@ mod proofs
             length_lba: kani::any(),
             attributes: kani::any(),
             number: kani::any(),
+        }
+    }
+
+    /// The partitions of a list of up to 4 entries of any ranges
+    /// [`parse_entry`](super::parse_entry) gives, under any usable range, are
+    /// taken only when every block of each is usable and no block is in two;
+    /// and a refusal names an entry with an unusable block, or two entries, in
+    /// the list's order, and a block both hold. So the check refuses exactly
+    /// the lists with such an entry or pair.
+    ///
+    /// The list's length is the one bound. The check judges each entry alone
+    /// and against each one before it, and carries nothing from one judgement
+    /// to the next, so a longer list only adds entries and pairs judged as
+    /// these are: 4 entries hold an entry and a pair that come first, in
+    /// between and last in either loop. Each loop runs at most 4 times, so an
+    /// unwind bound of 5 covers them.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn partitions_are_refused_exactly_for_a_shared_or_an_unusable_block()
+    {
+        const ENTRIES: usize = 4;
+        let placed = |number: u32| {
+            let first: u64 = kani::any();
+            let last: u64 = kani::any();
+            kani::assume(first <= last && last - first < u64::MAX);
+            GptEntry {
+                type_guid: [1; 16],
+                uuid: [0; 16],
+                first_lba: first,
+                length_lba: last - first + 1,
+                attributes: 0,
+                number,
+            }
+        };
+        let entries: [GptEntry; ENTRIES] = [placed(1), placed(2), placed(3), placed(4)];
+        let len: usize = kani::any();
+        kani::assume(len <= ENTRIES);
+        let (first_usable, last_usable): (u64, u64) = (kani::any(), kani::any());
+        let usable = |block: u64| first_usable <= block && block <= last_usable;
+        let holds = |entry: &GptEntry, block: u64| {
+            entry.first_lba <= block && block - entry.first_lba < entry.length_lba
+        };
+        let end = |entry: &GptEntry| entry.first_lba + (entry.length_lba - 1);
+        // The entry partition number `number` names, which the list holds.
+        let named = |number: u32| {
+            let at = number as usize - 1;
+            assert!(at < len, "a refusal names an entry outside the list");
+            &entries[at]
+        };
+        match placement_fault(&entries[..len], first_usable, last_usable)
+        {
+            None =>
+            {
+                let block: u64 = kani::any();
+                let (a, b): (usize, usize) = (kani::any(), kani::any());
+                kani::assume(a < len && b < len);
+                if holds(&entries[a], block)
+                {
+                    assert!(usable(block), "an unusable block was taken");
+                    assert!(
+                        a == b || !holds(&entries[b], block),
+                        "a shared block was taken"
+                    );
+                }
+            }
+            Some(ScanStop::OutsideUsable { number }) =>
+            {
+                let entry = named(number);
+                assert!(!usable(entry.first_lba) || !usable(end(entry)));
+            }
+            Some(ScanStop::Overlap { first, second }) =>
+            {
+                assert!(first < second);
+                let (a, b) = (named(first), named(second));
+                let block = a.first_lba.max(b.first_lba);
+                assert!(holds(a, block) && holds(b, block));
+            }
+            Some(
+                ScanStop::ReadFailed { .. }
+                | ScanStop::ChecksumMismatch
+                | ScanStop::TooManyPartitions,
+            ) => panic!("the check of the places gave another refusal"),
         }
     }
 

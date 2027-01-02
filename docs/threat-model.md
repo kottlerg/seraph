@@ -1014,19 +1014,13 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
 
 **Mitigations.**
 
-- The GUID Partition Table is decoded by a pure crate, `services/blockd/gpt`: `parse_header` checks
-  a header's signature, size, CRC32 and `MyLBA`, and refuses a block size, an entry size, or an
-  entry array that neither starts at LBA 2 or later and ends by `first_usable_lba` nor starts after
-  `last_usable_lba` and ends by the header's own LBA, for either copy, and a header whose own LBA
-  lies in `first_usable_lba..=last_usable_lba`; `parse_entry` refuses an inverted or overflowing
-  range; `collect_partitions` checks exactly the header's entry count and the array's CRC32, stops
-  at a failed read, refuses an array in which a used entry leaves the header's
-  `first_usable_lba..=last_usable_lba` or two used entries share a block (`placement_fault`), so no
-  block of a disk is in two partitions, and refuses an array of more used entries than
-  `MAX_PARTITIONS` (256), so a disk's partition list on blockd's heap stays within 16 KiB, reserved
-  before the disk is read, so no role is resolved over a list cut short by a failed allocation;
-  `read_gpt` reads the backup GPT at the disk's last LBA only when the primary fails. A CRC32
-  detects a corrupt table, not this attacker, who recomputes it.
+- The GUID Partition Table is decoded by a pure crate, `services/blockd/gpt`, under the rules of
+  [storage.md](storage.md) § Partition Tables: `parse_header` holds those of a header and of the
+  place of its entry array, `parse_entry` those of an entry's range, `collect_partitions` those
+  of the array's count, CRC32 and number of used entries and, in `placement_fault`, those of the
+  partitions' places, so no block of a disk is in two partitions, and `read_gpt` the choice of the
+  backup; `PartitionList::reserve` bounds a disk's list on blockd's heap to 16 KiB before the disk
+  is read. A CRC32 detects a corrupt table, not this attacker, who recomputes it.
 - No process the boot depends on for good decodes a partition table: blockd does, and vfsd starts
   another when it dies, within a budget ([storage.md](storage.md) § Block Layer). A disk whose table
   took blockd over reaches the blocks of every disk, since blockd holds each one's whole-disk
@@ -1127,6 +1121,43 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   and, by induction, a directory's chain, the long-name run, its UTF-8 assembly and the two slot
   scans. `kani-fuzz.yml` runs both targets and the proofs on each push to `master`.
 
+**Boundaries the storage design adds.** Design intent; not yet implemented. Each line names the
+Issue that lands it, and its decoders, limits and gaps are listed here when it does.
+
+- **Driver selection** ([#884](https://github.com/kottlerg/seraph/issues/884);
+  [storage.md](storage.md) § Driver selection and attach). The block layer compares a bounded window
+  of a partition with the content signatures the installed fs drivers declare, and decodes nothing
+  in it. Whoever writes a partition that has a role therefore chooses which of the installed, signed
+  drivers decodes it, or that none does and it is not mounted. The bytes choose no partition, path
+  or ceiling.
+- **Each fs driver's decoders of on-disk bytes** run in the driver's own process, whose block
+  capabilities are the partitions of one storage unit ([storage.md](storage.md) § Storage Units and
+  the Statement). As built that is one partition; with units of several
+  ([#1958](https://github.com/kottlerg/seraph/issues/1958)), one taken over reaches every mount of
+  its unit, every dataset of a pool included, and no other unit's blocks.
+- **Pool labels** ([#2005](https://github.com/kottlerg/seraph/issues/2005)) are decoded by the
+  pool's driver alone, and only on members a signed line names; the block layer compares the
+  signature within them and decodes none. They cannot add a member. A written member can make its
+  pool refuse to open.
+- **The root unit's entry** in the boot bundle
+  ([#2012](https://github.com/kottlerg/seraph/issues/2012)) is signed, and the bootloader
+  verifies it, so nothing written on a disk changes which partitions the root unit has. It binds
+  each to a disk's location as the statement does, with the gap below.
+- **Checkers** ([#1961](https://github.com/kottlerg/seraph/issues/1961)) decode a whole volume,
+  in a process that holds a read-only grant, before the volume's driver starts.
+- **Attributes on a medium this attacker writes**
+  ([#1996](https://github.com/kottlerg/seraph/issues/1996)) only narrow or hide, beneath the
+  mount's ceiling, which nothing on the mounted medium sets ([storage.md](storage.md) § Mount
+  Policy, § Rights Metadata). A forged one denies access within its own mount, or leaves out a
+  restriction the owner had set.
+- **The protected-path table** ([#1997](https://github.com/kottlerg/seraph/issues/1997)) is
+  compiled into vfsd and verified with it, so no written block opens a protected path
+  ([storage.md](storage.md) § Protected Paths).
+- **Key material** ([#1999](https://github.com/kottlerg/seraph/issues/1999)) is in the memory of
+  the encrypting service alone ([storage.md](storage.md) § Encryption Placement). The attacker
+  who writes the disk reads no plaintext of an encrypted volume, and can corrupt it unnoticed by
+  that layer, whose cipher does not authenticate.
+
 **Gaps.**
 
 - A header's fields bound one another: `first_usable_lba` bounds the entry array the same header
@@ -1143,6 +1174,13 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   namespaces or units behind one controller) denies it, skipped and logged, and the boot goes on. A
   statement signed earlier at a security version the machine still admits verifies, and names what
   it named ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
+- The storage statement has no index, so its removal is not detected. Deleting or corrupting it
+  takes from other disks the roles it gave them, and every role then resolves on the boot disk. It
+  would also lift a restriction the statement puts on the boot disk's own data partition, which then
+  mounts by its type GUID, read-write with every right: `ro` on a unit and `rights=` on a mount
+  (design intent; not yet implemented, [#1958](https://github.com/kottlerg/seraph/issues/1958);
+  [storage.md](storage.md) § Mount Policy). [#2895](https://github.com/kottlerg/seraph/issues/2895)
+  decides what a missing or refused statement does.
 - Two disks at the boot controller's location that both carry the boot ESP (two namespaces or
   units behind one controller), or, with a controller that reports no PCI location, a copy of the
   boot disk anywhere, leave no boot disk, and the boot halts: a driver of such a controller

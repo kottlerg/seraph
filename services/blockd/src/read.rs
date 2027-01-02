@@ -662,7 +662,7 @@ fn unregister_scratch(id: DiskId, calls: &BlockCalls, region: u64, liveness: u64
 /// the scratch page through its region cap `region` (`BLK_READ_REGION`), and
 /// copy it from there into `buf`. The device may write the region at any time
 /// during the registration, so blockd parses only this copy (single fetch,
-/// docs/storage.md § fs ↔ block IPC Contract). The driver answers
+/// docs/storage.md § The Block Contract). The driver answers
 /// `REGION_PENDING` while a system sleep holds the disk.
 fn read_block_sector(
     calls: &BlockCalls,

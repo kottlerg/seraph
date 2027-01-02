@@ -150,10 +150,16 @@ no credit; it serves nothing. See [`services/entropyd/README.md`](../services/en
 Isolated userspace processes. Access hardware only through capabilities
 granted by devmgr; see [device-management.md](device-management.md).
 
+**blockd**
+The block layer. Registers the block devices, holds their whole-disk capabilities and parses their
+partition tables; transfers bypass it. See
+[`services/blockd/README.md`](../services/blockd/README.md) and [storage.md](storage.md)
+§ Block Layer.
+
 **vfsd**
 Unified filesystem namespace over separate fs driver processes. The
 system-scope composition (cap-delegation chain, GPT role-GUID
-discovery, mount lifecycle) is specified in [storage.md](storage.md).
+discovery, storage units, mount lifecycle and policy) is specified in [storage.md](storage.md).
 
 **fs drivers**
 Separate binaries under `services/fs/` (currently FAT only), launched by

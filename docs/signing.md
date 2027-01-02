@@ -1404,7 +1404,7 @@ and acts on it with authority. Each is signed, and verified by its consumer befo
 | `/system/config/init/log-levels.conf`, the log-level configuration | init, from its boot module | configuration, verified by the bootloader (below) |
 | `/system/config/boot/policy.conf`, the boot-time policy | devmgr, from its boot module | configuration or boot-configuration, verified by the bootloader (below) |
 | `/system/services/drivers/index` and, in a services-layer image or a test image, `/system/tests/drivers/index`, the drivers directories' indexes | devmgr | configuration, as a directory index (below); each driver image it names is signed in the driver role |
-| `/system/config/vfsd/storage.conf`, the storage statement | vfsd, through procmgr's verified read | configuration, under its install path; no index, since its removal withdraws the roles it gives and grants none ([storage.md](storage.md) § GPT Role-GUID Discovery) |
+| `/system/config/vfsd/storage.conf`, the storage statement | vfsd, through procmgr's verified read | configuration, under its install path; no index, since its removal withdraws the roles it gives and grants none ([storage.md](storage.md) § GPT Role-GUID Discovery); the restrictions a later form of it adds, which its removal would lift, are design intent ([#1958](https://github.com/kottlerg/seraph/issues/1958); [threat-model.md](threat-model.md) § Disk Images, Gaps) |
 | Image profiles, image grants, image policy (`/system/config/sessiond/policy.conf`), its grants ceiling (`/system/config/sessiond/machine.grants`) and the image's spaces (`/system/config/sessiond/spaces.conf`) | sessiond, through procmgr's verified read; each session's view service reads its profile's image grants again, at the digest sessiond accepted, and, beside the statement's machine grants, the grants ceiling, at the digest sessiond accepted | configuration; the profiles and grants with their directories' indexes, image policy, its grants ceiling and the spaces file alone, since their removal binds no profile and lets a machine grant give no ask, and the spaces file's removal takes the image's spaces away and gives no one their storage, a space's owner being keyed by its origin and root |
 | The image set, `/system/config/apps.set` | The view service, through procmgr's verified read | configuration, under its install path (§ Seals and Sets) |
 | The provisioning statement under `/data/machine/config/` | sessiond's configuration reader, the view service for the machine set, and procmgr for its index and trust files | machine-configuration, through the verified-index handle (§ Scopes); svctest's `procmgr_trust` phase opens the test statement a test image carries, and its `machine_config` phase has sessiond's reader read it |
@@ -1791,6 +1791,7 @@ for self-hosted builds is [#1072](https://github.com/kottlerg/seraph/issues/1072
 ## Summarized By
 
 [core/boot/README.md](../core/boot/README.md), [Application Model](application-model.md),
-[Boot Media](boot-media.md), [System Bootstrap](bootstrap.md), [Threat Model](threat-model.md),
+[Boot Media](boot-media.md), [System Bootstrap](bootstrap.md), [Storage](storage.md),
+[Threat Model](threat-model.md),
 [shared/boot-policy/README.md](../shared/boot-policy/README.md),
 [shared/objsig/README.md](../shared/objsig/README.md)

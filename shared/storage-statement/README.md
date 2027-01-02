@@ -99,4 +99,4 @@ resolves on the boot disk.
 
 ## Summarized By
 
-None
+[Storage](../../docs/storage.md)

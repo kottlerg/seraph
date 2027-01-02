@@ -138,8 +138,8 @@ pub fn dma_refusal(op: devmgr_dma_labels::Op) -> Option<u64>
 /// function's BARs; `None` for `HOTPLUG_REMOVED` and every other event. A
 /// removal job runs for a card that is leaving: it frees the capabilities of
 /// each driver it withdraws, and keeps at most the configuration page of each
-/// function it quiesces, which devmgr keeps once per function for the boot,
-/// so a repeat adds none.
+/// function it quiesces and of the function 0 of a card not read before, which
+/// devmgr keeps once per function for the boot, so a repeat adds none.
 #[must_use]
 pub fn hotplug_refusal(event: u64) -> Option<u64>
 {

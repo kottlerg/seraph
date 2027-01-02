@@ -174,7 +174,8 @@ struct DeviceBuffer
 /// General capability slots the fs keeps free for the caps it takes at run
 /// time beyond the cache's own: block-device replies, the liveness cap
 /// `FS_SESSION` records for each session, the cap of each page a session takes
-/// for its records, and the caps of a page `FS_READ_MEMORY` lends, until
+/// for its records, the caps of a page `FS_READ_MEMORY` lends, those of a
+/// per-session endpoint and of a table's page, until
 /// [`PageCache::fund_run_time_headroom`] next tops the `CSpace` up.
 const RUN_TIME_CSPACE_HEADROOM: usize = 64;
 
@@ -522,20 +523,23 @@ impl PageCache
     /// pages and the device buffers' caps already held).
     /// Called before `FS_SESSION` records a session's liveness cap, before
     /// `FS_OPEN` can record the cap of another page of its session's records,
-    /// and before `FS_READ_MEMORY` records a lent page's cap, which hold slots
-    /// for the session's, the record page's or the lent page's lifetime, so the
-    /// `CSpace` grows with them instead of starving reads. The top-up's pages
+    /// before `FS_READ_MEMORY` records a lent page's cap, before a per-session
+    /// endpoint's caps are kept, and when a table takes a page
+    /// ([`crate::charge::ChargedPages`]), which hold slots for the session's, the
+    /// record page's, the lent page's, the endpoint's or the table page's
+    /// lifetime, so the `CSpace` grows with them instead of starving reads. The top-up's pages
     /// are charged to the store node outside the system reserve
     /// (`crate::charge::fund_cspace`), so the root mount's driver, a reserve
     /// node, grows no `CSpace` from the reserve for its clients. A no-op beyond
     /// reading the `CSpace`'s headroom while it suffices. `true` when the
     /// target is funded, or, when memmgr refuses the top-up, as it does at
-    /// `CRITICAL`, while the slots one request takes are still free
-    /// ([`crate::charge::REQUEST_SLOTS`]); `false` otherwise, which a request
+    /// `CRITICAL`, while `spare` slots are still free: those one request takes
+    /// ([`crate::charge::REQUEST_SLOTS`]), or more where the request is a
+    /// session's ([`crate::charge::SESSION_REQUEST_SLOTS`]); `false` otherwise, which a request
     /// is answered `TOO_MANY_OPEN`: the slots are a bound of the driver that
     /// other clients' sessions and opens hold, however their growth would be
     /// funded.
-    pub fn fund_run_time_headroom(&self, cspace: u64) -> bool
+    pub fn fund_run_time_headroom(&self, cspace: u64, spare: u64) -> bool
     {
         // At most the ceiling holds a page. The sum is a count of capability
         // slots, which past `usize` no CSpace holds: the saturated request
@@ -544,7 +548,7 @@ impl PageCache
         let slots = without_page.saturating_add(RUN_TIME_CSPACE_HEADROOM);
         let slots = u64::try_from(slots).unwrap_or(u64::MAX);
         crate::charge::fund_cspace(cspace, slots, self.charge_node)
-            || crate::charge::general_headroom(cspace) >= crate::charge::REQUEST_SLOTS
+            || crate::charge::general_headroom(cspace) >= spare
     }
 
     /// The slots that can hold a page: the provisioned prefix of `slots`.

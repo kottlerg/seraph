@@ -1039,8 +1039,11 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   follows the disk; `is_data_cluster` bounds every cluster number read from disk to the data
   region. fatfs bounds a directory's chain walk to the clusters the specification's 65536 entries
   fill (`fat_parse::dir_chain_limit`), and a file's to the clusters before the offset it reads, so
-  a cyclic chain ends after a bounded number of sector scans (`services/fs/fat/src/dir.rs`,
-  `read_file_data` in `services/fs/fat/src/fat.rs`).
+  a cyclic chain ends after a bounded number of sector scans (`ChainWalk` in
+  `services/fs/fat/fat-parse/src/dir_walk.rs`, `read_file_data` in
+  `services/fs/fat/src/fat.rs`). The hints of the `FSInfo` sector are taken only from a sector that
+  carries its three signatures, and only where they can be true of the volume (`parse_fsinfo` in
+  `services/fs/fat/fat-parse/src/fsinfo.rs`).
 - A disk's own partition table gives a role on the boot disk alone, the disk at the PCI location
   the bootloader reported that carries the boot ESP it booted (`find_boot_disk` in
   `services/vfsd/gpt/src/lib.rs`). Another disk takes a role only where the storage statement,
@@ -1051,23 +1054,28 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   not name, nor takes or denies a named role, nor makes the root lookup a tie
   ([storage.md](storage.md) § GPT Role-GUID Discovery). The statement is decoded by a
   pure crate, `shared/storage-statement`, which refuses the whole file on any error.
-- The inputs of a filesystem driver that can serve the root follow the four rules of a fatal
-  service ([supervision.md](supervision.md) § Filesystem Drivers That Can Serve the Root), against
-  this attacker, its clients (§ IPC Handlers) and the block driver. fatfs is the one such driver,
-  and meets them in the code named here; the gaps below list where it does not.
-  (1) Decoders: of its volume, `services/fs/fat/fat-parse`, as above; of its requests, the gate over
+- The inputs of a filesystem driver that can serve the root follow the four rules of a fatal service
+  ([supervision.md](supervision.md) § Filesystem Drivers That Can Serve the Root), against this
+  attacker, its clients (§ IPC Handlers) and the block driver. fatfs is the one such driver, and
+  meets them in the code named here; the gaps below list where it does not. (1) Decoders: of its
+  volume, `services/fs/fat/fat-parse`, as above; of its requests, the gate over
   `namespace_protocol::driver::TABLE` and the decoders beside it
   (`shared/namespace-protocol/src/driver.rs`) and `decode_endpoint` in
-  `shared/ipc/src/fs_labels.rs`, whose targets and proofs § IPC Handlers lists.
-  (2) Waits: each log message ends within `LOG_CALL_TIMEOUT_MS` (`shared/log/src/lib.rs`), and fatfs
-  waits on no client: it lends a client a copy of a file's bytes and needs no page back.
-  (3) Per-client resources: the records of a session and its opens, and each page lent, are charged
-  to the client's budget node (`services/fs/session/src/charged.rs`,
-  `services/fs/session/src/sessions.rs`), one open holds at most `PAGES_PER_OPEN` lent pages
-  (`services/fs/session/src/lent.rs`), vfsd has the driver serve at most `MAX_SESSION_ENDPOINTS`
-  per-session endpoints (`services/fs/session/src/endpoints.rs`), and one request ends at most
-  `FIRST_CALLS` of the capabilities clients derived, with one call each
-  (`services/fs/session/src/ends.rs`).
+  `shared/ipc/src/fs_labels.rs`, whose targets and proofs § IPC Handlers lists. (2) Waits: each log
+  message ends within `LOG_CALL_TIMEOUT_MS` (`shared/log/src/lib.rs`), and fatfs waits on no client:
+  it lends a client a copy of a file's bytes and needs no page back. (3) Per-client resources: the
+  records of a session and its opens, and each page lent, are charged to the client's budget node
+  (`services/fs/session/src/charged.rs`, `services/fs/session/src/sessions.rs`), one open holds at
+  most `PAGES_PER_OPEN` lent pages (`services/fs/session/src/lent.rs`), vfsd has the driver serve at
+  most `MAX_SESSION_ENDPOINTS` per-session endpoints (`services/fs/session/src/endpoints.rs`), and
+  one request ends at most `FIRST_CALLS` of the capabilities clients derived, with one call each
+  (`services/fs/session/src/ends.rs`). What fatfs pays itself it counts against the endpoint a
+  client's requests come in on, beneath totals sized by the machine's RAM: its sessions, with the
+  liveness Notification of each, and its capability slots (`services/fs/session/src/tally.rs`, by
+  the rule in `services/fs/session/src/share.rs`), whose counts bound its part of the index of ids
+  (`services/fs/session/src/pool.rs`) and of the reaper's queue too; and the nodes its walks reach
+  (`services/fs/fat/fat-parse/src/node_slab.rs`, `services/fs/fat/src/backend.rs`). [Resource
+  Limits](limits.md) § fs-fat gives the values, and what a session is sure of when many hold some.
   (4) Replies: a transfer's through the reply gate (`ipc::reply::take`) and a region's state through
   `ipc::blk_region::state`, both called in `services/fs/fat/src/cache.rs`, and logd's answer to a
   log message through `StreamAnswer::take` (`shared/ipc/src/stream_labels.rs`).
@@ -1089,14 +1097,20 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   `shared/storage-statement/src/lib.rs` proves the line parser, the GUID, path and disk forms and
   the conflict check. `kani-fuzz.yml` runs the target and the proofs on each push to `master`.
 - `fat` (`xtask/fuzz/targets/src/bin/fat.rs`) drives `fatfs_parse::property::fat_holds` over a
-  sector read as sector 0, as a FAT sector and as a directory sector, from the seeds in
-  `services/fs/fat/fat-parse/fuzz/fat/seeds/`: the BPB decode and the place of each data cluster,
-  the FAT entry read and write, the short entries, the long-name runs and their encoding, the
-  removal and free-run scans, and the numeric tails. The `proofs` module of
-  `services/fs/fat/fat-parse/src/lib.rs` proves the BPB decode, the cluster places, the FAT entries,
-  the short entries and their match over every input, and, by induction, the long-name run, its
-  UTF-8 assembly and the two slot scans. `kani-fuzz.yml` runs the target and the proofs on each push
-  to `master`.
+  sector read as sector 0, as an `FSInfo` sector, as a FAT sector and as a directory sector, from
+  the seeds in `services/fs/fat/fat-parse/fuzz/fat/seeds/`: the BPB decode and the place of each
+  data cluster, the `FSInfo` hints read and written, the FAT entry read and write and its reading as
+  a chain's link, the short entries and the short names an insert reads, the long-name runs and
+  their encoding, the removal and free-run scans, and the numeric tails.
+- `fat-volume` (`xtask/fuzz/targets/src/bin/fat-volume.rs`) drives
+  `fatfs_parse::property::volume_holds` over a whole small volume, from the seeds in
+  `services/fs/fat/fat-parse/fuzz/fat-volume/seeds/`, a cyclic chain and a link outside the data
+  region among them: each read-only directory walk answers what the directory holds, or the fault
+  that ends it, within a bounded number of reads.
+- The `proofs` module of `services/fs/fat/fat-parse/src/lib.rs` proves the BPB decode, the cluster
+  places, the `FSInfo` hints, the FAT entries, the short entries and their match over every input,
+  and, by induction, a directory's chain, the long-name run, its UTF-8 assembly and the two slot
+  scans. `kani-fuzz.yml` runs both targets and the proofs on each push to `master`.
 
 **Gaps.**
 
@@ -1120,33 +1134,14 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   defines a finer location fact first. Where the bootloader's PCI segment and devmgr's differ (a
   Device-Tree-only platform with several ECAM host bridges and no `linux,pci-domain`), no disk is
   at the location and the boot halts the same way.
-- No target drives fatfs's own logic over a corrupt volume (its cache, allocation, chain walks and
-  write paths): the targets drive the parser crates only.
-- fatfs does not meet rule 1 for these decoders of its volume, which carry no property, fuzz target
-  or proof: the FSInfo sector's signatures and hints (`load_fsinfo` in
-  `services/fs/fat/src/alloc.rs`); the judgement of each link of a file's or a directory's chain
-  (`next_link` in `services/fs/fat/fat-parse/src/dir_walk.rs`); the directory walk, its bound, and
-  the scans of each sector that decide a lookup and a listing (`walk`, `find_entry` and
-  `entry_at_index` in the same file); and what `services/fs/fat/src/dir.rs` reads of a directory
-  itself: the walk an insert makes for free slots, with a bound of its own (`find_free_slot_run`),
-  the short names it chooses a numeric tail by (`for_each_short_name`), whether a directory to be
-  removed is empty (`directory_is_empty`), and a slot's deleted marker on the device
-  (`device_slot_state`) ([#2882](https://github.com/kottlerg/seraph/issues/2882)).
+- No target drives fatfs's own logic over a corrupt volume (its cache, allocation, file-chain walks
+  and write paths): the targets drive the parser crates only.
 - fatfs does not meet rule 2 for the block driver. Every block request is a call with no timeout
   (`block_call` in `services/fs/fat/src/cache.rs`), made while the driver serves no other request of
   its mount, and the wait for a region at the mount has no bound while the block driver answers that
   it is pending (`region_ready` in the same file). A block driver that receives a request and never
   answers stops the mount, for the root every later read of it
   ([#2880](https://github.com/kottlerg/seraph/issues/2880)).
-- fatfs does not meet rule 3 for what it pays itself. The capability slots of sessions, opens and
-  lent pages come from one supply all clients share, past which every client is refused
-  `TOO_MANY_OPEN`; each session's liveness Notification is retyped from the driver's own memory
-  (`services/fs/session/src/request.rs`); the index of session and open ids
-  (`services/fs/session/src/pool.rs`) and the reaper's queue (`services/fs/session/src/ends.rs`)
-  grow with every client's sessions, opens and lent pages, on the driver's sub-node and its heap;
-  and the node table keeps a node for each entry any client reached, 2^24 - 1 in all
-  (`services/fs/fat/src/backend.rs`). None has a count against the client beneath a total
-  ([#2881](https://github.com/kottlerg/seraph/issues/2881)).
 - fatfs does not meet rule 4 for two replies of the block driver, which it reads outside the reply
   gate: the geometry's, whose word count it does not check (`query_geometry` in
   `services/fs/fat/src/main.rs`), and a region registration's (`register_buffer` in

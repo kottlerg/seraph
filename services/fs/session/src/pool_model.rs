@@ -127,6 +127,7 @@ struct ModelSession
     link: Link,
     charge: u64,
     liveness: u64,
+    endpoint: u64,
     /// Every page the session holds, its first included.
     pages: BTreeSet<u32>,
     /// The page it keeps beside them.
@@ -192,8 +193,8 @@ struct Run
     id_end: u64,
     /// Pages the caller holds and may give.
     free: Vec<u32>,
-    /// The words each page in a session was given with.
-    frames: BTreeMap<u32, [u64; 2]>,
+    /// Each page in a session, as it was given.
+    frames: BTreeMap<u32, Frame>,
     /// Whether the index source is held at the first table's pages, so
     /// that every doubling is refused.
     freeze_index: bool,
@@ -357,7 +358,15 @@ impl Run
         let s = nth_mut(&mut self.sessions, si);
         assert_eq!(self.pool.add_page(s.link, page, frame), Ok(()));
         s.pages.insert(page);
-        self.frames.insert(page, frame);
+        let tag = s.endpoint;
+        self.frames.insert(
+            page,
+            Frame {
+                page,
+                words: frame,
+                tag,
+            },
+        );
         self.added += 1;
     }
 
@@ -365,7 +374,7 @@ impl Run
     /// then garbage over it before it is given again.
     fn recycle(&mut self, frame: Frame)
     {
-        assert_eq!(self.frames.remove(&frame.page), Some(frame.words));
+        assert_eq!(self.frames.remove(&frame.page), Some(frame));
         self.pool.store_mut().scribble(frame.page);
         self.free.push(frame.page);
     }
@@ -412,8 +421,18 @@ impl Run
                 assert!(self.next_id < self.id_end, "a session past the id counter");
                 assert_eq!(Some(link), Link::new(page, 1));
                 assert_eq!(self.pool.id_of(link), self.next_id);
-                self.frames.insert(page, frame);
+                let endpoint = !charge;
+                self.pool.set_endpoint(link, endpoint);
+                self.frames.insert(
+                    page,
+                    Frame {
+                        page,
+                        words: frame,
+                        tag: endpoint,
+                    },
+                );
                 self.sessions.push(ModelSession {
+                    endpoint,
                     id: self.next_id,
                     link,
                     charge,
@@ -461,6 +480,7 @@ impl Run
             frame: Frame {
                 page: 2,
                 words: [3, 4],
+                tag: 0,
             },
         };
         if let Some(si) = self.rng.index(self.sessions.len())
@@ -562,11 +582,15 @@ impl Run
         {
             return;
         };
+        let cookie = self.rng.below(COOKIES);
+        let no = u32::try_from(self.rng.below(u64::from(MAX_PAGES))).unwrap();
+        let words = [self.rng.next(), self.rng.next()];
         let page = HeldPage {
-            cookie: self.rng.below(COOKIES),
+            cookie,
             frame: Frame {
-                page: u32::try_from(self.rng.below(u64::from(MAX_PAGES))).unwrap(),
-                words: [self.rng.next(), self.rng.next()],
+                page: no,
+                words,
+                tag: words[0] ^ words[1],
             },
         };
         let limit = 1 + self.rng.below(MAX_LIMIT);
@@ -664,14 +688,18 @@ impl Run
         {
             return;
         };
-        let frame = Frame { page, words };
+        let frame = Frame {
+            page,
+            words,
+            tag: self.pool.endpoint_of(nth(&self.sessions, si).link),
+        };
         let s = nth_mut(&mut self.sessions, si);
         let kept = self.pool.keep(s.link, frame);
         assert_eq!(kept, s.kept.is_none());
         if kept
         {
             s.kept = Some(frame);
-            self.frames.insert(page, words);
+            self.frames.insert(page, frame);
         }
         else
         {
@@ -778,6 +806,7 @@ impl Run
                 liveness_cap: s.liveness,
                 opens: u64::try_from(gone.len()).unwrap(),
                 pages: u64::try_from(s.pages.len()).unwrap(),
+                endpoint: s.endpoint,
             })
         );
         let gone_held: Vec<_> = gone.iter().flat_map(|o| o.held.iter().copied()).collect();
@@ -820,6 +849,7 @@ impl Run
                     liveness_cap: s.liveness,
                     opens: u64::try_from(opens).unwrap(),
                     pages: u64::try_from(s.pages.len()).unwrap(),
+                    endpoint: s.endpoint,
                 }
             );
             let mut want: Vec<Link> = self

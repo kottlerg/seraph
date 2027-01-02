@@ -56,6 +56,7 @@ use fs_session::charged::{Held, PageWindow};
 use fs_session::ends::Ends;
 use fs_session::sessions::Sessions;
 use fs_session::sweep::{SweepMark, SweepSchedule};
+use fs_session::tally::{Limits, Tally};
 use ipc::IpcMessage;
 use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
@@ -94,6 +95,28 @@ pub(crate) fn session_window_pages(jobs: u64) -> Result<u64, u64>
             Err(ipc::viewd_errors::IO_ERROR)
         }
     }
+}
+
+/// The tag the sessions on the tmpfs endpoint are counted under.
+const TMPFS_TAG: u64 = 1;
+
+/// The tag the sessions on the apps endpoint are counted under.
+pub(crate) const APPS_TAG: u64 = 2;
+
+/// What the sessions on each of viewd's two tree endpoints hold, none yet, each
+/// endpoint with a window of `window` pages: slots for four windows and a session
+/// for each page of one, divided between the endpoints, so one alone holds at
+/// most a window of slots and a quarter as many sessions, and a program that
+/// takes all it may of one tree keeps no program from the other. viewd's
+/// requests name no job, so a tree's clients have one bound together. `None`
+/// when the heap cannot hold the counts.
+pub(crate) fn session_tally(window: u64) -> Option<Tally>
+{
+    let limits = Limits {
+        sessions: window,
+        slots: window.saturating_mul(4),
+    };
+    Tally::new(limits, 2)
 }
 
 /// The table of an endpoint's sessions, none yet: their pages and the pages
@@ -605,7 +628,7 @@ struct Request<'a, 'm>
 
 impl fs_session::Driver for Tmpfs
 {
-    fn fund_headroom(&self) -> bool
+    fn fund_headroom(&self, _endpoint: u64) -> bool
     {
         pages::hold_headroom()
     }

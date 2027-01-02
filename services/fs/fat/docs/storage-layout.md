@@ -66,36 +66,38 @@ each mutation in [crash-safety.md](crash-safety.md).
   `FS_MOUNT` registers both buffers as regions on the block cap (`BLK_REGISTER_REGION`, access
   `REGION_DEVICE_READS_WRITES`, after the geometry query and before the first read; a retried mount
   registers once) and waits until the block driver signals each mapped for the device, and a refused
-  one fails the mount: with `LIMIT` when the device's region
-  bound refused it (`REGION_LIMIT`), else with `IO_ERROR`. Every read lands in a registered buffer
-  and is copied out once, into its slot or the caller's buffer; no cache slot's page is lent to the
-  device. A file write gathers its sectors into runs (`fat_parse::file_write`): sectors that follow
-  each other on the device, across clusters at consecutive numbers, up to a page of them, each run
-  written with one `BLK_WRITE_REGION` (`PageCache::write_run`) from the scratch page, so a 4 KiB
-  write over a contiguous region is one block request where it was one per sector. Every other write
-  (a FAT sector, a directory slot, FSInfo) is a run of one sector. A sector is one logical block of
-  the device, whose size `FS_MOUNT` reads with `BLK_GET_GEOMETRY` before the BPB, with the
-  partition's length, past which the BPB may declare no sector and the cache reads none; a page
-  holds `PAGE_SIZE` over it. A slot takes its page from memmgr when a miss finds no slot that holds
-  a page and no sector run, and the cache evicts only once every slot holds a page or memmgr refuses
-  one, so an idle mount pays only for the pages it fills. When memmgr's memory-pressure level turns
-  `Low` or `Critical`, a pressure thread, which waits on the runtime's pressure Notification, wakes
-  the service loop with an unbadged call on the service endpoint, and the next dispatching thread
-  gives memmgr back every page no reference holds but the `RELEASE_KEEP` (4) most recently used,
-  which a miss evicts when memmgr refuses a page, as at `Critical`, and the page each session keeps
-  for its next read (below); the slots take pages again on demand. Cache init funds the fs's own
-  `CSpace` with general headroom for every slot page, the two device buffers' caps
-  (`DEVICE_BUFFER_CAPS`, 6: each buffer's Memory cap, region cap and liveness cap), and 64 more
-  (`std::os::seraph::fund_cspace_slot_budget`), so growing the cache never meets an exhausted
-  `CSpace`; a failed funding fails cache init. Before it takes a page for an open's record or
-  records a session's caps, each `FS_OPEN` and each `FS_SESSION` tops the `CSpace` up so the same
-  funding stays free, less the slot pages and the device buffers' caps the cache already holds, so
-  the sessions' caps grow it rather than starve reads, and each `FS_READ_MEMORY` does before it
-  takes the page it lends. The init funding is charged to the driver's own node and every top-up to
-  its store node (below); a request whose top-up memmgr refuses is served while the slots one
-  request takes are free, and refused `TOO_MANY_OPEN` once they are not. Write-through: a write puts
-  its bytes in the cached page before the on-disk write, and every sector of the run is put back
-  when the write fails. `reload_sector` reads one sector from the device past the cache and
+  one fails the mount: with `LIMIT` when the device's region bound refused it (`REGION_LIMIT`), else
+  with `IO_ERROR`. Every read lands in a registered buffer and is copied out once, into its slot or
+  the caller's buffer; no cache slot's page is lent to the device. A file write gathers its sectors
+  into runs (`fat_parse::file_write`): sectors that follow each other on the device, across clusters
+  at consecutive numbers, up to a page of them, each run written with one `BLK_WRITE_REGION`
+  (`PageCache::write_run`) from the scratch page, so a 4 KiB write over a contiguous region is one
+  block request where it was one per sector. Every other write (a FAT sector, a directory slot,
+  FSInfo) is a run of one sector. A sector is one logical block of the device, whose size `FS_MOUNT`
+  reads with `BLK_GET_GEOMETRY` before the BPB, with the partition's length, past which the BPB may
+  declare no sector and the cache reads none; a page holds `PAGE_SIZE` over it. A slot takes its
+  page from memmgr when a miss finds no slot that holds a page and no sector run, and the cache
+  evicts only once every slot holds a page or memmgr refuses one, so an idle mount pays only for the
+  pages it fills. When memmgr's memory-pressure level turns `Low` or `Critical`, a pressure thread,
+  which waits on the runtime's pressure Notification, wakes the service loop with an unbadged call
+  on the service endpoint, and the next dispatching thread gives memmgr back every page no reference
+  holds but the `RELEASE_KEEP` (4) most recently used, which a miss evicts when memmgr refuses a
+  page, as at `Critical`, and the page each session keeps for its next read (below); the slots take
+  pages again on demand. Cache init funds the fs's own `CSpace` with general headroom for every slot
+  page, the two device buffers' caps (`DEVICE_BUFFER_CAPS`, 6: each buffer's Memory cap, region cap
+  and liveness cap), and 64 more (`std::os::seraph::fund_cspace_slot_budget`), so growing the cache
+  never meets an exhausted `CSpace`; a failed funding fails cache init. Before it takes a page for
+  an open's record or records a session's caps, each `FS_OPEN` and each `FS_SESSION` tops the
+  `CSpace` up so the same funding stays free, less the slot pages and the device buffers' caps the
+  cache already holds, so the sessions' caps grow it rather than starve reads, and each
+  `FS_READ_MEMORY` does before it takes the page it lends. A per-session endpoint's add does before
+  it keeps the endpoint's two caps, and so does each page a table of the store node takes (below),
+  for its grant's slot. The init funding is charged to the driver's own node and every top-up to its
+  store node (below); a request on the service endpoint whose top-up memmgr refuses is served while
+  the slots one request takes are free, one on a per-session endpoint while `SESSION_REQUEST_SLOTS`
+  are (Store node, below), and each is refused `TOO_MANY_OPEN` once they are not. Write-through: a
+  write puts its bytes in the cached page before the on-disk write, and every sector of the run is
+  put back when the write fails. `reload_sector` reads one sector from the device past the cache and
   refreshes the cached copy; a failed `FS_REMOVE` or `FS_RENAME` whose 8.3 slot write failed uses it
   to learn whether that slot was deleted. No capability to a cache page leaves the driver, since a
   page holds sectors as the disk lays them out: another file's, a directory's, or what a freed file
@@ -112,36 +114,54 @@ each mutation in [crash-safety.md](crash-safety.md).
   none draws on the system reserve: at `CRITICAL` memmgr refuses them, and then a miss evicts, a
   walk, create or rename that needs a new page of the node table fails (`OutOfResources`,
   `OUT_OF_MEMORY`), a refused index page lengthens the index's chains, and a session, an open or a
-  lent page is served while the `CSpace` still has the slots one request takes (`REQUEST_SLOTS`, 8)
-  and refused `TOO_MANY_OPEN` once it has not, as is the first session, whose index's first page is
-  refused. A max met on the driver's own node refuses these pages as `CRITICAL` does. What is
-  charged here is answered, on the requests a read makes (`FS_SESSION`, `FS_OPEN`,
-  `FS_READ_MEMORY`), as a bound of the driver (`TOO_MANY_OPEN`) or a cache with no page
-  (`IO_ERROR`), never `OUT_OF_MEMORY`, so a reserve service's read never sees `OUT_OF_MEMORY` from
-  outside the reserve; a change that charges a read's memory here keeps that. A driver refused its
-  store node exits at start
+  lent page is served on the service endpoint while the `CSpace` still has the slots one request
+  takes (`REQUEST_SLOTS`, 8), and on a per-session endpoint, as the add of one, while it has those
+  and the slots a service's restart reads its binary with (`SESSION_REQUEST_SLOTS`, 36), and refused
+  `TOO_MANY_OPEN` once it has not, as is the first session, whose index's first page is refused. A
+  max met on the driver's own node refuses these pages as `CRITICAL` does. What is charged here is
+  answered, on the requests a read makes (`FS_SESSION`, `FS_OPEN`, `FS_READ_MEMORY`), as a bound of
+  the driver (`TOO_MANY_OPEN`) or a cache with no page (`IO_ERROR`), never `OUT_OF_MEMORY`, so a
+  reserve service's read never sees `OUT_OF_MEMORY` from outside the reserve; a change that charges
+  a read's memory here keeps that. A driver refused its store node exits at start
   ([services/memmgr/docs/memory-pool.md](../../../memmgr/docs/memory-pool.md) § Distribution policy,
   **System reserve** and **Server-side charges**).
 * **NodeTable** (`src/backend.rs`): dedupes by on-disk slot
-  `(sector_lba, offset_in_sector)`; two distinct on-disk entries
-  always allocate distinct `NodeId`s, even when both are empty files
-  at cluster 0. The table is a `fat_parse::node_slab::NodeSlab` in pages of the store node.
-  It finds a slot's node through an ordered index of one page a node
-  (`fat_parse::key_index::KeyIndex`): whoever wrote the disk chooses every slot, and a lookup
-  costs the same whichever slots the table holds: one page searched below 510 nodes, and at most
-  three however many there are. Nothing in it is random, so a walk costs the same in every boot.
-  A `NodeId` packs a 24-bit index and a 16-bit generation, and every holder
-  of an entry shares its one node. `FS_CLOSE` frees an open, never a
-  node; `FS_REMOVE` and `FS_RENAME` free the unlinked slot's node, and
-  every open of it with it. A freed index is reused under the next
-  generation and retired when the generation would wrap, so a stale cap
-  names no node. A node stays while its entry exists: nothing frees it but
-  the removal or rename of that entry, and no memory pressure gives its
-  page back. Every operation that puts a file at a path makes its node
-  there, `FS_CREATE` and an open that creates before they write the entry
-  and `FS_RENAME` before it inserts the destination's, so the walk of a
-  path walked, created or renamed into place since the mount takes no page,
-  and only the walk of an entry nothing has reached does.
+  `(sector_lba, offset_in_sector)`; two distinct on-disk entries always
+  allocate distinct `NodeId`s, even when both are empty files at cluster
+  0. The table is a `fat_parse::node_slab::NodeSlab` in pages of the
+  store node. It finds a slot's node through an ordered index of one
+  page a node (`fat_parse::key_index::KeyIndex`): whoever wrote the disk
+  chooses every slot, and a lookup costs the same whichever slots the
+  table holds: one page searched below 510 nodes, and at most three
+  however many there are. Nothing in it is random, so a walk costs the
+  same in every boot. A `NodeId` packs a 24-bit index and a 16-bit
+  generation, and every holder of an entry shares its one node.
+  `FS_CLOSE` frees an open, never a node; `FS_REMOVE` and `FS_RENAME`
+  free the unlinked slot's node, and every open of it with it. A freed
+  index is reused under the next generation and retired when the
+  generation would wrap, so a stale cap names no node. Each request
+  holds the nodes it reaches or makes for the endpoint it came in on,
+  once however often it reaches them, and a node goes when its entry is
+  removed or renamed or when the last endpoint that holds it has ended;
+  no memory pressure gives its page back. The service endpoint ends only
+  with the driver, so a node reached there stays while its entry exists.
+  Every operation that puts a file at a path makes its node there,
+  `FS_CREATE` and an open that creates before they write the entry and
+  `FS_RENAME` before it inserts the destination's, so a walk on the
+  service endpoint of a path that was walked, created or renamed into
+  place there takes no page. The walk of a path no live endpoint has
+  reached can take one, and so can a per-session endpoint's first walk
+  of any path, for its holds. The per-session endpoints' holds have a
+  bound of their own, half of the table's, divided by
+  `fs_session::share::admits`
+  ([services/fs/session/README.md](../../session/README.md) § Bounds on
+  a client), so what one session walks keeps no other client from a
+  walk, and the service endpoint can always have the other half
+  ([docs/limits.md](../../../../docs/limits.md) § fs-fat). The holds of
+  an ended endpoint are dropped `DRAIN_BATCH` (1024) at a time between
+  requests, and its tag serves no new endpoint until they are gone. A
+  walk past a bound fails with `OutOfResources`, and a create or rename
+  with `TOO_MANY_OPEN` before it writes.
 * **Sessions and opens** (`services/fs/session/`, and `src/file.rs` for the driver's part): every
   `FS_OPEN` is made in a session, and the records of each session and of the opens made in it live
   in pages charged to the node of the session's charge-only handle, in a

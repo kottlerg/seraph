@@ -324,20 +324,20 @@ wait is one state machine, `svcmgr_defs::memory_wait` (host-tested over every tr
 | retry | any other failure | down |
 
 - **A walk refused for memory.** The root filesystem's driver is a reserve node, but it charges the
-  nodes of its node table to a sub-node of its own outside the reserve
-  ([memmgr Memory Pool](../../memmgr/docs/memory-pool.md) § Distribution policy, **System
-  reserve**), so at `CRITICAL` it refuses the walk of a path no walk, create or rename has reached
-  since the mount (`walk error=out-of-memory`). That refusal does not show the reserve spent, so
-  every service waits on it, a reserve service included, as a service outside the reserve waits on
-  procmgr's `OUT_OF_MEMORY`; procmgr's `OUT_OF_MEMORY` for a reserve service's account still puts
-  it down, since only a spent reserve refuses that account, and so does svcmgr's headroom or end
-  queue refused ([README.md](../README.md) § CSpace headroom), svcmgr's own account being in the
-  reserve. A restart's walk is warm: the service's first start walked its binary, and the driver
-  keeps an entry's node while the entry exists and makes it for every file it puts at a path. oomd's
-  restart, the one that ends an episode, therefore takes nothing outside the reserve, and the wait
-  on a refused walk covers a path the first start did not reach, as a service's first start at
-  `CRITICAL` may meet ([docs/supervision.md](../../../docs/supervision.md) § Core Set and System
-  Death).
+  nodes of its node table to a sub-node of its own outside the reserve ([memmgr Memory
+  Pool](../../memmgr/docs/memory-pool.md) § Distribution policy, **System reserve**), so at
+  `CRITICAL` it refuses the walk of a path no live endpoint has reached by a walk, create or rename
+  when that needs a new page (`walk error=out-of-memory`). That refusal does not show the reserve
+  spent, so every service waits on it, a reserve service included, as a service outside the reserve
+  waits on procmgr's `OUT_OF_MEMORY`; procmgr's `OUT_OF_MEMORY` for a reserve service's account
+  still puts it down, since only a spent reserve refuses that account, and so does svcmgr's headroom
+  or end queue refused ([README.md](../README.md) § CSpace headroom), svcmgr's own account being in
+  the reserve. A restart's walk is warm: the service's first start walked its binary on the driver's
+  service endpoint, which keeps the node of an entry it reached while the entry exists, one it
+  created or renamed into place included. oomd's restart, the one that ends an episode, therefore
+  takes nothing outside the reserve, and the wait on a refused walk covers a path the first start
+  did not reach, as a service's first start at `CRITICAL` may meet
+  ([docs/supervision.md](../../../docs/supervision.md) § Core Set and System Death).
 - **Waiting.** The entry is inactive, holds no instance, and records the death's exit reason and
   its timed retries (`ServiceEntry::memory_wait`); `handle_death` returns `WaitingForMemory`, on
   which the caller does nothing more, `critical = yes` or not. svcmgr logs `restart of <name>

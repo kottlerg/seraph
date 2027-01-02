@@ -94,6 +94,10 @@
 //!     60 s for its clock before it serves, which passes while that phase holds
 //!     the disks for 65 s. Both need the disks or the console, so neither runs
 //!     inside the hold.
+//! 24. [`block_layer`] after every phase that mounts a partition or has swapd
+//!     take its own ([`unmount`], [`vfsd_caps`], [`vfsd_sessions`], [`swapd`]),
+//!     and after the sleep phases, which swapd serves through: it spends the
+//!     restart budget of the block layer, and none runs after it.
 //!
 //! ### Concurrent group
 //!
@@ -147,6 +151,7 @@ mod app_agents;
 pub mod app_create;
 pub mod app_read;
 pub mod blk_regions;
+pub mod block_layer;
 pub mod bootstrap_rounds;
 pub mod budget;
 pub mod capture_bound;
@@ -406,6 +411,19 @@ fn sessiond_phases(out: &mut Vec<Phase>)
     out.extend_from_slice(session_share::phases());
 }
 
+/// The phases that leave a service without what other phases need of it, in
+/// order, after every phase that needs it.
+fn spending_phases(out: &mut Vec<Phase>)
+{
+    // After every phase that opens a session of the first sessiond instance:
+    // it kills sessiond, whose next instance holds none of their sessions.
+    out.extend_from_slice(session_restart::phases());
+    // After it, since it ends the boot sessions the next instance started.
+    out.extend_from_slice(session_shutdown::phases());
+    // After every phase that mounts: no block layer runs once it ends.
+    out.extend_from_slice(block_layer::phases());
+}
+
 /// The phases after the startup and fixture-check ones, in order.
 fn ordered() -> Vec<Phase>
 {
@@ -517,11 +535,7 @@ fn ordered() -> Vec<Phase>
     vfsd_session_phases(&mut out);
     out.extend_from_slice(unmount::phases());
     out.extend_from_slice(vfsd_caps::phases());
-    // After every phase that opens a session of the first sessiond instance:
-    // it kills sessiond, whose next instance holds none of their sessions.
-    out.extend_from_slice(session_restart::phases());
-    // After it, since it ends the boot sessions the next instance started.
-    out.extend_from_slice(session_shutdown::phases());
+    spending_phases(&mut out);
     out.extend_from_slice(procmgr::init_reap());
     out.extend_from_slice(memmgr::identity());
     out

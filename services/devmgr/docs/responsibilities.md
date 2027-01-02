@@ -332,34 +332,34 @@ responsibilities are:
   that dies is withdrawn (§ Withdrawal), so callers queued on its endpoint return
   (the endpoint's teardown wakes them), and a tombstone holds its ordinal:
   its query replies `devmgr_errors::WITHDRAWN` for the rest of the boot, and
-  the ordinals after it keep their drivers, so vfsd's probe of block
+  the ordinals after it keep their drivers, so blockd's probe of block
   ordinals, which continues past a `WITHDRAWN` reply, skips no live disk.
 
   The serving order follows from where each batch settles. devmgr's main thread is its control
   thread: it enumerates, spawns and settles every batch, and withdraws every driver whose death it
   takes. Five registry worker threads (`REGISTRY_WORKERS`, a concurrency setting that bounds no
   capacity) receive on the registry endpoint once the boot batch has settled, each on its own IPC
-  buffer page ([shared/recv-pool](../../../shared/recv-pool/README.md)); vfsd's block class probes,
-  and every query of the serial and framebuffer drivers, wait in the registry endpoint's queue
-  until then. A request that leaves work for the control thread (`SET_DRIVERS_DIR`'s
-  drivers-directory pass and on-disk settle, and `BIND_DRIVERS`'s pass and settle) posts it as a
-  job and replies; the control thread runs it. A query whose answer names no driver (an ordinal
-  past the class's last served driver, so `NO_DEVICE`) waits while a posted job is not done, and,
-  for at most `WITHDRAWAL_WAIT` in all, while a withdrawal of its own class's driver that a restart
-  may follow is not over (§ Driver Restart). It is then answered, `NO_DEVICE` when the class still
-  has no driver there, and a later start signals the class's watchers. So a query received after
+  buffer page ([shared/recv-pool](../../../shared/recv-pool/README.md)); blockd's block class
+  probes, and every query of the serial and framebuffer drivers, wait in the registry endpoint's
+  queue until then. A request that leaves work for the control thread (`SET_DRIVERS_DIR`'s
+  drivers-directory pass and on-disk settle, and `BIND_DRIVERS`'s pass and settle) posts it as a job
+  and replies; the control thread runs it. A query whose answer names no driver (an ordinal past the
+  class's last served driver, so `NO_DEVICE`) waits while a posted job is not done, and, for at most
+  `WITHDRAWAL_WAIT` in all, while a withdrawal of its own class's driver that a restart may follow
+  is not over (§ Driver Restart). It is then answered, `NO_DEVICE` when the class still has no
+  driver there, and a later start signals the class's watchers. So a query received after
   `SET_DRIVERS_DIR`'s reply sees the on-disk batch's drivers, at most the settle bound plus the
   bound of each withdrawn device's reset (§ Withdrawal) after its pass, with no such withdrawal
   under way. A query whose answer names a driver, live or withdrawn, is answered at once, during a
   settle too: a class's ordinals only grow, so that answer is final. The requests that wait are
   bounded, so they never hold every worker (§ Registry Workers). The workers and the control thread
   share the served drivers under one lock, under which no thread logs or makes an IPC call but the
-  heap's to memmgr, which never calls devmgr, when a table added to under it grows; a reply
-  carrying a SEND derived from a driver's endpoint is sent while the lock is held, so a withdrawal,
-  which takes the driver out under the lock and ends its endpoint after, cannot delete that SEND
-  before the reply. Such a reply would otherwise reach its caller as `IPC_REPLY_TRANSFER_FAILED`
-  with no cap. The hold then spans one `SYS_IPC_REPLY` from the pooled worker, which never blocks,
-  so it adds no unbounded wait to the lock.
+  heap's to memmgr, which never calls devmgr, when a table added to under it grows; a reply carrying
+  a SEND derived from a driver's endpoint is sent while the lock is held, so a withdrawal, which
+  takes the driver out under the lock and ends its endpoint after, cannot delete that SEND before
+  the reply. Such a reply would otherwise reach its caller as `IPC_REPLY_TRANSFER_FAILED` with no
+  cap. The hold then spans one `SYS_IPC_REPLY` from the pooled worker, which never blocks, so it
+  adds no unbounded wait to the lock.
 
   The settle does not deadlock against the log path as long as the drivers' synchronous log calls
   reach a receiver that does not wait on devmgr. During the boot settle, before handover, that
@@ -427,7 +427,7 @@ responsibilities are:
     the class waits on a `WATCH_CLASS` watch. See [docs/device-management.md § Driver binary
     sources](../../../docs/device-management.md#driver-binary-sources).
 - **Expose device registry** — maintain an IPC service that other services
-  query to discover device endpoints after drivers are bound: vfsd resolves
+  query to discover device endpoints after drivers are bound: blockd resolves
   every block device, logd the serial and framebuffer drivers,
   `services/terminal` the framebuffer, input, and serial drivers, timed the
   platform RTC, and netd (design intent; not yet implemented, #30). devmgr
@@ -470,8 +470,8 @@ responsibilities are:
   of a platform device (the serial, framebuffer, and RTC drivers) gets
   `NO_LOCATION`. Like the query, it is refused for the kind to a SEND
   not of the class kind, answers `WITHDRAWN` and `NO_DEVICE` at the same
-  ordinals, waits for a settle as the query does, and logs nothing. vfsd
-  asks it of each disk it holds ([services/vfsd/README.md](../../vfsd/README.md)).
+  ordinals, waits for a settle as the query does, and logs nothing. blockd
+  asks it of each block driver it finds ([services/blockd/README.md](../../blockd/README.md)).
 
   `QUERY_DEVICE_PHASE`, on a client badge that carries `PHASE_QUERY`, answers whether the device
   phase of a system sleep is open, or how long ago the last one ended, and names no device and no
@@ -503,13 +503,14 @@ responsibilities are:
   file configured.
 
   The `block` class's reply is the whole-disk cap carrying `MOUNT_AUTHORITY`, and it reaches only
-  vfsd, through the class SEND init requests for it, and a service whose definition seeds
-  `devmgr.class.block`, which no shipped definition does. The `debug-port` class answers with the
-  debug port: the driver served under that class, which virtio-console declares with an instance
-  limit of 1, so it is bound to the first virtio-console device in PCI order. It serves the serial
-  protocol ([services/drivers/virtio/console/README.md](../../drivers/virtio/console/README.md)), a
-  byte transport apart from the console's UART that a debugger stub owns. Its reply writes the port
-  and opens its receive side, which reads it, so only a service whose definition seeds
+  vfsd, through the class SEND init requests for it, blockd, to which vfsd hands a copy of that
+  SEND, and a service whose definition seeds `devmgr.class.block`, which no shipped definition does.
+  The `debug-port` class answers with the debug port: the driver served under that class, which
+  virtio-console declares with an instance limit of 1, so it is bound to the first virtio-console
+  device in PCI order. It serves the serial protocol
+  ([services/drivers/virtio/console/README.md](../../drivers/virtio/console/README.md)), a byte
+  transport apart from the console's UART that a debugger stub owns. Its reply writes the port and
+  opens its receive side, which reads it, so only a service whose definition seeds
   `devmgr.class.debug-port` reaches it; a further console device is left unbound, and a boot with
   none has no debug port. Each query looks its class up by slot in the class table devmgr interns
   the class names into (`devmgr_firmware::classes::Classes`).
@@ -592,14 +593,13 @@ for a device
 whole pages and devmgr reads no byte past the module's end, then the module's bundle entry
 name, its install path: `BOOT_MODULE_NAME_LEN` (256) bytes, little-endian, NUL-padded, which
 devmgr gives procmgr to verify the module's signature under) carry every boot module outside
-init's bootstrap set (init, procmgr, memmgr, devmgr, vfsd, fatfs, the log-level configuration,
-trust-store),
-untagged: the driver images, any platform description table, and the boot-time policy; a cap-less
-`FRAMEBUFFER_INFO` round carries the framebuffer geometry (a zero base means no framebuffer); and
-the terminal `SVCMGR_BUNDLE` round carries the svcmgr publish cap and the arch shutdown-authority
-cap (a full-rights derivation of init's root `IoPort` on x86-64, an `SbiControl` derivation with the
-Reset and Suspend rights on RISC-V). Init's side of the transfer is summarized in
-[services/init/docs/bootstrap.md § Per-stage authority
+init's bootstrap set (init, procmgr, memmgr, devmgr, vfsd, blockd, fatfs, the log-level
+configuration, trust-store), untagged: the driver images, any platform description table, and the
+boot-time policy; a cap-less `FRAMEBUFFER_INFO` round carries the framebuffer geometry (a zero base
+means no framebuffer); and the terminal `SVCMGR_BUNDLE` round carries the svcmgr publish cap and the
+arch shutdown-authority cap (a full-rights derivation of init's root `IoPort` on x86-64, an
+`SbiControl` derivation with the Reset and Suspend rights on RISC-V). Init's side of the transfer is
+summarized in [services/init/docs/bootstrap.md § Per-stage authority
 transfers](../../init/docs/bootstrap.md#per-stage-authority-transfers). See
 [docs/capability-model.md](../../../docs/capability-model.md) for capability type definitions and
 [docs/device-management.md](../../../docs/device-management.md) for how devmgr uses them.
@@ -969,9 +969,9 @@ parked at its teardown until the release on its token. No boot measures the held
 memmgr's pool, since only a fatal service may hold a child and svctest is none. The order in which
 devmgr deletes its mapping caps at a withdrawal has no boot, for the same reasons. Nor has the
 deletion of a lent cap in a virtio-blk reply that fails: it needs the driver's client to die, or run
-out of slots, mid-request, and no test process can call the driver, since only vfsd and fatfs hold a
-SEND on it (svctest's devmgr phase checks that `QUERY_DEVICE` on a registry SEND of the client kind
-is refused for its kind).
+out of slots, mid-request, and no test process can call the driver, since only vfsd, blockd, fatfs
+and swapd hold a SEND on it (svctest's devmgr phase checks that `QUERY_DEVICE` on a registry SEND of
+the client kind is refused for its kind).
 
 ---
 
@@ -996,7 +996,7 @@ names differs:
 
 | Driver | A client's badge names | A client registers |
 |---|---|---|
-| `virtio-blk` | its rights (`MOUNT_AUTHORITY`); on a partition's SEND, the partition | a partition range, whose badged SEND and grant cap the driver derives (vfsd) |
+| `virtio-blk` | its rights (`MOUNT_AUTHORITY`); on a partition's SEND, the partition | a partition range, whose badged SEND and grant cap the driver derives (blockd, for vfsd) |
 | `virtio-input` | its rights (`READ_AUTHORITY`) | nothing |
 | `virtio-console` | its rights; on the receive side, `READ_AUTHORITY` | the receive notification (`SERIAL_REGISTER_RX_NOTIFY`), on the receive side |
 | `virtio-rng` | its rights (`READ_AUTHORITY`) | nothing |

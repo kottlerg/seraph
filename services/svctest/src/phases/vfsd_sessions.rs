@@ -1512,12 +1512,12 @@ fn driver_sets_phase(caps: &Caps)
     );
 }
 
-/// vfsd's threads that create a filesystem driver, suspended: vfsd begins the
-/// restart of a driver that dies, tears the dead one down, and then waits for
-/// one of them to create the new one, with no bound, so the restart stays
-/// under way until [`HeldStarts::release`]. No other request of vfsd's uses
+/// vfsd's threads that create a filesystem driver or the block layer, suspended:
+/// vfsd begins the restart of one that dies, tears the dead one down, and then
+/// waits for one of them to create the new one, with no bound, so the restart
+/// stays under way until [`HeldStarts::release`]. No other request of vfsd's uses
 /// them but a `MOUNT` (`services/vfsd/src/worker_pool.rs`).
-struct HeldStarts
+pub(super) struct HeldStarts
 {
     /// The threads' caps.
     threads: Vec<u64>,
@@ -1590,7 +1590,7 @@ pub(super) fn vfsd_reapers(authority: u64, phase: &str) -> Vec<u64>
 impl HeldStarts
 {
     /// Find the threads ([`idle_waiters`]) and suspend them.
-    fn hold(authority: u64, phase: &str) -> Self
+    pub(super) fn hold(authority: u64, phase: &str) -> Self
     {
         let (threads, reapers) = idle_waiters(authority, phase);
         for cap in reapers
@@ -1602,7 +1602,7 @@ impl HeldStarts
     }
 
     /// Let the threads run on.
-    fn release(self)
+    pub(super) fn release(self)
     {
         drop(self.suspended);
         for thread in self.threads

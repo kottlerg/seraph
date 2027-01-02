@@ -2,14 +2,13 @@
 # Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
 [package]
-name = "vfsd-gpt"
+name = "vfsd-disks"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
-[dev-dependencies]
-# The wait for a block driver's region (`blk_region::mapped`), which vfsd's
-# reads go through.
+[dependencies]
+# The block layer's protocol and its disk and partition records.
 ipc = { path = "../../../shared/ipc" }
 
 [lints]

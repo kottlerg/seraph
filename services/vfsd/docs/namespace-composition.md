@@ -172,7 +172,7 @@ the mount's driver and to tear it down:
 | `process` | procmgr's process handle for the driver, from the create reply |
 | `instance` | The driver's instance number, one per driver vfsd starts, a restart's included; each session's endpoint to the driver is kept under it (§ Per-session driver endpoints) |
 | `death_queue` | `RECV` on the driver's death queue (below) |
-| `grant` | The grant cap virtio-blk returned on `REGISTER_PARTITION` beside the partition cap the driver holds; vfsd cuts the driver off the partition by retiring the grant (`BLK_RETIRE_PARTITION` on this cap), which ends the partition cap and the block regions the driver registered, and deleting this cap (§ Revocation). A restart replaces it with a new grant's |
+| `grant` | The grant cap virtio-blk returned on `REGISTER_PARTITION`, which blockd sent and handed on beside the partition cap the driver holds; vfsd cuts the driver off the partition by retiring the grant (`BLK_RETIRE_PARTITION` on this cap), which ends the partition cap and the block regions the driver registered, and deleting this cap (§ Revocation). A restart replaces it with a new grant's |
 | `disk` | The index, in vfsd's disk list, of the disk that holds the partition |
 | `length_lba` | The partition's length in blocks; with `first_lba`, the range a restart registers again |
 | `first_lba` | The partition's first LBA on that disk; with `disk`, it names the partition, so a `MOUNT` of a partition a record holds, mounted or being removed, is refused before its driver is spawned and one driver serves a partition |
@@ -299,7 +299,7 @@ remover claimed the mount, or one for a node a later mount reuses, finds nothing
   its class, signalling the watches, before it revokes the driver's endpoint
   ([devmgr hotplug](../../devmgr/docs/hotplug.md#removal) § Removal), and a call on a driver that is
   live but wedged would block the watch thread.
-- **A disk's loss.** A disk found withdrawn is marked removed: its whole-disk cap is deleted and
+- **A disk's loss.** A disk found withdrawn is marked removed:
   its partitions leave every role lookup, while it keeps its index in the disk list, which the
   records of its mounts name. Each mount on it is claimed and unmounted as a forced `UNMOUNT` is
   (§ Unmount): `FS_UNMOUNT` with `UNMOUNT_FORCE`, bounded, then the teardown, whether the driver
@@ -347,7 +347,8 @@ restarted: its driver's death ends vfsd (§ Driver death and device loss).
   disk's loss.
 - **Start.** The restart thread checks that the disk is not removed, cuts off the dead driver's
   grant when the watch thread's cut-off of it failed (§ Revocation), registers the partition's range
-  (`first_lba`, `length_lba`) again through the disk's whole-disk cap, a new grant, and starts a
+  (`first_lba`, `length_lba`) again through blockd, a new grant, waiting up to 60 s
+  (`RESTART_WAIT`) for a blockd when none serves, and starts a
   driver with its partition cap on a new service endpoint,
   with a new death queue, as a runtime `MOUNT` does: from the installed `/system/services/fs/fatfs`,
   through `CREATE_FROM_FILE`, never from the boot module, named `fatfs:` and the mount's path, and
@@ -367,10 +368,10 @@ restarted: its driver's death ends vfsd (§ Driver death and device loss).
   `/data/owners`, stays an empty directory (§ Sealed nodes).
 
 A disk added or inserted again is a new driver at a new ordinal. vfsd mounts none of its
-partitions on its own: each runtime role lookup first queries devmgr for the disks served since
-the last query and holds them, so a `MOUNT` resolves a partition the statement names on the disk
-the statement binds it to, the boot disk or the disk at its PCI location, whenever devmgr serves
-that disk; a disk elsewhere carrying the partition's GUIDs takes nothing
+partitions on its own: each runtime role lookup first has blockd look for the disks served since
+the last one and takes those it holds, so a `MOUNT` resolves a partition the statement names on the
+disk the statement binds it to, the boot disk or the disk at its PCI location, whenever devmgr
+serves that disk; a disk elsewhere carrying the partition's GUIDs takes nothing
 ([`vfs-ipc-interface.md`](vfs-ipc-interface.md#label-10-mount) § Label 10).
 
 ---
@@ -846,21 +847,20 @@ vfsd holds two un-badged endpoints:
   § A held disk) and what an `UNMOUNT` handler blocks on (the driver's `FS_UNMOUNT` and its death,
   each within a bound, and procmgr's `DESTROY_PROCESS`) never calls the service endpoint, and
   neither does the discovery of new disks a `MOUNT` and each `GET_SWAP_PARTITION` run before their
-  role lookup: devmgr's `QUERY_DEVICE` and `QUERY_DEVICE_LOCATION`, the GPT reads of each new disk
-  on its block driver (through a scratch page registered as a region for the disk, whose mapping is
-  waited for within a bound), and the forced unmount of a mount on a new disk found withdrawn, which
-  blocks as an `UNMOUNT` does. A `GET_SWAP_PARTITION` also waits for the discovery lock, held across
-  one discovery, and for the swap lock, which its holder keeps across a hand-out: one
-  `BLK_RETIRE_PARTITION` and one `REGISTER_PARTITION` call to the block driver and one discovery,
-  each call, and each disk's GPT read, within `BLK_ANSWER_TIMEOUT_MS`, beside a wait of
-  `REGION_WAIT` (5 s) for a new disk's region to be mapped. A `PATH_ROOT` waits for filesystem
-  drivers for `FALLTHROUGH_TIMEOUT_MS` in all, the wait for another request that is making the same
-  session's endpoint included (§ Per-session driver endpoints); an `OWNER_ROOT`, which makes
-  directories, for that long at each of its steps; and an `END_SESSION` or a `RESET_SESSIONS` for
-  that long at each driver its sessions reached ([vfs-ipc-interface.md](vfs-ipc-interface.md) §
-  Bounds); a system sleep extends each of these waits for all handlers but one (§ A held disk). None
-  of devmgr, memmgr, the block drivers and the filesystem drivers calls vfsd's service endpoint. A
-  request past the last free handler waits in the endpoint queue.
+  role lookup: blockd's `SETTLE`, `GET_DISK` and `GET_PARTITIONS`, devmgr's `QUERY_DEVICE_LOCATION`,
+  and the forced unmount of a mount on a new disk found withdrawn, which blocks as an `UNMOUNT`
+  does. A `GET_SWAP_PARTITION` also waits for the discovery lock, held across one discovery, and for
+  the swap lock, which its holder keeps across a hand-out: one `BLK_RETIRE_PARTITION` call to the
+  block driver, within `BLK_ANSWER_TIMEOUT_MS`, one discovery, within twice `ANSWER_TIMEOUT_MS` (40
+  s), and one `GRANT_PARTITION` call to blockd, within `GRANT_TIMEOUT_MS` (70 s). A `PATH_ROOT`
+  waits for filesystem drivers for `FALLTHROUGH_TIMEOUT_MS` in all, the wait for another request
+  that is making the same session's endpoint included (§ Per-session driver endpoints); an
+  `OWNER_ROOT`, which makes directories, for that long at each of its steps; and an `END_SESSION` or
+  a `RESET_SESSIONS` for that long at each driver its sessions reached
+  ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Bounds); a system sleep extends each of these
+  waits for all handlers but one (§ A held disk). None of blockd, devmgr, memmgr, the block drivers
+  and the filesystem drivers calls vfsd's service endpoint. A request past the last free handler
+  waits in the endpoint queue.
 - **Namespace endpoint** — `NS_LOOKUP`, `NS_FORWARD`, `NS_STAT`,
   `NS_READDIR`. Multi-threaded recv (`NAMESPACE_THREAD_COUNT`, 3
   dispatchers); the `NamespaceBackend` methods are
@@ -902,6 +902,10 @@ namespace endpoint, before handing the file cap to procmgr's
 so `GET_SYSTEM_ROOT_CAP` is never served against an unmounted root; its
 reply contract, including `NO_MOUNT` when the root self-mount failed,
 is specified in [`vfs-ipc-interface.md`](vfs-ipc-interface.md).
+
+vfsd starts blockd before any of this, and a thread that restarts it after the root is mounted
+([`docs/storage.md`](../../../docs/storage.md#block-layer) § Block Layer). Every blockd is created
+with `CREATE_RESERVE`, since swapd's start waits for one.
 
 vfsd is also the owner of fs-process lifecycle: `MOUNT` spawns the
 fatfs driver via `worker_pool` (or, on the very first mount, from the

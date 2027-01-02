@@ -28,6 +28,7 @@ use std::os::seraph::thread::BuilderExt as _;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::child::{self, Child, Membership, Program};
 use crate::worker;
 
 /// Number of active worker threads. A concurrency knob that bounds no
@@ -47,7 +48,7 @@ const DEATH_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 /// How long a started child has for its bootstrap round.
 const ROUND_BOUND: Duration = Duration::from_millis(ipc::bootstrap::ROUNDS_BOUND_MS);
 
-/// Caps to deliver to one fatfs child during its bootstrap round, via
+/// Caps to deliver to one child during its bootstrap round, via
 /// `bootstrap::reply_round` when its REQUEST arrives on the worker-owned
 /// bootstrap endpoint.
 ///
@@ -60,15 +61,50 @@ pub struct BootstrapOrder
 {
     /// Badge the child carries on its REQUEST; identifies which order to fill.
     pub badge: u64,
-    /// The caps of the round, in its order
-    /// (`services/fs/docs/fs-driver-protocol.md` § Bootstrap caps): the
-    /// partition-scoped (badged) `SEND` on virtio-blk's service endpoint, and
-    /// the new fatfs instance's receive and mint caps on its own.
+    /// The caps of the round.
     pub caps: BootstrapCaps,
 }
 
-/// The caps of one fatfs child's bootstrap round.
-pub type BootstrapCaps = [u64; 3];
+/// The caps of one child's bootstrap round, in its order.
+#[derive(Clone, Copy, Debug)]
+pub struct BootstrapCaps
+{
+    /// The caps, zero past the last.
+    caps: [u64; Self::MOST],
+}
+
+impl BootstrapCaps
+{
+    /// The most caps a round of vfsd's carries: a filesystem driver's.
+    const MOST: usize = 3;
+
+    /// A round of `caps`, none of them zero.
+    pub fn new<const N: usize>(caps: [u64; N]) -> Self
+    {
+        const { assert!(N <= Self::MOST) };
+        let mut round = [0; Self::MOST];
+        for (slot, cap) in round.iter_mut().zip(caps)
+        {
+            *slot = cap;
+        }
+        Self { caps: round }
+    }
+
+    /// The round's caps.
+    pub fn as_slice(&self) -> &[u64]
+    {
+        self.caps.split(|&cap| cap == 0).next().unwrap_or_default()
+    }
+
+    /// Delete the caps of a round that never reached its child.
+    pub fn delete(self)
+    {
+        for &cap in self.as_slice()
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    }
+}
 
 /// Spawn a process from a caller-resolved file cap via procmgr, issuing
 /// `procmgr_labels::CREATE_FROM_FILE` and `START_PROCESS` from a worker
@@ -78,8 +114,10 @@ pub type BootstrapCaps = [u64; 3];
 /// sequence, so the bootstrap worker is ready when the child REQUESTs.
 pub struct CreateFromFileOrder
 {
+    /// What the child runs, for procmgr's check of the file's name and the log.
+    pub program: Program,
     pub procmgr_ep: u64,
-    /// Badged SEND on the owning fs driver's namespace endpoint
+    /// Badged SEND on the root fs driver's namespace endpoint
     /// addressing the binary node. Ownership transferred to the worker;
     /// the worker forwards it to procmgr in `caps[0]` of `CREATE_FROM_FILE`.
     pub file_cap: u64,
@@ -91,17 +129,15 @@ pub struct CreateFromFileOrder
     /// moved to the worker. Forwarded to procmgr as the child's
     /// `creator_endpoint`.
     pub badged_creator: u64,
-    /// The child's death queue (`crate::driver::FatfsDriver::death_queue`).
+    /// The child's death queue (`crate::child::Child::death_queue`).
     /// Stays the caller's: the worker derives the relay it sends under
     /// `CREATE_DEATH_RELAY` from it.
     pub death_queue: u64,
-    /// The child's argv and env (`crate::driver`'s `driver_argv_env`),
-    /// which the worker's `CREATE_FROM_FILE` carries; `None` creates it
+    /// The child's argv and env, which the worker's `CREATE_FROM_FILE` carries; `None` creates it
     /// unnamed.
     pub argv_env: Option<ArgvEnvCap>,
-    /// Whether the child is created with `CREATE_RESERVE`
-    /// (`crate::driver::spawn_fatfs_driver`).
-    pub membership: crate::driver::Membership,
+    /// Whether the child is created with `CREATE_RESERVE`.
+    pub membership: Membership,
     /// The bootstrap caps to deliver once the child REQUESTs.
     pub bootstrap: BootstrapOrder,
 }
@@ -346,7 +382,7 @@ impl WorkerPool
             drop(q);
             let _ = syscall::cap_delete(order.file_cap);
             let _ = syscall::cap_delete(order.badged_creator);
-            delete_bootstrap_caps(order.bootstrap.caps);
+            order.bootstrap.caps.delete();
             return None;
         }
         q.push_back(ActiveJob {
@@ -364,7 +400,7 @@ impl WorkerPool
         &self,
         badge: u64,
         handle: WorkHandle<bool>,
-        death_queue: u64,
+        child: &Child<'_>,
         process: u64,
         ipc_buf: *mut u64,
     ) -> Option<u64>
@@ -373,7 +409,8 @@ impl WorkerPool
             &self.bootstrap_state,
             badge,
             handle,
-            death_queue,
+            child.program.name,
+            child.death_queue,
             process,
             ipc_buf,
         )
@@ -403,7 +440,7 @@ pub fn submit_bootstrap(
     if st.pending.try_reserve(1).is_err()
     {
         drop(st);
-        delete_bootstrap_caps(caps);
+        caps.delete();
         return None;
     }
     st.pending.push(PendingBootstrap {
@@ -415,8 +452,8 @@ pub fn submit_bootstrap(
     Some(WorkHandle { channel })
 }
 
-/// Wait for the bootstrap round of the started child `process`, whose order is
-/// registered under `badge`, within [`ROUND_BOUND`], or for its death on
+/// Wait for the bootstrap round of the started child `process`, a `name`, whose
+/// order is registered under `badge`, within [`ROUND_BOUND`], or for its death on
 /// `death_queue`. Returns `process` once the child holds its bootstrap caps;
 /// on `None` the order is withdrawn, the child destroyed, since one that hangs
 /// or whose round failed may still run, and its handle deleted.
@@ -424,6 +461,7 @@ pub fn await_bootstrap(
     state: &Mutex<BootstrapState>,
     badge: u64,
     handle: WorkHandle<bool>,
+    name: &str,
     death_queue: u64,
     process: u64,
     ipc_buf: *mut u64,
@@ -434,23 +472,23 @@ pub fn await_bootstrap(
         RoundEnd::Answered(true) => return Some(process),
         RoundEnd::Answered(false) =>
         {
-            std::os::seraph::log!(warn: "fatfs bootstrap delivery failed");
+            std::os::seraph::log!(warn: "{name} bootstrap delivery failed");
         }
         RoundEnd::Died =>
         {
-            std::os::seraph::log!(warn: "fatfs died before its bootstrap round");
+            std::os::seraph::log!(warn: "{name} died before its bootstrap round");
             abandon_bootstrap(state, badge, handle);
         }
         RoundEnd::Hung =>
         {
             std::os::seraph::log!(
-                warn: "fatfs hung in bootstrap, after={} ms",
+                warn: "{name} hung in bootstrap, after={} ms",
                 ipc::bootstrap::ROUNDS_BOUND_MS
             );
             abandon_bootstrap(state, badge, handle);
         }
     }
-    crate::driver::end_child(process, ipc_buf);
+    child::end_child(process, ipc_buf);
     None
 }
 
@@ -466,7 +504,7 @@ pub fn abandon_bootstrap(state: &Mutex<BootstrapState>, badge: u64, handle: Work
 {
     if let Some(pending) = take_pending_by_badge(state, badge)
     {
-        delete_bootstrap_caps(pending.caps);
+        pending.caps.delete();
         return;
     }
     let _ = handle.wait();
@@ -479,13 +517,4 @@ pub fn take_pending_by_badge(state: &Mutex<BootstrapState>, badge: u64)
     let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
     let i = st.pending.iter().position(|p| p.badge == badge)?;
     Some(st.pending.swap_remove(i))
-}
-
-/// Delete the caps of a bootstrap order that never reached its child.
-pub fn delete_bootstrap_caps(caps: BootstrapCaps)
-{
-    for cap in caps
-    {
-        let _ = syscall::cap_delete(cap);
-    }
 }

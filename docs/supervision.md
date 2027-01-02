@@ -185,21 +185,22 @@ its clients make it store on a sub-node outside the reserve ([memmgr Memory
 Pool](../services/memmgr/docs/memory-pool.md) § Distribution policy, **System reserve**). A
 restart's walk to its binary takes no new memory of that driver, since the first start walked the
 same path on the driver's service endpoint, which keeps a node while its entry exists, so a reserve
-service's restart depends on no memory outside the reserve. It still depends on two things of that
-driver. The first is free capability slots: while memory is critical the driver refuses a request on
-a session's endpoint that would leave fewer than reading one binary takes, so no session spends
-them, but the other system services, whose opens come in on the same service endpoint, can, within
-that endpoint's share ([Resource Limits](limits.md) § fs-fat). A read refused so is a binary not
-read, which the launch retry makes again (§ Restart Authority). The second is the page cache, whose
-every page other clients can hold, which makes the read slower and refuses it only when the driver
-holds no page it can reuse. It waits first for procmgr to have reclaimed the last instance, which
-the same retry outlasts ([Restart
-Protocol](../services/svcmgr/docs/restart-protocol.md#decision-tree)). A first launch has no such
-walk behind it: while memory is critical, the driver refuses the walk of a path no live endpoint has
-reached by a walk, create or rename, when it takes a new page (`walk error=out-of-memory`), and
-neither the launch retry nor the memory wait takes a first launch so refused, so a reserve service
-svcmgr first launches then is given up, logged `launch failed: <name>` ([Restart Protocol § Decision
-tree](../services/svcmgr/docs/restart-protocol.md#decision-tree)).
+service's restart depends on no memory outside the reserve. blockd, which swapd's start takes the
+swap partition through, is a reserve node for the same reason, and vfsd walks to its file once the
+root is mounted. A restart still depends on two things of the root mount's driver. The first is free
+capability slots: while memory is critical the driver refuses a request on a session's endpoint that
+would leave fewer than reading one binary takes, so no session spends them, but the other system
+services, whose opens come in on the same service endpoint, can, within that endpoint's share
+([Resource Limits](limits.md) § fs-fat). A read refused so is a binary not read, which the launch
+retry makes again (§ Restart Authority). The second is the page cache, whose every page other
+clients can hold, which makes the read slower and refuses it only when the driver holds no page it
+can reuse. It waits first for procmgr to have reclaimed the last instance, which the same retry
+outlasts ([Restart Protocol](../services/svcmgr/docs/restart-protocol.md#decision-tree)). A first
+launch has no such walk behind it: while memory is critical, the driver refuses the walk of a path
+no live endpoint has reached by a walk, create or rename, when it takes a new page (`walk
+error=out-of-memory`), and neither the launch retry nor the memory wait takes a first launch so
+refused, so a reserve service svcmgr first launches then is given up, logged `launch failed: <name>`
+([Restart Protocol § Decision tree](../services/svcmgr/docs/restart-protocol.md#decision-tree)).
 
 The path from a core or critical death to power-off MUST NOT depend on the service that died.
 `cargo xtask test shutdown` kills memmgr, procmgr (a request worker, and its reaper thread),
@@ -444,7 +445,7 @@ capabilities name, or its recipe states why its loss is critical.
 | crashd | svcmgr | persistent endpoint (procmgr's crash endpoint), held by procmgr, which declines faults while no crash service is registered and hands the endpoint to the restarted crashd when it registers ([crashd Operation § Startup](../services/crashd/docs/operation.md#startup)) |
 | drivers | devmgr | revoke and re-resolve, at the class's next ordinal, within a per-record budget ([devmgr responsibilities](../services/devmgr/docs/responsibilities.md#driver-restart); [restart-budget](../shared/restart-budget/README.md)); a driver's create procmgr refuses with an error a later create can outlive, a start's or a restart's, is retried within a bound of its own, the budget charged nothing ([devmgr responsibilities](../services/devmgr/docs/responsibilities.md#create-retry)); the IOMMU driver restarts beneath its units, not by revoke and re-resolve ([Device Management § IOMMU Driver Restart](device-management.md#iommu-driver-restart)); the driver of the root filesystem's disk never restarts (§ Core Set and System Death) |
 | server sessions | sessiond | either shape, by the profile's `endpoint_restart`: persistent endpoint (`keep`, the default), sessiond holding each endpoint the profile declares across its sessions and handing each session's leader a fresh RECV; or revoke and re-resolve (`revoke`), sessiond revoking the originals at each end of the profile's session, making fresh ones for the next, and each client resolving the endpoint again on the resolver it holds; in both, the originals are revoked when the profile's restart limit is spent ([Session Supervision § Per-session endpoints](session-supervision.md#per-session-endpoints)) |
-| block layer (design intent; not yet implemented, [#1957](https://github.com/kottlerg/seraph/issues/1957)) | vfsd | revoke and re-resolve, within a restart budget, from its installed path; it is off the data path, so its death ends no transfer and no mount, the root's included; until the next instance serves, a request that needs a partition fails with an error, and the restart of an fs driver waits for it within a bound ([Storage § Block Layer](storage.md#block-layer)) |
+| blockd | vfsd | revoke and re-resolve: each instance has an endpoint of its own, whose one client, vfsd, asks the next instance, which reads the disks again; within one budget ([Storage § Failure and Revocation Invariants](storage.md#failure-and-revocation-invariants); [restart-budget](../shared/restart-budget/README.md)) |
 | fs drivers | vfsd | revoke and re-resolve, at the same mount path, within a budget per storage unit, which is one mount as built; the driver of a unit with several mounts (design intent; not yet implemented, [#2005](https://github.com/kottlerg/seraph/issues/2005)) restarts for all of them at once ([vfsd namespace composition § Driver restart](../services/vfsd/docs/namespace-composition.md#driver-restart); [restart-budget](../shared/restart-budget/README.md)); the root filesystem's driver never restarts (§ Core Set and System Death) |
 
 A launch svcmgr makes, a first launch or a restart, whose create failed because the service's
@@ -547,7 +548,6 @@ Each item below is specified above or in the document it names, and is not yet i
 - `fatfs` meets the four rules in full, where [Threat Model § Disk
   Images](threat-model.md#disk-images) lists a gap: #2880.
 - A driver other than `fatfs` serves the root: #884 and #2012.
-- vfsd starts and restarts the block layer, and partition tables are parsed in it: #1957.
 - A storage unit holds several partitions and serves several mounts, and restarts as one: #1958,
   #2005; with the root on one, #2012.
 

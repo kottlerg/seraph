@@ -22,9 +22,10 @@ use std::sync::{Mutex, PoisonError};
 use ipc::gate::gate;
 use ipc::{IpcMessage, bootstrap, bootstrap_errors, procmgr_labels};
 
+use crate::child::{self, Membership, Program};
 use crate::worker_pool::{
     ActiveJob, ActiveState, BootstrapState, CreateFromFileOrder, abandon_bootstrap,
-    await_bootstrap, complete, delete_bootstrap_caps, submit_bootstrap, take_pending_by_badge,
+    await_bootstrap, complete, submit_bootstrap, take_pending_by_badge,
 };
 
 /// Bootstrap worker entry. Runs for the process lifetime; spawned by
@@ -63,7 +64,7 @@ pub fn bootstrap_loop(bootstrap_ep: u64, state: &Mutex<BootstrapState>) -> !
             {
                 // The order is spent undelivered; its caps are this
                 // worker's to release (see `BootstrapOrder`).
-                delete_bootstrap_caps(p.caps);
+                p.caps.delete();
                 complete(&p.channel, false);
             }
             continue;
@@ -78,12 +79,13 @@ pub fn bootstrap_loop(bootstrap_ep: u64, state: &Mutex<BootstrapState>) -> !
         };
 
         // SAFETY: ipc_buf is the thread-registered IPC buffer page.
-        let ok = unsafe { bootstrap::reply_round(true, &pending.caps, &[], ipc_buf) }.is_ok();
+        let ok =
+            unsafe { bootstrap::reply_round(true, pending.caps.as_slice(), &[], ipc_buf) }.is_ok();
         if !ok
         {
             // A failed reply transfers no cap (the move is all-or-nothing),
             // so all are still in vfsd's `CSpace`.
-            delete_bootstrap_caps(pending.caps);
+            pending.caps.delete();
         }
         complete(&pending.channel, ok);
     }
@@ -143,6 +145,7 @@ fn handle_create_from_file(
 ) -> Option<u64>
 {
     let CreateFromFileOrder {
+        program,
         procmgr_ep,
         file_cap,
         file_size,
@@ -154,12 +157,12 @@ fn handle_create_from_file(
     } = order;
     let badge = bootstrap.badge;
 
-    let Some(relay) = crate::driver::derive_death_relay(death_queue)
+    let Some(relay) = child::derive_death_relay(death_queue)
     else
     {
         let _ = syscall::cap_delete(file_cap);
         let _ = syscall::cap_delete(badged_creator);
-        delete_bootstrap_caps(bootstrap.caps);
+        bootstrap.caps.delete();
         return None;
     };
     let Some(bootstrap_handle) = submit_bootstrap(bootstrap_state, bootstrap)
@@ -174,6 +177,7 @@ fn handle_create_from_file(
     };
 
     let Some(create_reply) = call_create_from_file(
+        program,
         procmgr_ep,
         file_cap,
         file_size,
@@ -205,7 +209,7 @@ fn handle_create_from_file(
         return None;
     }
 
-    let Some(process) = crate::driver::start_child(create_reply.caps(), ipc_buf)
+    let Some(process) = child::start_child(create_reply.caps(), ipc_buf)
     else
     {
         std::os::seraph::log!(warn: "active worker: START_PROCESS failed");
@@ -217,14 +221,15 @@ fn handle_create_from_file(
         bootstrap_state,
         badge,
         bootstrap_handle,
+        program.name,
         death_queue,
         process,
         ipc_buf,
     )
 }
 
-/// Send `CREATE_FROM_FILE` for one fs driver, with its argv and env
-/// `argv_env` when it has them, and return procmgr's reply.
+/// Send `CREATE_FROM_FILE` for one child, which runs `program`, with its argv and
+/// env `argv_env` when it has them, and return procmgr's reply.
 /// `file_cap`, `badged_creator` and `relay` move to procmgr with the
 /// request; whatever the outcome, none of them is left in vfsd's `CSpace`.
 #[expect(
@@ -232,17 +237,19 @@ fn handle_create_from_file(
     reason = "each argument is a cap the request moves or a fact of the create"
 )]
 fn call_create_from_file(
+    program: Program,
     procmgr_ep: u64,
     file_cap: u64,
     file_size: u64,
     badged_creator: u64,
     relay: u64,
     argv_env: Option<ArgvEnvCap>,
-    membership: crate::driver::Membership,
+    membership: Membership,
     ipc_buf: *mut u64,
 ) -> Option<IpcMessage>
 {
     let mut create_msg = create_from_file_msg(
+        program,
         file_cap,
         file_size,
         badged_creator,
@@ -281,14 +288,15 @@ fn call_create_from_file(
     Some(create_reply)
 }
 
-/// The `CREATE_FROM_FILE` request for one fs driver.
+/// The `CREATE_FROM_FILE` request for one child.
 fn create_from_file_msg(
+    program: Program,
     file_cap: u64,
     file_size: u64,
     badged_creator: u64,
     argv_env: Option<&ArgvEnvCap>,
     relay: u64,
-    membership: crate::driver::Membership,
+    membership: Membership,
 ) -> IpcMessage
 {
     let argv_env_flag = if argv_env.is_some()
@@ -299,8 +307,8 @@ fn create_from_file_msg(
     {
         0
     };
-    // An fs driver is the blocking dependency of every vfsd read, so it
-    // runs at vfsd's own level; band ceiling equals the level.
+    // vfsd waits for its children, an fs driver in every read, so a child runs at
+    // vfsd's own level; band ceiling equals the level.
     // Caps: [file_cap, creator, argv_env?, relay]; the argv/env header rides
     // in data words 1..5, after `file_size`, the install path, the name the
     // file is verified under, in the name block after them, and the relay is
@@ -326,11 +334,9 @@ fn create_from_file_msg(
             None => builder,
         }
     };
-    // `FATFS_PATH` fits a name block (asserted at its definition); a request
-    // without one would still carry every cap, for procmgr to refuse and
-    // delete.
-    let path = crate::driver::FATFS_PATH.as_bytes();
-    procmgr_labels::with_create_name(request(), label, path)
+    // The path fits a name block (`Program::new`); a request without one would
+    // still carry every cap, for procmgr to refuse and delete.
+    procmgr_labels::with_create_name(request(), label, program.path.as_bytes())
         .unwrap_or_else(request)
         .cap(relay)
         .build()

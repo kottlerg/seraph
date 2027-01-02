@@ -43,11 +43,27 @@ either case, read into GPT on-disk byte order.
 | `swap` | `swap <disk> <GUID>` | at most one | `SERAPH_SWAP` |
 
 The disk (`Disk`) is `boot`, the boot disk wherever vfsd finds it, or `pci:SSSS:BB:DD.F`, the PCI
-location devmgr reports for a disk: the segment in four hex digits, the bus and the device in two
-each, the device at most `1f`, and the function a digit from 0 to 7, in either case and written in
-lowercase. They are the digits vfsd logs for each disk it holds after `PCI `. vfsd gives the role
-only to the partition on that disk
+location devmgr reports for a disk's driver: the segment in four hex digits, the bus and the device
+in two each, the device at most `1f`, and the function a digit from 0 to 7, in either case and
+written in lowercase. They are the digits the block layer logs for each disk it holds after `PCI `.
+vfsd gives the role only to the partition on that disk
 ([docs/storage.md](../../docs/storage.md#gpt-role-guid-discovery)).
+
+A disk of a driver that serves several is named with its place among them after a `/`
+(`ipc::blk_location::SubLocation`), in the form the driver reports it
+([shared/blk-server/README.md](../blk-server/README.md)), each number in decimal with no leading
+zero:
+
+| Controller | Place | Names |
+|---|---|---|
+| NVMe | `ns:<namespace ID>` | The namespace |
+| SCSI | `scsi:<target>:<LUN>` | The logical unit of a target |
+| AHCI | `ahci:<port>` | The port |
+| USB | `usb:<port>[.<port>...]:<LUN>` | The ports from the root hub to the device, and its logical unit |
+
+The place is compared whole, with its kind. A line with a place names no disk of a driver that
+serves one disk, and a line without one names no disk of a driver that serves several. `boot` takes
+none, since it is one disk already. No driver in the tree serves several disks.
 
 A mount path is absolute, not `/`, at most `MAX_PATH_LEN` (255) bytes, and each of its
 components is one or more of `A-Z a-z 0-9 . _ -` and neither `.` nor `..`. A later role is one

@@ -705,7 +705,9 @@ logd's, swapd's, pwrmgr's and acpid's in the default image, and starts every oth
 the reserve ([services/svcmgr/docs/service-definitions.md](../../svcmgr/docs/service-definitions.md)
 § `reserve`). devmgr, a reserve node, sets it for each driver of the `block` device class and for
 the IOMMU driver, the storage path swapd calls
-([docs/driver-binding.md](../../../docs/driver-binding.md) § Driver Declarations).
+([docs/driver-binding.md](../../../docs/driver-binding.md) § Driver Declarations). vfsd, a reserve
+node too, sets it for the root mount's filesystem driver and for blockd
+([memory-pool.md](../../memmgr/docs/memory-pool.md) § Distribution policy, System reserve).
 
 The label's bit 33 (`CREATE_NODE_HANDLE`) asks for a node handle to the child's budget node, the
 reply's last cap. procmgr registers the child with memmgr's `REGISTER_NODE_HANDLE` and passes on
@@ -1993,7 +1995,8 @@ once an attach's watch thread exits.
 
 The sender declares itself on the **core path**, the processes a core dump waits on: the crash
 service writes a core to `/data/machine/crash` through vfsd, the filesystem driver of the root
-partition, the block driver beneath it, devmgr, whose `DMA_MAP` of the filesystem driver's transfer
+partition, the block driver beneath it, blockd, whose grant of the partition the filesystem's
+mount waits for, devmgr, whose `DMA_MAP` of the filesystem driver's transfer
 buffers the mount waits for, and the IOMMU driver devmgr installs those mappings through, and logs
 the dump's outcome through logd, which every process's log output waits on too ([crashd
 Operation](../../crashd/docs/operation.md) § Core Dump). A dump stops every thread of its process
@@ -2006,9 +2009,9 @@ first. Replies `SUCCESS`, `UNAUTHORIZED` from a process of a tree marked no-opt-
 `INVALID_BADGE` when the badge names no live process.
 
 The duty falls on every process a dump can wait on: vfsd, each filesystem driver, each block driver,
-devmgr, and each IOMMU driver, which each send the declaration at startup, before they serve a
-request, and logd, which sends it before it spawns a thread. A new storage or IOMMU driver sends it
-too, as the driver-authoring rules require ([Driver Model](../../drivers/docs/driver-model.md) §
+blockd, devmgr, and each IOMMU driver, which each send the declaration at startup, before they serve
+a request, and logd, which sends it before it spawns a thread. A new storage or IOMMU driver sends
+it too, as the driver-authoring rules require ([Driver Model](../../drivers/docs/driver-model.md) §
 Adding a Driver). A process that faults before its declaration reaches procmgr is dumped like any
 other, and its dump's wait on it ends at the crash service's dump bound ([crashd
 Operation](../../crashd/docs/operation.md) § Bounds), as does the wait of a dump that blocks on a

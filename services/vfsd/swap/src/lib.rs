@@ -19,8 +19,8 @@
 
 #![cfg_attr(not(test), no_std)]
 
-use gpt::{GptLookupError, PartitionLocation};
 use grant::{GrantOps, Registration};
+use roles::{LookupError, PartitionLocation};
 
 /// The operations a hand-out runs, which vfsd carries out with IPC and capability syscalls:
 /// those of a cut-off ([`GrantOps`]), and these.
@@ -30,15 +30,16 @@ pub trait SwapOps: GrantOps
     /// by type and priority (`docs/storage.md` § GPT Role-GUID Discovery).
     ///
     /// # Errors
-    /// [`GptLookupError::NotFound`] when there is none, [`GptLookupError::WrongType`] when the
-    /// named partition is not a swap partition, [`GptLookupError::Elsewhere`] when it is not on
-    /// the disk the statement binds it to, [`GptLookupError::DuplicateTie`] when two or more
-    /// answer equally.
-    fn lookup(&mut self) -> Result<PartitionLocation, GptLookupError>;
+    /// What a hand-out fails with: a [`LookupError`] as its [`HandOutError`], and
+    /// [`HandOutError::NoBlockLayer`] when no block layer serves.
+    fn lookup(&mut self) -> Result<PartitionLocation, HandOutError>;
 
-    /// Register `location` with its disk's block driver and return the two caps of the grant,
-    /// or `None` when the registration fails.
-    fn register(&mut self, location: &PartitionLocation) -> Option<Registration>;
+    /// Have `location` granted by its disk's block driver and return the two caps of the
+    /// grant.
+    ///
+    /// # Errors
+    /// [`HandOutError::Register`] or [`HandOutError::NoBlockLayer`].
+    fn register(&mut self, location: &PartitionLocation) -> Result<Registration, HandOutError>;
 }
 
 /// Why a hand-out returned no cap.
@@ -55,9 +56,27 @@ pub enum HandOutError
     /// made, so the previous holder stays the only one, and a later hand-out tries the cut-off
     /// again.
     CutOff,
-    /// The block driver refused the registration, or the call failed. No holder reaches the
-    /// partition until a later hand-out succeeds.
+    /// The grant was refused, or the call failed. No holder reaches the partition until a
+    /// later hand-out succeeds.
     Register,
+    /// No block layer serves, to look a disk up or to ask for the grant. No holder reaches
+    /// the partition until a later hand-out succeeds.
+    NoBlockLayer,
+}
+
+impl From<LookupError> for HandOutError
+{
+    fn from(why: LookupError) -> Self
+    {
+        match why
+        {
+            LookupError::NotFound | LookupError::WrongType | LookupError::Elsewhere { .. } =>
+            {
+                Self::NoPartition
+            }
+            LookupError::DuplicateTie => Self::Ambiguous,
+        }
+    }
 }
 
 /// The grant cap of the swap partition's current grant.
@@ -102,14 +121,8 @@ impl SwapPartition
             grant::cut_off(ops, self.kept).map_err(|grant::CutOffFailed| HandOutError::CutOff)?;
             self.kept = 0;
         }
-        let location = ops.lookup().map_err(|e| match e
-        {
-            GptLookupError::NotFound
-            | GptLookupError::WrongType
-            | GptLookupError::Elsewhere { .. } => HandOutError::NoPartition,
-            GptLookupError::DuplicateTie => HandOutError::Ambiguous,
-        })?;
-        let made = ops.register(&location).ok_or(HandOutError::Register)?;
+        let location = ops.lookup()?;
+        let made = ops.register(&location)?;
         self.kept = made.grant;
         Ok(made.partition)
     }
@@ -133,8 +146,9 @@ mod tests
     /// each holder registered through its grant.
     struct Model
     {
-        lookup: Result<PartitionLocation, GptLookupError>,
-        /// The steps that fail: `"register"`, `"retire"`.
+        lookup: Result<PartitionLocation, LookupError>,
+        /// The steps that fail: `"register"`, `"retire"`, and `"serve"`, a lookup with no
+        /// block layer to answer it.
         fails: Vec<&'static str>,
         /// The driver is dead: devmgr revoked its endpoint and everything derived from it.
         dead: bool,
@@ -157,7 +171,7 @@ mod tests
             Self::with_lookup(Ok(LOCATION))
         }
 
-        fn with_lookup(lookup: Result<PartitionLocation, GptLookupError>) -> Self
+        fn with_lookup(lookup: Result<PartitionLocation, LookupError>) -> Self
         {
             Model {
                 lookup,
@@ -257,18 +271,22 @@ mod tests
 
     impl SwapOps for Model
     {
-        fn lookup(&mut self) -> Result<PartitionLocation, GptLookupError>
+        fn lookup(&mut self) -> Result<PartitionLocation, HandOutError>
         {
             self.step("lookup");
-            self.lookup
+            if self.fails.contains(&"serve")
+            {
+                return Err(HandOutError::NoBlockLayer);
+            }
+            Ok(self.lookup?)
         }
 
-        fn register(&mut self, location: &PartitionLocation) -> Option<Registration>
+        fn register(&mut self, location: &PartitionLocation) -> Result<Registration, HandOutError>
         {
             self.step("register");
             if self.fails.contains(&"register") || self.dead
             {
-                return None;
+                return Err(HandOutError::Register);
             }
             let made = Registration {
                 partition: self.mint(),
@@ -278,7 +296,7 @@ mod tests
             self.held.push(made.grant);
             // Each holder registers a region.
             self.regions.push(made);
-            Some(made)
+            Ok(made)
         }
     }
 
@@ -286,7 +304,7 @@ mod tests
     fn no_swap_partition_answers_no_partition_and_registers_nothing()
     {
         let mut swap = SwapPartition::new();
-        let mut ops = Model::with_lookup(Err(GptLookupError::NotFound));
+        let mut ops = Model::with_lookup(Err(LookupError::NotFound));
         for _ in 0..2
         {
             assert_eq!(swap.hand_out(&mut ops), Err(HandOutError::NoPartition));
@@ -302,11 +320,11 @@ mod tests
     fn a_named_partition_of_another_type_answers_no_partition()
     {
         let mut swap = SwapPartition::new();
-        let mut ops = Model::with_lookup(Err(GptLookupError::WrongType));
+        let mut ops = Model::with_lookup(Err(LookupError::WrongType));
         assert_eq!(swap.hand_out(&mut ops), Err(HandOutError::NoPartition));
         // Defect caught: a named partition seen off the disk its statement
         // binds it to handed to swapd from there.
-        let mut moved = Model::with_lookup(Err(GptLookupError::Elsewhere { disk: 1 }));
+        let mut moved = Model::with_lookup(Err(LookupError::Elsewhere { disk: 1 }));
         assert_eq!(swap.hand_out(&mut moved), Err(HandOutError::NoPartition));
         assert_eq!(swap.kept(), 0);
         assert_eq!(ops.grants, Vec::new());
@@ -316,7 +334,7 @@ mod tests
     fn a_tie_answers_ambiguous_and_registers_nothing()
     {
         let mut swap = SwapPartition::new();
-        let mut ops = Model::with_lookup(Err(GptLookupError::DuplicateTie));
+        let mut ops = Model::with_lookup(Err(LookupError::DuplicateTie));
         assert_eq!(swap.hand_out(&mut ops), Err(HandOutError::Ambiguous));
         assert_eq!(swap.kept(), 0);
         assert_eq!(ops.grants, Vec::new());
@@ -419,6 +437,22 @@ mod tests
         assert_eq!(ops.kept(), [(LOCATION, swap.kept())]);
         assert_eq!(ops.reaching(), [cap]);
         assert_eq!(ops.calls, ["lookup", "register", "lookup", "register"]);
+    }
+
+    // Defect caught: a hand-out with no block layer answered as a system with no swap
+    // partition, which ends swapd for good, or the last holder keeping the partition.
+    #[test]
+    fn a_hand_out_without_a_block_layer_says_so_and_leaves_no_holder()
+    {
+        let mut swap = SwapPartition::new();
+        let mut ops = Model::with_partition();
+        swap.hand_out(&mut ops).unwrap();
+        ops.fails.push("serve");
+        assert_eq!(swap.hand_out(&mut ops), Err(HandOutError::NoBlockLayer));
+        assert_eq!(ops.reaching(), Vec::<u64>::new());
+        ops.fails.clear();
+        let cap = swap.hand_out(&mut ops).unwrap();
+        assert_eq!(ops.reaching(), [cap]);
     }
 
     // Defect caught: a partition found once granted from there for good, so a swap partition

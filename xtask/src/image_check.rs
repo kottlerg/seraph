@@ -9,7 +9,7 @@
 //! accept and changes nothing, then the ESP of `disk.img` read back against its
 //! installed files. No image a pack writes is left unchecked.
 //!
-//! The check reads the GPT of each image the pack wrote through vfsd's GPT
+//! The check reads the GPT of each image the pack wrote through blockd's GPT
 //! parser, copies each partition other than swap, the one raw partition a pack
 //! writes, to a file under `target/xtask/image-check/`, and runs `fsck.fat -n`
 //! on the copy. It fails on the first volume `fsck.fat` does not pass, printing
@@ -57,7 +57,7 @@ use std::path::Path;
 use std::process::Command;
 
 use boot_protocol::role_guids;
-use vfsd_gpt::{GptEntry, PartitionList};
+use gpt_parser::{GptEntry, PartitionList};
 
 use crate::arch::Arch;
 use crate::argparse::ValueEnum as _;
@@ -553,17 +553,20 @@ fn installed_list(
 }
 
 /// The partitions of the GPT image `image`, open as `file`, of `block`-byte blocks, read
-/// through vfsd's parser.
+/// through blockd's parser.
 fn partitions(file: &mut File, image: &Path, block: u64) -> Result<Vec<GptEntry>>
 {
     let header_block = read_at(file, block, block)?;
-    let Ok(header) = vfsd_gpt::parse_header(&header_block, 1)
+    let Ok(header) = gpt_parser::parse_header(&header_block, 1)
     else
     {
-        bail!("{} has a GPT header vfsd's parser refuses", image.display());
+        bail!(
+            "{} has a GPT header blockd's parser refuses",
+            image.display()
+        );
     };
     let mut list = PartitionList::reserve().context("no memory for the partition list")?;
-    let read = vfsd_gpt::collect_partitions(&header, &mut list, |lba, buf| {
+    let read = gpt_parser::collect_partitions(&header, &mut list, |lba, buf| {
         lba.checked_mul(block)
             .and_then(|at| read_at(file, at, block).ok())
             .filter(|bytes| bytes.len() == buf.len())

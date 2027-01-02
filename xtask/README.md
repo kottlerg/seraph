@@ -837,7 +837,7 @@ entry; `#` starts a comment. A harness has either one list for every architectur
 architecture, never both. The bootloader and init address entries by name, so order is not
 significant. The compose appends one entry no list names, the bundle's signed index
 `/system/config/boot/bundle.index`, as its last entry ([docs/signing.md](../docs/signing.md) § Which
-Stage Verifies What); the counts below leave it out. `init`'s bundle holds 10 entries: `init`, the 6
+Stage Verifies What); the counts below leave it out. `init`'s bundle holds 11 entries: `init`, the 7
 boot modules, the IOMMU driver of the architecture's family (`iommu-vtd` on x86-64, `iommu-riscv` on
 riscv64), the log-level configuration `/system/config/init/log-levels.conf`, installed from the
 repository's `services/init/log-levels.conf`, or from the file `--log-levels` names, and the
@@ -899,7 +899,7 @@ another name of its directory is looked up as.
 
 Every pack (`build`'s, `mkdisk`'s, and each case's that repacks) checks the images it has just
 written (`src/image_check.rs`), so no image exists unchecked. It reads each image's GPT through
-vfsd's parser (`vfsd-gpt`), copies every partition but the raw swap partition to
+blockd's parser (`blockd-gpt`), copies every partition but the raw swap partition to
 `target/xtask/image-check/`, and runs `fsck.fat -n` from dosfstools, a reader independent of the
 writer in `src/fat.rs` that changes nothing, on the copy. The pack fails on the first volume
 `fsck.fat` does not pass, printing what `fsck.fat` printed, and when `fsck.fat` is not on
@@ -2094,7 +2094,8 @@ names on the disk it binds it to, and none to another disk, on either arch. Boot
 set headless six times, each with a second disk (`virtio-blk-pci`, drive `hd1`), to the terminal's
 `terminal: READY for injection` line, sessiond's `of profile console started` line, or its `of
 profile recovery started` line in a boot that takes no data partition, and swapd's `swap
-partition:` line, or its `no swap partition` line in such a boot, and reads vfsd's `boot
+partition:` line, or its `no swap partition` line in such a boot, and reads blockd's `disk N: at
+PCI` lines, which must name two disks, the boot controller's among them, and vfsd's `boot
 controller:`, `boot disk found,` and role lines (`root:`, `/esp:`, `/data/owners:`, `swap:`, each
 naming its disk's location):
 
@@ -2110,9 +2111,9 @@ naming its disk's location):
    (`target/xtask/storage-roles/overlap.img`, authored by `disk::create_overlapping_data_image`)
    whose GPT, in both copies, ends the data partition in the first block of the swap partition: the
    root and `/esp` on the boot disk, `/data/owners` and swap not taken, each with vfsd's `no
-   partition named by the storage statement on` line ending `none found`, vfsd's `GPT parse failed:`
-   line naming partitions 1 and 2 and that disk's location, and the terminal's session as in
-   boot 2;
+   partition named by the storage statement on` line ending `none found`, blockd's `disk N: GPT
+   parse failed:` line naming partitions 1 and 2 of the disk at that location, and the terminal's
+   session as in boot 2;
 4. the single image, and a foreign disk (`target/xtask/storage-roles/foreign.img`, authored by
    `disk::create_foreign_image`) on the second slot whose four partitions carry priority `0xFFFF`
    under unique GUIDs of their own: every role on the boot disk;

@@ -249,11 +249,11 @@ devmgr implements once, for every driver that declares them.
 devmgr collects declarations from two places:
 
 - **Boot modules.** init forwards to devmgr, untagged, a copy of every boot module outside the
-  bootstrap set (init, procmgr, memmgr, devmgr, vfsd, `fatfs`, which init delivers to vfsd until
-  filesystem drivers declare themselves, `/system/config/init/log-levels.conf`, the log-level
-  configuration init reads itself, and `trust-store`, which init hands to procmgr), and devmgr tells
-  them apart by content, apart from the boot-time policy (`/system/config/boot/policy.conf`), which
-  it tells by its name and reads
+  bootstrap set (init, procmgr, memmgr, devmgr, vfsd, `blockd`, which init delivers to vfsd,
+  `fatfs`, which it delivers too until filesystem drivers declare themselves,
+  `/system/config/init/log-levels.conf`, the log-level configuration init reads itself, and
+  `trust-store`, which init hands to procmgr), and devmgr tells them apart by content, apart from
+  the boot-time policy (`/system/config/boot/policy.conf`), which it tells by its name and reads
   ([device-management.md](device-management.md#required-dma-confinement) § Required DMA
   Confinement): an ELF image is a driver, whose `.note.seraph.driver` note devmgr decodes; valid
   UTF-8 text named under `/system/config/devmgr/platform/`

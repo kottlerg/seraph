@@ -340,11 +340,11 @@ A dump follows the lines of the block logd took within the report's bound (step 
    memmgr's level reads `CRITICAL` or its draw room is short, read as the report ends
    ([Hold](#hold)).
 3. It writes no core of a process that declared itself on the core path (`DECLARE_NO_CORE`, which
-   the attach reply's flags word reports): vfsd, the FAT driver, the block driver, devmgr and the
-   IOMMU driver, through which the core would be written, and logd, which the outcome line below
-   and every process's log output wait on while step 4 holds the process, so the dump never waits
-   on the process that died
-   ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Label 26: `DECLARE_NO_CORE`).
+   the attach reply's flags word reports): vfsd, the FAT driver, the block driver, blockd, devmgr
+   and the IOMMU driver, through which the core would be written, and logd, which the outcome line
+   below and every process's log output wait on while step 4 holds the process, so the dump never
+   waits on the process that died ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) §
+   Label 26: `DECLARE_NO_CORE`).
 4. It has procmgr hold the process's address space (`HOLD_FAULTED`,
    [procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Label 64: `HOLD_FAULTED`), so none
    of its threads executes a user instruction, one that never registered included, then attaches

@@ -23,6 +23,8 @@
 //! See `services/vfsd/README.md` for the design and
 //! `services/fs/docs/fs-driver-protocol.md` for the driver-side protocol.
 
+mod blockd;
+mod child;
 mod deadline;
 mod driver;
 mod endpoint;
@@ -44,21 +46,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use ipc::IpcMessage;
+use ipc::blockd_labels::{SETTLE_ALL, SETTLE_NEW};
 use ipc::fs_labels::UnmountReply;
 use ipc::gate::{Admitted, gate};
-use ipc::reply::Fault;
 use ipc::serve::{Reply, next_request};
 use ipc::vfsd_labels::{MAX_MOUNT_PATH, MountRole, VfsdOp};
-use ipc::{IpcMessage, blk_labels};
 use lock::Locked;
 use namespace_protocol::driver::{self as fs_driver, DriverOp, Holder};
 use namespace_protocol::{NodeId, NodeRequest, NsError};
+use partition::PartitionIo;
 use root_backend::{Mount, VfsdRootBackend};
 use worker_pool::WorkerPool;
 
+use crate::blockd::{BlockLayer, NotServing, Wait};
+use crate::child::BootModule;
 use crate::deadline::{Deadline, FALLTHROUGH_TIMEOUT_MS};
 use crate::endpoint::Halves;
-use crate::partition::{BlockCalls, BlockFault, Unread};
 
 /// Number of threads that recv on the service endpoint. A concurrency knob
 /// that bounds no capacity: a request that finds every handler busy waits in
@@ -75,22 +79,21 @@ use crate::partition::{BlockCalls, BlockFault, Unread};
 /// the read of the storage statement after a runtime root `MOUNT` (the
 /// `NS_LOOKUP` walk to it and procmgr's `READ_VERIFIED`, whose read goes to
 /// the root fs driver) nor the discovery of new disks a `MOUNT` and each
-/// `GET_SWAP_PARTITION` run before their role lookup: devmgr's `QUERY_DEVICE`,
-/// the GPT reads of each new disk and the registration and unregistration of a
-/// scratch page around them, with a bounded wait for devmgr to map it, and the
-/// forced unmount of a mount on a new disk
-/// found withdrawn, which blocks as an `UNMOUNT` does. A `GET_SWAP_PARTITION`
-/// handler also waits for the discovery lock, held across one discovery, and
-/// for the swap lock, which its holder keeps across a hand-out: one
-/// `BLK_RETIRE_PARTITION` and one `REGISTER_PARTITION` call to the block
-/// driver and one discovery. A session minter's request
-/// (`sessions::serve_minter`) blocks on memmgr and on filesystem drivers: the
-/// calls of its own walk, within one [`Deadline`] with the wait for another
-/// request that is making the same session's endpoint to a driver, or taking
-/// its run (`sessions::drivers::reach`), those of an owner directory's
-/// creation, within one for each step, and those of a session's end, within
-/// one for each driver. None of devmgr, memmgr, the block drivers and the
-/// filesystem drivers calls vfsd's service endpoint.
+/// `GET_SWAP_PARTITION` run before their role lookup: the block layer's answers,
+/// within a bound (`blockd::BlockLayer::discover`), devmgr's
+/// `QUERY_DEVICE_LOCATION` for each new disk, and the forced unmount of a mount on
+/// a new disk found withdrawn, which blocks as an `UNMOUNT` does. A
+/// `GET_SWAP_PARTITION` handler also waits for the discovery lock, held across one
+/// discovery, and for the swap lock, which its holder keeps across a hand-out: one
+/// `BLK_RETIRE_PARTITION` call to the block driver, one discovery and one
+/// `GRANT_PARTITION` call to the block layer, each within its bound. A session
+/// minter's request (`sessions::serve_minter`) blocks on memmgr and on
+/// filesystem drivers: the calls of its own walk, within one [`Deadline`] with
+/// the wait for another request that is making the same session's endpoint to a
+/// driver, or taking its run (`sessions::drivers::reach`), those of an owner
+/// directory's creation, within one for each step, and those of a session's
+/// end, within one for each driver. None of devmgr, memmgr, the block layer,
+/// the block drivers and the filesystem drivers calls vfsd's service endpoint.
 ///
 /// A request that waits for a filesystem driver waits out a sleep that holds
 /// the driver's disk only while another thread is free ([`hold::Hold`]), so of
@@ -114,22 +117,19 @@ pub struct VfsdCaps
 {
     pub procmgr_ep: u64,
     pub memmgr_ep: u64,
-    /// The `block` class SEND init requested from devmgr; `QUERY_DEVICE` on
-    /// it yields each disk's whole-disk cap.
+    /// The `block` class SEND init requested from devmgr. vfsd watches the class
+    /// with it, asks whether a held disk is still served, declines the root disk's
+    /// driver restart, and gives each block layer it starts a copy; it asks for no
+    /// whole-disk cap.
     pub block_class: u64,
     /// The SEND on devmgr's registry endpoint that carries `PHASE_QUERY` alone.
     pub phase_query: u64,
     pub service_ep: u64,
-    pub fatfs_module_cap: u64,
-    /// The fatfs module's size in bytes, which its cap, covering whole
-    /// pages, does not give: the length of the signed object procmgr
-    /// verifies.
-    pub fatfs_module_len: u64,
+    /// The module the root mount's driver starts from.
+    pub fatfs_module: BootModule,
+    /// The module the block layer starts from before the root is mounted.
+    pub blockd_module: BootModule,
     pub self_aspace: u64,
-    /// Worker-owned bootstrap endpoint. Populated after the bootstrap worker
-    /// thread is spawned. Main derives badged SEND caps on this slot to hand
-    /// to each fatfs child as its creator endpoint.
-    pub bootstrap_ep: u64,
     /// The device the firmware booted from, from round 1
     /// (`ipc::vfsd_bootstrap`).
     pub boot_device: ipc::vfsd_bootstrap::BootDevice,
@@ -143,9 +143,10 @@ pub struct VfsdCaps
 //     caps[1]: the `block` class SEND on devmgr's registry endpoint
 //     caps[2]: a SEND on that endpoint carrying `PHASE_QUERY` alone
 //     data:    the boot device record, laid out by `ipc::vfsd_bootstrap`
-//   Round 2 (1 cap, 1 data word):
+//   Round 2 (2 caps, 2 data words):
 //     caps[0]: fatfs module memory cap
-//     data[0]: the module's size in bytes, the signed object's length
+//     caps[1]: blockd module memory cap
+//     data[0], data[1]: each module's size in bytes, the signed object's length
 //
 // log_ep and procmgr_ep arrive via `ProcessInfo`/`StartupInfo`, not through
 // this protocol.
@@ -186,16 +187,27 @@ fn bootstrap_caps(info: &std::os::seraph::StartupInfo, ipc_buf: *mut u64) -> Opt
     let round2 = unsafe { ipc::bootstrap::request_round(info.creator_endpoint, ipc_buf) }
         .inspect_err(|e| std::os::seraph::log!(error: "bootstrap round refused, label={e:#x}"))
         .ok()?;
-    if round2.cap_count < 1 || !round2.done || round2.data_words < 1 || round2.data[0] == 0
+    if round2.cap_count != 2
+        || !round2.done
+        || round2.data_words != 2
+        || round2.data[..2].contains(&0)
     {
         std::os::seraph::log!(
-            error: "fatfs module round malformed, caps={} done={} words={}",
+            error: "boot module round malformed, caps={} done={} words={}",
             round2.cap_count,
             round2.done,
             round2.data_words
         );
         return None;
     }
+    let fatfs_module = BootModule {
+        cap: round2.caps[0],
+        len: round2.data[0],
+    };
+    let blockd_module = BootModule {
+        cap: round2.caps[1],
+        len: round2.data[1],
+    };
 
     Some(VfsdCaps {
         service_ep: round1.caps[0],
@@ -203,10 +215,9 @@ fn bootstrap_caps(info: &std::os::seraph::StartupInfo, ipc_buf: *mut u64) -> Opt
         phase_query: round1.caps[2],
         procmgr_ep: info.procmgr_endpoint,
         memmgr_ep: info.memmgr_endpoint,
-        fatfs_module_cap: round2.caps[0],
-        fatfs_module_len: round2.data[0],
+        fatfs_module,
+        blockd_module,
         self_aspace: info.self_aspace,
-        bootstrap_ep: 0,
         boot_device,
     })
 }
@@ -226,29 +237,24 @@ fn log_boot_device(device: &ipc::vfsd_bootstrap::BootDevice)
     }
     match device.location
     {
-        Some(pci) => std::os::seraph::log!(
-            "boot controller: PCI {:04x}:{:02x}:{:02x}.{}",
-            pci.segment,
-            pci.bus,
-            pci.device,
-            pci.function
-        ),
+        Some(pci) => std::os::seraph::log!("boot controller: {}", function(pci)),
         None => std::os::seraph::log!("boot controller: not reported"),
     }
 }
 
 /// The boot disk among `disks`, the disks held at startup: the one at the
-/// location the firmware reported, compared whole, that carries the boot ESP
-/// its device path describes (`gpt::find_boot_disk`). With none, logs why,
-/// with what the firmware reported and where each held disk sits, and
-/// returns `None`: then no role resolves on any disk, and the root
+/// PCI function the firmware reported, compared whole, that carries the boot ESP
+/// its device path describes (`roles::find_boot_disk`). Of several disks at that
+/// function, which one driver serves, the boot ESP tells which it is. With
+/// none, logs why, with what the firmware reported and where each held disk
+/// sits, and returns `None`: then no role resolves on any disk, and the root
 /// self-mount fails.
 fn identify_boot_disk(
     device: &ipc::vfsd_bootstrap::BootDevice,
-    disks: &[partition::Disk],
+    disks: &[disks::Disk],
 ) -> Option<BootDisk>
 {
-    let esp = device.esp.map(|esp| gpt::PartitionDescriptor {
+    let esp = device.esp.map(|esp| roles::PartitionDescriptor {
         type_guid: role_guids::EFI_SYSTEM_PARTITION,
         unique_guid: esp.partition_guid,
         number: esp.partition_number,
@@ -262,8 +268,8 @@ fn identify_boot_disk(
         {
             let held = disks
                 .iter()
-                .map(|d| (d.location.as_ref(), d.partitions.as_slice()));
-            gpt::find_boot_disk(device.location.as_ref(), esp, held)
+                .map(|d| (d.place.as_ref().map(|at| &at.pci), d.partitions.as_slice()));
+            roles::find_boot_disk(device.location.as_ref(), esp, held)
                 .map(|index| BootDisk { index, esp: *esp })
                 .map_err(|e| e.to_string())
         }
@@ -272,19 +278,21 @@ fn identify_boot_disk(
     {
         Ok(boot) =>
         {
-            let disk = disks.get(boot.index);
-            std::os::seraph::log!(
-                "boot disk found, disk={} location={}",
-                disk.map_or(0, |d| d.ordinal),
-                Where(disk.and_then(|d| d.location))
-            );
+            if let Some(disk) = disks.get(boot.index)
+            {
+                std::os::seraph::log!(
+                    "boot disk found, disk={} location={}",
+                    disk.id,
+                    Where(disk.place)
+                );
+            }
             Some(boot)
         }
         Err(why) =>
         {
             std::os::seraph::log!(
                 error: "no boot disk: {why}, controller={}",
-                Where(device.location)
+                Where(device.location.map(function))
             );
             if let Some(esp) = &esp
             {
@@ -301,8 +309,8 @@ fn identify_boot_disk(
             {
                 std::os::seraph::log!(
                     error: "held_disk={} location={} partitions={}",
-                    d.ordinal,
-                    Where(d.location),
+                    d.id,
+                    Where(d.place),
                     d.partitions.len()
                 );
             }
@@ -312,7 +320,7 @@ fn identify_boot_disk(
 }
 
 /// A disk's or a controller's location, as the log lines write it.
-struct Where(Option<ipc::vfsd_bootstrap::PciLocation>);
+struct Where(Option<disks::Place>);
 
 impl core::fmt::Display for Where
 {
@@ -320,14 +328,16 @@ impl core::fmt::Display for Where
     {
         match self.0
         {
-            Some(pci) => write!(
-                f,
-                "PCI {:04x}:{:02x}:{:02x}.{}",
-                pci.segment, pci.bus, pci.device, pci.function
-            ),
+            Some(place) => place.fmt(f),
             None => f.write_str("none"),
         }
     }
+}
+
+/// The place that is the PCI function `pci` itself, a controller's.
+const fn function(pci: ipc::vfsd_bootstrap::PciLocation) -> disks::Place
+{
+    disks::Place { pci, sub: None }
 }
 
 // ── Entry point ────────────────────────────────────────────────────────────
@@ -344,7 +354,7 @@ fn setup_failed() -> !
 #[expect(
     clippy::too_many_lines,
     reason = "vfsd's main is the in-order startup transcript — bootstrap caps, worker pool, block \
-              class watch, disk discovery, namespace endpoint create, runtime leak, \
+              class watch, block layer start, disk discovery, namespace endpoint create, runtime leak, \
               namespace- and watch-thread spawn, service-thread fanout, then the calling \
               thread's own service loop. Each step depends on the prior step's locals; splitting introduces threading \
               those locals through helper arguments without buying any structural clarity"
@@ -380,7 +390,7 @@ fn main() -> !
     };
 
     // `bootstrap_caps` has logged why it failed.
-    let Some(mut caps) = bootstrap_caps(info, ipc_buf)
+    let Some(caps) = bootstrap_caps(info, ipc_buf)
     else
     {
         setup_failed();
@@ -402,7 +412,6 @@ fn main() -> !
         std::os::seraph::log!(emergency: "FATAL: worker pool setup failed");
         setup_failed();
     };
-    caps.bootstrap_ep = pool.bootstrap_ep();
 
     // Every driver's end goes to the reaper, so none is started without it.
     let Ok(reaper) = endpoint::start_reaper()
@@ -421,29 +430,28 @@ fn main() -> !
         setup_failed();
     };
 
-    // Hold every block device devmgr serves and parse each one's GPT: the
-    // boot disk is found among them, and a statement may name a partition on
-    // any of them.
-    std::os::seraph::log!(debug: "querying devmgr for block devices");
-    let mut discovery =
-        partition::Discovery::new(caps.block_class, caps.memmgr_ep, caps.self_aspace);
-    let mut disks = discovery.discover(Unread::Wait, ipc_buf);
+    // The block layer finds the disks and reads their partition tables. It dies
+    // with no successor until the root is mounted (`blockd::supervise`), so the
+    // startup fails with it.
+    let Some(blockd) = BlockLayer::start(&caps, &pool, caps.blockd_module, ipc_buf)
+    else
+    {
+        std::os::seraph::log!(emergency: "FATAL: block layer start failed");
+        setup_failed();
+    };
+    log_cap_delete("blockd module cap", caps.blockd_module.cap);
+
+    // Know every disk devmgr serves, with its partitions: the boot disk is found
+    // among them, and a statement may name a partition on any of them.
+    let disks = Locked::new(disks::Table::new());
     // The boot disk is told from every disk at its location, so a disk that may be
     // it and is not read yet, since its driver waits for devmgr, is waited for,
-    // logged each minute, until it is read or its driver refuses or fails. Without
-    // it there is no root filesystem, so a devmgr that never answers holds the
-    // startup here. Any other disk is left to a later discovery.
-    while discovery.may_hold_boot_disk(caps.boot_device.location.as_ref())
-    {
-        let found = discovery.discover(Unread::Wait, ipc_buf);
-        if disks.try_reserve(found.len()).is_err()
-        {
-            std::os::seraph::log!(emergency: "FATAL: no memory to hold the disks");
-            setup_failed();
-        }
-        disks.extend(found);
-    }
-    if disks.is_empty()
+    // until it is read or its driver refuses or fails. Without it there is no root
+    // filesystem, so a devmgr that never answers holds the startup here. Any other
+    // disk is left to a later discovery.
+    while read_boot_disks(&blockd, &caps.boot_device, &disks, ipc_buf)
+    {}
+    if disks.lock().as_slice().is_empty()
     {
         std::os::seraph::log!(error: "no block device available");
         setup_failed();
@@ -452,7 +460,7 @@ fn main() -> !
     // resolve on it alone, and every other role on it unless the storage
     // statement names its partition (docs/storage.md § GPT Role-GUID
     // Discovery).
-    let boot_disk = identify_boot_disk(&caps.boot_device, &disks);
+    let boot_disk = identify_boot_disk(&caps.boot_device, disks.lock().as_slice());
 
     // Namespace endpoint: separate recv surface for the cap-native
     // protocol (`NS_LOOKUP` / `NS_STAT` / `NS_READDIR`) against vfsd's
@@ -493,7 +501,7 @@ fn main() -> !
         setup_failed();
     };
 
-    let boot_module_cap = caps.fatfs_module_cap;
+    let fatfs_module = caps.fatfs_module;
     let hold = hold::Hold::new(
         caps.phase_query,
         SERVICE_THREAD_COUNT,
@@ -501,12 +509,13 @@ fn main() -> !
     );
     let runtime: &'static VfsdRuntime = Box::leak(Box::new(VfsdRuntime {
         caps,
-        discovery: Locked::new(discovery),
-        disks: Locked::new(disks),
+        blockd,
+        discovery: Locked::new(()),
+        disks,
         watch,
         pool,
         reaper,
-        boot_module_cap: Locked::new(boot_module_cap),
+        fatfs_module: Locked::new(Some(fatfs_module)),
         namespace_ep,
         system_root_cap,
         root_backend: Locked::new(tree),
@@ -574,26 +583,27 @@ fn main() -> !
 pub struct VfsdRuntime
 {
     pub caps: VfsdCaps,
-    /// Disk discovery's state: the next ordinal to query. Held across a whole
-    /// discovery, so one runs at a time; taken before `disks`, never after it.
-    pub discovery: Locked<partition::Discovery>,
-    /// Every block device devmgr served vfsd, each with its whole-disk cap
-    /// and its used GPT partition entries, in the order found: at startup,
-    /// then by the discovery before each runtime role lookup (`find_partition`
-    /// and each `GET_SWAP_PARTITION`). A disk devmgr
+    /// The block layer, which holds the whole-disk cap of every disk.
+    pub blockd: BlockLayer,
+    /// Held across a whole discovery, so one runs at a time; taken before
+    /// `disks`, never after it.
+    pub discovery: Locked<()>,
+    /// Every disk the block layer held, each with the used entries of its GPT, in
+    /// the order found: at startup, then by the discovery before each runtime role
+    /// lookup (`find_partition` and each `GET_SWAP_PARTITION`). A disk devmgr
     /// withdrew stays, marked removed, so a mount record's disk index keeps
     /// naming it. Held only across reads and updates of the table, never
     /// across IPC, and never together with `root_backend`.
-    pub disks: Locked<Vec<partition::Disk>>,
+    pub disks: Locked<disks::Table>,
     /// The wait set the watch thread waits on (`watch::WatchSet`).
     pub watch: watch::WatchSet,
     pub pool: WorkerPool,
     /// What ends the endpoints the filesystem drivers serve ([`endpoint`]), on
     /// a thread of its own.
     pub reaper: Arc<endpoint::Reaper>,
-    /// Boot-module fatfs cap consumed (and zeroed) by the very first MOUNT.
-    /// Locked because that MOUNT may land on any handler thread.
-    pub boot_module_cap: Locked<u64>,
+    /// The boot module of fatfs, taken by the very first MOUNT, which deletes its
+    /// cap. Locked because that MOUNT may land on any handler thread.
+    pub fatfs_module: Locked<Option<BootModule>>,
     /// Un-badged SEND on vfsd's own namespace endpoint. Source of every
     /// node cap minted on the synthetic root (the system-root cap and
     /// any descendants that resolve to vfsd-local nodes — currently
@@ -655,7 +665,7 @@ impl VfsdRuntime
 pub struct BootDisk
 {
     pub index: usize,
-    pub esp: gpt::PartitionDescriptor,
+    pub esp: roles::PartitionDescriptor,
 }
 
 // ── Service loop ───────────────────────────────────────────────────────────
@@ -670,7 +680,7 @@ pub struct BootDisk
 /// successful root `MOUNT` then auto-mounts `/esp` and the data paths
 /// through `auto_mount_role` ([`after_root_mount`]); all of them reach `do_mount_internal`, which
 /// mutates shared runtime state under the `VfsdRuntime` mutexes:
-/// - `rt.boot_module_cap` — `Locked`; swapped to zero by the first mount
+/// - `rt.fatfs_module` — `Locked`; taken by the first mount
 ///   that reaches the driver spawn, whether or not it succeeds.
 /// - `rt.root_backend` — `Locked`; the synthetic-root tree's only
 ///   mutator. `VfsdRootBackend::can_install` and
@@ -693,6 +703,8 @@ pub struct BootDisk
 /// - `rt.disks` — `Locked`; held only across reads and updates of the disk
 ///   table, taken after `rt.discovery` when both are, and never together
 ///   with `rt.root_backend`.
+/// - `rt.blockd` — a lock of its own, held for a moment with no other taken
+///   under it.
 /// - `rt.grants` — `Locked`; held only for a read or an update of the
 ///   ledger, with no other lock taken under it, and taken with none held but
 ///   `rt.swap`. Of two concurrent MOUNTs
@@ -935,8 +947,8 @@ fn handle_get_system_root_cap(rt: &VfsdRuntime, reply: &mut Reply)
 // ── Swap-partition hand-out ─────────────────────────────────────────────────
 
 /// The operations of a swap-partition hand-out, carried out with the held
-/// disks' GPTs, the block drivers, and capability syscalls on this thread's
-/// IPC buffer.
+/// disks' partitions, the block layer, the block drivers, and capability syscalls
+/// on this thread's IPC buffer.
 struct SwapIo<'a>
 {
     rt: &'a VfsdRuntime,
@@ -958,26 +970,35 @@ impl grant::GrantOps for SwapIo<'_>
 
 impl swap::SwapOps for SwapIo<'_>
 {
-    fn lookup(&mut self) -> Result<gpt::PartitionLocation, gpt::GptLookupError>
+    fn lookup(&mut self) -> Result<roles::PartitionLocation, swap::HandOutError>
     {
         // The role resolves as a mount role does (docs/storage.md § GPT
         // Role-GUID Discovery): the partition the statement names, on any
         // disk devmgr serves, so the discovery first holds each disk served
         // since the last one; else the boot disk's by type and priority.
-        discover_new_disks(self.rt, self.ipc_buf);
-        resolve_role(self.rt, Want::Swap)
+        discover_new_disks(self.rt, self.ipc_buf)
+            .map_err(|NotServing| swap::HandOutError::NoBlockLayer)?;
+        Ok(resolve_role(self.rt, Want::Swap)?)
     }
 
-    fn register(&mut self, location: &gpt::PartitionLocation) -> Option<grant::Registration>
+    fn register(
+        &mut self,
+        location: &roles::PartitionLocation,
+    ) -> Result<grant::Registration, swap::HandOutError>
     {
-        // The lookup ran over `rt.disks`, so its index is in range; a disk
-        // removed since holds no cap, and the registration fails.
-        let blk_ep = held_disk_cap(self.rt, location.disk)?;
-        register_partition(
-            blk_ep,
-            location.first_lba,
-            location.length_lba,
-            self.ipc_buf,
+        let place = grant::Place {
+            disk: location.disk,
+            first_lba: location.first_lba,
+        };
+        grants::register(self.rt, place, location.length_lba, Wait::No, self.ipc_buf).map_err(
+            |why| match why
+            {
+                grants::NotGranted::NotServing => swap::HandOutError::NoBlockLayer,
+                grants::NotGranted::Granted
+                | grants::NotGranted::Uncut
+                | grants::NotGranted::Busy
+                | grants::NotGranted::Unregistered => swap::HandOutError::Register,
+            },
         )
     }
 }
@@ -987,13 +1008,14 @@ impl swap::SwapOps for SwapIo<'_>
 /// the grant an earlier hand-out made ([`swap::SwapPartition::hand_out`]).
 ///
 /// The dispatcher admits only a client badge carrying `SWAP_AUTHORITY`. Each request
-/// resolves and registers the partition, never startup
+/// resolves the partition and has it granted, never startup
 /// ([`resolve_role`], after [`discover_new_disks`]): the one the storage
 /// statement names, else the boot disk's by type and priority. With none,
 /// the request replies [`vfsd_errors::NO_MOUNT`]; so does a tie, and a
 /// named partition that is no swap partition.
 /// A failed cut-off of the previous grant or a failed registration replies
-/// [`vfsd_errors::IO_ERROR`].
+/// [`vfsd_errors::IO_ERROR`], and no block layer to ask
+/// [`vfsd_errors::NO_BLOCK_LAYER`].
 fn handle_get_swap_partition(ipc_buf: *mut u64, rt: &VfsdRuntime, reply: &mut Reply)
 {
     let handed = rt.swap.lock().hand_out(&mut SwapIo { rt, ipc_buf });
@@ -1015,6 +1037,7 @@ fn handle_get_swap_partition(ipc_buf: *mut u64, rt: &VfsdRuntime, reply: &mut Re
                 {
                     ipc::vfsd_errors::IO_ERROR
                 }
+                swap::HandOutError::NoBlockLayer => ipc::vfsd_errors::NO_BLOCK_LAYER,
             };
             IpcMessage::new(label)
         }
@@ -1096,18 +1119,21 @@ impl core::fmt::Display for Want<'_>
     }
 }
 
-/// The place a statement's disk field binds a partition to, in the
-/// locations devmgr reports for the held disks.
-fn bound_disk(disk: storage_statement::Disk) -> gpt::BoundDisk<ipc::vfsd_bootstrap::PciLocation>
+/// The place a statement's disk field binds a partition to, in the form the held
+/// disks' have.
+fn bound_disk(disk: storage_statement::Disk) -> roles::BoundDisk<disks::Place>
 {
     match disk
     {
-        storage_statement::Disk::Boot => gpt::BoundDisk::Boot,
-        storage_statement::Disk::Pci(at) => gpt::BoundDisk::At(ipc::vfsd_bootstrap::PciLocation {
-            segment: at.segment,
-            bus: at.bus,
-            device: at.device,
-            function: at.function,
+        storage_statement::Disk::Boot => roles::BoundDisk::Boot,
+        storage_statement::Disk::Pci(at, sub) => roles::BoundDisk::At(disks::Place {
+            pci: ipc::vfsd_bootstrap::PciLocation {
+                segment: at.segment,
+                bus: at.bus,
+                device: at.device,
+                function: at.function,
+            },
+            sub,
         }),
     }
 }
@@ -1122,8 +1148,8 @@ impl core::fmt::Display for Bound
     {
         match bound_disk(self.0)
         {
-            gpt::BoundDisk::Boot => f.write_str("the boot disk"),
-            gpt::BoundDisk::At(at) => core::fmt::Display::fmt(&Where(Some(at)), f),
+            roles::BoundDisk::Boot => f.write_str("the boot disk"),
+            roles::BoundDisk::At(at) => core::fmt::Display::fmt(&at, f),
         }
     }
 }
@@ -1132,7 +1158,7 @@ impl core::fmt::Display for Bound
 /// Role-GUID Discovery). With no boot disk nothing resolves. The root resolves
 /// on the boot disk by type and priority, `/esp` is the boot ESP on the boot
 /// disk, and a role the statement names resolves to the named partition on the
-/// disk the statement binds it to only (`gpt::resolve_named`: the boot disk, or
+/// disk the statement binds it to only (`roles::resolve_named`: the boot disk, or
 /// the disks at a PCI location); a role not named resolves on the boot disk by
 /// type and priority. A disk neither the boot disk nor named takes no role.
 /// Logs the partition it resolved, with its disk's location, or why none: for a
@@ -1140,13 +1166,13 @@ impl core::fmt::Display for Bound
 fn resolve_role(
     rt: &VfsdRuntime,
     want: Want<'_>,
-) -> Result<gpt::PartitionLocation, gpt::GptLookupError>
+) -> Result<roles::PartitionLocation, roles::LookupError>
 {
     let Some(boot) = rt.boot_disk
     else
     {
         std::os::seraph::log!(warn: "{want}: no partition, no boot disk");
-        return Err(gpt::GptLookupError::NotFound);
+        return Err(roles::LookupError::NotFound);
     };
     let named = want
         .named(rt.statement())
@@ -1157,39 +1183,33 @@ fn resolve_role(
         .map_or(&[][..], |d| d.partitions.as_slice());
     let found = match (want, named)
     {
-        (Want::Esp, _) if boot.esp.on(on_boot) => Ok(gpt::PartitionLocation {
+        (Want::Esp, _) if boot.esp.on(on_boot) => Ok(roles::PartitionLocation {
             disk: boot.index,
             first_lba: boot.esp.first_lba,
             length_lba: boot.esp.length_lba,
         }),
-        (Want::Esp, _) => Err(gpt::GptLookupError::NotFound),
-        (_, Some((disk, guid))) => gpt::resolve_named(
+        (Want::Esp, _) => Err(roles::LookupError::NotFound),
+        (_, Some((disk, guid))) => roles::resolve_named(
             &want.type_guid(),
             &guid,
             &bound_disk(disk),
             boot.index,
             disks
+                .as_slice()
                 .iter()
-                .map(|d| (d.location.as_ref(), d.partitions.as_slice())),
+                .map(|d| (d.place.as_ref(), d.partitions.as_slice())),
         ),
-        (_, None) => gpt::lookup_on_disk(boot.index, &want.type_guid(), on_boot),
+        (_, None) => roles::lookup_on_disk(boot.index, &want.type_guid(), on_boot),
     };
-    let held = found.map(|location| {
-        let disk = disks.get(location.disk);
-        (
-            location,
-            disk.map_or(0, |d| d.ordinal),
-            disk.and_then(|d| d.location),
-        )
-    });
-    // The disk outside its place a named partition was seen on.
-    let seen = match held
+    // The disk the partition is on, or, for a named one seen outside its place
+    // alone, the disk it was seen on.
+    let seen = match found
     {
-        Err(gpt::GptLookupError::Elsewhere { disk }) =>
+        Ok(roles::PartitionLocation { disk, .. }) | Err(roles::LookupError::Elsewhere { disk }) =>
         {
-            disks.get(disk).map(|d| (d.ordinal, d.location))
+            disks.get(disk).map(|d| (d.id, Where(d.place)))
         }
-        _ => None,
+        Err(_) => None,
     };
     drop(disks);
     let how = if named.is_some()
@@ -1201,31 +1221,32 @@ fn resolve_role(
         "on the boot disk"
     };
     let bound = named.map(|(disk, _)| Bound(disk));
-    match held
+    match found
     {
-        Ok((location, ordinal, at)) =>
+        Ok(location) =>
         {
-            std::os::seraph::log!(
-                "{want}: partition {how}, first_lba={} disk={ordinal} location={}",
-                location.first_lba,
-                Where(at)
-            );
+            if let Some((disk, at)) = seen
+            {
+                std::os::seraph::log!(
+                    "{want}: partition {how}, first_lba={} disk={disk} location={at}",
+                    location.first_lba
+                );
+            }
             Ok(location)
         }
         Err(e) =>
         {
             let why = match e
             {
-                gpt::GptLookupError::NotFound => "none found",
-                gpt::GptLookupError::DuplicateTie => "tied",
-                gpt::GptLookupError::WrongType => "wrong type",
-                gpt::GptLookupError::Elsewhere { .. } => "on another disk",
+                roles::LookupError::NotFound => "none found",
+                roles::LookupError::DuplicateTie => "tied",
+                roles::LookupError::WrongType => "wrong type",
+                roles::LookupError::Elsewhere { .. } => "on another disk",
             };
             match (bound, seen)
             {
-                (Some(bound), Some((ordinal, at))) => std::os::seraph::log!(
-                    warn: "{want}: no partition {how}, bound={bound} seen_disk={ordinal} seen_location={}",
-                    Where(at)
+                (Some(bound), Some((disk, at))) => std::os::seraph::log!(
+                    warn: "{want}: no partition {how}, bound={bound} seen_disk={disk} seen_location={at}"
                 ),
                 (Some(bound), None) =>
                 {
@@ -1250,9 +1271,9 @@ fn resolve_role(
 /// endpoint. Returns whether the root mount succeeded; the auto-mounts are
 /// best-effort and never gate the return value. With no boot disk the root
 /// resolves on no disk and the mount fails.
-fn self_mount(rt: &VfsdRuntime, ipc_buf: *mut u64) -> bool
+fn self_mount(rt: &'static VfsdRuntime, ipc_buf: *mut u64) -> bool
 {
-    match do_mount_internal(rt, ipc_buf, Want::Root, b"/", Discover::No)
+    match do_mount_internal(rt, ipc_buf, Want::Root, b"/", For::Startup)
     {
         Ok(caller_root_cap) =>
         {
@@ -1274,18 +1295,19 @@ fn self_mount(rt: &VfsdRuntime, ipc_buf: *mut u64) -> bool
     true
 }
 
-/// Once the root is mounted: read the storage statement, if it has not
-/// been read, then auto-mount the boot ESP at `/esp`, each data partition
-/// the statement names at its path, and, unless the statement names one for
-/// [`OWNERS_PATH`], the boot disk's data partition there. Each auto-mount is
-/// best-effort ([`auto_mount_role`]); a skipped mount at [`OWNERS_PATH`]
-/// leaves its sealed node empty, and a statement line at `/data`, at or
-/// below [`MACHINE_PATH`], or below [`OWNERS_PATH`] is refused
-/// ([`storage_layout_tree`]).
-fn after_root_mount(rt: &VfsdRuntime, ipc_buf: *mut u64)
+/// Once the root is mounted: have the block layer's death watched and read the
+/// storage statement, unless an earlier root mount did, then auto-mount the
+/// boot ESP at `/esp`, each data partition the statement names at its path,
+/// and, unless the statement names one for [`OWNERS_PATH`], the boot disk's
+/// data partition there. Each auto-mount is best-effort ([`auto_mount_role`]);
+/// a skipped mount at [`OWNERS_PATH`] leaves its sealed node empty, and a
+/// statement line at `/data`, at or below [`MACHINE_PATH`], or below
+/// [`OWNERS_PATH`] is refused ([`storage_layout_tree`]).
+fn after_root_mount(rt: &'static VfsdRuntime, ipc_buf: *mut u64)
 {
     if rt.statement.get().is_none()
     {
+        blockd::supervise(rt);
         // Only the thread that mounted the root reads it; a second root
         // mount is refused, so no other sets it.
         let _ = rt
@@ -1436,15 +1458,15 @@ fn read_statement(
 /// before svcmgr, which vfsd's root brings up, hands devmgr its drivers
 /// directory, from which point devmgr refuses the request. A failure is
 /// logged; devmgr then restarts the driver if it dies, and vfsd ends all the
-/// same.
+/// same. A disk no driver of devmgr's serves has no restart to decline.
 fn decline_root_disk_restart(rt: &VfsdRuntime, ipc_buf: *mut u64)
 {
     let disk = rt.root_backend.lock().mounted(NodeId::ROOT).map(|m| m.disk);
-    let ordinal = disk.and_then(|disk| rt.disks.lock().get(disk).map(|d| d.ordinal));
+    let ordinal = disk.and_then(|disk| partition::driver_of(rt, disk));
     let Some(ordinal) = ordinal
     else
     {
-        std::os::seraph::log!(warn: "root disk not found");
+        std::os::seraph::log!(warn: "root disk: no driver to decline a restart of");
         return;
     };
     // SAFETY: ipc_buf is the registered IPC buffer.
@@ -1472,7 +1494,7 @@ fn decline_root_disk_restart(rt: &VfsdRuntime, ipc_buf: *mut u64)
 fn handle_mount_request(
     admitted: &Admitted<'_, VfsdOp>,
     ipc_buf: *mut u64,
-    rt: &VfsdRuntime,
+    rt: &'static VfsdRuntime,
     reply: &mut Reply,
 )
 {
@@ -1855,11 +1877,11 @@ fn teardown_dead_mount(rt: &VfsdRuntime, mount: &Mount, ipc_buf: *mut u64)
     destroy_driver(mount, ipc_buf);
 }
 
-/// Destroy a torn-down driver's process ([`driver::end_child`]), which it may
+/// Destroy a torn-down driver's process ([`child::end_child`]), which it may
 /// have left already, and delete its death queue.
 fn destroy_driver(mount: &Mount, ipc_buf: *mut u64)
 {
-    driver::end_child(mount.process, ipc_buf);
+    child::end_child(mount.process, ipc_buf);
     log_cap_delete("driver death queue", mount.death_queue);
 }
 
@@ -1874,7 +1896,7 @@ fn destroy_driver(mount: &Mount, ipc_buf: *mut u64)
 fn auto_mount_role(rt: &VfsdRuntime, ipc_buf: *mut u64, want: Want<'_>, mount_path: &[u8])
 {
     let shown = core::str::from_utf8(mount_path).unwrap_or("<non-UTF-8 path>");
-    match do_mount_internal(rt, ipc_buf, want, mount_path, Discover::No)
+    match do_mount_internal(rt, ipc_buf, want, mount_path, For::Startup)
     {
         Ok(caller_cap) =>
         {
@@ -1918,13 +1940,14 @@ fn mount_path_is_root(path: &[u8]) -> bool
 /// Mount the partition `role` names at `path`.
 ///
 /// Resolves the role ([`resolve_role`]) after discovering the disks devmgr
-/// served since the last discovery ([`find_partition`]), registers
-/// the partition bound with the block driver of the disk that holds it,
+/// served since the last discovery ([`find_partition`]), has the block layer get
+/// the partition granted by the block driver of the disk that holds it,
 /// spawns a fatfs driver, and stores the mount's record in
 /// [`VfsdRootBackend`]: the driver's namespace endpoint (terminal mounts)
 /// or a badged SEND on the root fs (the root mount), through which the
 /// system-root cap resolves into the new mount, with the driver's caps and
 /// the grant cap (`docs/namespace-composition.md` § Mount record).
+/// While no block layer serves it fails at once, whatever it names.
 ///
 /// The caller may spell `path` with separators doubled, trailing or none
 /// leading: everything below takes its canonical spelling
@@ -1947,103 +1970,108 @@ pub(crate) fn do_mount(
         std::os::seraph::log!(warn: "mount: no memory for the mount path");
         return Err(ipc::vfsd_errors::TABLE_FULL);
     };
-    do_mount_internal(rt, ipc_buf, want(role, &path), &path, Discover::First)
+    do_mount_internal(rt, ipc_buf, want(role, &path), &path, For::Client)
 }
 
-/// Whether a mount's role lookup first discovers the disks devmgr served
-/// since the last discovery.
+/// Whom a mount is made for.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Discover
+enum For
 {
-    /// Resolve over the held disks alone: the startup self-mount and the
-    /// auto-mounts after a root mount.
-    No,
-    /// Discover first ([`discover_new_disks`]): a runtime `MOUNT`.
-    First,
+    /// vfsd itself: the startup self-mount and the auto-mounts after a root
+    /// mount. Its role resolves over the held disks alone, and no one asks for it
+    /// again, so it waits for a block layer that is starting again.
+    Startup,
+    /// A client, by a runtime `MOUNT`. The disks served since the last discovery
+    /// are held first ([`discover_new_disks`]), and a block layer that does not
+    /// serve fails it at once.
+    Client,
 }
 
-/// The partition `want` resolves to ([`resolve_role`]). On
-/// [`Discover::First`] the disks devmgr
+/// The partition `want` resolves to ([`resolve_role`]). For
+/// [`For::Client`] the disks devmgr
 /// served since the last discovery are held first, so a partition the
 /// statement names on a disk added after startup is found. A failure,
-/// which the resolution logs, returns `vfsd_errors::NO_MOUNT`; the caller
+/// which the resolution logs, returns `vfsd_errors::NO_MOUNT`, and no block layer
+/// to discover with `vfsd_errors::NO_BLOCK_LAYER`; the caller
 /// decides what it means (the root self-mount treats it as fatal, an
 /// auto-mount skips its path).
 fn find_partition(
     rt: &VfsdRuntime,
     ipc_buf: *mut u64,
     want: Want<'_>,
-    discover: Discover,
-) -> Result<gpt::PartitionLocation, u64>
+    whom: For,
+) -> Result<roles::PartitionLocation, u64>
 {
-    if discover == Discover::First
+    if whom == For::Client
     {
-        discover_new_disks(rt, ipc_buf);
+        discover_new_disks(rt, ipc_buf).map_err(|NotServing| {
+            std::os::seraph::log!(warn: "{want}: not looked up, no block layer serves");
+            ipc::vfsd_errors::NO_BLOCK_LAYER
+        })?;
     }
     resolve_role(rt, want).map_err(|_| ipc::vfsd_errors::NO_MOUNT)
 }
 
-/// The whole-disk cap of the held disk at `disk`; `None` once it is
-/// removed.
-pub(crate) fn held_disk_cap(rt: &VfsdRuntime, disk: usize) -> Option<u64>
-{
-    rt.disks
-        .lock()
-        .get(disk)
-        .map(|d| d.blk_ep)
-        .filter(|&ep| ep != 0)
-}
-
-/// Query devmgr for the disks it served since the last discovery and hold
-/// each one, with those an earlier discovery left unread that can be read now
-/// ([`partition::Discovery::discover`]). Disks the table has no
-/// room for are left to the next discovery.
-fn discover_new_disks(rt: &VfsdRuntime, ipc_buf: *mut u64)
+/// Have the block layer look for the disks served since the last discovery, and
+/// add those it holds to the disk table. A disk left out, with no room for it, and
+/// one not read yet are found by a later discovery.
+fn discover_new_disks(rt: &VfsdRuntime, ipc_buf: *mut u64) -> Result<(), NotServing>
 {
     // The discovery lock is held until the new disks are in the table, so a
     // concurrent MOUNT's discovery, which finds none of them, looks them up
     // after they are held.
-    let mut discovery = rt.discovery.lock();
-    let found = discovery.discover(Unread::Look, ipc_buf);
-    hold_new_disks(rt, discovery, found, ipc_buf);
-}
-
-/// Append the disks `found`, which `discovery` just found, to the disk
-/// table, holding `discovery` until they are, then ask devmgr again
-/// whether it serves each one ([`watch::probe_disk`]). When the table has
-/// no room, `discovery` keeps them for its next run.
-fn hold_new_disks(
-    rt: &VfsdRuntime,
-    mut discovery: lock::Held<'_, partition::Discovery>,
-    found: Vec<partition::Disk>,
-    ipc_buf: *mut u64,
-)
-{
-    if found.is_empty()
-    {
-        return;
-    }
-    let mut disks = rt.disks.lock();
-    let start = disks.len();
-    if disks.try_reserve(found.len()).is_err()
-    {
-        drop(disks);
-        std::os::seraph::log!(warn: "no memory to hold {} new disks", found.len());
-        discovery.put_back(found);
-        return;
-    }
-    disks.extend(found);
-    let end = disks.len();
-    drop(disks);
+    let discovery = rt.discovery.lock();
+    let found = rt
+        .blockd
+        .discover(SETTLE_NEW, &rt.disks, |_| false, ipc_buf)?;
+    let new = hold_disks(&rt.disks, found);
     drop(discovery);
-    // devmgr may have withdrawn a disk after discovery asked about it and
+    // devmgr may have withdrawn a disk after the discovery asked about it and
     // before it was held, and the watch thread, probing the disks held then,
     // passed it; asking again once it is held closes that window, as a later
     // withdrawal signals a watch that finds it held.
-    for disk in start..end
+    for disk in new
     {
         watch::probe_disk(rt, disk, ipc_buf);
     }
+    Ok(())
+}
+
+/// Add the disks a discovery found to `table`, which it ran with, and return
+/// their indices. Logs disks that are left out.
+fn hold_disks(table: &Locked<disks::Table>, found: disks::Found) -> core::ops::Range<usize>
+{
+    let count = found.disks.len();
+    let first = table.lock().add(found.disks);
+    if found.left_out || first.is_none()
+    {
+        std::os::seraph::log!(warn: "disks left out, no memory or no room to hold them");
+    }
+    first.map_or(0..0, |first| first..first.saturating_add(count))
+}
+
+/// Hold every disk the block layer has read, during startup, and return whether
+/// one that may be the boot disk, which sits where the firmware's `boot` says, is
+/// not read yet. Ends vfsd when the block layer fails.
+fn read_boot_disks(
+    blockd: &BlockLayer,
+    boot: &ipc::vfsd_bootstrap::BootDevice,
+    table: &Locked<disks::Table>,
+    ipc_buf: *mut u64,
+) -> bool
+{
+    let candidate = |at: Option<&ipc::vfsd_bootstrap::PciLocation>| {
+        roles::is_candidate(boot.location.as_ref(), at)
+    };
+    let Ok(found) = blockd.discover(SETTLE_ALL, table, candidate, ipc_buf)
+    else
+    {
+        std::os::seraph::log!(emergency: "FATAL: the block layer failed at startup");
+        setup_failed();
+    };
+    let awaited = found.awaited;
+    hold_disks(table, found);
+    awaited
 }
 
 /// Shared implementation for both role-driven (`do_mount`) and
@@ -2053,7 +2081,7 @@ fn hold_new_disks(
 #[expect(
     clippy::too_many_lines,
     reason = "the mount-and-publish transaction runs inline. The install pre-check, partition \
-              registration with virtio-blk, fatfs spawn, synthetic-root install, and \
+              grant, fatfs spawn, synthetic-root install, and \
               namespace-root cap minting share the `partition` / `fatfs` / `driver_ep` locals, \
               and every failure arm after the spawn releases the mount through \
               `discard_driver`; folding a subset into helpers would thread those locals \
@@ -2064,10 +2092,10 @@ fn do_mount_internal(
     ipc_buf: *mut u64,
     want: Want<'_>,
     path: &[u8],
-    discover: Discover,
+    whom: For,
 ) -> Result<u64, u64>
 {
-    let location = find_partition(rt, ipc_buf, want, discover)?;
+    let location = find_partition(rt, ipc_buf, want, whom)?;
     let (partition_lba, partition_len) = (location.first_lba, location.length_lba);
     let place = grant::Place {
         disk: location.disk,
@@ -2104,49 +2132,51 @@ fn do_mount_internal(
     // vfsd hands the driver the partition cap and keeps the grant cap in the
     // mount record, so it can cut the driver off the partition
     // (`docs/namespace-composition.md` § Mount record).
-    let granted = grants::make(rt, place, partition_len, ipc_buf).map_err(|why| match why
+    // The block layer's death is watched from the root mount on, so no wait for
+    // another is of use to the root mount itself.
+    let for_block_layer = match (whom, want)
     {
-        grants::NotGranted::Granted => ipc::vfsd_errors::TABLE_FULL,
-        grants::NotGranted::Uncut => ipc::vfsd_errors::IO_ERROR,
-        grants::NotGranted::Unregistered => ipc::vfsd_errors::SPAWN_FAILED,
-    })?;
-
-    // First MOUNT (root) consumes the boot module cap; later mounts pass 0
-    // and the spawn path walks vfsd's own system-root cap to /system/services/fs/fatfs
-    // and uses procmgr `CREATE_FROM_FILE` via a worker. Hold the lock
-    // only across the swap so other handlers can read it (and observe
-    // 0) immediately.
-    let module_cap_for_spawn = {
-        let mut bmc = rt.boot_module_cap.lock();
-        let v = *bmc;
-        *bmc = 0;
-        v
+        (For::Client, _) | (For::Startup, Want::Root) => Wait::No,
+        (For::Startup, _) => Wait::Restart,
     };
+    let granted = grants::make(rt, place, partition_len, for_block_layer, ipc_buf).map_err(
+        |why| match why
+        {
+            grants::NotGranted::Granted => ipc::vfsd_errors::TABLE_FULL,
+            grants::NotGranted::Uncut => ipc::vfsd_errors::IO_ERROR,
+            grants::NotGranted::NotServing => ipc::vfsd_errors::NO_BLOCK_LAYER,
+            grants::NotGranted::Busy => ipc::vfsd_errors::BUSY,
+            grants::NotGranted::Unregistered => ipc::vfsd_errors::SPAWN_FAILED,
+        },
+    )?;
+
+    // The first MOUNT (root) takes the boot module; a later one has none, and its
+    // spawn walks vfsd's own system-root cap to /system/services/fs/fatfs and uses
+    // procmgr `CREATE_FROM_FILE` via a worker.
+    let module = rt.fatfs_module.lock().take();
 
     // `spawn_fatfs_driver` owns the partition cap from here: it is the child's
     // on success and released on failure.
     // The root mount's driver is a reserve node: every binary a reserve
     // service's restart reads goes through it (namespace-composition.md).
-    let Some(fatfs) = driver::spawn_fatfs_driver(
+    let fatfs = driver::spawn_fatfs_driver(
         rt,
         path,
-        driver::Membership::of_mount(path),
+        child::Membership::of_mount(path),
         granted.partition,
-        module_cap_for_spawn,
+        module,
         ipc_buf,
-    )
+    );
+    // procmgr has a copy of the module's cap by now, or the spawn failed.
+    log_cap_delete("fatfs module cap", module.map_or(0, |module| module.cap));
+    let Some(fatfs) = fatfs
     else
     {
         std::os::seraph::log!(warn: "mount: fatfs spawn failed");
-        log_cap_delete("module_cap (spawn-fail)", module_cap_for_spawn);
         grants::end(rt, place, granted.grant, ipc_buf);
         return Err(ipc::vfsd_errors::SPAWN_FAILED);
     };
     let driver_ep = fatfs.send;
-
-    // Root MOUNT succeeded — drop the boot module cap. The IPC has already
-    // transferred a derived child to procmgr; this releases vfsd's outer slot.
-    log_cap_delete("module_cap (post-spawn)", module_cap_for_spawn);
 
     // The MOUNT caller receives a full-rights badged SEND on this
     // mount's root (the mounter holds full authority over the mount it
@@ -2273,7 +2303,7 @@ fn do_mount_internal(
 /// partition grant is cut off ([`grants::end`]),
 /// cutting the driver off its partition; the driver's service endpoint is ended
 /// ([`driver::teardown_driver`]), and with it every cap minted on it; and
-/// its process is destroyed ([`driver::end_child`]), since nothing else ends a
+/// its process is destroyed ([`child::end_child`]), since nothing else ends a
 /// driver that does not exit by itself, and its death queue deleted.
 pub(crate) fn discard_driver(
     rt: &VfsdRuntime,
@@ -2285,50 +2315,8 @@ pub(crate) fn discard_driver(
 {
     grants::end(rt, place, grant, ipc_buf);
     driver::teardown_driver(rt, fatfs.endpoint);
-    driver::end_child(fatfs.process, ipc_buf);
+    child::end_child(fatfs.process, ipc_buf);
     log_cap_delete("driver death queue", fatfs.death_queue);
-}
-
-/// The operations of a partition cut-off ([`grant::GrantOps`]) on this
-/// thread's IPC buffer, the registered IPC buffer page.
-pub(crate) struct PartitionIo(pub(crate) *mut u64);
-
-impl grant::GrantOps for PartitionIo
-{
-    /// `BLK_RETIRE_PARTITION` on `cap`
-    /// (`shared/blk-server/README.md` § Label 10:
-    /// `BLK_RETIRE_PARTITION`), classified by [`grant::Step::of_retire`].
-    /// Anything but its success is logged. A driver that does not answer in
-    /// time leaves the grant as a refused retire does.
-    fn retire(&mut self, cap: u64) -> grant::Step
-    {
-        let msg = IpcMessage::new(blk_labels::BLK_RETIRE_PARTITION);
-        let reply = BlockCalls::new(self.0).call(cap, &msg).map(|([], [])| ());
-        match reply
-        {
-            Ok(()) =>
-            {}
-            Err(BlockFault::Reply(Fault::Refused(ipc::blk_errors::OUT_OF_BOUNDS))) =>
-            {
-                std::os::seraph::log!(debug: "partition grant already retired");
-            }
-            Err(e) =>
-            {
-                std::os::seraph::log!(warn: "BLK_RETIRE_PARTITION failed, {e}");
-            }
-        }
-        grant::Step::of_retire(match reply
-        {
-            Ok(()) => Ok(Ok(())),
-            Err(BlockFault::Reply(fault)) => Ok(Err(fault)),
-            Err(BlockFault::Call(code)) => Err(code),
-        })
-    }
-
-    fn delete(&mut self, cap: u64)
-    {
-        log_cap_delete("grant cap", cap);
-    }
 }
 
 /// The instance number of the next driver vfsd starts
@@ -2386,40 +2374,4 @@ fn walk_root_mount_path(
             error
         }
     })
-}
-
-/// Register a partition bound with the block driver of the disk that holds
-/// it, through that disk's whole-disk cap `blk_ep`, and receive back the two
-/// caps of the grant it makes: a `SEND_GRANT` cap scoped to that partition and
-/// the cap that ends the grant.
-///
-/// `blk_ep` is itself a badged cap (the `blk_labels::MOUNT_AUTHORITY` cap
-/// minted by devmgr), so vfsd cannot mint partition caps locally — the
-/// kernel rejects re-badging of a badged source. Partition cap
-/// derivation lives server-side in virtio-blk; this call just sends the
-/// bounds and consumes the caps from the reply. Each call is a new grant,
-/// under an identity no earlier one had. A driver that does not answer in time
-/// ([`BlockCalls`]) cannot deliver its late reply, and retires the grant it
-/// carried.
-pub(crate) fn register_partition(
-    blk_ep: u64,
-    base_lba: u64,
-    length_lba: u64,
-    ipc_buf: *mut u64,
-) -> Option<grant::Registration>
-{
-    let msg = IpcMessage::builder(blk_labels::REGISTER_PARTITION)
-        .word(0, base_lba)
-        .word(1, length_lba)
-        .word(2, blk_labels::PARTITION_READ_WRITE)
-        .build();
-    match BlockCalls::new(ipc_buf).call(blk_ep, &msg)
-    {
-        Ok(([], [partition, grant])) => Some(grant::Registration { partition, grant }),
-        Err(e) =>
-        {
-            std::os::seraph::log!(warn: "REGISTER_PARTITION failed, {e}");
-            None
-        }
-    }
 }

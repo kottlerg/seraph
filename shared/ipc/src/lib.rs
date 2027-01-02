@@ -223,6 +223,8 @@ pub mod blk_region;
 
 pub mod blk_location;
 
+pub mod blockd_labels;
+
 pub mod serial_labels;
 
 pub mod serial_errors;
@@ -303,6 +305,8 @@ pub mod devmgr_errors;
 pub mod svcmgr_errors;
 
 pub mod blk_errors;
+
+pub mod blockd_errors;
 
 // ── Protocol constants ─────────────────────────────────────────────────────
 

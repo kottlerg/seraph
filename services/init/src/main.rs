@@ -370,17 +370,6 @@ unsafe fn region_slice<T>(info: &InitInfo, offset: usize, count: usize) -> &[T]
     unsafe { core::slice::from_raw_parts(ptr, count) }
 }
 
-/// The names of the boot modules init looks up: each module is named by the
-/// install path its signature names (docs/signing.md § Signed Attributes).
-pub(crate) mod module_name
-{
-    pub const MEMMGR: &[u8] = b"/system/services/memmgr";
-    pub const PROCMGR: &[u8] = b"/system/services/procmgr";
-    pub const DEVMGR: &[u8] = b"/system/services/devmgr";
-    pub const VFSD: &[u8] = b"/system/services/vfsd";
-    pub const FATFS: &[u8] = b"/system/services/fs/fatfs";
-}
-
 /// A map-only derivation of the `trust-store` boot module's cap and the
 /// store's length in bytes, for procmgr's bootstrap round; `None`, logged,
 /// when init holds no such module or cannot derive the cap. procmgr, which
@@ -910,7 +899,7 @@ fn run(info_ptr: u64) -> !
 
     // ── Bootstrap memmgr (raw ELF load; first half of remaining memory caps) ──────
 
-    if find_module_by_name(info, module_name::MEMMGR).is_none()
+    if find_module_by_name(info, init_modules::MEMMGR).is_none()
     {
         logging::log(
             LEVEL_EMERGENCY,
@@ -1207,7 +1196,7 @@ fn run(info_ptr: u64) -> !
         ..service::ServiceThreadCaps::default()
     };
 
-    if find_module_by_name(info, module_name::DEVMGR).is_some()
+    if find_module_by_name(info, init_modules::DEVMGR).is_some()
     {
         thread_caps.devmgr = service::create_devmgr_with_caps(
             info,
@@ -1235,7 +1224,7 @@ fn run(info_ptr: u64) -> !
     // (docs/ipc-design.md § Endpoints).
     let devmgr_registry_ep = keep_send_rights(devmgr_registry_ep, syscall::RIGHTS_EP_SEND_GRANT);
 
-    if find_module_by_name(info, module_name::VFSD).is_some()
+    if find_module_by_name(info, init_modules::VFSD).is_some()
     {
         thread_caps.vfsd = service::create_vfsd_with_caps(
             info,

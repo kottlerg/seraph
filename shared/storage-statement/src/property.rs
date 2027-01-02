@@ -14,9 +14,11 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use ipc::blk_location::SubLocation;
+
 use crate::{
-    DISK_TEXT_MAX, Disk, ErrorKind, GUID_TEXT_LEN, MAX_PATH_LEN, Named, Role, format_guid,
-    is_mount_path, parse, parse_guid, parse_line, split_line,
+    Disk, ErrorKind, GUID_TEXT_LEN, MAX_PATH_LEN, Named, Role, format_guid, is_mount_path, parse,
+    parse_guid, parse_line, read_location, split_line, write_location,
 };
 
 /// Check the parser's contract on `input`: read as a whole statement, and
@@ -165,26 +167,56 @@ fn nibble(byte: u8) -> Option<u8>
     }
 }
 
-/// Whether `text` is a disk field, read byte by byte: `boot`, or 16 bytes
-/// of `pci:`, then a hex digit at every place but a `:` at offsets 8 and
-/// 11 and a `.` at 14, the two digits at 12 and 13 at most `1f` and the
-/// one at 15 a digit from 0 to 7.
+/// The length of `pci:SSSS:BB:DD.F`.
+const PCI_TEXT: usize = 16;
+
+/// The place a disk field's bytes after the controller's location write: none, or
+/// a `/` and a sub-location in its form, whose reading `ipc`'s own property
+/// judges. The error is a tail that writes neither.
+fn place_of(text: &[u8]) -> Result<Option<SubLocation>, ()>
+{
+    let tail = text.get(PCI_TEXT..).unwrap_or_default();
+    if tail.is_empty()
+    {
+        return Ok(None);
+    }
+    if tail.first() != Some(&b'/')
+    {
+        return Err(());
+    }
+    SubLocation::parse(tail.get(1..).unwrap_or_default())
+        .map(Some)
+        .ok_or(())
+}
+
+/// Whether `text` is a disk field, read byte by byte: `boot`, or a PCI location in
+/// its form ([`location_form`]), then nothing, or a place ([`place_of`]).
 pub(crate) fn disk_form(text: &[u8]) -> bool
 {
-    if text == b"boot"
-    {
-        return true;
-    }
-    text.len() == DISK_TEXT_MAX
-        && text.starts_with(b"pci:")
-        && text.iter().enumerate().skip(4).all(|(at, &byte)| match at
-        {
-            8 | 11 => byte == b':',
-            14 => byte == b'.',
-            12 => matches!(byte, b'0' | b'1'),
-            15 => (b'0'..=b'7').contains(&byte),
-            _ => byte.is_ascii_hexdigit(),
-        })
+    text == b"boot"
+        || text
+            .first_chunk::<PCI_TEXT>()
+            .is_some_and(|location| location_form(location) && place_of(text).is_ok())
+}
+
+/// Whether `location` is a PCI location's text, read byte by byte: `pci:`, then a hex
+/// digit at every place but a `:` at offsets 8 and 11 and a `.` at 14, the two
+/// digits at 12 and 13 at most `1f` and the one at 15 a digit from 0 to 7.
+fn location_form(location: &[u8; PCI_TEXT]) -> bool
+{
+    location.starts_with(b"pci:")
+        && location
+            .iter()
+            .enumerate()
+            .skip(4)
+            .all(|(at, &byte)| match at
+            {
+                8 | 11 => byte == b':',
+                14 => byte == b'.',
+                12 => matches!(byte, b'0' | b'1'),
+                15 => (b'0'..=b'7').contains(&byte),
+                _ => byte.is_ascii_hexdigit(),
+            })
 }
 
 /// The number the hex digits `digits` write, read apart from the parser.
@@ -199,10 +231,43 @@ fn hex_number(digits: &[u8]) -> Option<u32>
     })
 }
 
-/// [`Disk::parse`] reads exactly the disk fields in their form, each
-/// location's segment, bus, device and function the numbers its digits
-/// write, and [`Disk::text`] writes the disk it read back as the field in
-/// lowercase.
+/// [`read_location`] reads exactly the texts in a PCI location's form, its segment,
+/// bus, device and function the numbers their digits write, and
+/// [`write_location`] writes the location it read back as the text in lowercase.
+pub(crate) fn location_holds(text: &[u8; PCI_TEXT])
+{
+    let parsed = read_location(text);
+    assert_eq!(
+        parsed.is_some(),
+        location_form(text),
+        "a location judged against its form"
+    );
+    let Some(at) = parsed
+    else
+    {
+        return;
+    };
+    let digits = |from: usize, to: usize| text.get(from..to).and_then(hex_number);
+    assert_eq!(
+        [
+            Some(u32::from(at.segment)),
+            Some(u32::from(at.bus)),
+            Some(u32::from(at.device)),
+            Some(u32::from(at.function)),
+        ],
+        [digits(4, 8), digits(9, 11), digits(12, 14), digits(15, 16)],
+        "a location read as other numbers than its digits write"
+    );
+    assert_eq!(
+        write_location(at)[..],
+        text.to_ascii_lowercase()[..],
+        "a location written as other bytes than its text"
+    );
+}
+
+/// [`Disk::parse`] reads exactly the disk fields in their form, each one's location
+/// as [`location_holds`] says and its place the one its tail writes, and
+/// [`Disk::text`] writes the disk it read back as the field in lowercase.
 pub(crate) fn disk_holds(text: &[u8])
 {
     let parsed = Disk::parse(text);
@@ -215,20 +280,23 @@ pub(crate) fn disk_holds(text: &[u8])
     {
         None | Some(Disk::Boot) =>
         {}
-        Some(Disk::Pci(at)) =>
+        Some(Disk::Pci(at, sub)) =>
         {
-            let digits = |from: usize, to: usize| text.get(from..to).and_then(hex_number);
             assert_eq!(
-                [
-                    Some(u32::from(at.segment)),
-                    Some(u32::from(at.bus)),
-                    Some(u32::from(at.device)),
-                    Some(u32::from(at.function)),
-                ],
-                [digits(4, 8), digits(9, 11), digits(12, 14), digits(15, 16)],
-                "a location read as other numbers than its digits write"
+                Ok(sub),
+                place_of(text),
+                "a place read as another than its text writes"
+            );
+            assert_eq!(
+                text.first_chunk::<PCI_TEXT>().and_then(read_location),
+                Some(at),
+                "a disk at another location than its text writes"
             );
         }
+    }
+    if let Some(location) = text.first_chunk::<PCI_TEXT>()
+    {
+        location_holds(location);
     }
     if let Some(disk) = parsed
     {
@@ -373,12 +441,47 @@ pub(crate) fn split_holds(line: &[u8])
     }
 }
 
+/// [`parse_line`] of a line shorter than a GUID's text skips exactly an empty line
+/// and a comment, refuses one whose first field is no role's keyword as that, and
+/// every other for its fields.
+pub(crate) fn short_line_holds(line: &[u8])
+{
+    assert!(line.len() < GUID_TEXT_LEN, "a line that can hold a GUID");
+    let first = line.split(|&byte| byte == b' ').next().unwrap_or_default();
+    let role = Role::ALL
+        .into_iter()
+        .any(|role| role.keyword().as_bytes() == first);
+    let expected = if line.is_empty() || line.first() == Some(&b'#')
+    {
+        None
+    }
+    else if role
+    {
+        Some(ErrorKind::Fields)
+    }
+    else
+    {
+        Some(ErrorKind::UnknownRole)
+    };
+    let (taken, refused) = match parse_line(line)
+    {
+        Ok(entry) => (entry.is_some(), None),
+        Err(kind) => (false, Some(kind)),
+    };
+    assert!(!taken, "a line with no room for a GUID was taken");
+    assert!(refused == expected, "a short line read as another kind");
+}
+
 /// [`parse_line`] skips exactly an empty line and a comment; a line it
 /// takes is the role's keyword, its path when it takes one, the disk and the
 /// GUID, joined by single spaces, which the entry writes back; and each
 /// refusal names a field that is not in its form.
 pub(crate) fn line_holds(line: &[u8])
 {
+    if line.len() < GUID_TEXT_LEN
+    {
+        short_line_holds(line);
+    }
     let result = parse_line(line);
     let skipped = line.is_empty() || line.first() == Some(&b'#');
     if skipped

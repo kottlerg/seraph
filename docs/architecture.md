@@ -150,10 +150,11 @@ no credit; it serves nothing. See [`services/entropyd/README.md`](../services/en
 Isolated userspace processes. Access hardware only through capabilities
 granted by devmgr; see [device-management.md](device-management.md).
 
-**block layer**
-Registers the block devices, holds their whole-disk capabilities and parses their partition tables
-(design intent; not yet implemented, [#1957](https://github.com/kottlerg/seraph/issues/1957);
-vfsd does this work as built). Transfers bypass it. See [storage.md](storage.md) § Block Layer.
+**blockd**
+The block layer. Registers the block devices, holds their whole-disk capabilities and parses their
+partition tables; transfers bypass it. See
+[`services/blockd/README.md`](../services/blockd/README.md) and [storage.md](storage.md)
+§ Block Layer.
 
 **vfsd**
 Unified filesystem namespace over separate fs driver processes. The
@@ -223,7 +224,7 @@ live in the component scope:
 
 Boot modules (the files the init harness's bundle list of the architecture in
 [`rootfs/system/config/bundle/`](../rootfs/system/config/bundle/) names: procmgr, memmgr,
-devmgr, vfsd, virtio-blk, fatfs, the architecture's IOMMU driver, iommu-vtd on
+devmgr, vfsd, blockd, virtio-blk, fatfs, the architecture's IOMMU driver, iommu-vtd on
 x86-64 and iommu-riscv on riscv64, the log-level configuration, and the boot-time policy
 `/system/config/boot/policy.conf`), each named by its install path
 (`/system/services/drivers/virtio-blk`) and copied from its installed file, are packed into

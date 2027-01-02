@@ -788,7 +788,8 @@ of pwrmgr's next instance is refused and it stays down for good, where outside t
 restart would have waited.
 
 With logd in the reserve, every `critical = yes` service is a reserve node. The rule reaches past
-svcmgr's recipes: the servers a reserve service's restart reads its binary through are reserve nodes
+svcmgr's recipes: vfsd creates blockd, which swapd's start takes its partition through, in the
+reserve, and the servers a reserve service's restart reads its binary through are reserve nodes
 too, devmgr creating the block drivers in the reserve and vfsd the root mount's filesystem driver,
 so the restart takes no memory outside the reserve; the walk to the binary of a restart, warm since
 the first start walked it, is refused for want of memory only for a path that start did not reach,

@@ -279,7 +279,7 @@ pub const REGION_WITHDRAWN: u64 = 1 << 3;
 pub const REGION_NOT_WITHDRAWN: u64 = 1 << 4;
 
 /// How long, in milliseconds, a client that does not trust a block driver
-/// (vfsd) waits for it to answer a request on the driver's service endpoint: on
+/// (blockd, vfsd) waits for it to answer a request on the driver's service endpoint: on
 /// a whole-disk cap, a grant cap, or a region cap of a region registered on a
 /// whole-disk cap.
 ///

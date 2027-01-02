@@ -18,6 +18,8 @@ doctest = false
 [dependencies]
 # The role type GUIDs a named partition must carry.
 boot-protocol = { path = "../../abi/boot-protocol" }
+# The place of a disk among those one driver serves, and its text.
+ipc = { path = "../ipc" }
 
 [lints]
 workspace = true

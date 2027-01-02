@@ -1968,9 +1968,14 @@ from a reserve creator, as it does `CREATE_PHYS_ACCESS`. A process a reserve cre
 the flag is outside the reserve, so svcmgr's services are outside it unless the recipe's `reserve =
 yes` has svcmgr pass the flag, as oomd's, sessiond's, crashd's, logd's, swapd's, pwrmgr's and
 acpid's do ([services/svcmgr/docs/service-definitions.md](../../svcmgr/docs/service-definitions.md)
-§ `reserve`). The servers a reserve service's restart reads its binary through are reserve nodes
-too: devmgr creates the block drivers in the reserve, and vfsd creates the root mount's filesystem
-driver, `fatfs:/`, with `CREATE_RESERVE`, and every other mount's driver outside it
+§ `reserve`). So is the block layer, blockd, which vfsd creates with the flag from its boot module
+and from its installed file alike: swapd's start has vfsd ask it for the swap partition, so a blockd
+outside the reserve could hold swapd's restart to an episode swapd is to end
+([services/blockd/README.md](../../blockd/README.md) § Supervision). vfsd walks to blockd's file
+once the root is mounted, so the walk of a restart is warm, as below. The servers a reserve
+service's restart reads its binary through are reserve nodes too: devmgr creates the block drivers
+in the reserve, and vfsd creates the root mount's filesystem driver, `fatfs:/`, with
+`CREATE_RESERVE`, and every other mount's driver outside it
 ([services/vfsd/docs/namespace-composition.md](../../vfsd/docs/namespace-composition.md) § Two
 endpoints, one process). That driver keeps what its clients make it store, and the growth of its
 `CSpace` for the capability slots they make it hold, on a sub-node of its own made without

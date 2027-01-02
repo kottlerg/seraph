@@ -286,7 +286,7 @@ fn check_driver_membership(authority: u64, phase: &str)
             member,
             reserve,
             "{phase}: {shown}'s budget node is {} the system reserve; vfsd creates the root \
-             mount's filesystem driver, and only it, with CREATE_RESERVE",
+             mount's filesystem driver, and no other mount's, with CREATE_RESERVE",
             if member { "in" } else { "outside" }
         );
     }

@@ -17,13 +17,15 @@ the I/O path after the walk. vfsd self-mounts the Seraph root partition
 vfsd/
 ├── Cargo.toml
 ├── README.md
-├── gpt/                     # `vfsd-gpt` crate: pure host-tested GPT-format parser; its
-│                            # property (src/property.rs), its proof harnesses (`proofs` in
-│                            # src/lib.rs, docs/testing.md § Bounded verification) and fuzz
-│                            # inputs (fuzz/gpt/), the fuzz target `gpt` (docs/testing.md
-│                            # § Fuzzing)
+├── disks/                   # `vfsd-disks` crate: pure host-tested table of the disks vfsd knows,
+│                            # and how it is filled from the block layer's records
 ├── grant/                   # `vfsd-grant` crate: pure host-tested cut-off of a partition grant
 │                            # and ledger of the grants of mounts
+├── roles/                   # `vfsd-roles` crate: pure host-tested choice of the boot disk and of
+│                            # the partition that takes a role; its property (src/property.rs),
+│                            # its proof harnesses (`proofs` in src/lib.rs, docs/testing.md
+│                            # § Bounded verification) and fuzz inputs (fuzz/vfsd-roles/), the
+│                            # fuzz target `vfsd-roles` (docs/testing.md § Fuzzing)
 ├── root-backend/            # `vfsd-root-backend` crate: pure host-tested VfsdRootBackend
 │                            # (NamespaceBackend impl), what a request that falls through is
 │                            # answered with, and which names may spell one FAT entry
@@ -36,6 +38,8 @@ vfsd/
 ├── src/
 │   ├── main.rs              # Entry, root self-mount, service + namespace loops, MOUNT,
 │   │                        # UNMOUNT and GET_SWAP_PARTITION handlers
+│   ├── blockd.rs            # The block layer: its start, its restart, and the requests to it
+│   ├── child.rs             # Creating and starting a child process, from a boot module or a file
 │   ├── deadline.rs          # The bound on what one request waits for fs drivers
 │   ├── driver.rs            # Spawning and tearing down fatfs driver instances
 │   ├── endpoint.rs          # The two halves of a driver's endpoint, and the reaper that ends them
@@ -45,7 +49,7 @@ vfsd/
 │   ├── headroom.rs          # vfsd's own `CSpace` held above a low-water mark of slots
 │   ├── hold.rs              # What devmgr answers of a sleep's device phase, shared by every wait
 │   ├── lock.rs              # vfsd's state locks, each taken with a hold of the log lines
-│   ├── partition.rs         # Disk and partition discovery: block I/O over the gpt crate
+│   ├── partition.rs         # What vfsd asks devmgr and a block driver about a held disk itself
 │   ├── restart.rs           # Restart of a dead fs driver on its own thread
 │   ├── role_guids.rs        # Compile-time arch-conditional root, ESP, data and swap GUIDs
 │   ├── sessions/            # The session minters' labels 20-27 and the owners notices (mod.rs),
@@ -69,7 +73,7 @@ vfsd/
   filesystem's directory at the same path, walked to for each request.
   See
   [`docs/namespace-composition.md`](docs/namespace-composition.md).
-- **Root self-mount** — at startup, after parsing every disk's GPT,
+- **Root self-mount** — at startup, once blockd has read every disk's GPT,
   vfsd mounts the Seraph root partition at `/`, the ESP at `/esp`, and
   the data partition at `/data/owners` on its own initiative, before any
   service thread begins serving. The namespace dispatchers are spawned
@@ -87,8 +91,8 @@ vfsd/
   recv so independent requests proceed while one waits on a driver spawn. A
   request waits on another's IPC only through a lock: a `GET_SWAP_PARTITION`
   on the discovery lock and the swap lock, held across a discovery of new
-  disks and two calls to the block driver (`BLK_RETIRE_PARTITION`,
-  `REGISTER_PARTITION`). A `PATH_ROOT` or `OWNER_ROOT` waits, bounded, for
+  disks, one call to the block driver (`BLK_RETIRE_PARTITION`) and one to
+  blockd (`GRANT_PARTITION`). A `PATH_ROOT` or `OWNER_ROOT` waits, bounded, for
   another request that is making the same session's endpoint to a driver, and
   for no other session's. None of those servers calls the service endpoint, so
   the thread count is a concurrency knob, not a correctness bound. `MOUNT`
@@ -177,46 +181,35 @@ vfsd/
   bootstrap](../init/docs/bootstrap.md) § Log levels). See
   [`docs/namespace-composition.md`](docs/namespace-composition.md) and
   [`docs/storage.md`](../../docs/storage.md).
-- **GPT enumeration + mount discovery** — at startup, queries devmgr
-  for every block device (`QUERY_DEVICE` on the `block` class SEND at instance ordinals 0,
-  1, …, passing a `WITHDRAWN` one, until another reply is not
-  `SUCCESS`), and again from the first ordinal not yet queried before
-  each runtime role lookup (a `MOUNT`, a `GET_SWAP_PARTITION`),
-  asks devmgr where each new disk's device sits (`QUERY_DEVICE_LOCATION`
-  on the same SEND: the PCI function devmgr bound its driver to, kept with
-  the disk and logged; the boot-disk identification reads it),
-  and parses each disk's GPT
-  partition table through a scratch page of the disk's own: it takes the page from memmgr and
-  registers it on the whole-disk cap (`BLK_REGISTER_REGION`), waits up to 5 s (`REGION_WAIT`) for
-  the driver to have it mapped and to come out of a system sleep that holds the disk, over the whole
-  read of the disk, reads each sector with `BLK_READ_REGION`, copies it out, and at the
-  end of the disk's discovery unregisters the region and gives the page back to memmgr, which hands
-  the page to no one else while the driver, whatever it answered, still holds a capability on it or
-  a mapping of it (a refused registration, or a driver whose answers take `BLK_ANSWER_TIMEOUT_MS`
-  over the whole read, leaves that disk
-  with no partitions, logged; a disk whose region devmgr has
-  not mapped by the end of the wait, since its IOMMU driver hangs or restarts, or which a system
-  sleep still holds, is logged and set
-  aside unread with its page and region, and each later discovery reads it once its driver serves
-  reads), keeping every used entry of each header's `num_parts`-entry array, at most
-  `gpt::MAX_PARTITIONS` (256), from the primary GPT or, when the primary fails its CRC32 or `MyLBA`
-  checks, holds more used entries than that, or holds an entry outside the header's usable range or
-  two that share a block, the backup at the disk's last LBA (a disk neither of whose GPT copies can
-  be read and validated contributes none). The list's room is reserved before the disk is read;
-  without the memory for it, discovery ends there and the next one reads the disk.
-  While a disk set aside sits at the boot disk's location, startup repeats the discovery, logging
-  the wait each minute, until the disk is read or its driver refuses or fails: with no boot disk
-  there is no root filesystem, so a devmgr that never answers holds vfsd's startup, and the log
-  names the disk that waits. Any other disk set aside does not hold it; a partition of it that the
-  storage statement auto-mounts is then skipped, and a later `MOUNT` finds it. It then identifies
-  the boot disk (`gpt::find_boot_disk`: the held disk at the PCI location the bootloader
+- **Block-layer supervision** — vfsd starts [blockd](../blockd/README.md), which finds the disks,
+  reads their partition tables and has partitions granted, and is its one client. The first
+  instance comes from a boot module, since the root is mounted through it, and each later one from
+  `/system/services/blockd`. Once the root is mounted, a thread of vfsd's (`vfsd-blockd`) waits for
+  blockd's death and starts the next, `RESTART_BURST` times in a window (shared/restart-budget), a
+  start that fails made again up to `START_RETRY_LIMIT` times, 1 s to 32 s apart, and not charged;
+  the next one has read the disks before vfsd asks it anything. Every instance is a node of the
+  system reserve (`CREATE_RESERVE`), since swapd's start waits for one. What was mounted serves on
+  throughout. While no blockd serves, a `MOUNT` and a `GET_SWAP_PARTITION` are refused
+  `NO_BLOCK_LAYER`; an fs driver's restart and an auto-mount, which nobody would ask for again, wait
+  up to 60 s (`RESTART_WAIT`) for one. vfsd takes no answer of blockd's on trust: each call has a
+  bound, each record is decoded strictly, and an instance that breaks either is ended and replaced.
+- **Roles and mount discovery** — vfsd keeps a table of the disks blockd holds: each one's identity,
+  location and partitions (`vfsd-disks`). It fills the table at startup, and adds the disks served
+  since before each runtime role lookup (a `MOUNT`, a `GET_SWAP_PARTITION`), having blockd look for
+  them (`SETTLE`). While a disk that blockd has not read yet sits at the boot disk's location, since
+  its driver waits for devmgr to map a page or a system sleep holds it, startup repeats the
+  discovery until the disk is read or its driver refuses or fails: with no boot disk there is no
+  root filesystem, so a devmgr that never answers holds vfsd's startup, and blockd logs the disk
+  that waits. Any other disk not read yet does not hold it; a partition of it that the storage
+  statement auto-mounts is then skipped, and a later `MOUNT` finds it. vfsd then identifies
+  the boot disk (`roles::find_boot_disk`: the held disk at the PCI location the bootloader
   reported that carries the boot ESP) and resolves the arch-conditional
-  root GUID in `src/role_guids.rs` on it via `gpt::lookup_on_disk` for
+  root GUID in `src/role_guids.rs` on it via `roles::lookup_on_disk` for
   the self-mount; the DPS priority tie-break runs on the boot disk alone,
   and a tie at the highest priority is ambiguous. Another disk takes a
   role only where the signed storage statement `/system/config/vfsd/storage.conf`
   names its partition by unique partition GUID on the disk it binds it
-  to, the boot disk or the disk at a PCI location (`gpt::resolve_named`,
+  to, the boot disk or the disk at a PCI location (`roles::resolve_named`,
   which reads only that disk); a
   disk neither the boot disk nor named takes no role, and with no boot
   disk the root self-mount fails. After root, vfsd reads the statement and
@@ -232,9 +225,8 @@ vfsd/
   [`docs/storage.md`](../../docs/storage.md).
 
 vfsd does not touch hardware directly. All storage I/O is mediated
-through partition-scoped block device IPC endpoints derived from the
-whole-disk endpoint of the virtio-blk instance that holds the
-partition. See
+through partition-scoped block device IPC endpoints, which the
+virtio-blk instance that holds the partition makes at blockd's request. See
 [`docs/storage.md`](../../docs/storage.md).
 
 vfsd makes no log call while it holds a lock its request path needs. A log call can wait on logd for
@@ -267,13 +259,16 @@ not on the request path. See
 ## Relationship to devmgr
 
 devmgr discovers storage hardware, spawns block device drivers, and
-publishes their endpoints in the device registry. vfsd queries the
-registry at startup, once per instance ordinal, to obtain the
-`MOUNT_AUTHORITY`-badged whole-disk cap on every virtio-blk instance.
-For each mount, and for the swap partition on each
-`GET_SWAP_PARTITION`, vfsd sends `REGISTER_PARTITION` on the cap of the disk
-that holds the partition, and that virtio-blk instance returns a
-partition-badged cap for the holder and the grant cap vfsd keeps. See
+publishes their endpoints in the device registry. vfsd holds the
+`block` class SEND on that registry and hands each blockd a copy, with which
+blockd obtains the `MOUNT_AUTHORITY`-badged whole-disk cap on every virtio-blk
+instance. For each mount, and for the swap partition on each
+`GET_SWAP_PARTITION`, vfsd asks blockd for a grant (`GRANT_PARTITION`), blockd
+sends `REGISTER_PARTITION` on the cap of the disk that holds the partition, and
+vfsd gets that virtio-blk instance's partition-badged cap, for the holder, and the
+grant cap, which it keeps. vfsd itself uses the class SEND to watch the class, to
+ask whether a disk it holds is still served, and to have devmgr not restart the
+root disk's driver. See
 [`docs/device-management.md`](../../docs/device-management.md) and
 [`docs/storage.md`](../../docs/storage.md).
 
@@ -287,6 +282,7 @@ partition-badged cap for the holder and the grant cap vfsd keeps. See
 | [docs/capability-model.md](../../docs/capability-model.md) | Badge semantics, derivation, revocation |
 | [docs/ipc-design.md](../../docs/ipc-design.md) | IPC semantics, endpoints, message format |
 | [docs/device-management.md](../../docs/device-management.md) | Device registry, block device endpoints |
+| [services/blockd/README.md](../blockd/README.md) | The block layer: what it does with each request of vfsd's |
 | [docs/storage.md](../../docs/storage.md) | Storage-stack composition, GPT role-GUID discovery, mount lifecycle |
 | [docs/architecture.md](../../docs/architecture.md) | vfsd role in the boot lifecycle |
 | [shared/namespace-protocol/README.md](../../shared/namespace-protocol/README.md) | NS_* wire surface |

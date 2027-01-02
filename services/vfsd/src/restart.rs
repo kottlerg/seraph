@@ -19,26 +19,28 @@
 //!
 //! The new driver serves the same partition through a new grant of it: the dead
 //! driver's grant is cut off (`grants::end`: retire, delete), and the restart
-//! registers the partition again with its block driver, as a new grant
-//! (`grants::make`), and hands the new driver its partition cap; the mount keeps
-//! the new grant cap from then on. The driver runs on a new
-//! service endpoint, with a new death queue. Its record replaces the dead one's
-//! in the hold that adds its death queue to the watch set
-//! (`VfsdRootBackend::finish_restart`), and clients resolve the mount's path
-//! again into it. A restart that cannot start the driver, or finds the disk
-//! removed, becomes a removal (`VfsdRootBackend::abandon_restart`), after which
-//! the path resolves as after an unmount: to the root filesystem, or, for a
-//! sealed path, to an empty directory. The root mount is never restarted: its
-//! loss ends vfsd (`watch::root_lost`).
+//! has the block layer get the partition granted again by its block driver
+//! (`grants::make`), waiting for a block layer that is starting again, and
+//! hands the new driver its partition cap; the mount keeps the new grant cap
+//! from then on. The driver runs on a new service endpoint, with a new death
+//! queue. Its record replaces the dead one's in the hold that adds its death
+//! queue to the watch set (`VfsdRootBackend::finish_restart`), and clients
+//! resolve the mount's path again into it. A restart that cannot start the
+//! driver, or finds the disk removed, becomes a removal
+//! (`VfsdRootBackend::abandon_restart`), after which the path resolves as after
+//! an unmount: to the root filesystem, or, for a sealed path, to an empty
+//! directory. The root mount is never restarted: its loss ends vfsd
+//! (`watch::root_lost`).
 
 use namespace_protocol::NodeId;
 use root_backend::Mount;
 
+use crate::blockd::Wait;
 use crate::endpoint::Halves;
-use crate::{VfsdRuntime, driver, grants};
+use crate::{VfsdRuntime, child, driver, grants};
 
-/// Monotonic time since the first call, in nanoseconds, for the mounts'
-/// restart budgets. Saturates rather than wraps.
+/// Monotonic time since the first call, in nanoseconds, for the restart budgets
+/// of the mounts and of the block layer. Saturates rather than wraps.
 pub fn now_ns() -> u64
 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -101,13 +103,12 @@ fn respawn(rt: &'static VfsdRuntime, node: NodeId, dead: &Mount)
 
 /// Start the new driver of the mount at `node`, at its path, which the
 /// driver's `argv` names as a mount's does, from the installed
-/// `/system/services/fs/fatfs` (`driver::spawn_fatfs_driver` with no boot-module
-/// cap), on the partition cap of a new grant of `dead`'s partition, registered
-/// with its disk's block driver, and probe it with `FS_MOUNT`. Returns
-/// the mount's path, the started driver and the new grant cap; `None`,
-/// logged, when the disk was removed, the path cannot be built, the
-/// partition cannot be granted, or the driver does not start, every cap
-/// made for it released and the new grant cut off.
+/// `/system/services/fs/fatfs` (`driver::spawn_fatfs_driver` with no boot
+/// module), on the partition cap of a new grant of `dead`'s partition, and
+/// probe it with `FS_MOUNT`. Returns the mount's path, the started driver and
+/// the new grant cap; `None`, logged, when the disk was removed, the path
+/// cannot be built, the partition cannot be granted, or the driver does not
+/// start, every cap made for it released and the new grant cut off.
 fn start_driver(
     rt: &VfsdRuntime,
     node: NodeId,
@@ -130,7 +131,7 @@ fn start_driver(
         return None;
     };
     let place = crate::place_of(dead);
-    let Ok(granted) = grants::make(rt, place, dead.length_lba, ipc_buf)
+    let Ok(granted) = grants::make(rt, place, dead.length_lba, Wait::Restart, ipc_buf)
     else
     {
         std::os::seraph::log!(
@@ -143,9 +144,9 @@ fn start_driver(
     let Some(fatfs) = driver::spawn_fatfs_driver(
         rt,
         &path,
-        driver::Membership::Outside,
+        child::Membership::Outside,
         granted.partition,
-        0,
+        None,
         ipc_buf,
     )
     else

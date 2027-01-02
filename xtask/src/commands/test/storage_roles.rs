@@ -12,10 +12,12 @@
 //! Six boots of the default boot set, each to the terminal's
 //! [`READY_MARKER`], the start of the terminal's session, and swapd's taking
 //! of the swap partition, or its line that it has none ([`NO_SWAP_MARKER`]),
-//! read vfsd's lines: the boot
+//! read the block layer's lines, which name the location of each disk it holds
+//! (services/blockd/README.md § Disks), and vfsd's: the boot
 //! controller it was told of, the boot disk it found there, and, for each
 //! role (the root, `/esp`, `/data/owners` and swap), the partition it took
-//! and the location of its disk, or why it took none. Every boot also shows
+//! and the location of its disk, or why it took none. Each location vfsd
+//! gives a disk is one the block layer holds a disk at. Every boot also shows
 //! the machine's state on the root partition: svcmgr walked crashd's
 //! `/data/machine/crash` and logdisk's `/data/machine/log`, and logdisk
 //! used its directory ([`machine_state`]), whether or not the data partition
@@ -39,8 +41,8 @@
 //! 3. **Overlap**: the same images, and in place of `disk-data.img`, at the slot
 //!    the statement names, a copy of it whose table, in both copies, ends the
 //!    data partition in the first block of the swap partition
-//!    ([`crate::disk::create_overlapping_data_image`]). vfsd refuses the
-//!    table, logging the disk's location and the two partition numbers, so
+//!    ([`crate::disk::create_overlapping_data_image`]). The block layer refuses
+//!    the table, logging the disk and the two partition numbers, so
 //!    `/data/owners` and swap are not taken and the rest is as in the moved boot.
 //! 4. **Foreign, higher priority**: the single image, and on the second slot a
 //!    foreign disk ([`crate::disk::create_foreign_image`]) whose ESP, root,
@@ -57,6 +59,7 @@
 //! split boot repacks the images in the split-data layout when they are not
 //! in it, and the images are repacked in the layout they had afterwards.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -113,13 +116,17 @@ const ABSENT_MARKER: &str = ": no partition named by the storage statement on ";
 /// The end of the line [`ABSENT_MARKER`] starts.
 const NONE_FOUND: &str = ", none found";
 
-/// The text of vfsd's line for a disk both of whose GPT copies it refuses, after
-/// the disk's ordinal and up to the reason, for the overlap boot's table, before
-/// the disk's location. Kept in sync with `used_entries` in
-/// `services/vfsd/src/partition.rs` and `GptFault` in
-/// `services/vfsd/gpt/src/lib.rs`.
+/// The text of the block layer's line for a disk both of whose GPT copies it
+/// refuses, after the disk's name, for the overlap boot's table. Kept in sync with
+/// `used_entries` in `services/blockd/src/read.rs` and `GptFault` in
+/// `services/blockd/gpt/src/lib.rs`.
 const OVERLAP_MARKER: &str = ": GPT parse failed: primary partitions 1 and 2 overlap; backup \
-                              partitions 1 and 2 overlap, ";
+                              partitions 1 and 2 overlap";
+
+/// The block layer's line naming the location of a disk it holds, up to the
+/// disk's name. Kept in sync with `disk_location` in
+/// `services/blockd/src/main.rs`.
+const HELD_DISK_MARKER: &str = "[blockd] disk ";
 
 /// vfsd's line naming the location the bootloader reported, its text from
 /// `PCI ` on.
@@ -159,8 +166,8 @@ enum On
     /// Taken by no partition: its named partition is on a disk outside the
     /// place the statement binds it to.
     Untaken,
-    /// Taken by no partition: vfsd refused the table of the disk the statement
-    /// binds it to, for two partitions that overlap.
+    /// Taken by no partition: the block layer refused the table of the disk the
+    /// statement binds it to, for two partitions that overlap.
     Refused,
 }
 
@@ -418,7 +425,9 @@ fn console(lines: &[String], roles: [On; 4]) -> Result<()>
     Ok(())
 }
 
-/// Check a boot's `lines`: vfsd found the boot disk at the boot controller,
+/// Check a boot's `lines`: the block layer holds the two disks of the boot, at
+/// two locations, one of them the boot controller, and every disk vfsd names is at
+/// one of them; vfsd found the boot disk at the boot controller,
 /// and each of [`ROLES`] where `roles` says: on the boot disk, at its
 /// location; named, by the statement and at another; untaken, its named
 /// partition seen on a disk at another location than the one the statement
@@ -436,6 +445,13 @@ fn check(lines: &[String], roles: [On; 4]) -> Result<()>
     if !controller.starts_with("PCI ")
     {
         bail!("the boot controller has no PCI location: {controller}");
+    }
+    let held = held_at(lines);
+    if held.len() != 2 || !held.contains(controller)
+    {
+        bail!(
+            "the block layer does not hold the boot disk, at {controller}, and another: {held:?}"
+        );
     }
     let boot_disk = after(lines, BOOT_DISK_MARKER).context("vfsd logged no boot disk")?;
     let boot_at = location(boot_disk).context("the boot disk line names no location")?;
@@ -458,7 +474,7 @@ fn check(lines: &[String], roles: [On; 4]) -> Result<()>
             }
             else
             {
-                untaken(lines, role, controller)?;
+                untaken(lines, role, controller, &held)?;
             }
             no_swap(lines, role)?;
             continue;
@@ -466,6 +482,10 @@ fn check(lines: &[String], roles: [On; 4]) -> Result<()>
         let line = after(lines, &marker)
             .with_context(|| format!("vfsd logged no partition for {role}"))?;
         let at = location(line).with_context(|| format!("{role}: no location in {line}"))?;
+        if !held.contains(at)
+        {
+            bail!("{role} is on a disk the block layer does not hold: {line}");
+        }
         let named = line.starts_with("named by the storage statement");
         match on
         {
@@ -484,11 +504,22 @@ fn check(lines: &[String], roles: [On; 4]) -> Result<()>
     Ok(())
 }
 
+/// The locations at which the block layer's `lines` say it holds a disk.
+fn held_at(lines: &[String]) -> BTreeSet<&str>
+{
+    lines
+        .iter()
+        .filter_map(|line| line.split_once(HELD_DISK_MARKER)?.1.split_once(": at "))
+        .map(|(_, at)| at.trim_end())
+        .filter(|at| at.starts_with("PCI "))
+        .collect()
+}
+
 /// Check that `role` took no partition for the reason the moved boot
-/// stages: vfsd's line places the named partition on a disk at another
-/// location than the one the statement binds it to, neither being the boot
-/// controller's.
-fn untaken(lines: &[String], role: &str, controller: &str) -> Result<()>
+/// stages: vfsd's line places the named partition on a disk the block layer
+/// holds (`held`) at another location than the one the statement binds it to,
+/// where it holds none, neither being the boot controller's.
+fn untaken(lines: &[String], role: &str, controller: &str, held: &BTreeSet<&str>) -> Result<()>
 {
     let line = after(lines, &format!("{role}{ELSEWHERE_MARKER}"))
         .with_context(|| format!("vfsd logged no sighting of {role}'s named partition"))?;
@@ -496,7 +527,10 @@ fn untaken(lines: &[String], role: &str, controller: &str) -> Result<()>
         .split_once(" seen_disk=")
         .and_then(|(bound, rest)| Some((bound, rest.split_once(" seen_location=")?.1)))
         .with_context(|| format!("{role}: no bound disk and sighting in {line}"))?;
-    if !bound.starts_with("PCI ") || bound == seen || bound == controller || seen == controller
+    if !bound.starts_with("PCI ")
+        || held.contains(bound)
+        || !held.contains(seen)
+        || seen == controller
     {
         bail!(
             "{role}: the named partition is not seen off its disk, apart from the boot disk: {line}"
@@ -506,9 +540,10 @@ fn untaken(lines: &[String], role: &str, controller: &str) -> Result<()>
 }
 
 /// Check that `role` took no partition for the reason the overlap boot
-/// stages: vfsd's line finds the named partition on no disk, and vfsd refused
-/// both tables of the disk at the location the statement binds it to, which is
-/// not the boot controller's, for the overlap ([`OVERLAP_MARKER`]).
+/// stages: vfsd's line finds the named partition on no disk, and the block layer
+/// refused both tables of the disk it holds at the location the statement binds
+/// it to, which is not the boot controller's, for the overlap
+/// ([`OVERLAP_MARKER`]).
 fn refused(lines: &[String], role: &str, controller: &str) -> Result<()>
 {
     let line = after(lines, &format!("{role}{ABSENT_MARKER}"))
@@ -516,8 +551,16 @@ fn refused(lines: &[String], role: &str, controller: &str) -> Result<()>
     let bound = line
         .strip_suffix(NONE_FOUND)
         .with_context(|| format!("{role}: the named partition was found in {line}"))?;
-    let at = after(lines, &format!("{OVERLAP_MARKER}location="))
-        .context("vfsd refused no disk for partitions that overlap")?;
+    let (disk, _) = lines
+        .iter()
+        .find_map(|line| {
+            line.split_once(HELD_DISK_MARKER)?
+                .1
+                .split_once(OVERLAP_MARKER)
+        })
+        .context("the block layer refused no disk for partitions that overlap")?;
+    let at = after(lines, &format!("{HELD_DISK_MARKER}{disk}: at "))
+        .with_context(|| format!("the block layer gave disk {disk} no location"))?;
     if !bound.starts_with("PCI ") || at != bound || at == controller
     {
         bail!("{role}: the disk refused is at {at}, and the statement binds it to {bound}");
@@ -571,9 +614,20 @@ mod tests
 {
     use super::*;
 
-    fn lines(text: &[&str]) -> Vec<String>
+    /// The location of the second disk on its named slot, and on the moved one.
+    const SECOND: &str = "PCI 0000:00:12.0";
+    const MOVED: &str = "PCI 0000:00:11.0";
+
+    /// vfsd's lines `text`, after the block layer's of a boot whose second disk is
+    /// at `second`.
+    fn lines(second: &str, text: &[&str]) -> Vec<String>
     {
-        text.iter().map(|line| format!("[vfsd] {line}")).collect()
+        let held = ["PCI 0000:00:10.0", second];
+        (0..)
+            .zip(held)
+            .map(|(disk, at)| format!("[    0.4] INFO   [blockd] disk {disk}: at {at}"))
+            .chain(text.iter().map(|line| format!("[vfsd] {line}")))
+            .collect()
     }
 
     const CONTROLLER: &str = "boot controller: PCI 0000:00:10.0";
@@ -588,45 +642,66 @@ mod tests
     #[test]
     fn a_role_on_another_disk_than_it_must_fails()
     {
-        let on_boot = lines(&[
-            CONTROLLER,
-            BOOT_DISK,
-            ROOT,
-            ESP,
-            "/data/owners: partition on the boot disk, first_lba=264192 disk=0 location=PCI 0000:00:10.0",
-            "swap: partition on the boot disk, first_lba=395264 disk=0 location=PCI 0000:00:10.0",
-        ]);
+        let on_boot = lines(
+            SECOND,
+            &[
+                CONTROLLER,
+                BOOT_DISK,
+                ROOT,
+                ESP,
+                "/data/owners: partition on the boot disk, first_lba=264192 disk=0 location=PCI 0000:00:10.0",
+                "swap: partition on the boot disk, first_lba=395264 disk=0 location=PCI 0000:00:10.0",
+            ],
+        );
         check(&on_boot, [On::BootDisk; 4]).unwrap();
         check(&on_boot, [On::BootDisk, On::BootDisk, On::Named, On::Named]).unwrap_err();
 
-        let named = lines(&[
-            CONTROLLER,
-            BOOT_DISK,
-            ROOT,
-            ESP,
-            "/data/owners: partition named by the storage statement, first_lba=2048 disk=1 location=PCI 0000:00:12.0",
-            "swap: partition named by the storage statement, first_lba=133120 disk=1 location=PCI 0000:00:12.0",
-        ]);
+        let named = lines(
+            SECOND,
+            &[
+                CONTROLLER,
+                BOOT_DISK,
+                ROOT,
+                ESP,
+                "/data/owners: partition named by the storage statement, first_lba=2048 disk=1 location=PCI 0000:00:12.0",
+                "swap: partition named by the storage statement, first_lba=133120 disk=1 location=PCI 0000:00:12.0",
+            ],
+        );
         check(&named, [On::BootDisk, On::BootDisk, On::Named, On::Named]).unwrap();
         check(&named, [On::BootDisk; 4]).unwrap_err();
 
-        let stray = lines(&[
-            CONTROLLER,
-            BOOT_DISK,
-            "root: partition on the boot disk, first_lba=133120 disk=1 location=PCI 0000:00:12.0",
-            ESP,
-            "/data/owners: partition on the boot disk, first_lba=264192 disk=0 location=PCI 0000:00:10.0",
-            "swap: partition on the boot disk, first_lba=395264 disk=0 location=PCI 0000:00:10.0",
-        ]);
+        let stray = lines(
+            SECOND,
+            &[
+                CONTROLLER,
+                BOOT_DISK,
+                "root: partition on the boot disk, first_lba=133120 disk=1 location=PCI 0000:00:12.0",
+                ESP,
+                "/data/owners: partition on the boot disk, first_lba=264192 disk=0 location=PCI 0000:00:10.0",
+                "swap: partition on the boot disk, first_lba=395264 disk=0 location=PCI 0000:00:10.0",
+            ],
+        );
         check(&stray, [On::BootDisk; 4]).unwrap_err();
 
-        let elsewhere = lines(&[
-            CONTROLLER,
-            "boot disk found, disk=1 location=PCI 0000:00:12.0",
-            ROOT,
-            ESP,
-        ]);
+        let elsewhere = lines(
+            SECOND,
+            &[
+                CONTROLLER,
+                "boot disk found, disk=1 location=PCI 0000:00:12.0",
+                ROOT,
+                ESP,
+            ],
+        );
         check(&elsewhere, [On::BootDisk; 4]).unwrap_err();
+
+        // The same lines with a disk the block layer does not hold, or holds at
+        // another location than vfsd says.
+        let mut alone = on_boot.clone();
+        alone.remove(1);
+        check(&alone, [On::BootDisk; 4]).unwrap_err();
+        let mut apart = named;
+        apart[1] = format!("[blockd] disk 1: at {MOVED}");
+        check(&apart, [On::BootDisk, On::BootDisk, On::Named, On::Named]).unwrap_err();
     }
 
     // Defect caught: a role taken from a disk at another location than its
@@ -636,58 +711,67 @@ mod tests
     fn a_role_named_off_its_disk_must_be_untaken_and_seen()
     {
         let moved = [On::BootDisk, On::BootDisk, On::Untaken, On::Untaken];
-        let mut untaken = lines(&[
-            CONTROLLER,
-            BOOT_DISK,
-            ROOT,
-            ESP,
-            "/data/owners: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
-            "swap: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
-        ]);
+        let mut untaken = lines(
+            MOVED,
+            &[
+                CONTROLLER,
+                BOOT_DISK,
+                ROOT,
+                ESP,
+                "/data/owners: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
+                "swap: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
+            ],
+        );
         untaken.push("[swapd] no swap partition".into());
         check(&untaken, moved).unwrap();
         check(&untaken[..untaken.len() - 1], moved).unwrap_err();
         check(&untaken, [On::BootDisk; 4]).unwrap_err();
 
-        let taken = lines(&[
-            CONTROLLER,
-            BOOT_DISK,
-            ROOT,
-            ESP,
-            "/data/owners: partition named by the storage statement, first_lba=2048 disk=1 location=PCI 0000:00:11.0",
-            "swap: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
-            "[swapd] no swap partition",
-        ]);
+        let taken = lines(
+            MOVED,
+            &[
+                CONTROLLER,
+                BOOT_DISK,
+                ROOT,
+                ESP,
+                "/data/owners: partition named by the storage statement, first_lba=2048 disk=1 location=PCI 0000:00:11.0",
+                "swap: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
+                "[swapd] no swap partition",
+            ],
+        );
         check(&taken, moved).unwrap_err();
 
-        let unseen = lines(&[
-            CONTROLLER,
-            BOOT_DISK,
-            ROOT,
-            ESP,
-            "/data/owners: no partition named by the storage statement on PCI 0000:00:12.0, none found",
-            "swap: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
-            "[swapd] no swap partition",
-        ]);
+        let unseen = lines(
+            MOVED,
+            &[
+                CONTROLLER,
+                BOOT_DISK,
+                ROOT,
+                ESP,
+                "/data/owners: no partition named by the storage statement on PCI 0000:00:12.0, none found",
+                "swap: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
+                "[swapd] no swap partition",
+            ],
+        );
         check(&unseen, moved).unwrap_err();
     }
 
     // Defect caught: a boot that took a role off a disk whose partitions
-    // overlap, or whose disk was refused for another reason, in one copy or at
-    // another location, read as the overlap boot's pass.
+    // overlap, or whose disk was refused for another reason, in one copy or as
+    // another disk, read as the overlap boot's pass.
     #[test]
     fn a_role_on_an_overlapping_table_must_be_untaken_and_its_disk_refused()
     {
-        const REFUSED: &str = "disk 1: GPT parse failed: primary partitions 1 and 2 overlap; backup partitions 1 and 2 overlap, location=PCI 0000:00:12.0";
+        const REFUSED: &str = "[blockd] disk 1: GPT parse failed: primary partitions 1 and 2 overlap; backup partitions 1 and 2 overlap";
         const DATA: &str = "/data/owners: no partition named by the storage statement on PCI 0000:00:12.0, none found";
         const SWAP: &str =
             "swap: no partition named by the storage statement on PCI 0000:00:12.0, none found";
         const NO_SWAP: &str = "[swapd] no swap partition";
         let roles = [On::BootDisk, On::BootDisk, On::Refused, On::Refused];
         let judge = |rest: &[&str]| {
-            let mut all = lines(&[CONTROLLER, BOOT_DISK, ROOT, ESP]);
-            all.extend(lines(rest));
-            check(&all, roles)
+            let mut text = vec![CONTROLLER, BOOT_DISK, ROOT, ESP];
+            text.extend(rest);
+            check(&lines(SECOND, &text), roles)
         };
         judge(&[REFUSED, DATA, SWAP, NO_SWAP]).unwrap();
         judge(&[DATA, SWAP, NO_SWAP]).unwrap_err();
@@ -695,8 +779,8 @@ mod tests
         judge(&[REFUSED, SWAP, NO_SWAP]).unwrap_err();
         let corrupt = REFUSED.replace("partitions 1 and 2 overlap", "entry-array CRC32 mismatch");
         judge(&[&corrupt, DATA, SWAP, NO_SWAP]).unwrap_err();
-        let elsewhere = REFUSED.replace(":12.0", ":11.0");
-        judge(&[&elsewhere, DATA, SWAP, NO_SWAP]).unwrap_err();
+        let boot_disk = REFUSED.replace("disk 1:", "disk 0:");
+        judge(&[&boot_disk, DATA, SWAP, NO_SWAP]).unwrap_err();
         judge(&[
             REFUSED,
             "/data/owners: partition named by the storage statement, first_lba=2048 disk=1 location=PCI 0000:00:12.0",
@@ -713,14 +797,17 @@ mod tests
     fn a_machine_directory_not_reached_fails()
     {
         let on_boot = |extra: &str| {
-            let mut all = lines(&[
-                CONTROLLER,
-                BOOT_DISK,
-                ROOT,
-                ESP,
-                "/data/owners: partition on the boot disk, first_lba=264192 disk=0 location=PCI 0000:00:10.0",
-                "swap: partition on the boot disk, first_lba=395264 disk=0 location=PCI 0000:00:10.0",
-            ]);
+            let mut all = lines(
+                SECOND,
+                &[
+                    CONTROLLER,
+                    BOOT_DISK,
+                    ROOT,
+                    ESP,
+                    "/data/owners: partition on the boot disk, first_lba=264192 disk=0 location=PCI 0000:00:10.0",
+                    "swap: partition on the boot disk, first_lba=395264 disk=0 location=PCI 0000:00:10.0",
+                ],
+            );
             all.push(extra.to_owned());
             all
         };
@@ -775,12 +862,15 @@ mod tests
     #[test]
     fn no_boot_disk_or_a_missing_role_fails()
     {
-        let none = lines(&[
-            CONTROLLER,
-            "no boot disk: no disk at the reported location, controller=PCI 0000:00:10.0",
-        ]);
+        let none = lines(
+            SECOND,
+            &[
+                CONTROLLER,
+                "no boot disk: no disk at the reported location, controller=PCI 0000:00:10.0",
+            ],
+        );
         check(&none, [On::BootDisk; 4]).unwrap_err();
-        let missing = lines(&[CONTROLLER, BOOT_DISK, ROOT, ESP]);
+        let missing = lines(SECOND, &[CONTROLLER, BOOT_DISK, ROOT, ESP]);
         check(&missing, [On::BootDisk; 4]).unwrap_err();
     }
 }

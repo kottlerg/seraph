@@ -198,7 +198,7 @@ fn entry(p: &Partition<'_>, last_lba: u64) -> Result<Vec<u8>>
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Overlaps
 {
-    /// No: [`encode`] refuses the table, as vfsd refuses the disk.
+    /// No: [`encode`] refuses the table, as blockd refuses the disk.
     Refused,
     /// Yes: the hostile table of the `storage-roles` case alone.
     Written,
@@ -419,16 +419,16 @@ mod tests
         u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
     }
 
-    /// The used entries of the table whose header is at `lba`, read by vfsd's parser.
-    fn vfsd_entries(disk: &[u8], block_size: u64, lba: u64) -> Vec<vfsd_gpt::GptEntry>
+    /// The used entries of the table whose header is at `lba`, read by blockd's parser.
+    fn parsed_entries(disk: &[u8], block_size: u64, lba: u64) -> Vec<gpt_parser::GptEntry>
     {
-        let Ok(header) = vfsd_gpt::parse_header(block(disk, block_size, lba), lba)
+        let Ok(header) = gpt_parser::parse_header(block(disk, block_size, lba), lba)
         else
         {
-            panic!("vfsd-gpt refused the header at LBA {lba}");
+            panic!("the parser refused the header at LBA {lba}");
         };
-        let mut list = vfsd_gpt::PartitionList::reserve().unwrap();
-        let read = vfsd_gpt::collect_partitions(&header, &mut list, |lba, buf| {
+        let mut list = gpt_parser::PartitionList::reserve().unwrap();
+        let read = gpt_parser::collect_partitions(&header, &mut list, |lba, buf| {
             buf.copy_from_slice(block(disk, block_size, lba));
             true
         });
@@ -475,9 +475,9 @@ mod tests
 
             // Each partition sits in the array slot of its position, the
             // 1-based number a UEFI HardDrive node names it by.
-            let expected: Vec<vfsd_gpt::GptEntry> = (1..)
+            let expected: Vec<gpt_parser::GptEntry> = (1..)
                 .zip(&parts)
-                .map(|(number, p)| vfsd_gpt::GptEntry {
+                .map(|(number, p)| gpt_parser::GptEntry {
                     type_guid: p.type_guid,
                     uuid: p.unique_guid,
                     first_lba: p.first_lba,
@@ -486,28 +486,32 @@ mod tests
                     number,
                 })
                 .collect();
-            assert_eq!(vfsd_entries(&disk, block_size, 1), expected, "{block_size}");
+            assert_eq!(
+                parsed_entries(&disk, block_size, 1),
+                expected,
+                "{block_size}"
+            );
 
             // vfsd reads the primary GPT whole, and the backup alone when the
             // primary header is damaged, each with its CRC32s and MyLBA
             // accepted.
             let blocks = disk.len() as u64 / block_size;
             let read = |disk: &[u8]| {
-                let mut list = vfsd_gpt::PartitionList::reserve().unwrap();
+                let mut list = gpt_parser::PartitionList::reserve().unwrap();
                 let size = usize::try_from(block_size).unwrap();
-                vfsd_gpt::read_gpt(size, blocks, &mut list, |lba, buf| {
+                gpt_parser::read_gpt(size, blocks, &mut list, |lba, buf| {
                     buf.copy_from_slice(block(disk, block_size, lba));
                     true
                 })
                 .unwrap_or_else(|faults| panic!("vfsd refused both GPTs: {faults:?}"))
             };
             let primary = read(&disk);
-            assert_eq!(primary.copy, vfsd_gpt::GptCopy::Primary, "{block_size}");
+            assert_eq!(primary.copy, gpt_parser::GptCopy::Primary, "{block_size}");
             assert_eq!(primary.entries, expected, "{block_size}");
             let mut damaged = disk.clone();
             damaged[usize::try_from(block_size).unwrap() + 16] ^= 1;
             let backup = read(&damaged);
-            assert_eq!(backup.copy, vfsd_gpt::GptCopy::Backup, "{block_size}");
+            assert_eq!(backup.copy, gpt_parser::GptCopy::Backup, "{block_size}");
             assert_eq!(backup.entries, expected, "{block_size}");
 
             // The second entry's name, in UTF-16LE, zero-padded.
@@ -580,7 +584,7 @@ mod tests
         let name = "N".repeat(36);
         let parts = [part(&name, TYPE_A, 1, 34, 1)];
         let disk = image(&table(512, 68, &parts));
-        assert_eq!(vfsd_entries(&disk, 512, 1).len(), 1);
+        assert_eq!(parsed_entries(&disk, 512, 1).len(), 1);
     }
 
     #[test]

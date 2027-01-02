@@ -67,7 +67,7 @@ when it exits on its own.
    core of either could wait on the driver it describes, and the declaration tells the crash service
    to write none
    ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Label 26: `DECLARE_NO_CORE`).
-   vfsd, each filesystem driver and devmgr declare themselves the same way.
+   vfsd, each filesystem driver, blockd and devmgr declare themselves the same way.
 7. A driver SHOULD use shared library crates (e.g. `services/drivers/virtio/core/`) where
    applicable rather than duplicating transport logic.
 

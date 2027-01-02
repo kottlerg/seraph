@@ -1020,11 +1020,11 @@ mod tests
                 package(
                     "vfsd",
                     "services/vfsd",
-                    &["shared/svcshared", "services/vfsd/gpt"],
+                    &["shared/svcshared", "services/blockd/gpt"],
                 ),
-                package("vfsd-gpt", "services/vfsd/gpt", &[]),
+                package("blockd-gpt", "services/blockd/gpt", &[]),
                 package("shell", "apps/shell", &["shared/svcshared", "abi/syscall"]),
-                package("xtask", "xtask", &["services/vfsd/gpt"]),
+                package("xtask", "xtask", &["services/blockd/gpt"]),
                 package("targets", "xtask/fuzz/targets", &["shared/fuzzonly"]),
                 package("fuzzonly", "shared/fuzzonly", &[]),
                 package("lonely", "shared/lonely", &[]),
@@ -1071,7 +1071,7 @@ mod tests
     fn a_crate_xtask_links_owes_what_xtask_owes()
     {
         let ws = workspace(&[]);
-        assert_eq!(class(&ws, "services/vfsd/gpt/src/lib.rs"), Class::Build);
+        assert_eq!(class(&ws, "services/blockd/gpt/src/lib.rs"), Class::Build);
         assert_eq!(class(&ws, "xtask/src/commands/build.rs"), Class::Build);
         assert_eq!(
             class(&ws, "xtask/baselines/bench/icount/x86_64/ENV"),

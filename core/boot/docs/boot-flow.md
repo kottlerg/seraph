@@ -218,7 +218,7 @@ the bootloader does not inspect module content; what each module does and in wha
 them is init's concern ([elf-loading.md § Boot Module Loading](elf-loading.md#boot-module-loading)).
 Each module is named by its install path: typically `/system/services/procmgr`,
 `/system/services/memmgr`, `/system/services/devmgr`, `/system/services/vfsd`,
-`/system/services/drivers/virtio-blk`, `/system/services/fs/fatfs`, and
+`/system/services/blockd`, `/system/services/drivers/virtio-blk`, `/system/services/fs/fatfs`, and
 `/system/services/drivers/iommu-vtd` on x86-64 or `/system/services/drivers/iommu-riscv` on riscv64,
 the log-level configuration `/system/config/init/log-levels.conf`, and the boot-time policy
 `/system/config/boot/policy.conf` (the authoritative lists are the init harness's bundle lists,

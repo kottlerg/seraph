@@ -91,7 +91,7 @@ const DATA_DIR: &str = "/data/owners/svctest";
 /// A file of the data partition (16 KiB), the one the phases read, hold open,
 /// and map. A read of at most `READ_INLINE_THRESHOLD` bytes takes std's
 /// inline path, a read of a page its memory-cap path.
-const DATA_FILE: &str = "/data/owners/svctest/large.bin";
+pub(super) const DATA_FILE: &str = "/data/owners/svctest/large.bin";
 
 /// [`DATA_FILE`] relative to svctest's cwd, [`OWNERS`].
 const DATA_FILE_RELATIVE: &str = "svctest/large.bin";
@@ -211,7 +211,7 @@ pub(super) fn mount_data(caps: &Caps, path: &str)
 
 /// The reply label of a `MOUNT` of the data partition at `path` through
 /// `caps.vfsd_mount`, the namespace SEND a reply carries dropped.
-fn mount_data_label(caps: &Caps, path: &str) -> u64
+pub(super) fn mount_data_label(caps: &Caps, path: &str) -> u64
 {
     let msg = ipc::IpcMessage::builder(ipc::vfsd_labels::MOUNT)
         .word(0, ROLE_DATA)

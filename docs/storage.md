@@ -1,7 +1,8 @@
 # Storage
 
 System-scope composition of the Seraph storage stack: how
-[`vfsd`](../services/vfsd/README.md),
+[`vfsd`](../services/vfsd/README.md), the block layer
+([`blockd`](../services/blockd/README.md)),
 [filesystem drivers](../services/fs/README.md), and block drivers are linked by capability
 delegation and how mounts are established at boot.
 
@@ -13,10 +14,10 @@ Storage is layers of independent userspace processes linked exclusively by capab
 
 | Layer | Process | Owns |
 |---|---|---|
-| Block device | `virtio-blk` (one per virtio-blk device devmgr can give an interrupt: an MSI-X vector, else its wired line, a shared `INTx` line included; vfsd binds every instance) | Hardware MMIO, IRQ, descriptor rings |
-| Block layer (design intent; not yet implemented, [#1957](https://github.com/kottlerg/seraph/issues/1957)) | the block-layer service (single instance), and the block servers no device driver is: stacked services, RAM and loop devices (§ Block Layer) | Whole-disk capabilities, partition tables; a stacked service its volume's transform |
+| Block device | `virtio-blk` (one per virtio-blk device devmgr can give an interrupt: an MSI-X vector, else its wired line, a shared `INTx` line included; the block layer holds every instance's disks) | Hardware MMIO, IRQ, descriptor rings |
+| Block layer | `blockd` (single instance, restarted by vfsd) | Whole-disk capabilities, disk discovery, partition tables, partition grants |
 | Filesystem | one fs driver per storage unit, which is one mount as built (e.g. `fatfs`) | On-disk format, BPB, FAT chains |
-| Namespace | `vfsd` (single instance) | Synthetic root, partition roles, mount tree; GPT discovery until the block layer takes it |
+| Namespace | `vfsd` (single instance) | Synthetic root, partition roles, mount tree |
 
 The kernel transports capabilities and bytes; it holds no filesystem state and contains no
 filesystem code. All composition is in userspace.
@@ -37,24 +38,22 @@ Five system-scope invariants govern the stack:
   ([#2005](https://github.com/kottlerg/seraph/issues/2005)), are design intent, not yet
   implemented.
 - **Block access is partition-scoped at the capability layer.** The block driver serves only
-  badged callers: vfsd holds a `blk_labels::MOUNT_AUTHORITY`-badged whole-disk cap minted by
+  badged callers: blockd holds a `blk_labels::MOUNT_AUTHORITY`-badged whole-disk cap minted by
   devmgr for each block driver, and fs drivers hold partition-identity-badged caps the block
-  driver mints on `REGISTER_PARTITION`; unbadged callers are rejected. vfsd is the sole holder of
-  the whole-disk caps while no service definition seeds `devmgr.class.block`, and no shipped one
-  does: devmgr mints one on `QUERY_DEVICE` only for a caller whose SEND is a `block` class SEND,
-  which init requests for vfsd and svcmgr publishes seed-only as `devmgr.class.block`. A
-  definition that seeds that name gives its service whole-disk authority, `REGISTER_PARTITION`
-  included. The whole-disk caps move from vfsd to the block layer (design intent; not yet
-  implemented, [#1957](https://github.com/kottlerg/seraph/issues/1957)). Out-of-bounds LBAs are
+  driver mints on `REGISTER_PARTITION`; unbadged callers are rejected. blockd is the sole holder
+  of the whole-disk caps, and vfsd, which starts it, the one process that could be another, while
+  no service definition seeds `devmgr.class.block`, and no shipped one does: devmgr mints one on
+  `QUERY_DEVICE` only for a caller whose SEND is a `block` class SEND, which init requests for
+  vfsd, vfsd hands a copy of to each blockd, and svcmgr publishes seed-only as
+  `devmgr.class.block`. A definition that seeds that name gives its service whole-disk authority,
+  `REGISTER_PARTITION` included. Out-of-bounds LBAs are
   rejected by the block driver on every request. See
   [`shared/blk-server/README.md`](../shared/blk-server/README.md).
 - **vfsd never parses a filesystem.** It reads no on-disk structure of any filesystem, neither to
   choose a driver nor to learn a volume's state, so every filesystem decoder runs in a process
   that restarts, except the root filesystem's ([supervision.md](supervision.md) § Core Set and
-  System Death). Of a disk's blocks vfsd decodes the partition table alone, and none once the
-  block layer parses the table (design intent; not yet implemented,
-  [#1957](https://github.com/kottlerg/seraph/issues/1957)): vfsd then reads the block layer's
-  fixed-size records.
+  System Death). It decodes no partition table either: blockd does (§ Partition Tables), and vfsd
+  reads its fixed-size records.
 - **System root is delivered, never discovered.** Every process spawned with a namespace receives
   its authority as `ProcessInfo.system_root_cap` installed by
   `procmgr_labels::CONFIGURE_NAMESPACE` on spawn; only init pulls the seed, from vfsd via
@@ -78,21 +77,23 @@ kernel (phase 7) mints Mmio caps from BootInfo.mmio_apertures and the root IRQ r
   → init delegates Mmio + IRQ caps to devmgr
     → devmgr binds virtio-blk; delegates per-device MMIO + IRQ
       → devmgr creates the block service endpoint and hands it to virtio-blk at spawn
-        → vfsd queries devmgr's registry → each disk's blk_labels::MOUNT_AUTHORITY-badged SEND_GRANT
-          → vfsd issues REGISTER_PARTITION (whole-disk endpoint of the partition's disk only)
-            → virtio-blk makes the partition an endpoint and returns a partition-badged SEND_GRANT
-              on it, and the grant cap that retires it, in the reply
-              → vfsd keeps the grant cap; spawns fs driver; injects the partition cap
-                → vfsd sends FS_MOUNT; fs driver reads BPB, replies OK
-                  → vfsd captures fs driver's root namespace cap
-                    → init pulls system root via GET_SYSTEM_ROOT_CAP
-                      → init distributes copies via CONFIGURE_NAMESPACE
+        → vfsd starts blockd and hands it a copy of its block class SEND
+          → blockd queries devmgr's registry → each disk's MOUNT_AUTHORITY-badged SEND_GRANT
+            → vfsd asks blockd for a partition of a disk's table (GRANT_PARTITION)
+              → blockd issues REGISTER_PARTITION (the cap of the partition's disk only)
+                → virtio-blk makes the partition an endpoint and returns a partition-badged
+                  SEND_GRANT on it, and the grant cap that retires it; blockd hands both on
+                  → vfsd keeps the grant cap; spawns fs driver; injects the partition cap
+                    → vfsd sends FS_MOUNT; fs driver reads BPB, replies OK
+                      → vfsd captures fs driver's root namespace cap
+                        → init pulls system root via GET_SYSTEM_ROOT_CAP
+                          → init distributes copies via CONFIGURE_NAMESPACE
 ```
 
 The swap partition takes a shorter branch from the `REGISTER_PARTITION` step: on each
 `GET_SWAP_PARTITION` from the holder of the `vfsd.swap` SEND, vfsd cuts off the grant it made
-before (retire it, delete its grant cap), registers the partition again as a new grant, runs no fs
-driver on it, and hands the caller the new partition cap
+before (retire it, delete its grant cap), has blockd register the partition again as a new grant,
+runs no fs driver on it, and hands the caller the new partition cap
 ([`services/vfsd/docs/vfs-ipc-interface.md`](../services/vfsd/docs/vfs-ipc-interface.md)
 § Label 14).
 
@@ -105,89 +106,69 @@ Distribution". Badge semantics, derivation, and revocation are owned by
 
 `REGISTER_PARTITION` is rejected unless the caller's badge carries
 `blk_labels::MOUNT_AUTHORITY`: only the holder of the devmgr-minted whole-disk cap
-can mint a partition binding. vfsd is the only such holder while no
-service definition seeds `devmgr.class.block` (§ Composition Principle): devmgr
-mints a whole-disk cap on `QUERY_DEVICE` only for a caller
-whose SEND is a `block` class SEND, which init requests for
-vfsd and svcmgr publishes seed-only as `devmgr.class.block`. The block driver
+can mint a partition binding, and blockd does so for vfsd alone, its one client.
+Who can hold such a cap is § Composition Principle's third invariant. The block driver
 enforces the LBA bound on every read and write against the caller's
 badge. See
 [`shared/blk-server/README.md`](../shared/blk-server/README.md).
 
-### The chain with the block layer
-
-Design intent; not yet implemented ([#1957](https://github.com/kottlerg/seraph/issues/1957); the
-attach of each member, [#1958](https://github.com/kottlerg/seraph/issues/1958)).
-
-```
-devmgr creates a block driver's service endpoint and hands it to the driver at spawn
-  → the block layer queries devmgr's registry → each disk's whole-disk SEND_GRANT
-    → vfsd asks the block layer for a partition of a disk, read-write or read-only
-      → the block layer issues REGISTER_PARTITION on the block server of that disk
-        → the server returns the partition cap and the grant cap that retires it
-          → the block layer hands both to vfsd and keeps neither
-            → vfsd keeps the grant cap; spawns the storage unit's fs driver
-              → vfsd attaches each member's partition cap, one request per member
-                → vfsd sends FS_MOUNT; the driver replies OK
-                  → vfsd captures the mount's root namespace cap
-```
-
-From there the chain is the one above. Three rules hold on it:
+Three rules hold on the chain:
 
 - vfsd holds no whole-disk capability and issues no `REGISTER_PARTITION`. Its `block` class SEND
   serves three uses: to watch the class, to decline the restart of the root disk's driver, and to
   endow each instance of the block layer.
-- Every cut-off is vfsd's alone: it holds the grant cap of every partition any fs driver, stacked
-  service or swap service uses, and needs no other process to retire one.
-- A stacked service stands between two links. vfsd hands it the partition caps it consumes, as it
-  hands an fs driver its members, and registers the volume it presents with the block layer, and
-  the chain goes on from that volume as from a disk (§ Block Layer).
+- Every cut-off is vfsd's alone: it holds the grant cap of every partition any fs driver or swap
+  service uses, and needs no other process to retire one. blockd keeps neither cap of a grant.
+- A stacked service stands between two links (design intent; not yet implemented,
+  [#1965](https://github.com/kottlerg/seraph/issues/1965)). vfsd hands it the partition caps it
+  consumes, as it hands an fs driver its own, and registers the volume it presents with the block
+  layer, and the chain goes on from that volume as from a disk (§ Block Layer).
 
 ---
 
 ## Block Layer
 
-Design intent; not yet implemented: the service and the registration of stacked services
-([#1957](https://github.com/kottlerg/seraph/issues/1957)), RAM and loop devices
-([#1960](https://github.com/kottlerg/seraph/issues/1960)), a stacked test service
-([#1965](https://github.com/kottlerg/seraph/issues/1965)) and the health query
-([#1976](https://github.com/kottlerg/seraph/issues/1976)). As built, vfsd holds the whole-disk
-capabilities, parses the partition tables and registers each partition itself, and every block
-server is a `virtio-blk` instance. The contract (§ The Block Contract) and the crate every server of
-it uses are built.
+The block layer is one service, `blockd`, between the block servers and vfsd. It finds the disks,
+holds their whole-disk capabilities, parses their partition tables, and has the block server of
+each partition mint the capability its holder uses.
+[services/blockd/README.md](../services/blockd/README.md) owns how.
 
-The block-layer service registers the system's block devices, holds their whole-disk
-capabilities, parses their partition tables, and has the block server of each partition mint the
-capability its holder uses.
+Design intent; not yet implemented: RAM and loop devices
+([#1960](https://github.com/kottlerg/seraph/issues/1960)), a stacked service
+([#1965](https://github.com/kottlerg/seraph/issues/1965)), the health query
+([#1976](https://github.com/kottlerg/seraph/issues/1976)) and the comparison of a partition's
+content with signatures ([#884](https://github.com/kottlerg/seraph/issues/884)). As built, every
+block server is a `virtio-blk` instance. blockd takes the registration of a server devmgr did not
+bind (`PRESENT_DISKS`), and vfsd starts none to register.
 
 - **It is on the control path only.** Every transfer, flush and region registration goes from the
   holder to the block server of its range, through a capability that server minted. No request of
-  the block contract that moves or persists data passes through the block layer.
+  the block contract that moves or persists a holder's data passes through the block layer, so it
+  adds no step and no copy to a transfer, and its death stops none.
 - **It keeps nothing a restart loses.** It hands vfsd each partition's capability and grant cap
-  and keeps neither. A fresh instance queries the devices from devmgr again, parses the tables
-  again, and learns of every block server that devmgr did not bind from vfsd, which started that
-  server and holds its endpoint.
+  and keeps neither. A fresh instance queries the devices from devmgr again and parses the tables
+  again; a block server that devmgr did not bind is vfsd's to register with it again, since vfsd
+  started that server and holds its endpoint. vfsd's table of disks, the grants and the mounts
+  outlive each instance.
 - **It is restartable, and vfsd supervises it.** vfsd starts it from the boot bundle for the root
   mount and from its installed path at every later start, as it starts fs drivers (§ First-mount
   structural constraint), and restarts it by revoke and re-resolve within a restart budget. Its
-  death ends no transfer and no mount, the root's included: every mount whose driver lives goes on
-  serving. Three operations need a partition from it, and so need it alive: `MOUNT`,
-  `GET_SWAP_PARTITION`, and the restart of an fs driver. While it restarts, the two requests fail
-  with a stated error within a bounded time. The restart of an fs driver waits for the next
-  instance, within a bound, and the wait charges nothing to the unit's budget; until it ends, a
-  lookup into the unit's mounts is answered `IoError`, as during any restart. When the bound passes,
-  or once the block layer's own budget is spent, the restart has failed and the unit is torn down (§
-  Failure and Revocation Invariants). A restart of the block layer can work at all because the data
-  path bypasses it: the new instance loads its image through the root filesystem, whose transfers
-  the dead one never carried.
+  death ends no transfer and no mount, the root's included. Three operations need a partition from
+  it, and so need it alive: `MOUNT`, `GET_SWAP_PARTITION`, and the restart of an fs driver. While
+  it restarts, the two requests are refused `NO_BLOCK_LAYER`, and the restart of an fs driver waits
+  for the next instance within a bound (§ Failure and Revocation Invariants). A restart of the block
+  layer can work at all because the data path bypasses it: the new instance loads its image through
+  the root filesystem, whose transfers the dead one never carried.
 - **Partition tables are parsed in it, and not in vfsd.** vfsd reads fixed-size partition records
   from it and decides every role over them (§ GPT Role-GUID Discovery). vfsd is a fatal service
   and the block layer is less-trusted to it, so vfsd decodes the records, and bounds its waits,
   under [Supervision](supervision.md) § Fatal Services.
-- **It answers for content without interpreting it.** For driver selection it compares a bounded
-  window of a partition with the signatures vfsd passes it and answers with a fixed-size record
-  (§ Mount Establishment Lifecycle, [#884](https://github.com/kottlerg/seraph/issues/884)). It
-  decodes no filesystem.
+- **It is in the system reserve.** swapd, which ends a memory-pressure episode, takes its partition
+  through blockd at each start, so vfsd creates blockd with `CREATE_RESERVE`, and its restart waits
+  for no memory the episode holds.
+- **It answers for content without interpreting it** (design intent). For driver selection it
+  compares a bounded window of a partition with the signatures vfsd passes it and answers with a
+  fixed-size record (§ Mount Establishment Lifecycle). It decodes no filesystem.
 - **It names each disk by its location** (§ Disk Location), one whole-disk capability per disk,
   several for a driver that serves several disks.
 
@@ -256,10 +237,8 @@ contributes:
 - **No list is cut short.** The memory of a disk's partition list, at most 16 KiB, is reserved
   before the disk is read, so no role is resolved over a list that a failed allocation shortened.
 
-The decoder is a pure crate, `services/vfsd/gpt`, with a property, a fuzz target and proof
-harnesses. It runs in vfsd as built, and moves to the block layer, which alone then parses
-partition tables (design intent; not yet implemented,
-[#1957](https://github.com/kottlerg/seraph/issues/1957)). A CRC32 detects a corrupt table, not a
+The decoder is a pure crate, `services/blockd/gpt`, with a property, a fuzz target and proof
+harnesses, and runs in blockd alone. A CRC32 detects a corrupt table, not a
 writer who recomputes it: these rules bound what a hostile table can do to its reader, and the
 role rules of § GPT Role-GUID Discovery bound what it can claim.
 
@@ -318,8 +297,9 @@ label, or a filesystem UUID. The model is:
   `/data/owners`, and
   `swap <disk> <GUID>`, at most one. The disk is `boot`, the boot disk
   wherever it is found, or `pci:SSSS:BB:DD.F`, the PCI location devmgr
-  reports for a disk, which vfsd logs for each disk it holds after
-  `PCI `. A statement that is missing, refused by the verified read, or
+  reports for a disk, which blockd logs for each disk it holds after
+  `PCI `, followed by `/` and the disk's place beneath that function when
+  its driver serves several disks. A statement that is missing, refused by the verified read, or
   refused whole by the parser is logged and names nothing: every role
   then resolves on the boot disk. A named role takes the named partition
   only, only on the disk the line binds it to (the boot disk, or a held
@@ -332,7 +312,7 @@ label, or a filesystem UUID. The model is:
   not taken either; each is logged and never fatal. A role the statement
   does not name resolves on the boot disk by type GUID and priority.
 - **A disk neither the boot disk nor named takes no role**, at any
-  priority. vfsd still holds it and parses its GPT, since a partition the
+  priority. It is still held and its GPT read, since a partition the
   statement names, or one on a disk added later, may be on it. A copy of
   a named disk at another location takes nothing and denies nothing, and
   a copy of the boot disk is not at the boot controller's location and
@@ -375,26 +355,22 @@ label, or a filesystem UUID. The model is:
   as one with: the request then replies `NO_MOUNT`. The in-tree image
   carries one, the last partition of `disk.img`, or of `disk-data.img`
   in the split layout, where the staged statement names it.
-- **Every disk is held.** At startup vfsd sends `QUERY_DEVICE` on the block class SEND
-  at instance ordinals 0, 1, …, passing a `WITHDRAWN` one (a disk whose
-  driver devmgr withdrew when it died), until another reply is not
-  `SUCCESS`, holds the whole-disk cap of every block driver devmgr
-  serves with the PCI location devmgr reports for its device
-  (`QUERY_DEVICE_LOCATION`), and parses each disk's GPT under the rules of § Partition Tables.
-  Before a runtime
-  `MOUNT` and each `GET_SWAP_PARTITION` resolve their role, vfsd queries again from
-  the first ordinal not yet queried and holds each disk devmgr served
-  since, a disk added or inserted again after startup among them, so a
-  partition the statement names on such a disk is found. A disk whose
-  block driver waits for devmgr to map vfsd's transfer page, or is held
-  by a system sleep, is set aside unread and read by a later discovery,
-  and startup repeats its own while such a disk may be the boot disk
-  ([vfsd README](../services/vfsd/README.md)).
-  The partition's `REGISTER_PARTITION` goes to the block driver of the
-  disk that holds it, and each mount and hand-out logs that disk's
-  location. The block layer takes over the holding and the parsing, and
-  vfsd keeps the role rules over its records (design intent; not yet
-  implemented, [#1957](https://github.com/kottlerg/seraph/issues/1957)).
+- **Every disk is held.** At startup vfsd has blockd find every disk: it sends
+  `QUERY_DEVICE` on the block class SEND at instance ordinals 0, 1, …, passing a
+  `WITHDRAWN` one (a disk whose driver devmgr withdrew when it died), until another
+  reply is not `SUCCESS`, holds the whole-disk cap of every disk of every block
+  driver devmgr serves with the PCI location devmgr reports for its device
+  (`QUERY_DEVICE_LOCATION`), and parses each disk's GPT under the rules of § Partition
+  Tables. vfsd takes each disk's identity, location and partitions into a table of its
+  own. Before a runtime `MOUNT` and each `GET_SWAP_PARTITION` resolve their role, vfsd
+  has blockd look again from the first ordinal not yet queried, and takes each disk
+  devmgr served since, a disk added or inserted again after startup among them, so a
+  partition the statement names on such a disk is found. A disk whose block driver waits
+  for devmgr to map blockd's transfer page, or is held by a system sleep, is read by
+  blockd once it can be and found by a later discovery, and startup repeats its own while
+  such a disk may be the boot disk. The partition's `REGISTER_PARTITION` goes to the
+  block driver of the disk that holds it, and each mount and hand-out logs that disk's
+  location.
 - **DPS-style priority.** Where several of the boot disk's partitions
   carry a role's type GUID, GPT attribute bits 48–63 are compared as an
   unsigned priority; the highest wins. A tie at the highest priority is
@@ -529,12 +505,11 @@ It proves nothing about the disk (§ What the Storage System Is Not).
 
 As built, a location is the PCI address of the disk's controller, `pci:SSSS:BB:DD.F`, and every
 block driver serves one disk. The driver of a controller that serves several disks needs a finer
-fact (design intent; not yet implemented,
-[#1957](https://github.com/kottlerg/seraph/issues/1957), and the drivers named below): a
-**sub-location**, written after the address and a `/`, that names the disk among those one driver
-serves. The block contract carries it already: `BLK_GET_DISK` answers a disk's sub-location
-([`shared/blk-server/README.md`](../shared/blk-server/README.md) § Label 13), and
-`ipc::blk_location` reads and writes its text.
+fact: a **sub-location**, written after the address and a `/`, that names the disk among those one
+driver serves. `BLK_GET_DISK` answers a disk's sub-location
+([`shared/blk-server/README.md`](../shared/blk-server/README.md) § Label 13),
+`ipc::blk_location` reads and writes its text, and blockd, vfsd and the statement carry it. The
+drivers that serve several disks are design intent, not yet implemented (the Issues named below).
 
 | Controller | Sub-location | Names | Driver |
 |---|---|---|---|
@@ -575,9 +550,9 @@ filesystem access of its own. The `GET_SYSTEM_ROOT_CAP` contract is
 owned by
 [`services/vfsd/docs/vfs-ipc-interface.md`](../services/vfsd/docs/vfs-ipc-interface.md).
 
-**vfsd** parses every held disk's GPT once at startup, identifies the
+**vfsd** starts blockd, which reads every disk's GPT, identifies the
 boot disk among them, then self-mounts the root partition: it resolves
-the arch root GUID on the boot disk's parsed table, registers the
+the arch root GUID on the boot disk's table, has blockd register the
 partition bound with the virtio-blk instance of the boot disk,
 spawns the fs driver, sends `FS_MOUNT` to validate the BPB, and
 captures the driver's root cap into the synthetic root (see
@@ -625,11 +600,11 @@ its bootstrap round. The rest of this subsection is design intent, not yet imple
 
 ### First-mount structural constraint
 
-The first fatfs process is spawned from the boot-module cap, not via
-the namespace. `/system/services/fs/fatfs` is unreachable until root mounts, so the
-fatfs that brings root online cannot be spawned from disk —
-chicken-and-egg. Every subsequent mount's fs-driver spawn walks vfsd's own
-held system-root cap to `/system/services/fs/fatfs` and passes the resulting file cap
+The first fatfs process and the first blockd are spawned from boot-module caps, not via
+the namespace. `/system/services/fs/fatfs` and `/system/services/blockd` are unreachable
+until root mounts, so the two processes that bring root online cannot be spawned from disk —
+chicken-and-egg. Every subsequent mount's fs-driver spawn, and every restart of blockd, walks
+vfsd's own held system-root cap to the program's path and passes the resulting file cap
 to procmgr via `CREATE_FROM_FILE`. The first-mount path is permanent
 by structure. The boot bundle names the root filesystem's driver, `fatfs` as built
 ([boot-media.md](boot-media.md) § Constraints on Later Work). See
@@ -726,18 +701,18 @@ swap service among them. As built, the block driver is the only block server. Th
 elements:
 
 - **Two tiers of cap.** Whole-disk `blk_labels::MOUNT_AUTHORITY`-badged on the
-  driver's service endpoint (vfsd; § Composition Principle) versus
+  driver's service endpoint (blockd; § Composition Principle) versus
   per-partition badged, each partition grant on an endpoint of its own (fs
   drivers); unbadged callers are rejected. The block driver distinguishes by the
   kernel-supplied caller badge, serves its service endpoint first, and gives
   each partition's holder one request in turn, so no holder's backlog delays
-  vfsd or another holder.
+  blockd or another holder.
 - **Partition-scoped LBA.** Reads and writes carry an LBA relative
   to the caller badge's partition base. The block driver enforces
   the bound on every request.
 - **Registered DMA regions.** Every read and write moves through a
   region: a partition or whole-disk holder registers a Memory cap as a
-  region (`BLK_REGISTER_REGION`), as fatfs, swapd, and vfsd's GPT
+  region (`BLK_REGISTER_REGION`), as fatfs, swapd, and blockd's GPT
   discovery do with their transfer buffers, and no Memory cap moves per
   transfer (LBAs and counts are in the device's logical blocks). The
   driver has the region mapped for the device, signals the holder when
@@ -758,11 +733,11 @@ elements:
   decides whether to serve on.
 - **Read-only grant.** `REGISTER_PARTITION` fixes what the grant may do for its life, and no
   holder can widen it. No cap of a read-only grant writes a block or flushes the disk. vfsd
-  registers every partition read-write.
+  asks for every partition read-write.
 
 A stacked service, a RAM device and a loop device serve every element as a device driver does
 (§ Block Layer; design intent, not yet implemented,
-[#1957](https://github.com/kottlerg/seraph/issues/1957),
+[#1965](https://github.com/kottlerg/seraph/issues/1965),
 [#1960](https://github.com/kottlerg/seraph/issues/1960)).
 
 Authoritative wire shapes for `REGISTER_PARTITION`, `BLK_GET_GEOMETRY`,
@@ -840,6 +815,22 @@ The supported failure-handling primitives are:
   ([`services/vfsd/docs/namespace-composition.md`](../services/vfsd/docs/namespace-composition.md)
   § Per-session driver endpoints). Other mounts and the block driver
   are unaffected.
+- **Block-layer crash.** vfsd observes blockd's death on a death queue
+  and starts another from the installed `/system/services/blockd`, which
+  finds the drivers through devmgr and reads the disks again. Every mount
+  and the swap partition serve on meanwhile, since none reaches its disk
+  through blockd. Until the next one has read the disks, a `MOUNT` and a
+  `GET_SWAP_PARTITION` are refused `NO_BLOCK_LAYER`, while the restart of
+  an fs driver waits for it, up to 60 s (`RESTART_WAIT`), so a mount is not
+  lost to two deaths at once. Restarts are bounded by a budget of the same
+  size as a mount's, and a start that fails, which the budget is not
+  charged, is made again over about a minute (`START_RETRY_LIMIT`). A death
+  that finds the budget spent, or whose next start never succeeds, is logged
+  critical and is the last: the mounts serve on, every request that needs
+  the block layer is refused, and a dead fs driver's mount is torn down. A
+  blockd that breaks the protocol, or does not answer within its bound, is
+  ended and counts as one that died. A death before the root is mounted fails the
+  root self-mount, and the boot with it.
 - **Units of several partitions or mounts** (design intent; not yet implemented,
   [#1958](https://github.com/kottlerg/seraph/issues/1958),
   [#2005](https://github.com/kottlerg/seraph/issues/2005)). Restart, its budget and teardown are
@@ -849,12 +840,8 @@ The supported failure-handling primitives are:
   tears the whole unit down, as a forced unmount, until degraded operation is defined for pools
   with redundancy ([#2009](https://github.com/kottlerg/seraph/issues/2009)).
 - **A stacked service's death** (design intent; not yet implemented,
-  [#1957](https://github.com/kottlerg/seraph/issues/1957)) is the loss of the block device for
+  [#1965](https://github.com/kottlerg/seraph/issues/1965)) is the loss of the block device for
   every holder above it, and is handled as that loss is.
-- **The block layer's death** (design intent; not yet implemented,
-  [#1957](https://github.com/kottlerg/seraph/issues/1957)) ends no transfer and no mount. An fs
-  driver that dies while the block layer is down restarts once it is back, within a bound (§ Block
-  Layer).
 - **Device loss.** vfsd watches devmgr's `block` class and, on each
   change and each driver death, asks devmgr whether each disk it holds
   is still served. A disk devmgr withdrew is marked removed, its
@@ -1108,6 +1095,7 @@ To prevent inference of behavior that does not exist:
 [Power Management](power-management.md), [Supervision](supervision.md),
 [Threat Model](threat-model.md),
 [rootfs/README.md](../rootfs/README.md),
+[services/blockd/README.md](../services/blockd/README.md),
 [services/drivers/README.md](../services/drivers/README.md),
 [services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md),
 [services/fs/README.md](../services/fs/README.md),

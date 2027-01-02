@@ -191,6 +191,7 @@ from `stop_labels::rows`. The requests served this way are:
 - the faults memmgr redirects to swapd (`swapd_labels::TABLE`);
 - devmgr's on its registry, its drivers' query endpoints and its DMA endpoint
   (`devmgr_labels::REGISTRY_TABLE`, `DRIVER_TABLE`, `devmgr_dma_labels::TABLE`);
+- blockd's on its service endpoint (`blockd_labels::TABLE`);
 - acpid's on its service endpoint (`acpid_labels::TABLE`);
 - an IOMMU driver's on its service endpoint (`iommu_labels::TABLE`);
 - the other device drivers', each on its service endpoint: the serial and virtio-console drivers'

@@ -30,8 +30,10 @@
 //!
 //!   A part whose flag is clear has all its fields zero.
 //!
-//! Round 2 (1 cap, 1 data word): the fatfs module's Memory cap and its size in
-//! bytes.
+//! Round 2 (2 caps, 2 data words): the Memory caps of the boot modules vfsd
+//! starts before the root filesystem is mounted, and each one's size in bytes,
+//! in one order: the root's filesystem driver (fatfs), then the block layer
+//! (blockd).
 
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;

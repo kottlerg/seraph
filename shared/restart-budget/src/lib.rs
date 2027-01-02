@@ -10,13 +10,19 @@
 //! per device record whose driver it restarts
 //! (services/devmgr/docs/responsibilities.md § Driver Restart), and vfsd one
 //! per mount below `/` whose fs driver it restarts
-//! (services/vfsd/docs/namespace-composition.md § Driver restart).
+//! (services/vfsd/docs/namespace-composition.md § Driver restart) and one for
+//! the block layer (docs/storage.md § Block Layer).
 //!
 //! A process may restart [`RESTART_BURST`] times within one
 //! [`RESTART_WINDOW_NS`] window. The window opens at the first restart after
 //! the previous window has passed, so a process that crashes rarely restarts
 //! every time, however long the boot, while one that crash-loops is stopped
 //! after a burst.
+//!
+//! The budget bounds deaths. A start that fails has a bound of its own, for a
+//! supervisor that makes it again: [`start_retry_delay_ms`], which vfsd uses for the
+//! block layer. svcmgr and devmgr keep theirs with the causes each retries
+//! (`svcmgr_defs::launch_retry`, devmgr's `firmware::restart`).
 //!
 //! `no_std`, no allocation, no dependency.
 
@@ -27,6 +33,32 @@ pub const RESTART_BURST: u32 = 3;
 
 /// Length of a restart window, in nanoseconds of monotonic time: 60 s.
 pub const RESTART_WINDOW_NS: u64 = 60_000_000_000;
+
+/// Retries of one start that failed, before it is given up. With the delays of
+/// [`start_retry_delay_ms`] they span 63 s, as svcmgr's and devmgr's do, past a
+/// stall of the root filesystem of tens of seconds. A tuning value.
+pub const START_RETRY_LIMIT: u32 = 6;
+
+/// The delay before the first retry of a start, in milliseconds.
+pub const START_RETRY_FIRST_MS: u64 = 1000;
+
+/// The delay before retry `retry` of a start, counted from 1, in milliseconds:
+/// [`START_RETRY_FIRST_MS`], doubled for each retry before it. `None` for 0 and past
+/// [`START_RETRY_LIMIT`]: the start is given up.
+#[must_use]
+pub const fn start_retry_delay_ms(retry: u32) -> Option<u64>
+{
+    let Some(doublings) = retry.checked_sub(1)
+    else
+    {
+        return None;
+    };
+    if retry > START_RETRY_LIMIT
+    {
+        return None;
+    }
+    START_RETRY_FIRST_MS.checked_shl(doublings)
+}
 
 /// One supervised process's restart budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -91,6 +123,26 @@ mod tests
         assert!(!budget.try_charge(u64::from(RESTART_BURST)));
         // A refused charge spends nothing: still refused inside the window.
         assert!(!budget.try_charge(RESTART_WINDOW_NS - 1));
+    }
+
+    #[test]
+    fn a_failed_start_is_retried_over_about_a_minute_and_then_given_up()
+    {
+        let delays: [Option<u64>; 8] =
+            core::array::from_fn(|retry| start_retry_delay_ms(u32::try_from(retry).unwrap()));
+        assert_eq!(
+            delays,
+            [
+                None,
+                Some(1000),
+                Some(2000),
+                Some(4000),
+                Some(8000),
+                Some(16000),
+                Some(32000),
+                None
+            ]
+        );
     }
 
     #[test]

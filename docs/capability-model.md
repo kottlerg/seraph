@@ -901,6 +901,7 @@ number of rights it defines:
 | logd master | client (4: query, flush, control, follow); session minter (0); crash report (0) | 3 | 4 |
 | a session's log endpoint (logd) | client (0); session minter (0); session service (0); session reader (0); crash report (0) | 5 | 0 |
 | vfsd | client (3: mount, seed, swap); session minter (0) | 2 | 3 |
+| blockd | client (1: disks) | 1 | 1 |
 | viewd request | client (0); sessiond (0); leader resolver (1: start jobs); job (2: launch, leader); volume placer (1: add a volume) | 5 | 2 |
 | devmgr registry | client (8: registry query, drivers directory, shutdown device, bind, class, ACPI, sleep, phase query); class (2: the rights its class grants on the driver endpoint); device (0) | 3 | 8 |
 | a kept driver's control endpoint | client (2: suspend, resume) | 1 | 2 |

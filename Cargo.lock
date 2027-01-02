@@ -51,6 +51,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "blockd"
+version = "0.1.9"
+dependencies = [
+ "blockd-gpt",
+ "ipc",
+ "recv-pool",
+ "shmem",
+ "syscall",
+ "syscall-abi",
+]
+
+[[package]]
+name = "blockd-gpt"
+version = "0.1.9"
+dependencies = [
+ "ipc",
+]
+
+[[package]]
 name = "boot"
 version = "0.1.9"
 dependencies = [
@@ -452,6 +471,7 @@ name = "fuzz-targets"
 version = "0.1.9"
 dependencies = [
  "app-manifest",
+ "blockd-gpt",
  "boot-firmware",
  "boot-protocol",
  "crashd-core-file",
@@ -472,7 +492,7 @@ dependencies = [
  "sessiond-owners",
  "storage-statement",
  "svcmgr-defs",
- "vfsd-gpt",
+ "vfsd-roles",
  "viewd-apps",
  "virtio-core",
 ]
@@ -577,6 +597,7 @@ dependencies = [
  "boot-protocol",
  "elf",
  "init-log-levels",
+ "init-modules",
  "init-protocol",
  "init-sender-table",
  "ipc",
@@ -597,6 +618,14 @@ version = "0.1.9"
 dependencies = [
  "log",
  "objsig",
+]
+
+[[package]]
+name = "init-modules"
+version = "0.1.9"
+dependencies = [
+ "boot-protocol",
+ "init-protocol",
 ]
 
 [[package]]
@@ -1306,6 +1335,7 @@ name = "storage-statement"
 version = "0.1.9"
 dependencies = [
  "boot-protocol",
+ "ipc",
 ]
 
 [[package]]
@@ -1589,19 +1619,20 @@ dependencies = [
  "namespace-protocol",
  "ns-client",
  "recv-pool",
- "shmem",
+ "restart-budget",
  "storage-statement",
  "syscall",
  "syscall-abi",
- "vfsd-gpt",
+ "vfsd-disks",
  "vfsd-grant",
+ "vfsd-roles",
  "vfsd-root-backend",
  "vfsd-session",
  "vfsd-swap",
 ]
 
 [[package]]
-name = "vfsd-gpt"
+name = "vfsd-disks"
 version = "0.1.9"
 dependencies = [
  "ipc",
@@ -1613,6 +1644,13 @@ version = "0.1.9"
 dependencies = [
  "ipc",
  "syscall-abi",
+]
+
+[[package]]
+name = "vfsd-roles"
+version = "0.1.9"
+dependencies = [
+ "ipc",
 ]
 
 [[package]]
@@ -1639,8 +1677,8 @@ name = "vfsd-swap"
 version = "0.1.9"
 dependencies = [
  "ipc",
- "vfsd-gpt",
  "vfsd-grant",
+ "vfsd-roles",
 ]
 
 [[package]]
@@ -1777,6 +1815,7 @@ version = "0.1.9"
 dependencies = [
  "app-manifest",
  "bench",
+ "blockd-gpt",
  "boot-policy",
  "boot-protocol",
  "console-prefix",
@@ -1801,5 +1840,4 @@ dependencies = [
  "svcmgr-defs",
  "svctest-fixtures",
  "syscall-abi",
- "vfsd-gpt",
 ]

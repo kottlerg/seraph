@@ -524,7 +524,7 @@ mod tests
                 "src/lib.rs"
             ])
         );
-        assert_eq!(unit_args(unit("vfsd_gpt"), list), unit("vfsd_gpt"));
+        assert_eq!(unit_args(unit("blockd_gpt"), list), unit("blockd_gpt"));
         assert_eq!(unit_args(unit("fuzz"), list), unit("fuzz"));
         assert_eq!(unit_args(words(&["-vV"]), list), words(&["-vV"]));
     }

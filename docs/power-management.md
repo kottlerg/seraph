@@ -419,20 +419,21 @@ bound of that `RESUME` is treated as in § Failure after the wake.
   process that touches a page on disk waits until the page is read after that `RESUME`. timed is
   another, of the `rtc` driver: it reads the clock on a thread of its own, so a held read holds
   timed's own clients for a minute at most (`CLOCK_WAIT`), and it reads the clock again after one,
-  since the time then says nothing of when it was read. vfsd bounds its own calls to a `block`
-  driver (`BLK_ANSWER_TIMEOUT_MS`, 60 s), and `virtio-blk` answers them throughout the phase, so the
-  bound tells a failed driver from a held one: a partition is registered and retired as ever, and a
-  read of a partition table is answered that the disk serves no transfer yet.
+  since the time then says nothing of when it was read. vfsd and blockd bound their own calls to a
+  `block` driver (`BLK_ANSWER_TIMEOUT_MS`, 60 s), and `virtio-blk` answers them throughout the
+  phase, so the bound tells a failed driver from a held one: a partition is registered and retired
+  as ever, and a read of a partition table is answered that the disk serves no transfer yet.
 - **entropyd** bounds each read of an `hwrng` driver (`READ_TIMEOUT_MS`, 2 s), so that one that
   never answers keeps it from no other. A read that the `tpm` driver holds ends at that bound and
   gives nothing, as one of a failed driver does, and the next pass asks again
   ([services/entropyd/README.md](../services/entropyd/README.md)).
-- **The swap partition of a held disk that was not read yet** is an exception too. vfsd trusts a
-  `block` driver less than itself, and a driver can say without end that it is held, so vfsd waits 5
-  s (`REGION_WAIT`), sets the disk aside unread and goes on. A `GET_SWAP_PARTITION` for a partition
-  of the disk fails until the wake, and each later one looks at the disk again, so the first after
-  the wake finds it. A `MOUNT` waits the device phase out before it looks for its partition, or is
-  refused `BUSY` when every other thread of vfsd's service endpoint waits too.
+- **The swap partition of a held disk that was not read yet** is an exception too. blockd
+  trusts no `block` driver, and one can say without end that it is held, so blockd has no request of
+  vfsd wait for the disk more than a few seconds (`READ_WAIT`, `STEP_WAIT`) and goes on trying to
+  read it. A `GET_SWAP_PARTITION` for a partition of the disk fails until the wake, and one sent
+  once blockd has read the disk after it finds the partition. A `MOUNT` waits the device phase out
+  before it looks for its partition, or is refused `BUSY` when every other thread of vfsd's service
+  endpoint waits too.
 - **A filesystem driver** waits for its disk without a bound, and answers nothing meanwhile. vfsd
   bounds its calls to one, asks devmgr when a bound has passed whether a device phase is open
   (`devmgr_labels::QUERY_DEVICE_PHASE`, on a SEND of its own that carries `PHASE_QUERY`), and then

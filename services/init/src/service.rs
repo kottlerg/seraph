@@ -13,8 +13,8 @@
 
 use crate::log_levels::{ArgvEnv, SpawnEnv};
 use crate::logging::{log, log_parts};
+use crate::walk;
 use crate::{BootChild, RoundRefused};
-use crate::{module_name, walk};
 use init_log_levels::Service;
 use init_protocol::{CapType, InitInfo};
 use ipc::stream_labels::{LEVEL_EMERGENCY, LEVEL_ERROR, LEVEL_INFO, LEVEL_WARN};
@@ -529,20 +529,6 @@ fn serve_extent_rounds(
     true
 }
 
-/// The boot modules init uses itself or hands to the service it starts them
-/// through, never forwarded to devmgr: the bootstrap services, the root
-/// filesystem driver, init's log-level configuration, and the trust store,
-/// which procmgr alone receives.
-const BOOTSTRAP_MODULES: [&[u8]; 7] = [
-    module_name::PROCMGR,
-    module_name::MEMMGR,
-    module_name::DEVMGR,
-    module_name::VFSD,
-    module_name::FATFS,
-    crate::log_levels::MODULE_NAME,
-    boot_protocol::TRUST_STORE_MODULE,
-];
-
 /// Data words one module's name takes in a `kind::MODULE` round: its
 /// `INIT_MODULE_NAME_LEN` bytes, NUL-padded, packed little-endian. devmgr's
 /// `caps.rs` reads the same layout.
@@ -566,10 +552,11 @@ const MODULES_PER_ROUND: usize = {
 // A round carries at least one module, or the modules are never served.
 const _: () = assert!(MODULES_PER_ROUND >= 1);
 
-/// Serve devmgr a copy of every boot module outside [`BOOTSTRAP_MODULES`],
-/// untagged, in `kind::MODULE` rounds of up to [`MODULES_PER_ROUND`] caps:
-/// the driver modules and the platform description tables, which devmgr
-/// tells apart by their content. Each round's data words carry each module's
+/// Serve devmgr a copy of every boot module it receives
+/// ([`init_modules::to_devmgr`]), untagged, in `kind::MODULE` rounds of up to
+/// [`MODULES_PER_ROUND`] caps: the driver modules, the platform description
+/// tables and the boot-time policy, which devmgr tells apart by their content
+/// and, for the policy, its name. Each round's data words carry each module's
 /// size in bytes, from its `CapDescriptor`: the cap covers whole pages, and
 /// the bytes past the module's end are not the module's; then each module's
 /// name, its install path, [`MODULE_NAME_WORDS`] words, under which devmgr
@@ -585,10 +572,9 @@ fn serve_module_rounds(
     ipc_buf: *mut u64,
 ) -> bool
 {
-    let mut forwarded = crate::module_names(info).iter().filter(|entry| {
-        let name = init_protocol::module_name_str(&entry.name);
-        !BOOTSTRAP_MODULES.contains(&name)
-    });
+    let mut forwarded = crate::module_names(info)
+        .iter()
+        .filter(|entry| init_modules::to_devmgr(entry));
     loop
     {
         let mut caps = [0u64; MODULES_PER_ROUND];
@@ -810,7 +796,7 @@ pub fn create_devmgr_with_caps(
     ipc_buf: *mut u64,
 ) -> Option<SubstrateCaps>
 {
-    let devmgr_memory_cap = crate::find_module_by_name(info, module_name::DEVMGR)?;
+    let devmgr_memory_cap = crate::find_module_by_name(info, init_modules::DEVMGR)?;
     let devmgr_len = module_len(info, devmgr_memory_cap)?;
     let devmgr_module_copy = module_spawn_copy(devmgr_memory_cap)?;
 
@@ -836,7 +822,7 @@ pub fn create_devmgr_with_caps(
                 ipc::sched_policy::DEVMGR_PRIORITY,
                 ipc::sched_policy::DEVMGR_BAND_MAX,
             ),
-        (devmgr_module_copy, devmgr_len, module_name::DEVMGR),
+        (devmgr_module_copy, devmgr_len, init_modules::DEVMGR),
         badged_creator,
         argv_env,
         ipc_buf,
@@ -1213,7 +1199,7 @@ pub fn create_vfsd_with_caps(
     ipc_buf: *mut u64,
 ) -> Option<SubstrateCaps>
 {
-    let vfsd_memory_cap = crate::find_module_by_name(info, module_name::VFSD)?;
+    let vfsd_memory_cap = crate::find_module_by_name(info, init_modules::VFSD)?;
     let vfsd_len = module_len(info, vfsd_memory_cap)?;
     let vfsd_module_copy = module_spawn_copy(vfsd_memory_cap)?;
 
@@ -1231,7 +1217,7 @@ pub fn create_vfsd_with_caps(
                 ipc::sched_policy::VFSD_PRIORITY,
                 ipc::sched_policy::VFSD_PRIORITY,
             ),
-        (vfsd_module_copy, vfsd_len, module_name::VFSD),
+        (vfsd_module_copy, vfsd_len, init_modules::VFSD),
         badged_creator,
         argv_env,
         ipc_buf,
@@ -1299,37 +1285,37 @@ pub fn create_vfsd_with_caps(
         return None;
     }
 
-    // Round 2: fatfs module and its size in bytes, which procmgr verifies the
-    // signed object over. An absent or underived module rides as an empty
-    // cap list, not a zero handle, which the kernel would refuse along with
-    // the whole round; vfsd then rejects the round (it needs the module to
+    // Round 2: the modules vfsd starts before the root filesystem is mounted,
+    // each with its size in bytes, which procmgr verifies the signed object
+    // over (`ipc::vfsd_bootstrap`). When either is absent or underived the
+    // round carries no cap, not a zero handle, which the kernel would refuse
+    // along with the whole round; vfsd then rejects the round (it needs both to
     // mount root) instead of failing on a reply error.
-    let fatfs = crate::find_module_by_name(info, module_name::FATFS);
-    let fatfs_len = fatfs.and_then(|slot| module_len(info, slot)).unwrap_or(0);
-    let fatfs_cap = match fatfs
-    {
-        Some(slot) if fatfs_len != 0 => syscall::cap_derive(slot, MODULE_COPY_RIGHTS).unwrap_or(0),
-        _ => 0,
-    };
-    let fatfs_slot = [fatfs_cap];
-    let fatfs_caps = if fatfs_cap == 0
-    {
-        &fatfs_slot[..0]
-    }
-    else
-    {
-        &fatfs_slot[..]
-    };
+    let modules = init_modules::VFSD_MODULES.map(|name| {
+        let slot = crate::find_module_by_name(info, name)?;
+        let len = module_len(info, slot).filter(|&len| len != 0)?;
+        let cap = syscall::cap_derive(slot, MODULE_COPY_RIGHTS).ok()?;
+        Some((cap, len))
+    });
+    let module_caps = modules.map(|module| module.map_or(0, |(cap, _)| cap));
+    let module_lens = modules.map(|module| module.map_or(0, |(_, len)| len));
+    let whole = !module_caps.contains(&0);
 
-    let _ = serve(
+    if serve(
         bootstrap_ep,
         &child,
         ipc_buf,
         true,
-        fatfs_caps,
-        &[fatfs_len],
+        if whole { &module_caps[..] } else { &[] },
+        &module_lens,
         "vfsd: bootstrap round 2 failed",
-    );
+    )
+    .is_err()
+        || !whole
+    {
+        // A round that carried no module, or failed, leaves those derived here.
+        delete_undelivered(&module_caps);
+    }
 
     Some(SubstrateCaps {
         thread: thread_cap,

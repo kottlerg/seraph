@@ -9,13 +9,15 @@
 //! the wait set and of the service threads, however many nonces and threads
 //! it uses.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ipc::{IpcMessage, sessiond_labels as sl};
 
-use super::progress::Progress;
-use super::sessiond::{PROMPT, Session, call, fresh_nonce, open_words, operator};
+use super::progress::{Progress, WAIT_BOUND};
+use super::sessiond::{
+    OPERATOR_PROFILE, PROMPT, Unstarted, call, fresh_nonce, open_words, operator,
+};
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
 
@@ -36,6 +38,15 @@ const FLOOD_THREADS: usize = 64;
 
 /// The sessions the flood step opens beside the flood, one after another.
 const FLOOD_SESSIONS: usize = 3;
+
+/// What the flood step does with each of its sessions, in order, as the
+/// failure of [`watch`] names it.
+const SESSION_STEPS: [&str; 4] = [
+    "its open and the hand-over of its streams",
+    "the start of its leader",
+    "its leader's prompt",
+    "its leader's exit",
+];
 
 /// The most opens of the flood answered while a request that calls no other
 /// server waits, at the median of those requests: three for each thread of the
@@ -243,6 +254,8 @@ struct Flood
     busy: AtomicU64,
     /// The opens answered.
     answered: AtomicU64,
+    /// The steps ([`SESSION_STEPS`]) the sessions beside the flood finished.
+    steps: AtomicUsize,
 }
 
 /// What one request beside the flood, one that needs no place, waited.
@@ -281,11 +294,20 @@ fn flood(operator: u64)
             threads.spawn(|| flood_opens(operator, queue, &flood));
         }
         let probes = threads.spawn(|| probe(operator, queue, &flood));
+        threads.spawn(|| watch(&flood));
         for _ in 0..FLOOD_SESSIONS
         {
-            let mut session = Session::open(operator, PHASE);
+            let step = || {
+                flood.steps.fetch_add(1, Ordering::AcqRel);
+            };
+            let unstarted = Unstarted::open(operator, OPERATOR_PROFILE, PHASE);
+            step();
+            let mut session = unstarted.start(operator, PHASE);
+            step();
             session.expect(PROMPT, PHASE);
+            step();
             session.close(PHASE);
+            step();
         }
         drop(end);
         probes
@@ -319,12 +341,50 @@ fn flood(operator: u64)
     );
 }
 
+/// Fail the phase when a session beside the flood finishes no step
+/// ([`SESSION_STEPS`]) for [`WAIT_BOUND`], until `flood` is done. The calls and
+/// reads of a session have no bound of their own, so this thread names the
+/// step that stopped, and whether sessiond still answers the flood.
+fn watch(flood: &Flood)
+{
+    let count = |counter: &AtomicU64| counter.load(Ordering::Acquire);
+    let mut finished = flood.steps.load(Ordering::Acquire);
+    let mut since = Instant::now();
+    while !flood.done.load(Ordering::Acquire)
+    {
+        std::thread::sleep(Duration::from_millis(100));
+        let now = flood.steps.load(Ordering::Acquire);
+        if now != finished
+        {
+            finished = now;
+            since = Instant::now();
+        }
+        if since.elapsed() < WAIT_BOUND
+        {
+            continue;
+        }
+        let (answered, busy) = (count(&flood.answered), count(&flood.busy));
+        std::thread::sleep(Duration::from_secs(1));
+        let (session, step) = (1..=FLOOD_SESSIONS)
+            .flat_map(|session| SESSION_STEPS.map(|step| (session, step)))
+            .nth(finished)
+            .unwrap_or((FLOOD_SESSIONS, "the step after its last"));
+        panic!(
+            "{PHASE}: session {session} of {FLOOD_SESSIONS} beside the flood did not finish {step} in \
+             {WAIT_BOUND:?}; in the second after, {} opens of the flood were answered, {} of them \
+             refused BUSY",
+            count(&flood.answered).saturating_sub(answered),
+            count(&flood.busy).saturating_sub(busy)
+        );
+    }
+}
+
 /// Send opens under a nonce sessiond does not know, one after another, until
 /// `flood` is done: each is refused `UNKNOWN_INTERFACE`, or `BUSY` with the
 /// capability it sent carried back.
 fn flood_opens(operator: u64, queue: u64, flood: &Flood)
 {
-    let words = open_words(fresh_nonce(PHASE), super::sessiond::OPERATOR_PROFILE);
+    let words = open_words(fresh_nonce(PHASE), OPERATOR_PROFILE);
     let ipc_buf = std::os::seraph::current_ipc_buf();
     while !flood.done.load(Ordering::Acquire)
     {

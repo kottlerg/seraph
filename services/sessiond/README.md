@@ -380,8 +380,12 @@ every holder of one name shares one count, and the holders of two names never do
   memory is short; a replacement that finds a registered queue revoked ends that interface, as the
   queue's post would.
 - **Logging.** sessiond starts its log sender first, so none of its threads waits on logd to log a
-  line; `END_SESSIONS` gives the sender `SHUTDOWN_LOG_MS` to send what it holds before it
-  answers.
+  line. A session's making logs the steps it has done, under the session's slot: its vfsd endpoint,
+  its log endpoint, its view service, its leader made, and its leader observed and adopted. Its
+  calls to memmgr, procmgr, vfsd and logd carry no timeout, so when one never returns the making
+  stops with no line of the next step, in one of the calls that lead to it; its calls to the view
+  service are bounded (§ A held disk). `END_SESSIONS` gives the sender `SHUTDOWN_LOG_MS` to send
+  what it holds before it answers.
 - **Receive failures.** Every thread that receives, on the wait set or on an endpoint, takes a
   failed receive through `ipc::recv_guard::RecvGuard`, which logs it, backs off, and ends sessiond
   when the failures persist

@@ -28,7 +28,9 @@
 //! [`super::timer`] and the order is tested here.
 //!
 //! [`apic_ticks_per_sec`] scales a local-APIC timer count measured over a TSC
-//! window to a rate, the one path every TSC source shares.
+//! window to a rate, the one path every TSC source shares. [`one_shot_count`] and
+//! [`periodic_start`] give the values that timer is armed with, and the order of
+//! their writes.
 
 /// 8254 PIT input clock (Hz).
 pub const PIT_HZ: u64 = 1_193_182;
@@ -262,6 +264,35 @@ pub fn one_shot_count(tsc_ticks: u64, apic_hz: u64, tsc_hz: u64) -> u32
         .saturating_mul(u128::from(apic_hz))
         .div_ceil(u128::from(tsc_hz.max(1)));
     u32::try_from(count).unwrap_or(u32::MAX).max(1)
+}
+
+/// One write of the local-APIC timer's registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerWrite
+{
+    /// The initial-count register: a nonzero count starts the timer, 0 stops it.
+    InitialCount(u32),
+    /// The timer's LVT entry, unmasked and in periodic mode.
+    PeriodicMode,
+}
+
+/// The writes that start the local-APIC timer in periodic mode with `count`, in
+/// their order, whatever mode and count it was left with.
+///
+/// The count is stopped before the mode changes: the initial-count register keeps
+/// the last one-shot's count, as little as 1, and a timer put in periodic mode over
+/// it interrupts at that period until the new count is written. QEMU's APIC does so
+/// at once, every 32 ns for a count of 1, and its main loop, which holds the lock
+/// each vCPU's register writes need, falls further behind with every expiry, so the
+/// write that ends it can wait for minutes with the whole guest. The count follows
+/// the mode, since a change of mode disarms the timer (Intel SDM Vol. 3A §11.5.4.1).
+pub const fn periodic_start(count: u32) -> [TimerWrite; 3]
+{
+    [
+        TimerWrite::InitialCount(0),
+        TimerWrite::PeriodicMode,
+        TimerWrite::InitialCount(count),
+    ]
 }
 
 #[cfg(test)]
@@ -529,6 +560,48 @@ mod tests
         assert_eq!(
             one_shot_count(half_second, 250_000_000, TSC_RATE_MAX_HZ),
             125_000_000
+        );
+    }
+
+    /// The local-APIC timer as its register writes set it, for the writes' order.
+    #[derive(Clone, Copy, Debug)]
+    struct Timer
+    {
+        periodic: bool,
+        initial: u32,
+    }
+
+    // Defect caught: a restart of an idle CPU's tick that put the timer in periodic
+    // mode over the count its one-shot was armed with. A count of 1 then interrupts
+    // every 32 ns until the next write, which QEMU's main loop can hold off for minutes.
+    #[test]
+    fn a_periodic_start_never_runs_the_count_it_found()
+    {
+        const COUNT: u32 = 62_500;
+        // A one-shot armed for a time that had passed, one still counting, and a timer
+        // that runs in periodic mode already.
+        for (periodic, initial) in [(false, 1), (false, 31_250_000), (true, 1)]
+        {
+            let mut timer = Timer { periodic, initial };
+            for write in periodic_start(COUNT)
+            {
+                match write
+                {
+                    TimerWrite::InitialCount(count) => timer.initial = count,
+                    TimerWrite::PeriodicMode => timer.periodic = true,
+                }
+                assert!(
+                    !timer.periodic || timer.initial == 0 || timer.initial == COUNT,
+                    "{timer:?} after {write:?}"
+                );
+            }
+            assert!(timer.periodic);
+            assert_eq!(timer.initial, COUNT);
+        }
+        // A change of mode disarms the timer, so the count is the last write.
+        assert_eq!(
+            periodic_start(COUNT).last(),
+            Some(&TimerWrite::InitialCount(COUNT))
         );
     }
 }

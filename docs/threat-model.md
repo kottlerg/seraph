@@ -1011,16 +1011,12 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
 
 **Mitigations.**
 
-- The GUID Partition Table is decoded by a pure crate, `services/vfsd/gpt`: `parse_header` checks a
-  header's signature, size, CRC32 and `MyLBA`, and refuses a block size, an entry size, or an entry
-  array that neither starts at LBA 2 or later and ends by `first_usable_lba` nor starts after
-  `last_usable_lba` and ends by the header's own LBA, for either copy; `parse_entry` refuses an
-  inverted or overflowing range; `collect_partitions` checks exactly the header's entry count and
-  the array's CRC32, stops at a failed read, and refuses an array of more used entries than
-  `MAX_PARTITIONS` (256), so a disk's partition list on vfsd's heap stays within 16 KiB, reserved
-  before the disk is read, so no role is resolved over a list cut short by a failed allocation;
-  `read_gpt` reads the backup GPT at the disk's last LBA only when the primary fails. A CRC32
-  detects a corrupt table, not this attacker, who recomputes it.
+- The GUID Partition Table is decoded by a pure crate, `services/vfsd/gpt`, under the rules of
+  [storage.md](storage.md) § Partition Tables: `parse_header` holds those of a header and of the
+  place of its entry array, `parse_entry` those of an entry's range, `collect_partitions` those
+  of the array's count, CRC32 and number of used entries, and `read_gpt` the choice of the
+  backup; `PartitionList::reserve` bounds a disk's list on vfsd's heap to 16 KiB before the disk
+  is read. A CRC32 detects a corrupt table, not this attacker, who recomputes it.
 - A filesystem driver reaches its disk through a block-device capability badged for its partition:
   the block driver refuses every transfer outside the partition or past the device's capacity, and
   refuses to register a partition past that capacity (`resolve_lba`, `handle_register_partition` in
@@ -1072,13 +1068,49 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   UTF-8 assembly and the two slot scans. `kani-fuzz.yml` runs the target and the proofs on each push
   to `master`.
 
+**Boundaries the storage design adds.** Design intent; not yet implemented. Each line names the
+Issue that lands it, and its decoders, limits and gaps are listed here when it does.
+
+- **The block layer** ([#1957](https://github.com/kottlerg/seraph/issues/1957);
+  [storage.md](storage.md) § Block Layer) takes the partition-table decoder out of vfsd, a fatal
+  service, into a process that restarts. It holds the whole-disk capability of every disk, so an
+  attacker who takes it over through a table reaches every block of every disk, as one who takes
+  over vfsd does now. What changes is that a table which only crashes its decoder no longer ends
+  the system. vfsd decodes the block layer's records as a reply from a less-trusted server.
+- **Each fs driver's decoders of on-disk bytes** run in the driver's own process, whose block
+  capabilities are the partitions of one storage unit ([storage.md](storage.md) § Storage Units
+  and the Statement). One taken over reaches every mount of its unit, every dataset of a pool
+  included, and no other unit's blocks, overlapping partitions (below) aside.
+- **Pool labels** ([#2005](https://github.com/kottlerg/seraph/issues/2005)) are read by the
+  pool's driver alone, and only on members a signed line names. They cannot add a member or start
+  a driver. A written member can make its pool refuse to open.
+- **The root unit's entry** in the boot bundle
+  ([#2012](https://github.com/kottlerg/seraph/issues/2012)) is signed, and the bootloader
+  verifies it, so nothing written on a disk changes which partitions the root unit has. It binds
+  each to a disk's location as the statement does, with the gap below.
+- **Checkers** ([#1961](https://github.com/kottlerg/seraph/issues/1961)) decode a whole volume,
+  in a process that holds a read-only grant, before the volume's driver starts.
+- **Attributes on a medium this attacker writes**
+  ([#1996](https://github.com/kottlerg/seraph/issues/1996)) only narrow or hide, beneath the
+  mount's ceiling, which no medium sets ([storage.md](storage.md) § Mount Policy, § Rights
+  Metadata). A forged one denies access within its own mount, or leaves out a restriction the
+  owner had set.
+- **The protected-path table** ([#1997](https://github.com/kottlerg/seraph/issues/1997)) is
+  compiled into vfsd and verified with it, so no written block opens a protected path
+  ([storage.md](storage.md) § Protected Paths).
+- **Key material** ([#1999](https://github.com/kottlerg/seraph/issues/1999)) is in the memory of
+  the encrypting service alone ([storage.md](storage.md) § Encryption Placement). The attacker
+  who writes the disk reads no plaintext of an encrypted volume, and can corrupt it unnoticed by
+  that layer, whose cipher does not authenticate.
+
 **Gaps.**
 
 - A header's fields bound one another: `first_usable_lba` bounds the entry array the same header
   places, so an attacker who sets both, and recomputes the CRC32s, lengthens the entry walk to the
   entries `num_parts` declares, which the device's capacity then bounds.
 - No check compares one partition entry with another, so two partitions can overlap, and a
-  filesystem driver given one reaches the other's blocks in the overlap.
+  filesystem driver given one reaches the other's blocks in the overlap
+  ([#1959](https://github.com/kottlerg/seraph/issues/1959)).
 - A named partition is bound to the PCI location the statement names for its disk, which the
   machine's topology sets and no disk proves. A disk placed at that location while the named disk is
   absent (not attached, removed, or not yet served) that carries the named unique GUID and type,

@@ -31,7 +31,7 @@
 //! slot page is ever lent to the device. The device may write a registered
 //! region at any time during the registration, so the cache copies a read's
 //! bytes out of the region once and parses only its copy (docs/storage.md
-//! § fs ↔ block IPC Contract).
+//! § The Block Contract).
 //!
 //! ## Lookup
 //!

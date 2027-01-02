@@ -105,7 +105,8 @@ Overall project design documents live in [`docs/`](docs/):
 - [Namespace Model](docs/namespace-model.md) — node capabilities, per-entry rights and
   visibility, walking, sandboxing as cap-distribution
 - [Storage](docs/storage.md) — composition of vfsd, fs drivers, and block drivers;
-  GPT role-GUID discovery; mount lifecycle
+  GPT role-GUID discovery; mount lifecycle; the block layer, storage units, mount policy and
+  encryption placement (design intent)
 - [Device Management](docs/device-management.md) — platform enumeration, devmgr,
   driver binding, DMA safety
 - [Driver Binding](docs/driver-binding.md) — data-driven device enumeration, driver

@@ -291,6 +291,13 @@ The model sets these constraints for work it does not design. Each is met by the
   only from the root filesystem, to mount the ESP and any other FAT volume. vfsd selects the
   driver by its declaration and carries no knowledge of `fatfs`
   ([#884](https://github.com/kottlerg/seraph/issues/884)).
+- **A root filesystem on several partitions.** The storage statement is on the root, so it cannot
+  name the partitions of a pool that holds the root. The bundle then carries a configuration
+  entry under `/system/config/` that names them, each by its disk and its unique partition GUID,
+  which the bootloader verifies with the bundle's other configuration and vfsd reads before the
+  root mount ([storage.md](storage.md) § The root unit; design intent, not yet implemented,
+  [#2012](https://github.com/kottlerg/seraph/issues/2012)). A change of the root's members is a
+  recomposition of the bundle.
 - **Encryption at rest.** The ESP holds only signed, public objects. An encrypted root is
   unreadable until it is unlocked, so the unlock stage belongs to the bootstrap closure, and its
   key comes from outside the disk (a TPM against the measured chain, the console, a token), never

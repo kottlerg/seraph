@@ -2947,7 +2947,7 @@ the swap service and the disk see only ciphertext. The nonce is a 64-bit counter
 repeats within a boot, recorded on the chunk's disk node, so a slot's bytes open only as the seal
 memmgr last made of the chunk that holds it: another chunk's bytes, an older seal, or any change
 fail the tag. A failed key draw leaves the disk tier off: `SWAP_REGISTER` is refused. The rule is
-[docs/storage.md](../../../docs/storage.md) § Data at Rest's.
+[docs/storage.md](../../../docs/storage.md) § Encryption Placement's.
 
 **Read-back.** A fault on a chunk on disk replies `FAULT_REPLY_REDIRECT` naming the swap service's
 endpoint ([docs/fault-handling.md](../../../docs/fault-handling.md) § Reply), with the slot word as
@@ -3077,6 +3077,7 @@ terminal fault tears down the whole process (see
 [Memory Model](../../../docs/memory-model.md),
 [Power Management](../../../docs/power-management.md),
 [Process Lifecycle](../../../docs/process-lifecycle.md),
+[Storage](../../../docs/storage.md),
 [Userspace Memory Model](../../../docs/userspace-memory-model.md),
 [runtime/ruststd/README.md](../../../runtime/ruststd/README.md),
 [Crash Block Format](../../crashd/docs/block-format.md),

@@ -211,6 +211,13 @@ This composition is what gives the namespace its security properties:
   rights; possessing the lesser tells the holder nothing about the
   greater's existence.
 
+Some entries of the system tree are protected by vfsd itself (design intent; not yet implemented,
+[#1997](https://github.com/kottlerg/seraph/issues/1997)). A table compiled into vfsd sets
+`visible_requires` on each protected path to a rights bit of its own, which only the path's
+designated holders carry, whatever the filesystem that stores the entry says of it. The first is
+`/system/services`. The table takes precedence over every mask a filesystem supplies, which can
+narrow a protected entry further and never open it ([storage.md](storage.md) § Protected Paths).
+
 ---
 
 ## Walking

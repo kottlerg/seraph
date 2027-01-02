@@ -9,7 +9,7 @@
 //! it binds it to, and to no other disk (docs/storage.md § GPT Role-GUID
 //! Discovery). Both arches.
 //!
-//! Five boots of the default boot set, each to the terminal's
+//! Six boots of the default boot set, each to the terminal's
 //! [`READY_MARKER`], the start of the terminal's session, and swapd's taking
 //! of the swap partition, or its line that it has none ([`NO_SWAP_MARKER`]),
 //! read vfsd's lines: the boot
@@ -36,11 +36,17 @@
 //!    Discovery), which svctest's unmount phase shows refusing a walk; the
 //!    machine's state is on the root all the same, and the terminal's session
 //!    is the recovery console.
-//! 3. **Foreign, higher priority**: the single image, and on the second slot a
+//! 3. **Overlap**: the same images, and in place of `disk-data.img`, at the slot
+//!    the statement names, a copy of it whose table, in both copies, ends the
+//!    data partition in the first block of the swap partition
+//!    ([`crate::disk::create_overlapping_data_image`]). vfsd refuses the
+//!    table, logging the disk's location and the two partition numbers, so
+//!    `/data/owners` and swap are not taken and the rest is as in the moved boot.
+//! 4. **Foreign, higher priority**: the single image, and on the second slot a
 //!    foreign disk ([`crate::disk::create_foreign_image`]) whose ESP, root,
 //!    data and swap partitions carry priority `0xFFFF`, above `disk.img`'s.
-//! 4. **Foreign, equal priority**: the same at `disk.img`'s priority, 0.
-//! 5. **Copy**: the single image, and a copy of `disk.img` on the second
+//! 5. **Foreign, equal priority**: the same at `disk.img`'s priority, 0.
+//! 6. **Copy**: the single image, and a copy of `disk.img` on the second
 //!    slot, which carries the boot ESP too.
 //!
 //! In the last three, every role is on the boot disk, and the boot disk is
@@ -98,6 +104,23 @@ const NO_SWAP_MARKER: &str = "] no swap partition";
 /// disk. Kept in sync with `resolve_role` in `services/vfsd/src/main.rs`.
 const ELSEWHERE_MARKER: &str = ": no partition named by the storage statement, bound=";
 
+/// The text of vfsd's line for a role whose named partition no held disk
+/// carries, after the role's name and up to the disk the statement binds it
+/// to; the line then ends in [`NONE_FOUND`]. Kept in sync with `resolve_role`
+/// in `services/vfsd/src/main.rs`.
+const ABSENT_MARKER: &str = ": no partition named by the storage statement on ";
+
+/// The end of the line [`ABSENT_MARKER`] starts.
+const NONE_FOUND: &str = ", none found";
+
+/// The text of vfsd's line for a disk both of whose GPT copies it refuses, after
+/// the disk's ordinal and up to the reason, for the overlap boot's table, before
+/// the disk's location. Kept in sync with `used_entries` in
+/// `services/vfsd/src/partition.rs` and `GptFault` in
+/// `services/vfsd/gpt/src/lib.rs`.
+const OVERLAP_MARKER: &str = ": GPT parse failed: primary partitions 1 and 2 overlap; backup \
+                              partitions 1 and 2 overlap, ";
+
 /// vfsd's line naming the location the bootloader reported, its text from
 /// `PCI ` on.
 const CONTROLLER_MARKER: &str = "boot controller: ";
@@ -136,6 +159,22 @@ enum On
     /// Taken by no partition: its named partition is on a disk outside the
     /// place the statement binds it to.
     Untaken,
+    /// Taken by no partition: vfsd refused the table of the disk the statement
+    /// binds it to, for two partitions that overlap.
+    Refused,
+}
+
+impl On
+{
+    /// Whether a partition takes the role.
+    fn is_taken(self) -> bool
+    {
+        match self
+        {
+            Self::BootDisk | Self::Named => true,
+            Self::Untaken | Self::Refused => false,
+        }
+    }
 }
 
 /// One boot of the case.
@@ -192,6 +231,7 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
         block_size: layout.block_size,
         data: DataPlacement::MainImage,
     };
+    let overlap = scratch.join("overlap.img");
     let foreign = scratch.join("foreign.img");
     let copy = scratch.join("disk-copy.img");
     let result = (|| -> Result<()> {
@@ -208,6 +248,17 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
             second: &ctx.data_disk_image(),
             slot: SecondSlot::Moved,
             roles: [On::BootDisk, On::BootDisk, On::Untaken, On::Untaken],
+        })?;
+        crate::disk::create_overlapping_data_image(
+            &ctx.data_disk_image(),
+            &overlap,
+            layout.block_size,
+        )?;
+        boot(&Boot {
+            label: "overlap: /data/owners and swap named on a disk where they share a block",
+            second: &overlap,
+            slot: SecondSlot::Named,
+            roles: [On::BootDisk, On::BootDisk, On::Refused, On::Refused],
         })?;
         crate::disk::create_disk_image(ctx, args.arch, single)
             .context("packing the single image")?;
@@ -238,7 +289,9 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
     // layout it found.
     crate::disk::create_disk_image(ctx, args.arch, layout).context("restoring the images")?;
     result?;
-    step("storage-roles test: PASS (roles on the boot disk or named; none on another disk)");
+    step(
+        "storage-roles test: PASS (roles on the boot disk or named; none on another disk or an overlapping table)",
+    );
     Ok(())
 }
 
@@ -347,7 +400,7 @@ fn collect(guest: &mut Guest) -> Result<Vec<String>>
 fn console(lines: &[String], roles: [On; 4]) -> Result<()>
 {
     let holds = |marker: &str| lines.iter().any(|line| line.contains(marker));
-    if roles.get(2) == Some(&On::Untaken)
+    if roles.get(2).is_some_and(|on| !on.is_taken())
     {
         if !holds(RECOVERY_OPENED) || !holds(RECOVERY_STARTED)
         {
@@ -369,7 +422,8 @@ fn console(lines: &[String], roles: [On; 4]) -> Result<()>
 /// and each of [`ROLES`] where `roles` says: on the boot disk, at its
 /// location; named, by the statement and at another; untaken, its named
 /// partition seen on a disk at another location than the one the statement
-/// binds it to and not taken, and for swap, swapd given none; and the
+/// binds it to and not taken, and for swap, swapd given none; refused, its
+/// disk's table refused for the overlap ([`refused`]); and the
 /// machine's state on the root ([`machine_state`]).
 fn check(lines: &[String], roles: [On; 4]) -> Result<()>
 {
@@ -392,13 +446,21 @@ fn check(lines: &[String], roles: [On; 4]) -> Result<()>
     for (role, on) in ROLES.into_iter().zip(roles)
     {
         let marker = format!("{role}: partition ");
-        if on == On::Untaken
+        if !on.is_taken()
         {
             if let Some(line) = after(lines, &marker)
             {
-                bail!("{role} was taken off the disk its statement binds it to: {line}");
+                bail!("{role} was taken where no partition may take it: {line}");
             }
-            untaken(lines, role, controller)?;
+            if on == On::Refused
+            {
+                refused(lines, role, controller)?;
+            }
+            else
+            {
+                untaken(lines, role, controller)?;
+            }
+            no_swap(lines, role)?;
             continue;
         }
         let line = after(lines, &marker)
@@ -415,7 +477,7 @@ fn check(lines: &[String], roles: [On; 4]) -> Result<()>
             {
                 bail!("{role} is not the statement's partition on the second disk: {line}")
             }
-            On::BootDisk | On::Named | On::Untaken =>
+            On::BootDisk | On::Named | On::Untaken | On::Refused =>
             {}
         }
     }
@@ -425,7 +487,7 @@ fn check(lines: &[String], roles: [On; 4]) -> Result<()>
 /// Check that `role` took no partition for the reason the moved boot
 /// stages: vfsd's line places the named partition on a disk at another
 /// location than the one the statement binds it to, neither being the boot
-/// controller's; for swap, swapd logged that it has none.
+/// controller's.
 fn untaken(lines: &[String], role: &str, controller: &str) -> Result<()>
 {
     let line = after(lines, &format!("{role}{ELSEWHERE_MARKER}"))
@@ -440,6 +502,33 @@ fn untaken(lines: &[String], role: &str, controller: &str) -> Result<()>
             "{role}: the named partition is not seen off its disk, apart from the boot disk: {line}"
         );
     }
+    Ok(())
+}
+
+/// Check that `role` took no partition for the reason the overlap boot
+/// stages: vfsd's line finds the named partition on no disk, and vfsd refused
+/// both tables of the disk at the location the statement binds it to, which is
+/// not the boot controller's, for the overlap ([`OVERLAP_MARKER`]).
+fn refused(lines: &[String], role: &str, controller: &str) -> Result<()>
+{
+    let line = after(lines, &format!("{role}{ABSENT_MARKER}"))
+        .with_context(|| format!("vfsd logged no missing partition for {role}"))?;
+    let bound = line
+        .strip_suffix(NONE_FOUND)
+        .with_context(|| format!("{role}: the named partition was found in {line}"))?;
+    let at = after(lines, &format!("{OVERLAP_MARKER}location="))
+        .context("vfsd refused no disk for partitions that overlap")?;
+    if !bound.starts_with("PCI ") || at != bound || at == controller
+    {
+        bail!("{role}: the disk refused is at {at}, and the statement binds it to {bound}");
+    }
+    Ok(())
+}
+
+/// Check, when `role` is swap, that swapd logged that it has no swap
+/// partition.
+fn no_swap(lines: &[String], role: &str) -> Result<()>
+{
     if role == "swap" && !lines.iter().any(|line| line.contains(NO_SWAP_MARKER))
     {
         bail!("swapd did not log that it has no swap partition");
@@ -583,6 +672,41 @@ mod tests
         check(&unseen, moved).unwrap_err();
     }
 
+    // Defect caught: a boot that took a role off a disk whose partitions
+    // overlap, or whose disk was refused for another reason, in one copy or at
+    // another location, read as the overlap boot's pass.
+    #[test]
+    fn a_role_on_an_overlapping_table_must_be_untaken_and_its_disk_refused()
+    {
+        const REFUSED: &str = "disk 1: GPT parse failed: primary partitions 1 and 2 overlap; backup partitions 1 and 2 overlap, location=PCI 0000:00:12.0";
+        const DATA: &str = "/data/owners: no partition named by the storage statement on PCI 0000:00:12.0, none found";
+        const SWAP: &str =
+            "swap: no partition named by the storage statement on PCI 0000:00:12.0, none found";
+        const NO_SWAP: &str = "[swapd] no swap partition";
+        let roles = [On::BootDisk, On::BootDisk, On::Refused, On::Refused];
+        let judge = |rest: &[&str]| {
+            let mut all = lines(&[CONTROLLER, BOOT_DISK, ROOT, ESP]);
+            all.extend(lines(rest));
+            check(&all, roles)
+        };
+        judge(&[REFUSED, DATA, SWAP, NO_SWAP]).unwrap();
+        judge(&[DATA, SWAP, NO_SWAP]).unwrap_err();
+        judge(&[REFUSED, DATA, SWAP]).unwrap_err();
+        judge(&[REFUSED, SWAP, NO_SWAP]).unwrap_err();
+        let corrupt = REFUSED.replace("partitions 1 and 2 overlap", "entry-array CRC32 mismatch");
+        judge(&[&corrupt, DATA, SWAP, NO_SWAP]).unwrap_err();
+        let elsewhere = REFUSED.replace(":12.0", ":11.0");
+        judge(&[&elsewhere, DATA, SWAP, NO_SWAP]).unwrap_err();
+        judge(&[
+            REFUSED,
+            "/data/owners: partition named by the storage statement, first_lba=2048 disk=1 location=PCI 0000:00:12.0",
+            DATA,
+            SWAP,
+            NO_SWAP,
+        ])
+        .unwrap_err();
+    }
+
     // Defect caught: a boot whose crashd or logdisk directory under
     // /data/machine was not reached, read as a pass.
     #[test]
@@ -638,6 +762,9 @@ mod tests
         console(&of(&[]), [On::BootDisk; 4]).unwrap_err();
         console(&of(&[OPENED, RECOVERY]), [On::BootDisk; 4]).unwrap_err();
         console(&of(&[OPENED, CONSOLE]), [On::BootDisk; 4]).unwrap_err();
+        let refused = [On::BootDisk, On::BootDisk, On::Refused, On::Refused];
+        console(&of(&[OPENED, RECOVERY]), refused).unwrap();
+        console(&of(&[CONSOLE]), refused).unwrap_err();
         assert_eq!(alternative(CONSOLE_STARTED), Some(RECOVERY_STARTED));
         assert_eq!(alternative(SWAP_MARKER), Some(NO_SWAP_MARKER));
         assert_eq!(alternative(READY_MARKER), None);

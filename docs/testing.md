@@ -2091,7 +2091,7 @@ kills QEMU, as for the `wedge` case. See
 vfsd gives the root and `/esp` to the boot disk alone, and a role on another disk only to the
 partition the signed storage statement names ([storage.md](storage.md) § GPT Role-GUID Discovery);
 no boot set without a second disk shows either. `cargo xtask test storage-roles [--arch]` (both
-arches) boots the default boot set five times with a second disk, each to the terminal's
+arches) boots the default boot set six times with a second disk, each to the terminal's
 `terminal: READY for injection` line, the start of the terminal's session and swapd's
 `swap partition:` line, and reads vfsd's lines: the boot disk it found must be at the location of
 the boot controller it was told of, and each of the root, `/esp`, `/data/owners` and swap must be on
@@ -2107,12 +2107,17 @@ the disk the boot says:
    partition. With no mount at `/data/owners`, sessiond opens the recovery console in place of
    the terminal's console profile and logs it, and no session of the console profile starts
    ([session-supervision.md](session-supervision.md) § Session end).
-3. Repack the single image, and boot with a foreign disk on the second slot whose ESP, root, data
+3. Boot the same images with, at the slot the statement names, a copy of `disk-data.img` whose
+   partition table, in both copies, ends the data partition in the first block of the swap
+   partition: vfsd refuses the table, logging the disk's location and the two partition numbers, so
+   `/data/owners` and swap are not taken, and swapd's line and the terminal's session are as in
+   boot 2.
+4. Repack the single image, and boot with a foreign disk on the second slot whose ESP, root, data
    and swap partitions carry priority `0xFFFF`, above the boot disk's, under GUIDs of their own:
    every role is on the boot disk.
-4. The same with the foreign disk at the boot disk's priority, where the every-disk search made
+5. The same with the foreign disk at the boot disk's priority, where the every-disk search made
    the root lookup a fatal tie: every role is on the boot disk.
-5. Boot with a copy of `disk.img` on the second slot, which carries the boot ESP too: the boot
+6. Boot with a copy of `disk.img` on the second slot, which carries the boot ESP too: the boot
    disk is the one at the boot controller, and every role is on it.
 
 A `no boot disk:` line, a role on another disk than the boot says or taken where the boot says none
@@ -2363,7 +2368,7 @@ order ([xtask/README.md § Cells](../xtask/README.md#cells)): the `terminal` cas
 two boots, the `rollback` case's three boots, the `enrolment` case's twenty-three boots, the
 `secureboot` case's five boots, the `wedge` case's boots (two on x86_64, four on riscv64), on x86_64
 the `machine-check` case's boot and the `vmgenid` case's save/restore boot pair, the `storage-roles`
-case's five boots, the `blk-stall` case's boot, the `launch-stall` case's boot, and the `shutdown`
+case's six boots, the `blk-stall` case's boot, the `launch-stall` case's boot, and the `shutdown`
 case's boots, twelve on x86_64 (the reboot, the power button, the failed wake, the seven core deaths
 and the two memmgr wedges) and eleven on riscv64. The `ktest` cell's cases are the `kaslr` case's
 three boots, the `pstore` case's three, the `varstore` case's, five on x86_64 and one on riscv64,
@@ -3555,9 +3560,10 @@ per edge and compare tracing) and, where the host target supports it, AddressSan
   returns:
   for the GPT parser (`services/vfsd/gpt`), that an accepted header's CRC32 and `MyLBA` match
   and its entry array lies outside the usable range, that the partition walk reads exactly the
-  array's blocks inside the disk and judges the array's CRC32 rightly, that a disk's partitions
-  come from the primary GPT or, when it fails, the backup, and that each decoded entry re-encodes
-  to its own bytes.
+  array's blocks inside the disk and judges the array's CRC32 rightly, that an accepted array's
+  partitions lie inside the usable range and share no block, that a disk's partitions come from the
+  primary GPT or, when it fails, the backup, and that each decoded entry re-encodes to its own
+  bytes.
 - Its checked-in inputs, under `<crate>/fuzz/<target>/`: `seeds/`, inputs that reach the parser's
   paths, and `regressions/`, each failing input a fuzz run found, minimized, added by the PR that
   fixes it. A `#[cfg(test)]` test of the crate runs the property on every one, so

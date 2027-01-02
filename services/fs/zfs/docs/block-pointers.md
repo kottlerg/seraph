@@ -649,7 +649,7 @@ Source: OpenZFS `module/zfs/zio.c`, `module/zfs/vdev_mirror.c`, `module/zfs/arc.
 | Blocks on a removed vdev | The vdev id names a child of type `indirect` ([labels.md](labels.md)). The offset has to be mapped; feature `device_removal` |
 | Mirrors, RAID-Z, dRAID, spares | The type of the vdev the id names |
 | Deduplication | The dedup bit |
-| Block cloning | Nothing in the pointer. The feature `block_cloning` is active, and a block can have references that only its table records |
+| Block cloning | A physical birth below the logical one in the pointer of the copy (§ Birth Transaction Groups), which deduplication also gives. Nothing in the pointer of the source. The feature `block_cloning` is active, and a block can have references that only its table records |
 | Native encryption | The crypt bit |
 | Redacted data | Embedded type 2 |
 

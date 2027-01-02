@@ -225,9 +225,23 @@ A ZAP has at most one Unicode form, with or without `TOUPPER`:
 | 0x20 | NFKD |
 | 0x60 | NFKC |
 
-The tables are those of Unicode 3.2. The algorithm is out of scope of this document. Bytes that are
-not valid UTF-8 are passed through unchanged. Which ZAPs have flags is said where they are specified
-([zpl.md](zpl.md), [dsl.md](dsl.md)).
+The tables are those of Unicode 5.0, and the forms are those of Unicode Standard Annex #15. Bytes
+that are not valid UTF-8 are passed through unchanged. Which ZAPs have flags is said where they are
+specified ([zpl.md](zpl.md), [dsl.md](dsl.md)).
+
+The result differs from a folding and a form applied one after the other, in these points:
+
+- `TOUPPER` comes first, and a Unicode form works on the folded characters. So a small letter that
+  only the decomposition brings out stays small: U+FB01, the ligature of f and i, becomes the small
+  letters f and i with the flags 0x22.
+- The folding takes one character to one character: the simple upper-case mapping of Unicode 5.0. A
+  character whose full mapping has several characters, such as U+00DF, is folded by its simple
+  mapping, or not at all when it has none. No language has an exception.
+- With a form, folding applies to the first character of each sequence of a starter and its marks.
+  Of the marks only U+0345 is folded, to U+0399, and it keeps the place among the marks that U+0345
+  has. A U+0345 that comes from the decomposition of the first character stays as it is.
+- With a form, a sequence that has reached 31 characters after the decomposition, and is followed by
+  another mark, is ended with U+034F. The marks that follow begin a new sequence.
 
 With flags that are not 0:
 

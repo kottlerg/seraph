@@ -228,7 +228,7 @@ Each record starts with 32 bytes (0x20):
 
 | Bits of `lrc_txtype` | Field | Meaning |
 |---|---|---|
-| 63 | `TX_CI` | The names in the record were looked up without regard to case. Only on types that hold names |
+| 63 | `TX_CI` | The caller asked for names to be looked up without regard to case. Only on types that hold names. In a dataset with `casesensitivity` 1 it can be clear (§ Replaying Each Type) |
 | 62:0 | | The transaction type |
 
 - `lrc_reclen` is a multiple of 8. A writer pads a record with zeros to it, so a record starts at a
@@ -401,6 +401,8 @@ are zero.
 
 - A bitmap bit that is clear leaves the attribute as it is, whatever `lr_attr_attrs` holds. A bit
   that is set there and clear in `lr_attr_attrs` clears the attribute.
+- The bitmap can be all zero. Such a record sets no optional attribute, and a decoder MUST NOT take
+  it for damage.
 - `XAT0_AV_SCANSTAMP` and `XAT0_PROJID` are never set together.
 - OpenZFS's writer records a set opaque attribute as bit 7 of `lr_attr_attrs` in place of bit 9,
   while its replay reads bit 9, so a replayed record clears the attribute. A writer uses bit 9.
@@ -671,9 +673,9 @@ Source: OpenZFS `include/sys/zil.h`, `module/zfs/zfs_log.c`, `module/zfs/zfs_sa.
 | 0x00 | 32 | | Common header |
 | 0x20 | 8 | `lr_foid` | Object of the file that gets the blocks |
 | 0x28 | 8 | `lr_offset` | Start of the range in bytes, a multiple of `lr_blksz` |
-| 0x30 | 8 | `lr_length` | Length of the range in bytes |
+| 0x30 | 8 | `lr_length` | Length of the range in bytes, above 0. Not always a multiple of `lr_blksz`: the last block can be used in part |
 | 0x38 | 8 | `lr_blksz` | Block size of the source file |
-| 0x40 | 8 | `lr_nbps` | Number of block pointers |
+| 0x40 | 8 | `lr_nbps` | Number of block pointers: `lr_length` divided by `lr_blksz`, rounded up |
 | 0x48 | 128 each | `lr_bps` | The block pointers of the cloned blocks |
 
 - The record requires a claim to add a reference to each block. A reader without block cloning MUST
@@ -902,11 +904,16 @@ Source: OpenZFS `module/zfs/zil.c`.
   as file content: the size says where the file ends.
 - Writes set the modification and change times to the time of the replay. OpenZFS logs no times with
   a write.
-- `TX_CI` in the type makes the name lookups of the record ignore case. It has effect only in a
-  dataset with such lookups.
+- `TX_CI` decides how the names of the record are looked up only where `casesensitivity` is 2:
+  without regard to case when it is set, by exact case when it is clear. Where it is 1 they are
+  always looked up without regard to case, with or without the bit, and where it is 0 by exact case
+  ([zpl.md](zpl.md)). One rename is an exception where case is disregarded: when its two names
+  differ in case only, the old one is found by exact case, so that the rename can change the case of
+  a name. OpenZFS's file system on Linux never sets the bit.
 
 Source: OpenZFS `module/zfs/zfs_replay.c`, `module/zfs/zfs_vnops.c`,
-`module/os/linux/zfs/zfs_vnops_os.c`, `module/os/linux/zfs/zfs_znode_os.c`.
+`module/os/linux/zfs/zfs_vnops_os.c`, `module/os/linux/zfs/zfs_znode_os.c`,
+`module/os/linux/zfs/zfs_dir.c`, `module/os/linux/zfs/zpl_inode.c`.
 
 ### Errors in Replay
 
@@ -1231,7 +1238,7 @@ For a record:
 | An inline write's `lr_length`, rounded up to 8, is at most `lrc_reclen` less 0xC0 | The record fails |
 | An indirect write's block pointer passes the checks of [block-pointers.md](block-pointers.md), its logical size is a valid block size, and the written range lies within the block | The record fails |
 | `lr_size` of `TX_SETSAXATTR` plus the name lies within the record; the value is at most 32,768 bytes, and the packed list at most 65,536 | The record fails |
-| `lr_blksz` is not 0, and `lr_offset` is a multiple of it | The record fails |
+| `lr_blksz` and `lr_length` are not 0, `lr_offset` is a multiple of `lr_blksz`, and `lr_nbps` is `lr_length` divided by `lr_blksz`, rounded up | The record fails |
 
 - "The record fails" is § Errors in Replay. During a claim only the checks of the walk, and of the
   pointers in `TX_WRITE` and `TX_CLONE_RANGE` records, are needed; there a failure ends the log.

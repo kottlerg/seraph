@@ -659,7 +659,9 @@ Space against blocks:
 4. Runs of a checkpoint map are allocated in the metaslab maps, lie within one metaslab each, and
    are left out of item 1.
 5. The sum of the allocated sizes of item 3 equals the sum of `smp_alloc` over all metaslab maps
-   plus the net of the unflushed log entries.
+   plus the net of the unflushed log entries. A block that several pointers refer to, by
+   deduplication or block cloning, is taken once here, while the sums of a dataset charge it once
+   for each pointer ([dsl.md](dsl.md) § What Each Sum Means).
 6. Each DVA lies in one metaslab, and its offset and allocated size are multiples of the vdev's
    sector ([block-pointers.md](block-pointers.md)).
 

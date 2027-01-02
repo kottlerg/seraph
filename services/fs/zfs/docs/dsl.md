@@ -48,6 +48,7 @@ Keys that belong to later slices:
 | `DDT-statistics` | Object number of a ZAP of type 43 | Statistics of the deduplication tables |
 | `DDT-` *checksum* | Object number of a ZAP of type 0xC4 | The directory of one checksum's tables and logs, with `fast_dedup`. Its keys are those of the tables, `DDT-log-` *checksum* `-0` and `-1` with the object numbers of two logs of type 0xC3, and `version` and `flags`, whose values are plain numbers and name no object |
 | `com.delphix:deleted_clones` | Object number of a ZAP of type 0xC4 | Livelists of destroyed clones whose blocks are still to be freed (§ Livelists) |
+| `com.fudosecurity:brt:vdev:` *vdev id, decimal* | Object number of an object of type 0xC3 with a bonus of type 0xC3 | The references block cloning added to blocks of one vdev. The first word of the bonus is the object number of a ZAP of type 0xC4 with the entries, which nothing else names. Its layout is out of scope |
 | `com.delphix:removing` | 7 integers of 8 bytes | Progress of a device removal |
 | `com.delphix:obsolete_bpobj` | Object number of a bpobj | Blocks on a removed vdev that are no longer referenced |
 | `com.delphix:condensing_indirect` | 3 integers of 8 bytes | Progress of the rewrite of a removed vdev's mapping |
@@ -891,6 +892,10 @@ Source: OpenZFS `include/sys/spa.h`, `module/zfs/spa_misc.c`, `module/zfs/vdev.c
 For a directory with a head, the value of `HEAD` is the space of the blocks the head references that
 were born after the directory's origin. For `$MOS` it is the space of every block of the MOS, its
 object set block included, and for `$FREE` that of the blocks that wait to be freed.
+
+Every sum counts pointers and not blocks. A block that block cloning made two pointers of a dataset
+refer to is charged once for each, so a dataset's sums, and the `dd_used_bytes` of the root, can be
+above the space allocated.
 
 The `ds_unique_bytes` of a head can always be computed again: unique = `ds_referenced_bytes` -
 (previous snapshot's `ds_referenced_bytes` - `dl_used` of the head's deadlist).

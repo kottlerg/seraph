@@ -47,6 +47,7 @@ use crate::{IpcMessage, blk_labels, fs_errors, iommu_errors, name_block};
 
 pub(crate) mod acpid;
 pub(crate) mod blk;
+pub(crate) mod blockd;
 pub(crate) mod bootstrap;
 pub(crate) mod crashd;
 pub(crate) mod devmgr;
@@ -232,6 +233,7 @@ pub fn ipc_holds(input: &[u8])
     shared_holds(&input);
     acpid::holds(&input);
     blk::holds(&input);
+    blockd::holds(&input);
     bootstrap::holds(&input);
     crashd::holds(&input);
     devmgr::holds(&input);

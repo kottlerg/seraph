@@ -206,7 +206,7 @@ fn changed(
 /// Copy `from` to `to`: a directory with what it holds, a file with its
 /// modification time, so Cargo finds a copied build output fresh, and a
 /// symbolic link as a link to the same target.
-fn copy_tree(from: &Path, to: &Path) -> Result<()>
+pub(super) fn copy_tree(from: &Path, to: &Path) -> Result<()>
 {
     let meta = fs::symlink_metadata(from).with_context(|| format!("reading {}", from.display()))?;
     if meta.file_type().is_symlink()

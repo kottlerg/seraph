@@ -176,8 +176,11 @@ lands and the new entry after it, never a slot past the old marker.
 The other write-side phases (`fs_write_phase`, `fs_create_remove_phase`,
 `fs_mkdir_phase`, `fs_rename_phase`, `fs_write_memory_phase`) are
 golden-path round-trip tests; the windows above are not exercised
-by deliberate crash injection at v0.1.0. A two-boot QEMU harness for
-remount-survive testing is tracked as a follow-up.
+by deliberate crash injection at v0.1.0. That files written, renamed
+and removed in one boot are so in the next, after a power-off in order,
+is checked by the two-boot `fs-persist` case
+([testing.md](../../../../docs/testing.md#filesystem-changes-across-a-reboot-fs-persist-case)
+§ Filesystem changes across a reboot).
 
 ---
 

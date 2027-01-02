@@ -326,7 +326,7 @@ comma-separated list of names, each matched against a process's name, the first 
 or that name's last path component, so `crashme` names a process started as
 `/system/tests/fixtures/programs/crashme`. A process with an empty name is never named. crashd logs
 the setting at startup, `core dumps off` or `core dumps for <list>`; a list holding an empty name is
-logged as a warning and writes no core. The svctest sets other than `crash-endpoint` stage a recipe
+logged as a warning and writes no core. The svctest sets that select no phases stage a recipe
 that names `crashme` ([docs/testing.md](../../../docs/testing.md) § Crash reports).
 
 A dump follows the lines of the block logd took within the report's bound (step 4 of

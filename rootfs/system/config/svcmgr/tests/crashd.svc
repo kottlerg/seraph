@@ -2,7 +2,7 @@
 #
 # Recipe lives under /system/config/svcmgr/tests/, which svcmgr does NOT scan.
 # `cargo xtask mkdisk --svctest <set>` stages it over
-# /system/config/svcmgr/services/crashd.svc for every set but crash-endpoint, so
+# /system/config/svcmgr/services/crashd.svc for every set that selects no phases, so
 # svctest's crashd phases find a core of each faulting mode of the crashme
 # fixture in /data/machine/crash (services/fixtures/crashme/README.md). See
 # docs/testing.md § Gating.

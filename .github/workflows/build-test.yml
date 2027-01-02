@@ -643,7 +643,7 @@ jobs:
         # shutdown, signing, dma-confinement, rollback, enrolment, secureboot,
         # storage-roles, blk-stall and launch-stall cases, and machine-check
         # and vmgenid on x86_64; on ktest the kaslr, pstore and varstore cases,
-        # and zicfiss on riscv64; svctest has none. Each case boots its
+        # and zicfiss on riscv64; on svctest the fs-persist case. Each case boots its
         # bundle's image unstaged, but for what the case stages itself, so the
         # plain repack first re-mirrors rootfs (dropping the staged test recipes
         # and restoring terminal.svc), installs the repository's log-level

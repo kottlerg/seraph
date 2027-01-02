@@ -17,7 +17,7 @@
 //! recipe, or a staged fixture recipe the record does not declare. A phase
 //! whose fixture is not declared skips, and logs that it did.
 //!
-//! Every set but one also stages crashd's svctest recipe
+//! Every set that selects no phases also stages crashd's svctest recipe
 //! ([`CRASHD_RECIPE`]) over the default one, so svctest's crashd phases find
 //! a core of each faulting mode of the `crashme` fixture in `/data/machine/crash`. The
 //! `crash-endpoint` set stages no crashd, which leaves procmgr's crash
@@ -25,7 +25,9 @@
 //! the one phase that does: its staging writes [`PHASES_ENV`]`=crash_endpoint`
 //! into the recipe, and svctest then runs its startup and fixture-check
 //! phases and the phases that record names ([`Set::phases`],
-//! [`selects`]). Whether crashd is staged follows from that record
+//! [`selects`]). The `fs-persist` set stages no crashd either and selects the
+//! two phases of `cargo xtask test fs-persist`, which alone stages it
+//! ([`persist`]). Whether crashd is staged follows from that record
 //! ([`crashd_staged`]), which svctest checks the image against too.
 //!
 //! The crate performs no IPC and issues no syscalls, so it stays host-testable
@@ -34,6 +36,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod apps;
+pub mod persist;
 pub mod statements;
 
 use core::fmt;
@@ -315,14 +318,25 @@ pub enum Set
     /// svctest as the crash service, which only a boot without crashd
     /// drives. Its staging selects the `crash_endpoint` phase.
     CrashEndpoint,
+    /// No fixture and no crashd: the two boots of `cargo xtask test
+    /// fs-persist`, which alone stages it. It selects the `fs_persist_verify`
+    /// and `fs_persist_write` phases ([`persist`]).
+    FsPersist,
 }
 
 impl Set
 {
     /// Every set.
-    pub const ALL: [Set; 4] = [Set::Ci, Set::BurnIn, Set::None, Set::CrashEndpoint];
+    pub const ALL: [Set; 5] = [
+        Set::Ci,
+        Set::BurnIn,
+        Set::None,
+        Set::CrashEndpoint,
+        Set::FsPersist,
+    ];
 
-    /// The set's name, as `mkdisk --svctest` takes it.
+    /// The set's name, as `mkdisk --svctest` takes it, apart from
+    /// [`Set::FsPersist`], which only its case stages.
     #[must_use]
     pub const fn name(self) -> &'static str
     {
@@ -332,6 +346,7 @@ impl Set
             Set::BurnIn => "burn-in",
             Set::None => "none",
             Set::CrashEndpoint => "crash-endpoint",
+            Set::FsPersist => "fs-persist",
         }
     }
 
@@ -343,7 +358,7 @@ impl Set
         {
             Set::Ci => &Fixture::ALL,
             Set::BurnIn => &[Fixture::Memhog, Fixture::ReserveCreator, Fixture::Stopsrc],
-            Set::None | Set::CrashEndpoint => &[],
+            Set::None | Set::CrashEndpoint | Set::FsPersist => &[],
         }
     }
 
@@ -356,6 +371,7 @@ impl Set
         match self
         {
             Set::CrashEndpoint => Some("crash_endpoint"),
+            Set::FsPersist => Some("fs_persist_verify,fs_persist_write"),
             Set::Ci | Set::BurnIn | Set::None => None,
         }
     }
@@ -586,12 +602,13 @@ mod tests
     // the refusal, or a canonical set that stages none, so the crashd phases
     // find no core; or a selection svctest reads as naming another phase.
     #[test]
-    fn only_the_crash_endpoint_set_selects_phases_and_stages_no_crashd()
+    fn only_the_sets_that_select_phases_stage_no_crashd()
     {
         for set in Set::ALL
         {
-            assert_eq!(set.stages_crashd(), set != Set::CrashEndpoint, "{set:?}");
-            assert_eq!(set.phases().is_some(), set == Set::CrashEndpoint, "{set:?}");
+            let selects = matches!(set, Set::CrashEndpoint | Set::FsPersist);
+            assert_eq!(set.stages_crashd(), !selects, "{set:?}");
+            assert_eq!(set.phases().is_some(), selects, "{set:?}");
         }
         let selection = Set::CrashEndpoint.phases().unwrap();
         assert!(selects(selection, "crash_endpoint"));

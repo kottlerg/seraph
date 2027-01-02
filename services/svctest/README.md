@@ -17,7 +17,11 @@ recipe (`/system/config/svcmgr/tests/oomd.svc`) and logdisk's
 (`/system/config/svcmgr/tests/logdisk.svc`) over the default ones. The `ci`, `burn-in` and `none`
 sets stage crashd's test recipe (`/system/config/svcmgr/tests/crashd.svc`) over the default one; the
 `crash-endpoint` set stages no fixture and no crashd and records `SVCTEST_PHASES=crash_endpoint`,
-and svctest then runs only its startup phases, `svctest_fixtures` and `crash_endpoint`. The devmgr
+and svctest then runs only its startup phases, `svctest_fixtures` and `crash_endpoint`. The
+`fs-persist` set, which only `cargo xtask test fs-persist` stages, does the same with the phases
+`fs_persist_verify` and `fs_persist_write`, which no run makes unless its record names them
+([docs/testing.md](../../docs/testing.md#filesystem-changes-across-a-reboot-fs-persist-case)
+§ Filesystem changes across a reboot). The devmgr
 phases also need a boot with `cargo xtask run --test-devices`; a phase that finds the devices
 missing fails, naming the flag. Every svctest boot also passes `--suspend`: the `system_sleep_abort`
 and `system_sleep` phases ask for a sleep of the machine, and fail, naming the flag, without it.
@@ -296,6 +300,8 @@ services/svctest/
         ├── fs_create_open.rs  # A create that opens its file in one request: no entry left at
         │                      #   the node's max; a create through a grant-less root refused
         ├── fs_std.rs          # `std::fs` over the FS IPC contract
+        ├── fs_persist.rs      # Files written in one boot and read in the next (the `fs-persist`
+        │                      #   case)
         ├── fs_faults/
         │   ├── mod.rs         # Own fatfs under block faults: failed writes, removes, renames
         │   ├── pressure.rs    # Own fatfs gives idle cache pages back at memory pressure Low
@@ -1019,7 +1025,7 @@ whatever they show. Only then does the window end: the phase withdraws the gate 
 stops memhog, or svctest stops it through `caps[38]` when no oomd stops it. The phase, not the
 timing, thus orders the restart before the stop. oomd's own stop, its grace after the level reads
 `CRITICAL`, would race logd's death, which reaches svcmgr only once crashd, which every svctest set
-but `crash-endpoint` stages, has reported the fault, within its `FAULT_BOUND` (2 s): a stop svcmgr
+that selects no phases stages, has reported the fault, within its `FAULT_BOUND` (2 s): a stop svcmgr
 served first would let the level fall before the restart. svcmgr's stop thread lists stopsrc to oomd
 whatever its main thread does, and stopsrc answers oomd while no logd receives
 (`stopsrc_log_sink_stopped`), so no restart, however slow, has oomd miss the gate. A wait that ends

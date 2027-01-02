@@ -108,9 +108,9 @@ process reaches the partition through it, but the server keeps its record of the
 server ends. The restart budget bounds how many such records a boot can leave.
 
 blockd declares itself on the core path at startup (`DECLARE_NO_CORE`, [procmgr IPC
-Interface](../procmgr/docs/ipc-interface.md) § Label 26: `DECLARE_NO_CORE`), since a mount waits for
-its grant, a restarted one of the root filesystem's driver included: the crash service reports its
-death and writes no core of it.
+Interface](../procmgr/docs/ipc-interface.md) § Label 26: `DECLARE_NO_CORE`), since a mount, and the
+restarted driver of a mount below `/`, wait for its grant: the crash service reports its death and
+writes no core of it.
 
 blockd parses partition tables, whose bytes a disk's maker chooses, and trusts no block server. vfsd
 trusts no answer of blockd: it bounds each wait, decodes each record strictly and ends an instance

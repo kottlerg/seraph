@@ -331,9 +331,9 @@ fn discovery_loop(rt: &'static Blockd, block_class: u64, ipc_buf: *mut u64) -> !
 }
 
 /// Declare blockd on the core path before it serves
-/// (`procmgr_labels::DECLARE_NO_CORE`): a mount, a restarted one of the root
-/// filesystem's driver included, waits for blockd's grant of the partition, so a
-/// core written while blockd is held can wait on it. A refusal leaves its core to
+/// (`procmgr_labels::DECLARE_NO_CORE`): a mount, and the restarted driver of a mount
+/// below `/`, wait for blockd's grant of the partition, so a core written while
+/// blockd is held can wait on it. A refusal leaves its core to
 /// the crash service's dump bound.
 fn declare_no_core(procmgr: u64, ipc_buf: *mut u64)
 {

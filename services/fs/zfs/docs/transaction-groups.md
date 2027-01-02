@@ -362,7 +362,7 @@ present and cannot be read fails the import.
 | `org.illumos:checksum_salt` | No | No salt yet |
 | `deflate` | No | The space accounting of old pools ([dsl.md](dsl.md)) |
 | `creation_version`, `history`, `pool_props` | No | Unknown; no history; all properties at their defaults |
-| `errlog_last`, `errlog_scrub`, `scan`, `last_scrubbed_txg` | No | No errors recorded; never scrubbed ([scan.md](scan.md)) |
+| `errlog_last`, `errlog_scrub`, `scan`, `error_scrub`, `last_scrubbed_txg` | No | No errors recorded; never scrubbed ([scan.md](scan.md)) |
 | `tmp_userrefs` | No | No temporary holds |
 | `com.delphix:deleted_clones` | No | No livelist is being deleted |
 | `com.delphix:vdev_zap_map` | By the rule of step 10 | |

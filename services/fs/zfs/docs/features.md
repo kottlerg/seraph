@@ -164,6 +164,11 @@ It decides in this order. Each step that refuses names the features at fault by 
    may be imported read-only and never read-write.
 6. Otherwise the features allow a read-write import.
 
+The features do not say everything. The deduplication tables of the older form have no feature, and
+only their keys in the object directory show them. A writer that does not maintain those tables adds
+to step 5 that such a pool may be imported read-only and never read-write ([dsl.md](dsl.md) § The
+Object Directory).
+
 An entry whose count is 0 never restricts an import, whether or not the reader knows the feature. A
 writer that imports such a pool read-write leaves the entry as it is.
 

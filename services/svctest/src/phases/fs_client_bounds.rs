@@ -186,7 +186,8 @@ fn take_pages(client: &Client, session: u64, most: u64, caps: &mut Vec<u64>) -> 
             Err(code) => break code,
         };
         caps.push(open);
-        for cookie in 0..PAGES_PER_OPEN
+        // A zero cookie names no page.
+        for cookie in 1..=PAGES_PER_OPEN
         {
             match fs_read_memory(open, 0, cookie, ipc_buf)
             {
@@ -261,7 +262,7 @@ fn client_bounds_phase(caps: &Caps)
     });
     let open = fs_open_in(other.file, session, ipc_buf)
         .unwrap_or_else(|e| panic!("{PHASE}: another client's FS_OPEN replied {e:#x}"));
-    let (page, bytes) = fs_read_memory(open, 0, 0, ipc_buf)
+    let (page, bytes) = fs_read_memory(open, 0, 1, ipc_buf)
         .unwrap_or_else(|e| panic!("{PHASE}: another client's FS_READ_MEMORY replied {e:#x}"));
     assert_eq!(
         bytes,

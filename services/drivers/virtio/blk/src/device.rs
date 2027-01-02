@@ -11,17 +11,15 @@ use std::fmt;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
+use blk_server::Geometry;
 use driver_power::Failed;
-use virtio_blk::{Geometry, LineBinding, LineCalls};
+use virtio_blk::{IoOutcome, LineBinding, LineCalls, Request};
 use virtio_core::bootstrap::DeviceInterrupt;
 use virtio_core::pci::{ConfigError, PciTransport};
 use virtio_core::virtqueue;
 use virtio_core::{STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK};
 
 use crate::BlkRuntime;
-
-/// The descriptors of one request's chain, which the device's queue has to hold.
-const CHAIN: u16 = 3;
 
 /// Why a step of the bring-up failed.
 pub enum BringUpError
@@ -71,6 +69,15 @@ pub struct Negotiated
     pub geometry: Geometry,
 }
 
+impl Negotiated
+{
+    /// Whether the device serves a flush.
+    pub const fn flushes(&self) -> bool
+    {
+        self.features & virtio_blk::VIRTIO_BLK_F_FLUSH != 0
+    }
+}
+
 /// Reset the device, waiting at most `virtio_core::pci::RESET_TIMEOUT` on
 /// the monotonic clock for the reset to be acknowledged.
 pub fn reset(transport: &PciTransport) -> bool
@@ -99,12 +106,11 @@ pub fn negotiate(
         .negotiate_features(|device_features| {
             // VIRTIO_F_VERSION_1, required for modern devices;
             // VIRTIO_F_ACCESS_PLATFORM, since every address the driver programs
-            // is a device address devmgr returned; and the block-size report when
-            // the device offers it.
-            device_features
-                & (virtio_core::VIRTIO_F_VERSION_1
-                    | virtio_core::VIRTIO_F_ACCESS_PLATFORM
-                    | virtio_blk::VIRTIO_BLK_F_BLK_SIZE)
+            // is a device address devmgr returned; and the block features the
+            // driver uses, of those the device offers.
+            (device_features
+                & (virtio_core::VIRTIO_F_VERSION_1 | virtio_core::VIRTIO_F_ACCESS_PLATFORM))
+                | virtio_blk::block_features(device_features)
         })
         .ok_or(BringUpError::Features)?;
 
@@ -126,7 +132,7 @@ pub fn negotiate(
         }
     };
     let (capacity, blk_size) = config().map_err(BringUpError::Config)?;
-    let geometry = Geometry::new(capacity, blk_size)
+    let geometry = virtio_blk::geometry(capacity, blk_size)
         .ok_or(BringUpError::BlockSize(blk_size.unwrap_or(512)))?;
     if !transport.route_config(Some(interrupt))
     {
@@ -142,7 +148,7 @@ pub fn size_queue(transport: &PciTransport, wanted: u16) -> Result<u16, BringUpE
 {
     transport.queue_select(0);
     let queue_size = wanted.min(transport.queue_max_size());
-    if queue_size < CHAIN
+    if queue_size < virtio_blk::MAX_CHAIN
     {
         return Err(BringUpError::QueueSize(queue_size));
     }
@@ -343,16 +349,21 @@ impl IsrThread
 
 impl BlkRuntime<'_>
 {
-    /// Take the device down for a system sleep, with no request in flight:
-    /// reset it, then stop the interrupt-service thread, in that order, so no
-    /// interrupt of the device comes after the last one the thread acknowledges,
-    /// then unbind a wired line, on which another device's still can
-    /// ([`LineBinding`]).
+    /// Take the device down for a system sleep, with no request in flight: have it make the writes
+    /// it completed durable, since it may lose its power and no client knows to ask, then reset it,
+    /// then stop the interrupt-service thread, in that order, so no interrupt of the device comes
+    /// after the last one the thread acknowledges, then unbind a wired line, on which another
+    /// device's still can ([`LineBinding`]).
     ///
     /// # Errors
     /// The device is not quiet.
     pub fn take_down(&mut self) -> Result<(), Failed>
     {
+        if !self.flush_for_sleep()
+        {
+            std::os::seraph::log!(error: "suspend failed, writes not flushed");
+            return Err(Failed);
+        }
         if !reset(self.transport)
         {
             std::os::seraph::log!(error: "suspend failed, {}", BringUpError::Reset);
@@ -372,6 +383,31 @@ impl BlkRuntime<'_>
             return Err(Failed);
         }
         Ok(())
+    }
+
+    /// Flush the device for a system sleep; whether every write it completed is
+    /// durable, or as durable as a device that serves no flush makes it. True for one
+    /// that lost a request, which serves nothing any more.
+    ///
+    /// The flush gets [`driver_power::DRAIN_BOUND`], past which devmgr was answered
+    /// that the driver is busy. One that outlasts it, or that fails, refuses the
+    /// sleep, and the reset of the `RESUME` after that ends its chain.
+    fn flush_for_sleep(&mut self) -> bool
+    {
+        if self.device_faulted || !self.setup.negotiated.flushes()
+        {
+            return true;
+        }
+        let logged = crate::Logged {
+            request: Request::Flush,
+            block_count: 0,
+            badge: virtio_blk::POWER_BADGE,
+        };
+        let (outcome, _) = crate::run_request(self, &logged, driver_power::DRAIN_BOUND);
+        outcome
+            == IoOutcome::Completed {
+                status: virtio_blk::VIRTIO_BLK_S_OK,
+            }
     }
 
     /// Set the device up again after [`Self::take_down`], and only then bind its

@@ -18,9 +18,10 @@
 //! (`FatType::Fat16` uses the fixed-area sentinel cluster 0; `Fat32`
 //! uses `state.root_cluster`). Non-root nodes are allocated lazily
 //! at lookup time and indexed into [`NodeTable`], which recycles them
-//! under a generation once their on-disk entry is removed or renamed.
+//! under a generation once their on-disk entry is removed or renamed, or the
+//! last session endpoint that reached them has ended.
 
-use fat_parse::node_slab::{self, NodeSlab, Record};
+use fat_parse::node_slab::{self, Bounds, NodeSlab, Record};
 
 use crate::alloc::FatError;
 use crate::bpb::{FatState, FatType};
@@ -106,6 +107,21 @@ impl Record for FatNode
     }
 }
 
+/// Holds of ended endpoints one turn drops ([`NodeTable::drain`]): enough that
+/// a large walk's are gone in some tens of turns, few enough that the next
+/// request waits for no more than searches of the table in memory. A tuning
+/// value: it bounds no capacity.
+const DRAIN_BATCH: usize = 1024;
+
+// Every endpoint's tag is one the table takes.
+const _: () = assert!(fs_session::endpoints::MAX_SESSION_ENDPOINTS < node_slab::MAX_TAGS as usize);
+
+/// An endpoint's tag as the table takes it.
+fn slab_tag(endpoint: u64) -> u32
+{
+    u32::try_from(endpoint).unwrap_or(u32::MAX)
+}
+
 /// The non-root nodes minted by [`FatfsBackend::lookup`] and by
 /// `FS_CREATE`, `FS_MKDIR` and `FS_RENAME`, over a [`NodeSlab`] in pages
 /// charged to fatfs's sub-node outside the system reserve ([`ChargedPages`]).
@@ -113,25 +129,44 @@ impl Record for FatNode
 /// `NodeId(0)` is reserved as the fatfs root and never appears here. Every
 /// other `NodeId` packs a slab index and its generation. Every lookup of one
 /// on-disk entry returns its one node, which lives until `FS_REMOVE` or
-/// `FS_RENAME` unlinks the entry; `FS_CLOSE` frees an open, never a node,
-/// since a node cap is not closed and `stat()`-style lookups never close
-/// anything. A freed index is reused under a new generation, so a cap kept
+/// `FS_RENAME` unlinks the entry, or until every endpoint that reached it has
+/// ended; `FS_CLOSE` frees an open, never a node, since a node cap is not
+/// closed and `stat()`-style lookups never close anything. A freed index is reused under a new generation, so a cap kept
 /// past the removal of its file names no node rather than the one that
 /// reused the index. The slab holds one node per distinct live entry looked
-/// up, up to [`node_slab::MAX_ENTRIES`], in pages taken as it grows and
+/// up, within its [`Bounds`], in pages taken as it grows and
 /// never given back while the volume is mounted.
+///
+/// # Who holds a node
+///
+/// Each request that reaches or makes a node holds it for the endpoint it came
+/// in on, by that endpoint's tag (`fs_session::endpoints::tag_of`), once
+/// however often it asks. A node cap is minted on that endpoint and dies with
+/// it, so once every endpoint that holds a node has ended no cap names it
+/// that could still be used, and the node is freed. The service endpoint ends
+/// only with the driver. vfsd gives a session caps on nodes vfsd
+/// itself reached through the service endpoint, which that endpoint holds.
+///
+/// The holds of the session endpoints together are bounded, and one endpoint
+/// may hold no more than what is still free (`fs_session::share`), so a client
+/// that walks a large tree keeps no other client from a walk; the service
+/// endpoint may have every node the sessions cannot. An ended endpoint's holds
+/// are dropped a batch a turn ([`Self::drain`]), and its tag serves no new
+/// endpoint meanwhile ([`Self::is_draining`]).
 ///
 /// # Invariant: a path once walked is warm
 ///
-/// A node, once minted, stays in the table while its entry exists: nothing
-/// drops it but the removal or rename of the entry itself, and no memory
-/// pressure gives its page back. Every operation that puts a file at a path
+/// A node the service endpoint reached stays in the table while its entry
+/// exists: nothing drops it but the removal or rename of the entry itself, and
+/// no memory pressure gives its page back. One only session endpoints reached
+/// stays while one of them lives. Every operation that puts a file at a path
 /// mints the file's node there: `FS_CREATE` and the open-or-create path
 /// reserve the node before they write the entry, and `FS_RENAME` reserves the
 /// destination's before it inserts it and mints it once the source is
-/// unlinked. So a walk of a path that was walked, created or renamed into
-/// place since the mount takes no new page of the table, and a walk that
-/// needs one is the walk of a path nothing has reached yet. memmgr refuses a
+/// unlinked. So a walk on the service endpoint of a path whose nodes are in
+/// the table takes no new page of it, and a walk that needs one is the walk of
+/// a path no live endpoint has reached. A session endpoint's walk takes one
+/// too when its holds need it. memmgr refuses a
 /// page charged outside the reserve at `CRITICAL`, so a walk of a warm path
 /// succeeds then and a cold one fails `OutOfResources` without drawing on
 /// the reserve; a restarted service's walk to its own binary is warm
@@ -152,18 +187,19 @@ pub struct NodeTable
 
 impl NodeTable
 {
-    /// An empty table whose pages come from `pages`. Takes no page.
-    pub fn new(pages: ChargedPages) -> Self
+    /// An empty table whose pages come from `pages`, its bounds those of a
+    /// machine of `ram_pages` pages of RAM. Takes no page.
+    pub fn new(pages: ChargedPages, ram_pages: u64) -> Self
     {
         Self {
-            slab: NodeSlab::new(pages),
+            slab: NodeSlab::new(pages, Bounds::for_ram(ram_pages)),
             orphaned_node: None,
         }
     }
 
     /// Look up the [`FatNode`] for a non-root [`NodeId`]. Returns `None`
     /// for the reserved root id (0) and for every id whose node was freed
-    /// (its entry removed or renamed). Used by the
+    /// (its entry removed or renamed, or its last holder ended). Used by the
     /// `service_loop` node-cap dispatch arms in `main.rs`.
     #[must_use]
     pub fn get(&self, id: NodeId) -> Option<FatNode>
@@ -173,14 +209,15 @@ impl NodeTable
 
     /// Public-to-the-crate wrapper around `alloc` so dispatch handlers
     /// in `main.rs` can mint a new node entry directly for
-    /// freshly-created files / directories.
+    /// freshly-created files / directories, held for the endpoint of the tag
+    /// `endpoint`.
     #[must_use]
-    pub fn alloc_for_dispatch(&mut self, node: FatNode) -> Option<NodeId>
+    pub fn alloc_for_dispatch(&mut self, endpoint: u64, node: FatNode) -> Option<NodeId>
     {
-        self.alloc(node)
+        self.alloc(endpoint, node)
     }
 
-    /// Make room for one new node: the next [`Self::alloc_for_dispatch`] of
+    /// Make room for one new node held for the endpoint of the tag `endpoint`: the next [`Self::alloc_for_dispatch`] of
     /// an on-disk slot the table does not hold then cannot fail. A create or
     /// a rename reserves before it writes the directory entry, so a table
     /// that cannot grow refuses it with no entry made. `Err` carries the
@@ -188,12 +225,13 @@ impl NodeTable
     /// table's page ([`ChargedPages::take_refusal`]: `OUT_OF_MEMORY` when
     /// memmgr or the kernel refuses memory, `TOO_MANY_OPEN` or `IO_ERROR`
     /// for the other refusals, as for any memmgr page), and `TOO_MANY_OPEN`
-    /// when the table refuses with no page refused, at its bound.
-    pub fn reserve(&mut self) -> Result<(), u64>
+    /// when the table refuses with no page refused, at its bound or the
+    /// endpoint's.
+    pub fn reserve(&mut self, endpoint: u64) -> Result<(), u64>
     {
         // A refusal recorded before this reserve is not its own.
         let _ = self.slab.source_mut().take_refusal();
-        match self.slab.reserve()
+        match self.slab.reserve(slab_tag(endpoint))
         {
             Some(()) => Ok(()),
             None => Err(self
@@ -205,11 +243,45 @@ impl NodeTable
     }
 
     /// The id of the node for `node`'s on-disk slot, recording `node` when
-    /// the slot has none. `None` when the table cannot grow.
-    fn alloc(&mut self, node: FatNode) -> Option<NodeId>
+    /// the slot has none, held for the endpoint of the tag `endpoint`. `None`
+    /// when the table cannot grow, or is at its bound or the endpoint's.
+    fn alloc(&mut self, endpoint: u64, node: FatNode) -> Option<NodeId>
     {
-        let raw = self.slab.acquire(node.loc.key(), || node)?;
+        let raw = self
+            .slab
+            .acquire(slab_tag(endpoint), node.loc.key(), || node)?;
         NodeId::new(raw)
+    }
+
+    /// End the holds of the session endpoint of the tag `endpoint`, whose end
+    /// leaves no request to use them: [`Self::drain`] drops them.
+    pub fn end_endpoint(&mut self, endpoint: u64)
+    {
+        self.slab.end_holder(slab_tag(endpoint));
+    }
+
+    /// Whether holds of an ended endpoint of the tag `endpoint` are still to
+    /// be dropped, so the tag serves no other endpoint yet.
+    #[must_use]
+    pub fn is_draining(&self, endpoint: u64) -> bool
+    {
+        self.slab.is_draining(slab_tag(endpoint))
+    }
+
+    /// Whether [`Self::drain`] has holds to drop.
+    #[must_use]
+    pub const fn has_drain(&self) -> bool
+    {
+        self.slab.has_drain()
+    }
+
+    /// Drop a batch of the holds of ended endpoints, at most [`DRAIN_BATCH`],
+    /// and free each node left with no holder. No open names such a node: the
+    /// opens of an ended endpoint end with it, and an open is made through a
+    /// node cap of its own session's endpoint.
+    pub fn drain(&mut self)
+    {
+        let _ = self.slab.drain(DRAIN_BATCH, |node| node.loc.key());
     }
 
     /// Free the node whose on-disk slot is `loc`.
@@ -283,6 +355,9 @@ pub struct FatfsBackend<'a>
     cache: &'a PageCache,
     ipc_buf: *mut u64,
     nodes: &'a mut NodeTable,
+    /// The tag of the endpoint the request came in on, which holds the nodes
+    /// it reaches.
+    endpoint: u64,
 }
 
 impl<'a> FatfsBackend<'a>
@@ -292,6 +367,7 @@ impl<'a> FatfsBackend<'a>
         cache: &'a PageCache,
         ipc_buf: *mut u64,
         nodes: &'a mut NodeTable,
+        endpoint: u64,
     ) -> Self
     {
         Self {
@@ -299,6 +375,7 @@ impl<'a> FatfsBackend<'a>
             cache,
             ipc_buf,
             nodes,
+            endpoint,
         }
     }
 
@@ -377,12 +454,15 @@ impl NamespaceBackend for FatfsBackend<'_>
         let kind = Self::entry_kind(&entry);
         let node_id = self
             .nodes
-            .alloc(FatNode {
-                cluster: entry.cluster,
-                size: entry.size,
-                kind,
-                loc,
-            })
+            .alloc(
+                self.endpoint,
+                FatNode {
+                    cluster: entry.cluster,
+                    size: entry.size,
+                    kind,
+                    loc,
+                },
+            )
             .ok_or(NsError::OutOfResources)?;
 
         // Rights composition (`parent ∩ entry.max ∩ requested`) means a

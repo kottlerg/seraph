@@ -1954,39 +1954,39 @@ A sub-node (`NODE_CREATE`, `CREATE_SUB_NODE`) is outside the reserve unless its 
 bounds what the sub-node's subtree can take of the reserve, and `NODE_SET_MAX` may lower it but
 never raise it, so what one sub-node's subtree can take of the reserve is at most the max its
 creator stated. A reserve sub-node may make reserve sub-nodes of its own on the same terms, each
-inside its max. The flag is a decision of the creator of each sub-node: procmgr sets it for the
-node of a read session charged to a reserve account, whose max is `READ_SESSION_MAX_PAGES` (2
-pages) (the create of a reserve service, or a
-`READ_VERIFIED` of a reserve sender), so a reserve service's restart is backed from the reserve as
-its own pages are ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) §
-Label 13, **Read session**); every other sub-node in the default image, sessiond's session nodes
-among them, is made without it and stays outside the reserve, since what a session's users charge is
-not the recovery the reserve keeps memory for. The nodes of memmgr's boot records (procmgr's, and
-memmgr's and init's own) and of init's children (devmgr, vfsd and svcmgr) are reserve nodes, and so
-is the node of a process created with procmgr's reserve creation flag (`CREATE_RESERVE`), which
-procmgr honours only from a reserve creator, as it does `CREATE_PHYS_ACCESS`. A process a reserve
-creator creates without the flag is outside the reserve, so svcmgr's services are outside it unless
-the recipe's `reserve = yes` has svcmgr pass the flag, as oomd's, sessiond's, crashd's, logd's,
-swapd's, pwrmgr's and acpid's do
-([services/svcmgr/docs/service-definitions.md](../../svcmgr/docs/service-definitions.md) §
-`reserve`). The servers a reserve service's restart reads its binary through are reserve nodes
+inside its max. The flag is a decision of the creator of each sub-node: procmgr sets it for the node
+of a read session charged to a reserve account, whose max is `READ_SESSION_MAX_PAGES` (2 pages) (the
+create of a reserve service, or a `READ_VERIFIED` of a reserve sender), so a reserve service's
+restart is backed from the reserve as its own pages are
+([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 13, **Read
+session**); every other sub-node in the default image, sessiond's session nodes among them, is made
+without it and stays outside the reserve, since what a session's users charge is not the recovery
+the reserve keeps memory for. The nodes of memmgr's boot records (procmgr's, and memmgr's and init's
+own) and of init's children (devmgr, vfsd and svcmgr) are reserve nodes, and so is the node of a
+process created with procmgr's reserve creation flag (`CREATE_RESERVE`), which procmgr honours only
+from a reserve creator, as it does `CREATE_PHYS_ACCESS`. A process a reserve creator creates without
+the flag is outside the reserve, so svcmgr's services are outside it unless the recipe's `reserve =
+yes` has svcmgr pass the flag, as oomd's, sessiond's, crashd's, logd's, swapd's, pwrmgr's and
+acpid's do ([services/svcmgr/docs/service-definitions.md](../../svcmgr/docs/service-definitions.md)
+§ `reserve`). The servers a reserve service's restart reads its binary through are reserve nodes
 too: devmgr creates the block drivers in the reserve, and vfsd creates the root mount's filesystem
 driver, `fatfs:/`, with `CREATE_RESERVE`, and every other mount's driver outside it
 ([services/vfsd/docs/namespace-composition.md](../../vfsd/docs/namespace-composition.md) § Two
 endpoints, one process). That driver keeps what its clients make it store, and the growth of its
 `CSpace` for the capability slots they make it hold, on a sub-node of its own made without
 `SUB_NODE_RESERVE` (Server-side charges, below), so at `CRITICAL` memmgr refuses those pages: the
-walk of an entry that no walk, create or rename has reached since the mount fails, a cache miss
-reuses a page the cache holds, and a session or an open is served while the driver's free slots
-last. The walk of a path once reached takes no page, since the
-driver keeps an entry's node while the entry exists
-([services/fs/fat/docs/storage-layout.md](../../fs/fat/docs/storage-layout.md) § Components),
-so a reserve service's restart, whose binary its first start walked, takes no memory outside the
-reserve. Its read does take a few of the driver's free capability slots, which other clients' opens
-can spend while memory is critical; a read refused so is a binary not read, which svcmgr's launch
-retry makes again. Its first start while memory is critical can be refused its walk
-([docs/supervision.md](../../../docs/supervision.md) § Core Set and System Death). The reserve is
-`pool_total / 64` ([docs/limits.md](../../../docs/limits.md) § memmgr).
+walk of an entry that no endpoint still live has reached by a walk, create or rename fails when it
+needs a new page, a cache miss reuses a page the cache holds, and a session or an open is served
+while the driver's free slots last. The walk of a path once reached on the driver's service endpoint
+takes no page there, since the driver keeps such an entry's node while the entry exists
+([services/fs/fat/docs/storage-layout.md](../../fs/fat/docs/storage-layout.md) § Components), so a
+reserve service's restart, whose binary its first start walked, takes no memory outside the reserve.
+Its read does take a few of the driver's free capability slots. While memory is critical no
+session's request takes the last of them, but other services' opens on the service endpoint can; a
+read refused so is a binary not read, which svcmgr's launch retry makes again. Its first start while
+memory is critical can be refused its walk ([docs/supervision.md](../../../docs/supervision.md) §
+Core Set and System Death). The reserve is `pool_total / 64`
+([docs/limits.md](../../../docs/limits.md) § memmgr).
 
 **Create-time ceiling.** procmgr registers each process with its creator's node as the parent (a
 child of init is a top-level node: init's own record holds only init's bootstrap arenas and parents
@@ -2032,22 +2032,27 @@ matched by the 72-byte slot the client's own `CSpace` gives the capability it re
 index from ids to records, at most 8 bytes per live session or open, which halves as they go. The
 page tables that map session pages into fatfs stay at the most pages mapped at once, at most 8 bytes
 per page. fatfs refuses an open made without a session, so a client can make fatfs spend only these
-slots and index entries, each beside a record the client's node pays for. The stores of fatfs that
-grow with what its clients do, that index, its node table (36 bytes for each distinct entry walked
-and at most about 16 of key index, kept until the entry is removed or renamed) and its cache's
-pages, lie in one-page grants charged to a sub-node of fatfs's own node made without
-`SUB_NODE_RESERVE`, none on its heap, and the pages that grow its `CSpace` for the slots above past
-what it funds at start are charged there too, so the root mount's driver, a reserve node (System
-reserve, above), draws none of them from the reserve. At `CRITICAL` it serves a request while the
-slots one request takes are free, and refuses it `TOO_MANY_OPEN` once they are not. std makes one
-session for each filesystem driver a process opens files on, charged to a sub-node of the process's
-own node with no max of its own, a design decision: the process's node bounds what its sessions
-charge, and a fixed max would cap the files the process can hold open whatever memory its creator
-granted it ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Filesystem sessions).
-procmgr makes one session for each image or `READ_VERIFIED` read, charged to a sub-node of the
-account the read's buffer is granted on with a max of 2 pages, a design decision too: that node is
-not procmgr's own but the creator's, charged once per read, and the pages are the session's record
-and the one lent page procmgr holds at a time
+slots and index entries, each beside a record the client's node pays for, and nodes, and it counts
+the sessions, the slots and the nodes against the endpoint the client's requests come in on, which
+it refuses past a bound ([services/fs/session/README.md](../../fs/session/README.md) § Bounds on a
+client). The stores of fatfs that grow with what its clients do, that index, its node table (36
+bytes for each distinct entry walked and at most about 16 of key index, and as much again as the
+index for each per-session endpoint that holds it, kept until the entry is removed or renamed or the
+last endpoint that reached it has ended) and its cache's pages, lie in one-page grants charged to a
+sub-node of fatfs's own node made without `SUB_NODE_RESERVE`, none on its heap, and the pages that
+grow its `CSpace` for the slots above past what it funds at start are charged there too, so the root
+mount's driver, a reserve node (System reserve, above), draws none of them from the reserve. At
+`CRITICAL` it serves a request on its service endpoint while the slots one request takes are free,
+and one on a session's endpoint while it also leaves those a service's restart reads its binary
+with, and refuses it `TOO_MANY_OPEN` once they are not. std makes one session for each filesystem
+driver a process opens files on, charged to a sub-node of the process's own node with no max of its
+own, a design decision: the process's node bounds what its sessions charge, and a fixed max would
+cap the files the process can hold open whatever memory its creator granted it
+([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Filesystem sessions). procmgr
+makes one session for each image or `READ_VERIFIED` read, charged to a sub-node of the account the
+read's buffer is granted on with a max of 2 pages, a design decision too: that node is not procmgr's
+own but the creator's, charged once per read, and the pages are the session's record and the one
+lent page procmgr holds at a time
 ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 13, **Read
 session**).
 

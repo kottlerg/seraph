@@ -82,12 +82,17 @@ leader's `/scratch`; and one of `SCRATCH_PAGES` for each job tree id, reserved w
 takes the id and kept for the view service's life. A node whose max is above its window, or unset,
 is bound by the window instead, and a tree page past it answers `NO_SPACE`, as a tree's own bounds
 do ([docs/limits.md](../../../docs/limits.md) § Other services). The ring page of an ended FIFO that
-an end still maps is no page of the tree's or the window's, and the node's max alone bounds it
-(§ Sockets and FIFOs, The end of an object). A page memmgr refuses for want of
-memory answers `OUT_OF_MEMORY` (fs-driver-protocol.md § Refusals: memory, bounds, and failures). The
-tmpfs sessions and their opens are charged to each client's own node, through the charge-only handle
-its `FS_SESSION` carries, as every filesystem driver charges them
-([services/fs/session/README.md](../../fs/session/README.md)).
+an end still maps is no page of the tree's or the window's, and the node's max alone bounds it (§
+Sockets and FIFOs, The end of an object). A page memmgr refuses for want of memory answers
+`OUT_OF_MEMORY` (fs-driver-protocol.md § Refusals: memory, bounds, and failures). The tmpfs sessions
+and their opens are charged to each client's own node, through the charge-only handle its
+`FS_SESSION` carries, as every filesystem driver charges them
+([services/fs/session/README.md](../../fs/session/README.md)). What the view service holds itself
+for them, their capability slots and liveness objects, it bounds for the tmpfs endpoint and the apps
+endpoint apart, as two clients of `fs_session::tally`: each may hold at most as many slots as its
+window below has pages, and a quarter as many sessions, and past that `FS_SESSION`, `FS_OPEN` and
+`FS_READ_MEMORY` are refused `TOO_MANY_OPEN` there while the other endpoint is served. It does not
+tell the clients of one endpoint apart.
 
 The sessions' pages and the pages lent to them map into a window of the view service's address
 space, one for the tmpfs endpoint and one for the apps endpoint, each of as many pages as the jobs

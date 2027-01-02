@@ -12,6 +12,7 @@
 //! ([`FreeRunScan`]), bounds cluster numbers to the data region
 //! ([`is_data_cluster`]), locates, reads and writes FAT entries
 //! ([`fat_entry_location`], [`read_fat_entry`], [`write_fat_entry`]),
+//! reads and writes the `FSInfo` sector's hints ([`fsinfo`]),
 //! walks a directory's sectors and tells a name it does not hold from a read
 //! or a chain it could not follow ([`dir_walk::walk`], through the driver's
 //! I/O), places a file offset in its cluster chain ([`file_position`]), walks a
@@ -46,6 +47,7 @@ use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 pub mod dir_walk;
 mod error;
 pub mod file_write;
+pub mod fsinfo;
 pub mod key_index;
 pub mod labels;
 pub mod node_slab;
@@ -2070,9 +2072,17 @@ impl TailSet
 ///   field and the boot signature (a longer sector's bytes past 512 are not
 ///   read), for every device block size and partition length, and the place
 ///   of every data cluster of every volume it accepts;
+/// - the `FSInfo` hints read and written on every 512-byte sector, a shorter
+///   one refused, for every cluster count and every pair of hints;
 /// - the FAT entry read and write at every offset of every sector of up to
 ///   8 bytes, one past the bytes on either side of the widest entry, so an
 ///   entry inside, across and past the sector's end;
+/// - a directory's chain by induction: the walk's start at every cluster of
+///   every volume is in the invariant or refused, and each step from any
+///   state in it, on every FAT entry value, stays in it and counts a cluster
+///   it moves to, never past the limit, so every chain ends, a cyclic one
+///   included;
+/// - the use of every 32-byte slot to the short-name and the emptiness scan;
 /// - the short-entry decode and its listed name on every 32-byte slot, and
 ///   the short-name match on every component of up to 13 bytes, one past
 ///   the longest spelled name (8, a dot, 3);
@@ -2093,10 +2103,11 @@ impl TailSet
 ///   tail, against every basis.
 ///
 /// What lies outside them is the code that drives the steps: the loop of
-/// [`LfnAccum::assemble_utf8`] over a name's units, the slot walks of the
-/// `fatfs` driver that feed the accumulator and the scans, and the bit set
-/// and search of [`TailSet`]. The fuzz target `fat`, the replay of the
-/// checked-in inputs and the unit tests check them.
+/// [`LfnAccum::assemble_utf8`] over a name's units, the walks of [`dir_walk`]
+/// that read a directory's sectors and feed their slots to the accumulator
+/// and the scans, and the bit set and search of [`TailSet`]. The fuzz targets
+/// `fat` and `fat-volume`, the replay of their checked-in inputs and the unit
+/// tests check them.
 #[cfg(kani)]
 mod proofs
 {
@@ -2104,6 +2115,7 @@ mod proofs
         ATTR_LFN, FatType, FreeRunScan, LfnAccum, MAX_SLOT_RUN, MIN_SECTOR_SIZE, RemoveRunScan,
         SlotRun, property,
     };
+    use crate::dir_walk::{ChainWalk, DirLayout};
 
     /// Either FAT width.
     fn any_fat_type() -> FatType
@@ -2205,6 +2217,73 @@ mod proofs
         let len: usize = kani::any();
         kani::assume(len <= sector.len());
         property::fat_entry_holds(&sector[..len], any_fat_type(), kani::any(), kani::any());
+    }
+
+    /// `FSInfo`: the hints of the first `len` bytes of any 512-byte sector,
+    /// `len` up to 512, are read, and any hints written, for any cluster
+    /// count, the bytes compared at any position, so at every one. The only
+    /// loops compare the signatures' few bytes, so an unwind bound of 5
+    /// covers them.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_fsinfo_sector_is_read_and_written_in_place()
+    {
+        let sector: [u8; MIN_SECTOR_SIZE] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MIN_SECTOR_SIZE);
+        property::fsinfo_holds(
+            &sector[..len],
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            Some(kani::any()),
+        );
+    }
+
+    /// Base of the chain walk: on any volume, from any first cluster. No
+    /// loop.
+    #[kani::proof]
+    fn every_directory_chain_starts_in_the_data_region()
+    {
+        let layout = DirLayout {
+            fat_type: any_fat_type(),
+            sectors_per_cluster: kani::any(),
+            bytes_per_sector: kani::any(),
+            data_start_sector: kani::any(),
+            total_clusters: kani::any(),
+            root_dir_start: kani::any(),
+            root_dir_sectors: kani::any(),
+        };
+        property::chain_start_holds(&layout, kani::any());
+    }
+
+    /// Step of the chain walk: from any state in the invariant, on any FAT
+    /// entry value, which judges the value as a link too. No loop.
+    #[kani::proof]
+    fn each_fat_entry_steps_a_directory_chain()
+    {
+        let chain = ChainWalk {
+            fat_type: any_fat_type(),
+            total_clusters: kani::any(),
+            limit: kani::any(),
+            cluster: kani::any(),
+            clusters: kani::any(),
+        };
+        kani::assume(property::chain_invariant(&chain));
+        let value = kani::any();
+        property::next_link_holds(chain.fat_type, chain.total_clusters, chain.cluster, value);
+        property::chain_step_holds(&chain, value);
+    }
+
+    /// The use of a slot to the scans that read no more of it: any 32-byte
+    /// slot. The longest loops walk the 11 bytes of a short name, so an
+    /// unwind bound of 12 covers them.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn every_directory_slot_is_a_name_an_entry_or_free()
+    {
+        let raw: [u8; 32] = kani::any();
+        property::short_slot_holds(&raw);
     }
 
     /// Short entries: every 32-byte slot is skipped or decoded, and listed
@@ -3987,11 +4066,13 @@ mod tests
         assert_eq!(dir_chain_limit(100, 0, 512), 0);
     }
 
-    /// Every checked-in input of fuzz/fat/ of the `kinds` given (`seeds`,
-    /// `regressions`).
-    fn fuzz_inputs(kinds: &[&str]) -> Vec<Vec<u8>>
+    /// Every checked-in input of the fuzz target `target`, under
+    /// fuzz/<target>/, of the `kinds` given (`seeds`, `regressions`).
+    fn fuzz_inputs(target: &str, kinds: &[&str]) -> Vec<Vec<u8>>
     {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/fat");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fuzz")
+            .join(target);
         let mut inputs = Vec::new();
         for kind in kinds
         {
@@ -4014,11 +4095,26 @@ mod tests
     #[test]
     fn every_checked_in_fuzz_input_holds_the_parser_contract()
     {
-        let inputs = fuzz_inputs(&["seeds", "regressions"]);
+        let inputs = fuzz_inputs("fat", &["seeds", "regressions"]);
         assert!(!inputs.is_empty(), "no checked-in input under fuzz/fat");
         for input in &inputs
         {
             property::fat_holds(input);
+        }
+    }
+
+    // Defect caught: as above, for a directory walk and fuzz/fat-volume/.
+    #[test]
+    fn every_checked_in_volume_holds_the_walk_contract()
+    {
+        let inputs = fuzz_inputs("fat-volume", &["seeds", "regressions"]);
+        assert!(
+            !inputs.is_empty(),
+            "no checked-in input under fuzz/fat-volume"
+        );
+        for input in &inputs
+        {
+            property::volume_holds(input);
         }
     }
 
@@ -4028,7 +4124,12 @@ mod tests
     #[test]
     fn the_seeds_reach_both_fat_types_and_a_valid_long_name()
     {
-        let seeds = fuzz_inputs(&["seeds"]);
+        let seeds = fuzz_inputs("fat", &["seeds"]);
+        assert!(
+            seeds.iter().any(|seed| fsinfo::parse_fsinfo(seed, 70_000)
+                .is_ok_and(|i| i.free_clusters.is_some() && i.next_free.is_some())),
+            "no seed is an `FSInfo` sector"
+        );
         let accepted = |fat32: bool, size: u32| {
             seeds.iter().any(|seed| {
                 parse_bpb_geometry(seed, size, u64::MAX)

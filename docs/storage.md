@@ -47,7 +47,7 @@ Five system-scope invariants govern the stack:
   included. The whole-disk caps move from vfsd to the block layer (design intent; not yet
   implemented, [#1957](https://github.com/kottlerg/seraph/issues/1957)). Out-of-bounds LBAs are
   rejected by the block driver on every request. See
-  [`services/drivers/virtio/blk/README.md`](../services/drivers/virtio/blk/README.md).
+  [`shared/blk-server/README.md`](../shared/blk-server/README.md).
 - **vfsd never parses a filesystem.** It reads no on-disk structure of any filesystem, neither to
   choose a driver nor to learn a volume's state, so every filesystem decoder runs in a process
   that restarts, except the root filesystem's ([supervision.md](supervision.md) § Core Set and
@@ -112,7 +112,7 @@ whose SEND is a `block` class SEND, which init requests for
 vfsd and svcmgr publishes seed-only as `devmgr.class.block`. The block driver
 enforces the LBA bound on every read and write against the caller's
 badge. See
-[`services/drivers/virtio/blk/README.md`](../services/drivers/virtio/blk/README.md).
+[`shared/blk-server/README.md`](../shared/blk-server/README.md).
 
 ### The chain with the block layer
 
@@ -147,13 +147,14 @@ From there the chain is the one above. Three rules hold on it:
 
 ## Block Layer
 
-Design intent; not yet implemented: the service, the stackable contract and the read-only grant
+Design intent; not yet implemented: the service and the registration of stacked services
 ([#1957](https://github.com/kottlerg/seraph/issues/1957)), RAM and loop devices
 ([#1960](https://github.com/kottlerg/seraph/issues/1960)), a stacked test service
 ([#1965](https://github.com/kottlerg/seraph/issues/1965)) and the health query
 ([#1976](https://github.com/kottlerg/seraph/issues/1976)). As built, vfsd holds the whole-disk
 capabilities, parses the partition tables and registers each partition itself, and every block
-server is a `virtio-blk` instance.
+server is a `virtio-blk` instance. The contract (§ The Block Contract) and the crate every server of
+it uses are built.
 
 The block-layer service registers the system's block devices, holds their whole-disk
 capabilities, parses their partition tables, and has the block server of each partition mint the
@@ -194,7 +195,8 @@ capability its holder uses.
 
 Every process that serves the block contract is a block server: a device driver devmgr binds, a
 stacked service, a RAM device or a loop device. All of them serve the same contract (§ The Block
-Contract) through one shared, host-tested crate that holds the grants, regions, bounds and
+Contract) through one shared, host-tested crate,
+[`shared/blk-server`](../shared/blk-server/README.md), that holds the grants, regions, bounds and
 outcome-to-reply map, so a holder cannot tell from the contract what serves it. vfsd starts every
 block server devmgr does not bind, keeps its endpoint, and registers it with the block layer.
 
@@ -237,15 +239,16 @@ contributes:
   size, CRC32 or `MyLBA` does not hold; when the disk's block size is not a power of two from 512
   to 4096 bytes, or the entry size not `128 * 2^n` bytes within one block; when the entry array
   neither starts at LBA 2 or later and ends by `first_usable_lba` nor starts after
-  `last_usable_lba` and ends by the header's own LBA; when a read of it fails; when the array's
-  CRC32 does not hold over exactly the header's entry count; and when the array holds more used
-  entries than `MAX_PARTITIONS` (256).
+  `last_usable_lba` and ends by the header's own LBA; when the header's own LBA lies in
+  `first_usable_lba..=last_usable_lba`; when a read of it fails; when the array's CRC32 does not
+  hold over exactly the header's entry count; and when the array holds more used entries than
+  `MAX_PARTITIONS` (256).
 - **An entry whose range is inverted or overflows is no partition.** The copy's other entries
   stand.
-- **Partitions lie inside the usable range and are disjoint** (design intent; not yet
-  implemented, [#1959](https://github.com/kottlerg/seraph/issues/1959)). A copy is refused when a
-  used entry leaves `first_usable_lba..=last_usable_lba`, or when two used entries share a block.
-  As built, no check compares an entry with the usable range or with another entry.
+- **Partitions lie inside the usable range and are disjoint.** A copy is refused when a used entry
+  leaves `first_usable_lba..=last_usable_lba`, or when two used entries share a block, since each
+  partition is granted to a holder of its own. The range is the same header's claim, so a partition
+  can cover the disk's other copy ([threat-model.md](threat-model.md) § Disk Images).
 - **The backup stands in for a refused primary.** The primary is read first, and, only when it is
   refused or cannot be read, the backup at the disk's last LBA, as UEFI 2.10 § 5.3.2 directs.
   Neither copy is ever written.
@@ -529,22 +532,24 @@ block driver serves one disk. The driver of a controller that serves several dis
 fact (design intent; not yet implemented,
 [#1957](https://github.com/kottlerg/seraph/issues/1957), and the drivers named below): a
 **sub-location**, written after the address and a `/`, that names the disk among those one driver
-serves.
+serves. The block contract carries it already: `BLK_GET_DISK` answers a disk's sub-location
+([`shared/blk-server/README.md`](../shared/blk-server/README.md) § Label 13), and
+`ipc::blk_location` reads and writes its text.
 
 | Controller | Sub-location | Names | Driver |
 |---|---|---|---|
 | NVMe | `ns:<namespace ID>` | The namespace | [#1974](https://github.com/kottlerg/seraph/issues/1974) |
 | SCSI | `scsi:<target>:<LUN>` | The logical unit of a target | [#1973](https://github.com/kottlerg/seraph/issues/1973) |
 | AHCI | `ahci:<port>` | The port | [#1975](https://github.com/kottlerg/seraph/issues/1975) |
-| USB | `usb:<port path>:<LUN>` | The ports from the root hub to the device, and its logical unit | [#1987](https://github.com/kottlerg/seraph/issues/1987) |
+| USB | `usb:<port>.<port>...:<LUN>` | The ports from the root hub to the device, and its logical unit | [#1987](https://github.com/kottlerg/seraph/issues/1987) |
 
 - A disk whose driver serves one disk has no sub-location, and a line that writes one for it
   names no disk.
 - A sub-location is compared whole, with its kind, so a line written for one kind of controller
   never names a disk of another kind placed at the same address.
 - Every line that names a disk takes the sub-location. `boot` takes none: it is one disk already.
-- A driver that serves several disks registers each as a disk of its own, with its own whole-disk
-  capability.
+- A driver that serves several disks offers each as a disk of its own, with its own whole-disk
+  capability and its sub-location, through `BLK_GET_DISK`.
 - The boot disk stays the one disk, among those beneath the controller the bootloader reported,
   that carries the boot ESP's descriptor
   ([#1978](https://github.com/kottlerg/seraph/issues/1978)).
@@ -679,8 +684,9 @@ Every fs driver is a namespace server that vfsd starts, and serves one storage u
 
 - **It serves the namespace protocol and the `FS_*` labels**
   ([services/fs/docs/fs-driver-protocol.md](../services/fs/docs/fs-driver-protocol.md)), lends a
-  read's bytes as a copy, and exits when its block device is taken from it (§ Failure and
-  Revocation Invariants).
+  read's bytes as a copy, makes what a request wrote durable before it reports success, on a device
+  that serves the flush, and exits when its block device is taken from it (§ Failure and Revocation
+  Invariants).
 - **It declares what it mounts, and takes its members one at a time** (§ Driver selection and
   attach; design intent, not yet implemented,
   [#884](https://github.com/kottlerg/seraph/issues/884),
@@ -689,13 +695,10 @@ Every fs driver is a namespace server that vfsd starts, and serves one storage u
   capabilities it holds, and it reaches no device and no other unit.
 - **A driver that can serve the root follows the four rules of a fatal service** for its decoders,
   waits, per-client resources and replies, since its death is system death
-  ([supervision.md](supervision.md) § Fatal Services; design intent, not yet implemented,
-  [#1963](https://github.com/kottlerg/seraph/issues/1963), which states how each rule applies and
-  the review that can drop the proof requirement for these drivers' decoders). fatfs is such a
-  driver. As built, a property, a fuzz target and proofs cover its decoders of the BPB, the FAT
-  entries and the short and long names, and its removal and free-run scans
-  ([threat-model.md](threat-model.md) § Disk Images). Its other decoders of a volume's bytes have
-  none yet; [#2882](https://github.com/kottlerg/seraph/issues/2882) lists them.
+  ([supervision.md](supervision.md) § Filesystem Drivers That Can Serve the Root, which states how
+  each rule applies and the review that can drop the proof requirement for these drivers'
+  decoders). fatfs is the one such driver today. [threat-model.md](threat-model.md) § Disk Images
+  lists the code that meets each rule and the rules fatfs does not meet yet.
 
 Every filesystem that the system writes also owes the following. They are design intent, and no
 filesystem meets all of them yet; the Issues that build a filesystem's driver carry them for it,
@@ -705,8 +708,8 @@ those of exFAT ([#1971](https://github.com/kottlerg/seraph/issues/1971)), ext4
 
 - a consistency checker ([#1961](https://github.com/kottlerg/seraph/issues/1961)), or a scrub where
   the format checksums every block ([#2006](https://github.com/kottlerg/seraph/issues/2006));
-- a property, a fuzz target and proofs on every decoder of on-disk bytes (for FAT,
-  [#2882](https://github.com/kottlerg/seraph/issues/2882));
+- a property, a fuzz target and proofs on every decoder of on-disk bytes, as FAT has
+  ([threat-model.md](threat-model.md) § Disk Images);
 - a documented account of what a crash at each point of a write leaves, as FAT has ([Crash
   Safety](../services/fs/fat/docs/crash-safety.md));
 - a test that what one boot wrote survives into the next
@@ -719,8 +722,8 @@ those of exFAT ([#1971](https://github.com/kottlerg/seraph/issues/1971)), ext4
 ## The Block Contract
 
 The contract between a block server and the holders of its capabilities, the fs drivers and the
-swap service among them. As built, the block driver is the only block server, and the contract
-has three elements:
+swap service among them. As built, the block driver is the only block server. The contract has five
+elements:
 
 - **Two tiers of cap.** Whole-disk `blk_labels::MOUNT_AUTHORITY`-badged on the
   driver's service endpoint (vfsd; § Composition Principle) versus
@@ -745,31 +748,26 @@ has three elements:
   partition for good). After a request the device loses, the driver resets the device before it
   replies and then fails every later transfer with `DeviceFault`; if the device does not acknowledge
   the reset, the driver exits without replying.
+- **Flush.** A completed write may still be in the disk's volatile cache. `BLK_FLUSH`, on a
+  partition or whole-disk cap, replies once every write the server had completed before it took the
+  request up is durable. It orders nothing else: a write still in flight may or may not be covered,
+  so a holder that needs an order waits for its writes, flushes, and only then sends the next ones.
+  It covers the whole disk, so one partition's flush also makes its neighbours' writes durable,
+  which costs time and discloses nothing. A write with `WRITE_FUA` is durable before its reply,
+  and says nothing of any other write. A disk that can promise neither refuses both, and the client
+  decides whether to serve on.
+- **Read-only grant.** `REGISTER_PARTITION` fixes what the grant may do for its life, and no
+  holder can widen it. No cap of a read-only grant writes a block or flushes the disk. vfsd
+  registers every partition read-write.
 
-The rest of the contract is design intent, not yet implemented
-([#1957](https://github.com/kottlerg/seraph/issues/1957)):
-
-- **Flush.** A flush, sent on a partition or whole-disk capability, replies once every write the
-  server had completed when it received the flush is durable. It orders nothing else: a write
-  still in flight then may or may not be covered, so a holder that needs an order waits for its
-  writes, flushes, and only then sends the next ones. It covers the whole device, so one
-  partition's flush also makes its neighbours' writes durable, which costs time and discloses
-  nothing.
-- **Forced unit access.** A write that carries the forced-unit-access flag is durable when it
-  replies, and says nothing of any other write. A server refuses a write that carries a flag it
-  does not know.
-- **Read-only grants.** A partition capability is minted read-write or read-only, for its life.
-  The block server refuses every write and every flush on a read-only one, and no holder can
-  widen it.
-- **One contract for every server.** A stacked service, a RAM device and a loop device serve
-  every element as a device driver does (§ Block Layer).
-
-Until the contract has a flush, a completed write is as durable as the device makes it, and no fs
-driver can promise more.
+A stacked service, a RAM device and a loop device serve every element as a device driver does
+(§ Block Layer; design intent, not yet implemented,
+[#1957](https://github.com/kottlerg/seraph/issues/1957),
+[#1960](https://github.com/kottlerg/seraph/issues/1960)).
 
 Authoritative wire shapes for `REGISTER_PARTITION`, `BLK_GET_GEOMETRY`,
-and the region and grant labels 6 to 11 live in
-[`services/drivers/virtio/blk/README.md`](../services/drivers/virtio/blk/README.md).
+the region and grant labels 6 to 11, `BLK_FLUSH` and `BLK_GET_DISK` live in
+[`shared/blk-server/README.md`](../shared/blk-server/README.md).
 The fs-driver side — `FS_MOUNT`, `FS_UNMOUNT`, `FS_SESSION`, `FS_OPEN`,
 `FS_READ`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, `FS_WRITE`,
 `FS_WRITE_MEMORY`, `FS_TRUNCATE`, `FS_CLOSE`, and the directory-mutation

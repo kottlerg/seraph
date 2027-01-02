@@ -3,7 +3,7 @@
 
 // shared/ipc/src/blk_errors.rs
 
-//! Error replies from block device drivers.
+//! Error replies of the block contract (`shared/blk-server/README.md`).
 
 /// Request handled.
 pub const SUCCESS: u64 = 0;
@@ -19,9 +19,9 @@ pub const DEVICE_STATUS_UNSUPP: u64 = 2;
 /// Memory cap it registered), or, for `BLK_RETIRE_PARTITION`, a grant already
 /// retired.
 pub const OUT_OF_BOUNDS: u64 = 3;
-/// Partition registration rejected: a range that is empty or past the
-/// device's end, or no identity, table entry, endpoint, capability or place
-/// among the driver's `MAX_GRANTS` left for it.
+/// Partition registration rejected: a range that is empty or past the disk's end, an access the
+/// label does not define, or no identity, table entry, endpoint, capability or place among the
+/// driver's `MAX_GRANTS` left for it.
 pub const REGISTER_REJECTED: u64 = 4;
 /// Memory cap rejected: a `BLK_REGISTER_REGION` cap missing the rights its
 /// access needs, empty, or absent, or an access outside the two the label
@@ -63,3 +63,12 @@ pub const REGION_LIMIT: u64 = 8;
 /// Devices). The answer to a transfer on it, which then moved nothing, and to a
 /// `BLK_REGION_STATE`. It is no sign that the driver failed.
 pub const REGION_PENDING: u64 = 9;
+/// The request writes, or flushes, through a partition grant that is read-only. It
+/// reached no block.
+pub const READ_ONLY: u64 = 10;
+/// The server's storage cannot say when a write is durable: a flush, which then
+/// promises nothing, or a write with `blk_labels::WRITE_FUA`, which wrote nothing.
+/// The client's other requests are served.
+pub const NO_FLUSH: u64 = 11;
+/// A write carries a flag the server does not know. It wrote nothing.
+pub const UNKNOWN_FLAG: u64 = 12;

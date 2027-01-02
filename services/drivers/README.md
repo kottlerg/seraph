@@ -204,7 +204,7 @@ The full driver lifecycle is specified in
 | Crate | Type | Purpose |
 |---|---|---|
 | [`virtio/core/`](virtio/core/README.md) | Library | Shared VirtIO transport primitives: device initialisation, virtqueue setup, descriptor chain management |
-| [`virtio/blk/`](virtio/blk/README.md) | Binary + library | VirtIO block device driver — serves partition registration (`REGISTER_PARTITION`) and block transfers through the DMA regions clients register (`BLK_REGISTER_REGION`, `BLK_REGION_STATE`, `BLK_READ_REGION`, `BLK_WRITE_REGION`) |
+| [`virtio/blk/`](virtio/blk/README.md) | Binary + library | VirtIO block device driver — serves the block contract ([`shared/blk-server`](../../shared/blk-server/README.md)): partition registration (`REGISTER_PARTITION`), block transfers through the DMA regions clients register (`BLK_REGISTER_REGION`, `BLK_REGION_STATE`, `BLK_READ_REGION`, `BLK_WRITE_REGION`), and the flush (`BLK_FLUSH`) |
 | [`virtio/input/`](virtio/input/README.md) | Binary + library | VirtIO input (keyboard) device driver — decodes `EV_KEY` events into keysyms; answers `INPUT_READ_EVENTS` behind devmgr's `QUERY_DEVICE` on the `input` class |
 | [`virtio/console/`](virtio/console/README.md) | Binary + library | VirtIO console device driver — the debug port; serves the serial protocol behind devmgr's `QUERY_DEVICE` on the `debug-port` class |
 | [`virtio/rng/`](virtio/rng/README.md) | Binary + library | VirtIO entropy device driver — serves `hwrng_protocol::READ` behind devmgr's `QUERY_DEVICE` on the `hwrng` class; holds no kernel authority |

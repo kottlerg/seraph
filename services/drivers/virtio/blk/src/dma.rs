@@ -14,10 +14,10 @@
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
+use blk_server::{JobQueue, MapRefusal, Mapping, Region, RegionAccess, RegionId, Withdrawal, Work};
 use cap_reaper::{End, Reap};
 use ipc::{IpcMessage, blk_errors, devmgr_dma_errors};
 use syscall_abi::SyscallError;
-use virtio_blk::{JobQueue, MapRefusal, Mapping, Region, RegionAccess, RegionId, Withdrawal, Work};
 
 use crate::{Ending, Reaper, RegionCaps};
 
@@ -83,7 +83,7 @@ impl Dma
     /// End the region `id` named, which has left the table: have a mapped one
     /// unmapped, and end one that was never mapped at once. One devmgr is being
     /// asked to map now is ended when the thread reports it
-    /// ([`virtio_blk::Report::Ended`]).
+    /// ([`blk_server::Report::Ended`]).
     pub fn end_region(&self, id: RegionId, region: &Region, kept: RegionCaps)
     {
         match region.mapping

@@ -2091,7 +2091,7 @@ kills QEMU, as for the `wedge` case. See
 vfsd gives the root and `/esp` to the boot disk alone, and a role on another disk only to the
 partition the signed storage statement names ([storage.md](storage.md) § GPT Role-GUID Discovery);
 no boot set without a second disk shows either. `cargo xtask test storage-roles [--arch]` (both
-arches) boots the default boot set five times with a second disk, each to the terminal's
+arches) boots the default boot set six times with a second disk, each to the terminal's
 `terminal: READY for injection` line, the start of the terminal's session and swapd's
 `swap partition:` line, and reads vfsd's lines: the boot disk it found must be at the location of
 the boot controller it was told of, and each of the root, `/esp`, `/data/owners` and swap must be on
@@ -2107,12 +2107,17 @@ the disk the boot says:
    partition. With no mount at `/data/owners`, sessiond opens the recovery console in place of
    the terminal's console profile and logs it, and no session of the console profile starts
    ([session-supervision.md](session-supervision.md) § Session end).
-3. Repack the single image, and boot with a foreign disk on the second slot whose ESP, root, data
+3. Boot the same images with, at the slot the statement names, a copy of `disk-data.img` whose
+   partition table, in both copies, ends the data partition in the first block of the swap
+   partition: vfsd refuses the table, logging the disk's location and the two partition numbers, so
+   `/data/owners` and swap are not taken, and swapd's line and the terminal's session are as in
+   boot 2.
+4. Repack the single image, and boot with a foreign disk on the second slot whose ESP, root, data
    and swap partitions carry priority `0xFFFF`, above the boot disk's, under GUIDs of their own:
    every role is on the boot disk.
-4. The same with the foreign disk at the boot disk's priority, where the every-disk search made
+5. The same with the foreign disk at the boot disk's priority, where the every-disk search made
    the root lookup a fatal tie: every role is on the boot disk.
-5. Boot with a copy of `disk.img` on the second slot, which carries the boot ESP too: the boot
+6. Boot with a copy of `disk.img` on the second slot, which carries the boot ESP too: the boot
    disk is the one at the boot controller, and every role is on it.
 
 A `no boot disk:` line, a role on another disk than the boot says or taken where the boot says none
@@ -2363,7 +2368,7 @@ order ([xtask/README.md § Cells](../xtask/README.md#cells)): the `terminal` cas
 two boots, the `rollback` case's three boots, the `enrolment` case's twenty-three boots, the
 `secureboot` case's five boots, the `wedge` case's boots (two on x86_64, four on riscv64), on x86_64
 the `machine-check` case's boot and the `vmgenid` case's save/restore boot pair, the `storage-roles`
-case's five boots, the `blk-stall` case's boot, the `launch-stall` case's boot, and the `shutdown`
+case's six boots, the `blk-stall` case's boot, the `launch-stall` case's boot, and the `shutdown`
 case's boots, twelve on x86_64 (the reboot, the power button, the failed wake, the seven core deaths
 and the two memmgr wedges) and eleven on riscv64. The `ktest` cell's cases are the `kaslr` case's
 three boots, the `pstore` case's three, the `varstore` case's, five on x86_64 and one on riscv64,
@@ -3031,8 +3036,8 @@ the cells of every surface a non-inert line of its own diff is on.
 | Surface | Files, directories, and items | Cells it owes |
 |---|---|---|
 | Shared: devmgr, the VirtIO core, the IRQ delivery path, and the devmgr protocol | `services/devmgr/` and the firmware-table formats it decodes with (`shared/firmware-tables/`), `services/drivers/virtio/core/`, `services/drivers/power/`, `core/kernel/src/irq.rs`, `core/kernel/src/arch/x86_64/ioapic.rs`, `core/kernel/src/arch/riscv64/aia.rs`, `core/kernel/src/arch/riscv64/aia_encoding.rs`, `core/kernel/src/arch/x86_64/msi.rs`, and `core/kernel/src/arch/x86_64/remap.rs`; the IRQ syscalls (`sys_irq_register`, `sys_irq_ack`, `sys_irq_msg_alloc`, `sys_irq_route`, and `sys_irq_remap`) and the kernel's Interrupt object (`InterruptObject`); the device-interrupt routing and entry (`route_device_irq`, `unroute_device_irq`, `irq_line_count`, `dispatch_device_irq`, the message-signaled targets' slots (`alloc_message_target`, `free_message_target`, and the slot entry a delivery reads, `slot_entry`), and, on x86_64, `irq_dispatch`, `common_irq_trampoline`, `device_irq_stubs`, `ioapics_into`, `select_ioapics`, and the allocation of the per-CPU device-vector rows the routes and targets take (`init_vector_storage`)); the interrupt-remapping switch and the entries it needs (`set_remap`, `remap_entry`, and `remap_handles`); the interrupt controller's acknowledge, mask, and unmask (by definition alone: `acknowledge`, `mask`, and `unmask` in `core/kernel/src/arch/*/interrupts.rs`); the riscv64 external-interrupt dispatch and claim (`dispatch_external`), the allocation of the IMSIC identity rows the routes and targets take (`init_eid_storage`), and the interrupt id range `SYS_IRQ_REGISTER` admits (`MIN_IRQ_ID` and `MAX_IRQ_ID`); and the devmgr protocol modules, as files (`shared/ipc/src/devmgr_labels.rs`, `shared/ipc/src/devmgr_errors.rs`, `shared/ipc/src/devmgr_dma_labels.rs`, `shared/ipc/src/devmgr_dma_errors.rs`, `shared/ipc/src/driver_power_labels.rs`, and `shared/ipc/src/device_info_kind.rs`); and the launchers' IOMMU attachment and the irqchip it decides (`Iommu`, `virtio_property`, `RISCV_IOMMU_DEVICE`, `X86_IOMMU_DEVICE`, `X86_IOMMU_DEVICE_DMA_ONLY`, `InterruptRemapping`, `X86Irqchip`, `X86_MACHINE_SPLIT_IRQCHIP`, and `X86_MACHINE_KVM_IRQCHIP`) | every device cell |
-| Storage-wide: vfsd, the storage protocol, and xtask's disk tooling | `services/vfsd/` (its GPT crate, `services/vfsd/gpt/`, included), the crate of its rule for a held disk, `shared/held-disk/`, the storage statement's crate `shared/storage-statement/`, `xtask/src/disk.rs`, its GPT writer `xtask/src/gpt.rs`, its FAT writer `xtask/src/fat.rs`, and `xtask/src/commands/mkdisk.rs`; the protocol modules between vfsd, the filesystem drivers, and the block drivers, as files (`shared/ipc/src/vfsd_labels.rs`, `shared/ipc/src/vfsd_errors.rs`, `shared/ipc/src/fs_labels.rs`, `shared/ipc/src/fs_errors.rs`, `shared/ipc/src/blk_labels.rs`, `shared/ipc/src/blk_errors.rs`, and `shared/ipc/src/blk_region.rs`); and the launchers' disk devices and options (`blk_device`, `drive_arg`, `disk_cache`, `DISK_CACHE_NO_FLUSH`, `check_block_size`, `SecondDisk`, `disk_block_size`, `second_disk` and the `second_disk_*` options, `second_src`, `second_dst`, `second_line`, `DiskLine`, `SecondSlot`, `FIRST_DISK_SLOT`, `SECOND_DISK_SLOT`, `SHARED_LINE_FIRST_DISK_SLOT`, `MOVED_DISK_SLOT`, `first_disk_slot`, `SECOND_DISK_LOCATION`, `BlockSize`, and `split_data`) | every storage cell |
-| virtio-blk | `services/drivers/virtio/blk/` | every storage cell, and no-iommu |
+| Storage-wide: vfsd, the storage protocol, and xtask's disk tooling | `services/vfsd/` (its GPT crate, `services/vfsd/gpt/`, included), the crate of its rule for a held disk, `shared/held-disk/`, the storage statement's crate `shared/storage-statement/`, `xtask/src/disk.rs`, its GPT writer `xtask/src/gpt.rs`, its FAT writer `xtask/src/fat.rs`, and `xtask/src/commands/mkdisk.rs`; the protocol modules between vfsd, the filesystem drivers, and the block drivers, as files (`shared/ipc/src/vfsd_labels.rs`, `shared/ipc/src/vfsd_errors.rs`, `shared/ipc/src/fs_labels.rs`, `shared/ipc/src/fs_errors.rs`, `shared/ipc/src/blk_labels.rs`, `shared/ipc/src/blk_errors.rs`, `shared/ipc/src/blk_location.rs`, and `shared/ipc/src/blk_region.rs`); and the launchers' disk devices and options (`blk_device`, `drive_arg`, `disk_cache`, `DISK_CACHE_NO_FLUSH`, `check_block_size`, `SecondDisk`, `disk_block_size`, `second_disk` and the `second_disk_*` options, `second_src`, `second_dst`, `second_line`, `DiskLine`, `SecondSlot`, `FIRST_DISK_SLOT`, `SECOND_DISK_SLOT`, `SHARED_LINE_FIRST_DISK_SLOT`, `MOVED_DISK_SLOT`, `first_disk_slot`, `SECOND_DISK_LOCATION`, `BlockSize`, and `split_data`) | every storage cell |
+| virtio-blk, and the server side of the block contract | `services/drivers/virtio/blk/` and the crate of the grants, regions and transfers it serves, `shared/blk-server/` | every storage cell, and no-iommu |
 | fatfs | `services/fs/fat/` and `services/fs/session/` | 4kn |
 | virtio-input | `services/drivers/virtio/input/` | no-iommu |
 | virtio-rng and the `hwrng` class | `services/drivers/virtio/rng/`, its class protocol crate (`shared/hwrng-protocol/`), and svctest's hwrng checks, which drive it (by definition alone: `hwrng_read_phase`, `hwrng_restart_phase`, `hwrng_read`, `hwrng_denied`, and `hwrng_refusals`) | no-iommu |
@@ -3072,7 +3077,7 @@ git diff --stat "$B" <head> -- services/devmgr/ shared/firmware-tables/ \
     core/kernel/src/arch/x86_64/msi.rs core/kernel/src/arch/x86_64/remap.rs services/vfsd/ \
     shared/held-disk/ shared/storage-statement/ xtask/src/disk.rs xtask/src/gpt.rs \
     xtask/src/fat.rs xtask/src/commands/mkdisk.rs \
-    services/drivers/virtio/blk/ services/fs/fat/ services/fs/session/ \
+    services/drivers/virtio/blk/ shared/blk-server/ services/fs/fat/ services/fs/session/ \
     services/drivers/virtio/input/ services/drivers/virtio/rng/ shared/hwrng-protocol/ \
     services/drivers/test-dma/ services/drivers/framebuffer/ \
     services/drivers/virtio/console/ services/fixtures/debug-echo/ \
@@ -3085,7 +3090,7 @@ git diff --stat "$B" <head> -- services/devmgr/ shared/firmware-tables/ \
     core/kernel/src/arch/x86_64/shadow_stack.rs xtask/src/commands/test/cet.rs \
     xtask/src/qemu_gdb.rs shared/ipc/src/devmgr_labels.rs shared/ipc/src/devmgr_errors.rs \
     shared/ipc/src/devmgr_dma_labels.rs shared/ipc/src/devmgr_dma_errors.rs \
-    shared/ipc/src/blk_region.rs \
+    shared/ipc/src/blk_region.rs shared/ipc/src/blk_location.rs \
     shared/ipc/src/device_info_kind.rs shared/ipc/src/vfsd_labels.rs shared/ipc/src/vfsd_errors.rs \
     shared/ipc/src/fs_labels.rs shared/ipc/src/fs_errors.rs shared/ipc/src/blk_labels.rs \
     shared/ipc/src/blk_errors.rs shared/ipc/src/test_dma_labels.rs services/drivers/tpm/ \
@@ -3554,10 +3559,11 @@ per edge and compare tracing) and, where the host target supports it, AddressSan
   parser breaks its contract on the input, and asserts that contract, not only that the parser
   returns:
   for the GPT parser (`services/vfsd/gpt`), that an accepted header's CRC32 and `MyLBA` match
-  and its entry array lies outside the usable range, that the partition walk reads exactly the
-  array's blocks inside the disk and judges the array's CRC32 rightly, that a disk's partitions
-  come from the primary GPT or, when it fails, the backup, and that each decoded entry re-encodes
-  to its own bytes.
+  and the header and its entry array lie outside the usable range, that the partition walk reads
+  exactly the array's blocks inside the disk and judges the array's CRC32 rightly, that an accepted
+  array's partitions lie inside the usable range and share no block, that a disk's partitions come
+  from the primary GPT or, when it fails, the backup, and that each decoded entry re-encodes to its
+  own bytes.
 - Its checked-in inputs, under `<crate>/fuzz/<target>/`: `seeds/`, inputs that reach the parser's
   paths, and `regressions/`, each failing input a fuzz run found, minimized, added by the PR that
   fixes it. A `#[cfg(test)]` test of the crate runs the property on every one, so

@@ -7,9 +7,17 @@
 //! just past FAT12's cluster count, formatted at run time and held sparsely,
 //! served over the `BLK_GET_GEOMETRY` request and the registered-region
 //! labels fatfs issues (`BLK_REGISTER_REGION`, `BLK_READ_REGION`,
-//! `BLK_WRITE_REGION`, `BLK_UNREGISTER_REGION`, `BLK_REGION_STATE`; [`Regions`]),
+//! `BLK_WRITE_REGION`, `BLK_UNREGISTER_REGION`, `BLK_REGION_STATE`; [`Regions`])
+//! and the flush,
 //! through the gate of virtio-blk's table, with block faults armed by sector
 //! and attempt, or every request failed at once ([`RamDisk::fail_all`]).
+//!
+//! The device has a write cache, as a disk that offers a flush does: a write
+//! stays in it until a `BLK_FLUSH` or a write with `WRITE_FUA`, whose own flush
+//! empties it too. [`RamDisk::cached`] names the sectors a loss of power would
+//! put in doubt. A device that offers no flush ([`RamDisk::offer_no_flush`])
+//! refuses both with `NO_FLUSH`.
+//!
 //! The device keeps a log of the reads and of the writes it served
 //! ([`RamDisk::take_reads`], [`RamDisk::take_writes`]). The volume fills
 //! the partition the device answers, [`TOTAL_SECTORS`] sectors, which is no
@@ -27,7 +35,7 @@
 //! revoked (services/fs/docs/fs-driver-protocol.md § Loss of the block
 //! device).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ipc::blk_labels::Op;
@@ -155,6 +163,17 @@ pub struct RamDisk
     /// Every read and write is answered `DEVICE_STATUS_IOERR` and moves no
     /// sector.
     failing: bool,
+    /// The sectors written since the last flush.
+    cached: BTreeSet<usize>,
+    /// The first sector of each write with `WRITE_FUA` sent while
+    /// [`RamDisk::cached`] held others, since the last
+    /// [`RamDisk::take_overtakers`].
+    overtakers: Vec<usize>,
+    /// The next flush, a `BLK_FLUSH` or a write's, fails.
+    fail_flush: bool,
+    /// The requests refused because the device offers no flush; `None` for one
+    /// that flushes.
+    flush_refusals: Option<u32>,
     /// What the device does with every `BLK_REGISTER_REGION`.
     registration: Registration,
     /// The reply to the write being served carries a capability
@@ -220,6 +239,10 @@ impl RamDisk
             sectors: BTreeMap::from([(0, Box::new(boot)), (FAT_LBA, Box::new(fat))]),
             rules: Vec::new(),
             failing: false,
+            cached: BTreeSet::new(),
+            overtakers: Vec::new(),
+            fail_flush: false,
+            flush_refusals: None,
             registration: Registration::Serve,
             cap_with_reply: false,
             reads: Vec::new(),
@@ -366,6 +389,81 @@ impl RamDisk
     pub fn serve_all(&mut self)
     {
         self.failing = false;
+    }
+
+    /// The sectors written since the last flush, which a loss of power puts in
+    /// doubt.
+    pub fn cached(&self) -> Vec<usize>
+    {
+        self.cached.iter().copied().collect()
+    }
+
+    /// The first sector of each durable write sent while other sectors were
+    /// still cached, since the last call: a loss of power between the two could
+    /// keep the later write and lose the earlier ones.
+    pub fn take_overtakers(&mut self) -> Vec<usize>
+    {
+        core::mem::take(&mut self.overtakers)
+    }
+
+    /// Fail the next flush, which then leaves what is cached cached.
+    pub fn fail_next_flush(&mut self)
+    {
+        self.fail_flush = true;
+    }
+
+    /// Be a device that offers no flush from now on.
+    pub fn offer_no_flush(&mut self)
+    {
+        self.flush_refusals = Some(0);
+    }
+
+    /// How many requests a device that offers no flush refused for it.
+    pub fn flush_refusals(&self) -> u32
+    {
+        self.flush_refusals.unwrap_or(0)
+    }
+
+    /// Whether the device flushes, a refusal counted when it does not.
+    fn flushes(&mut self) -> bool
+    {
+        if let Some(refused) = &mut self.flush_refusals
+        {
+            *refused = refused.saturating_add(1);
+            return false;
+        }
+        true
+    }
+
+    /// Empty the write cache: the reply label.
+    fn flush(&mut self) -> u64
+    {
+        if self.failing || core::mem::take(&mut self.fail_flush)
+        {
+            return blk_errors::DEVICE_STATUS_IOERR;
+        }
+        self.cached.clear();
+        blk_errors::SUCCESS
+    }
+
+    /// Take a write's flags `flags` before its sectors, the first of which is
+    /// `lba`: whether it is durable, or the label it is refused with.
+    fn write_flags(&mut self, flags: u64, lba: u64) -> Result<bool, u64>
+    {
+        match flags
+        {
+            0 => Ok(false),
+            blk_labels::WRITE_FUA if !self.flushes() => Err(blk_errors::NO_FLUSH),
+            blk_labels::WRITE_FUA =>
+            {
+                if !self.cached.is_empty()
+                {
+                    self.overtakers.extend(usize::try_from(lba));
+                }
+                Ok(true)
+            }
+            _ => Err(blk_errors::UNKNOWN_FLAG),
+        }
     }
 
     /// `(first sector, sectors)` of every read the device served since the
@@ -614,7 +712,8 @@ fn answer(ep: u64, disk: &SharedDisk, aspace: u64, va: u64, regions: &mut Region
 /// registered region's Memory cap, the only cap the table admits, and deletes
 /// one it registers no region of. It registers no partition and answers the
 /// whole volume on any partition cap, so it refuses the two partition labels as
-/// virtio-blk refuses a range it does not take and a grant it does not hold.
+/// virtio-blk refuses a range it does not take and a grant it does not hold, and
+/// it names no disk.
 fn admitted_reply(
     ep: u64,
     disk: &SharedDisk,
@@ -629,7 +728,21 @@ fn admitted_reply(
         Op::ReadRegion => region_transfer(disk, aspace, va, regions, request, Direction::Read),
         Op::WriteRegion =>
         {
+            let flags = lock(disk).write_flags(request.word(3), request.word(0));
+            let durable = match flags
+            {
+                Ok(durable) => durable,
+                Err(refusal) => return IpcMessage::new(refusal),
+            };
             let status = region_transfer(disk, aspace, va, regions, request, Direction::Write);
+            let status = if status == blk_errors::SUCCESS && durable
+            {
+                lock(disk).flush()
+            }
+            else
+            {
+                status
+            };
             if core::mem::take(&mut lock(disk).cap_with_reply)
             {
                 let surplus = syscall::cap_derive(ep, syscall::RIGHTS_EP_SEND)
@@ -674,8 +787,20 @@ fn admitted_reply(
         }
         Op::UnregisterRegion => regions.unregister(request.identity()),
         Op::RegionState => region_state(disk, regions, request.identity()),
+        Op::Flush =>
+        {
+            let mut disk = lock(disk);
+            if disk.flushes()
+            {
+                disk.flush()
+            }
+            else
+            {
+                blk_errors::NO_FLUSH
+            }
+        }
         Op::RegisterPartition => blk_errors::REGISTER_REJECTED,
-        Op::RetirePartition => blk_errors::OUT_OF_BOUNDS,
+        Op::RetirePartition | Op::GetDisk => blk_errors::OUT_OF_BOUNDS,
     };
     IpcMessage::new(status)
 }
@@ -860,6 +985,7 @@ fn transfer(
                 // of `count`, which `pages` holds, lies inside them;
                 // `sector` is a distinct heap buffer.
                 unsafe { core::ptr::copy_nonoverlapping(page, sector.as_mut_ptr(), SECTOR) };
+                disk.cached.insert(sector_lba);
             }
             Direction::Read =>
             {

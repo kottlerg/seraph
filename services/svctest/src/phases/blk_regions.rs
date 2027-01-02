@@ -4,7 +4,7 @@
 // services/svctest/src/phases/blk_regions.rs
 
 //! virtio-blk's registered DMA regions, against the driver of the first live
-//! block device (`services/drivers/virtio/blk/README.md` § Label 6 to § Label 11).
+//! block device (`shared/blk-server/README.md` § Label 6 to § Label 13).
 //!
 //! svctest holds that device's whole-disk cap through its `devmgr.class.block`
 //! seed and registers a scratch partition in the gap between the GPT's entry
@@ -21,6 +21,14 @@
 //! - a run past the region's end, an offset that is not a multiple of the
 //!   block size, and a read into a region the device only reads are refused
 //!   `INVALID_MEMORY_CAP`, and a run past the partition's end `OUT_OF_BOUNDS`;
+//! - a write with `WRITE_FUA` reads back, `BLK_FLUSH` is served, and a write with
+//!   an unknown flag is refused and writes nothing ([`durable_writes`]);
+//! - a grant registered read-only serves reads, and refuses a write, a durable
+//!   one and a flush, beside a read-write grant of the same blocks that serves
+//!   all three; once it is retired a flush on its cap is refused `OUT_OF_BOUNDS`
+//!   until the cap is revoked ([`read_only_grant`]);
+//! - `BLK_GET_DISK` names the driver's one disk and refuses a second, and the gate
+//!   refuses a `REGISTER_PARTITION` with no access word ([`disks_of_the_driver`]);
 //! - a region cap names its own region alone: each region's write takes that
 //!   region's contents to disk, and each region's read lands in that region;
 //! - a fifth region on the partition is refused `REGION_LIMIT`;
@@ -69,6 +77,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use ipc::blk_location::SubLocation;
 use ipc::blk_region::{self, Mapped, Seen, Withdrawal};
 use ipc::{IpcMessage, blk_errors, blk_labels};
 use syscall_abi::{CAP_INFO_THREAD_UPCALL, THREAD_UPCALL_IN_CALL};
@@ -381,10 +390,27 @@ impl Region
     /// partition LBA `lba` and byte `offset` in the region: the reply label.
     fn transfer(&self, label: u64, lba: u64, count: u64, offset: u64, what: &str) -> u64
     {
+        if label == blk_labels::BLK_WRITE_REGION
+        {
+            return self.write(lba, count, offset, 0, what);
+        }
         let msg = IpcMessage::builder(label)
             .word(0, lba)
             .word(1, count)
             .word(2, offset)
+            .build();
+        call(self.cap, &msg, what).label
+    }
+
+    /// `BLK_WRITE_REGION` as [`Self::transfer`] sends it, with the flags word
+    /// `flags`: the reply label.
+    fn write(&self, lba: u64, count: u64, offset: u64, flags: u64, what: &str) -> u64
+    {
+        let msg = IpcMessage::builder(blk_labels::BLK_WRITE_REGION)
+            .word(0, lba)
+            .word(1, count)
+            .word(2, offset)
+            .word(3, flags)
             .build();
         call(self.cap, &msg, what).label
     }
@@ -530,6 +556,9 @@ fn blk_regions_phase(caps: &Caps)
     gate_refusals(partition, a.cap, scratch.grant);
     round_trip(&a, per_page);
     refusals(&a, per_page, blocks);
+    durable_writes(&a, partition, per_page);
+    read_only_grant(&a, disk, partition, per_page);
+    disks_of_the_driver(disk, partition);
     let (b, read_only) = own_regions(&a, partition, per_page);
     region_limit(partition);
 
@@ -571,8 +600,15 @@ struct Scratch
     blocks: u64,
 }
 
-/// Register the scratch partition on the whole-disk cap `disk`.
+/// Register the scratch partition on the whole-disk cap `disk`, read-write.
 fn scratch_partition(disk: u64) -> Scratch
+{
+    scratch_partition_for(disk, blk_labels::PARTITION_READ_WRITE)
+}
+
+/// Register the scratch partition on the whole-disk cap `disk` with the access
+/// word `access`.
+fn scratch_partition_for(disk: u64, access: u64) -> Scratch
 {
     let (block, disk_blocks) = geometry(disk, "whole disk");
     assert!(
@@ -592,6 +628,7 @@ fn scratch_partition(disk: u64) -> Scratch
     let msg = IpcMessage::builder(blk_labels::REGISTER_PARTITION)
         .word(0, in_blocks(SCRATCH_BASE))
         .word(1, blocks)
+        .word(2, access)
         .build();
     let reply = call(disk, &msg, "REGISTER_PARTITION");
     let (cap, grant) = match (reply.label, reply.caps())
@@ -650,6 +687,7 @@ fn gate_refusals(partition: u64, region: u64, grant: u64)
     for label in [
         blk_labels::BLK_GET_GEOMETRY,
         blk_labels::BLK_REGISTER_REGION,
+        blk_labels::BLK_FLUSH,
     ]
     {
         on_partition.refuses_extra_words(label);
@@ -663,6 +701,8 @@ fn gate_refusals(partition: u64, region: u64, grant: u64)
         blk_labels::BLK_GET_GEOMETRY,
         blk_labels::BLK_REGISTER_REGION,
         blk_labels::BLK_RETIRE_PARTITION,
+        blk_labels::BLK_FLUSH,
+        blk_labels::BLK_GET_DISK,
     ]
     {
         on_region.refuses_wrong_kind(label);
@@ -684,6 +724,8 @@ fn gate_refusals(partition: u64, region: u64, grant: u64)
         blk_labels::BLK_WRITE_REGION,
         blk_labels::BLK_UNREGISTER_REGION,
         blk_labels::BLK_REGION_STATE,
+        blk_labels::BLK_FLUSH,
+        blk_labels::BLK_GET_DISK,
     ]
     {
         on_grant.refuses_wrong_kind(label);
@@ -878,6 +920,196 @@ fn refusals(a: &Region, per_page: u64, blocks: u64)
             "blk_regions: {what}"
         );
     }
+}
+
+/// `BLK_FLUSH` on `partition` is served, by a driver whose device offers the flush
+/// as every one QEMU makes does, and a write on `a` with `WRITE_FUA` reads back as
+/// one without; a flag the contract does not define is refused, and writes nothing.
+fn durable_writes(a: &Region, partition: u64, per_page: u64)
+{
+    let (kept, lost) = (pattern(0x47), pattern(0xB8));
+    a.put(0, &kept);
+    assert_eq!(
+        a.write(0, per_page, 0, blk_labels::WRITE_FUA, "a durable write"),
+        blk_errors::SUCCESS,
+        "blk_regions: a durable write"
+    );
+    a.put(0, &lost);
+    for flags in [1 << 1, 1 << 63, (1 << 1) | blk_labels::WRITE_FUA]
+    {
+        assert_eq!(
+            a.write(0, per_page, 0, flags, "a write with an unknown flag"),
+            blk_errors::UNKNOWN_FLAG,
+            "blk_regions: a write with the flags {flags:#x}"
+        );
+    }
+    let flush = IpcMessage::new(blk_labels::BLK_FLUSH);
+    assert_eq!(
+        call(partition, &flush, "a flush").label,
+        blk_errors::SUCCESS,
+        "blk_regions: BLK_FLUSH"
+    );
+    a.transfer_ok(
+        blk_labels::BLK_READ_REGION,
+        0,
+        per_page,
+        0,
+        "a read after a durable write",
+    );
+    assert!(
+        a.get(0, page()) == kept,
+        "blk_regions: what a durable write left, a refused write and a flush after it"
+    );
+}
+
+/// A grant registered read-only on `disk` serves a read, and refuses a write, a
+/// durable one and a flush, on its partition cap and on a region of it, and
+/// writes nothing: `a`, on the read-write grant `partition` of the same blocks,
+/// reads what it wrote before. The read-write grant serves on beside it. An access
+/// the contract does not define registers no grant.
+fn read_only_grant(a: &Region, disk: u64, partition: u64, per_page: u64)
+{
+    let want = pattern(0x5D);
+    a.put(0, &want);
+    a.transfer_ok(
+        blk_labels::BLK_WRITE_REGION,
+        0,
+        per_page,
+        0,
+        "the write under a read-only grant",
+    );
+
+    let scratch = scratch_partition_for(disk, blk_labels::PARTITION_READ_ONLY);
+    let region = Region::register(
+        scratch.cap,
+        blk_labels::REGION_DEVICE_READS_WRITES,
+        "a read-only grant's region",
+    )
+    .unwrap_or_else(|label| panic!("blk_regions: a read-only grant's region ({label:#x})"));
+    region.transfer_ok(
+        blk_labels::BLK_READ_REGION,
+        0,
+        per_page,
+        0,
+        "a read on a read-only grant",
+    );
+    assert!(
+        region.get(0, page()) == want,
+        "blk_regions: a read on a read-only grant"
+    );
+    region.put(0, &pattern(0xA2));
+    for flags in [0, blk_labels::WRITE_FUA]
+    {
+        assert_eq!(
+            region.write(0, per_page, 0, flags, "a write on a read-only grant"),
+            blk_errors::READ_ONLY,
+            "blk_regions: a write with the flags {flags:#x} on a read-only grant"
+        );
+    }
+    let flush = IpcMessage::new(blk_labels::BLK_FLUSH);
+    for (cap, status) in [
+        (scratch.cap, blk_errors::READ_ONLY),
+        (partition, blk_errors::SUCCESS),
+    ]
+    {
+        assert_eq!(
+            call(cap, &flush, "a flush beside a read-only grant").label,
+            status,
+            "blk_regions: BLK_FLUSH on a read-only grant, then on a read-write one"
+        );
+    }
+    a.put(0, &vec![0u8; page()]);
+    a.transfer_ok(
+        blk_labels::BLK_READ_REGION,
+        0,
+        per_page,
+        0,
+        "a read beside a read-only grant",
+    );
+    assert!(
+        a.get(0, page()) == want,
+        "blk_regions: a read-only grant changed the blocks it covers"
+    );
+    region.unregister("a read-only grant's region");
+    end_scratch(&scratch, "the retire of a read-only grant");
+    flush_when_retired(scratch.cap);
+
+    for access in [0, 2, 4]
+    {
+        let msg = IpcMessage::builder(blk_labels::REGISTER_PARTITION)
+            .word(0, 0)
+            .word(1, 1)
+            .word(2, access)
+            .build();
+        let reply = call(disk, &msg, "an access that is none");
+        assert_eq!(
+            (reply.label, reply.caps().len()),
+            (blk_errors::REGISTER_REJECTED, 0),
+            "blk_regions: REGISTER_PARTITION with the access {access}"
+        );
+    }
+}
+
+/// A flush on `cap`, the partition cap of a grant just retired, is refused
+/// `OUT_OF_BOUNDS`, its badge naming no grant any more, until the driver's reaper
+/// revokes the cap.
+fn flush_when_retired(cap: u64)
+{
+    let flush = IpcMessage::new(blk_labels::BLK_FLUSH);
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let answered =
+        unsafe { ipc::ipc_call(cap, &flush, current_ipc_buf()) }.map(|reply| reply.label);
+    match answered
+    {
+        Ok(label) => assert_eq!(
+            label,
+            blk_errors::OUT_OF_BOUNDS,
+            "blk_regions: BLK_FLUSH on a retired grant"
+        ),
+        Err(e) => assert!(
+            gone(cap),
+            "blk_regions: BLK_FLUSH on a retired grant failed with its cap held ({e})"
+        ),
+    }
+    await_gone(&[cap], "a retired grant's partition cap");
+}
+
+/// virtio-blk serves one disk: `BLK_GET_DISK` on its whole-disk cap `disk` names
+/// it, at no sub-location and with no second capability, and refuses the next
+/// number; a partition cap, which carries no mount right, asks for none. Its gate
+/// refuses a `REGISTER_PARTITION` that names no access.
+fn disks_of_the_driver(disk: u64, partition: u64)
+{
+    let ask = |number| {
+        let msg = IpcMessage::builder(blk_labels::BLK_GET_DISK)
+            .word(0, number)
+            .build();
+        let reply = call(disk, &msg, "BLK_GET_DISK");
+        (reply.label, reply.words().to_vec(), reply.caps().len())
+    };
+    assert_eq!(
+        ask(0),
+        (blk_errors::SUCCESS, SubLocation::to_words(None).to_vec(), 0),
+        "blk_regions: BLK_GET_DISK of the driver's disk"
+    );
+    for number in [1, u64::MAX]
+    {
+        assert_eq!(
+            ask(number),
+            (blk_errors::OUT_OF_BOUNDS, Vec::new(), 0),
+            "blk_regions: BLK_GET_DISK of disk {number}"
+        );
+    }
+    let gate = |send, server| GateCheck {
+        table: &blk_labels::TABLE,
+        send,
+        server,
+        phase: "blk_regions",
+    };
+    gate(partition, "virtio-blk, on a partition cap")
+        .refuses_missing_right(blk_labels::BLK_GET_DISK);
+    gate(disk, "virtio-blk, on its whole-disk cap")
+        .refuses_too_few_words(blk_labels::REGISTER_PARTITION);
 }
 
 /// Register region b and a region the device only reads, beside `a`, and
@@ -1159,6 +1391,7 @@ fn read_first_block(cap: u64, what: &str) -> u64
 pub(super) struct HeldAnswers
 {
     geometry: Option<u64>,
+    flushed: Option<u64>,
     registered: Option<u64>,
     retired: Option<u64>,
     read: Option<u64>,
@@ -1170,8 +1403,8 @@ pub(super) struct HeldAnswers
 impl HeldAnswers
 {
     /// Every request is answered: the geometry, a partition's registration and
-    /// its retirement as ever, and a read, with the region's state, that the
-    /// region serves nothing yet, so that vfsd does not take the driver for a
+    /// its retirement as ever, and a read and a flush, with the region's state, that
+    /// the disk serves nothing yet, so that vfsd does not take the driver for a
     /// failed one.
     pub(super) fn assert(&self)
     {
@@ -1180,6 +1413,7 @@ impl HeldAnswers
             *self,
             Self {
                 geometry: served,
+                flushed: pending,
                 registered: served,
                 retired: served,
                 read: pending,
@@ -1245,7 +1479,8 @@ impl HeldDisk
     pub(super) fn ask(&self, disk: u64) -> HeldAnswers
     {
         let run = [self.lba, self.count, 0];
-        let registered = Self::answer(disk, blk_labels::REGISTER_PARTITION, &run[..2]);
+        let range = [self.lba, self.count, blk_labels::PARTITION_READ_WRITE];
+        let registered = Self::answer(disk, blk_labels::REGISTER_PARTITION, &range);
         let retired = registered.and_then(|(_, grant)| grant).and_then(|grant| {
             let retired = Self::answer(grant, blk_labels::BLK_RETIRE_PARTITION, &[]);
             let _ = syscall::cap_delete(grant);
@@ -1254,6 +1489,7 @@ impl HeldDisk
         let label = |answer: Option<(u64, Option<u64>)>| answer.map(|(label, _)| label);
         HeldAnswers {
             geometry: label(Self::answer(disk, blk_labels::BLK_GET_GEOMETRY, &[])),
+            flushed: label(Self::answer(disk, blk_labels::BLK_FLUSH, &[])),
             registered: label(registered),
             retired: label(retired),
             read: label(Self::answer(

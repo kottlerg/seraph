@@ -167,7 +167,8 @@ capabilities it carries, and whether and when it comes.
 **Assets.** The service's memory, state and availability to its other clients; the capabilities it
 holds; the objects and data of its other clients. For a fatal service (memmgr, procmgr, svcmgr,
 devmgr and vfsd), whose death is system death, the availability of the whole system
-([supervision.md](supervision.md) § Fatal Services).
+([supervision.md](supervision.md) § Fatal Services), and likewise for a filesystem driver that can
+serve the root (§ Disk Images).
 
 **Assumptions.** The kernel delivers messages and badges as § Syscall Interface states. Every
 service executes as built, since procmgr verified it.
@@ -191,7 +192,7 @@ service executes as built, since procmgr verified it.
   minters choose, and gates its privileged labels on that badge's kind and rights; an un-badged
   source stays with the server and its trusted minters ([capability-model.md](capability-model.md) §
   Badges). A partition's block-device badge, for example, bounds every transfer to the partition
-  (`resolve_lba` in `services/drivers/virtio/blk/src/main.rs`).
+  (`Grants::admit_transfer` in `shared/blk-server/src/transfer.rs`).
 - sessiond checks every request against its endpoint's constant table before any handler runs,
   through the request gate (`ipc::gate`, `shared/ipc/src/gate.rs`; `sessiond_labels::SERVICE_TABLE`
   on its service endpoint, `SHUTDOWN_TABLE` on its shutdown endpoint, `STOP_TABLE` on its stop
@@ -700,7 +701,7 @@ service executes as built, since procmgr verified it.
   [services/procmgr/README.md](../services/procmgr/README.md) § Process Ends), what the holder of a
   partition has of the block driver, its regions with the ended ones whose clean-up is not done
   (`MAX_REGIONS_PER_PARTITION` and `MAX_UNSETTLED_REGIONS` in
-  `services/drivers/virtio/blk/src/lib.rs`), one request served in turn
+  `shared/blk-server/src/regions.rs`), one request served in turn
   with every other holder's and after vfsd's (`next_turn` in
   `services/drivers/virtio/blk/src/main.rs`), and one step of the clean-up of each region or
   grant it ended in turn with every other's (`Reaper` in
@@ -816,7 +817,8 @@ service executes as built, since procmgr verified it.
   serial, framebuffer, input, RTC and block drivers' (`serial_labels::TABLE`, `fb_labels::TABLE`,
   `input_labels::TABLE`, `rtc_labels::TABLE`, `blk_labels::TABLE`) with their read of a byte write
   (`serial_labels::decode_write`, `fb_labels::decode_write`), a serial client's of a read's reply
-  (`serial_labels::read_reply`), the `test-fault` and `test-dma` fixtures'
+  (`serial_labels::read_reply`), a block client's of a disk's sub-location, from words and from text
+  (`blk_location::SubLocation`), the `test-fault` and `test-dma` fixtures'
   (`test_fault_labels::TABLE`, `test_dma_labels::TABLE`), procmgr's tables of its service and crash
   endpoints (`procmgr_labels::TABLE`, `CRASH_TABLE`), vfsd's of its service endpoint
   (`vfsd_labels::TABLE`) and its read of each request (`decode_mount`, `decode_unmount`,
@@ -1003,7 +1005,9 @@ Implementation status: provisional until v0.13.0
 a filesystem on it ([signing.md](signing.md) § Threat Model, the same storage writer).
 
 **Assets.** The integrity and availability of vfsd and of each filesystem driver; the blocks of the
-other partitions and disks; the boot, which needs the root filesystem mounted.
+other partitions and disks; the boot, which needs the root filesystem mounted; for a filesystem
+driver that can serve the root, whose death is system death, the availability of the whole system
+([supervision.md](supervision.md) § Filesystem Drivers That Can Serve the Root).
 
 **Assumptions.** The block driver and its device return the blocks the disk holds (§ Devices covers
 a device that does not). Executables and policy files on a filesystem are signed and verified before
@@ -1014,13 +1018,15 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
 - The GUID Partition Table is decoded by a pure crate, `services/vfsd/gpt`, under the rules of
   [storage.md](storage.md) § Partition Tables: `parse_header` holds those of a header and of the
   place of its entry array, `parse_entry` those of an entry's range, `collect_partitions` those
-  of the array's count, CRC32 and number of used entries, and `read_gpt` the choice of the
+  of the array's count, CRC32 and number of used entries and, in `placement_fault`, those of the
+  partitions' places, so no block of a disk is in two partitions, and `read_gpt` the choice of the
   backup; `PartitionList::reserve` bounds a disk's list on vfsd's heap to 16 KiB before the disk
   is read. A CRC32 detects a corrupt table, not this attacker, who recomputes it.
 - A filesystem driver reaches its disk through a block-device capability badged for its partition:
   the block driver refuses every transfer outside the partition or past the device's capacity, and
-  refuses to register a partition past that capacity (`resolve_lba`, `handle_register_partition` in
-  `services/drivers/virtio/blk/src/main.rs`).
+  refuses to register a partition past that capacity (`Grants::admit_transfer` and
+  `PartitionRequest::read` in `shared/blk-server/src/transfer.rs`). A capability of a partition
+  registered read-only writes no block, whatever its holder asks.
 - The FAT decoders are a pure crate, `services/fs/fat/fat-parse`: `parse_bpb_geometry` refuses a bad
   signature, a zero divisor, a sector size other than the device's, a cluster size that is not a
   power of two, FAT12, an inconsistent
@@ -1029,8 +1035,11 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   follows the disk; `is_data_cluster` bounds every cluster number read from disk to the data
   region. fatfs bounds a directory's chain walk to the clusters the specification's 65536 entries
   fill (`fat_parse::dir_chain_limit`), and a file's to the clusters before the offset it reads, so
-  a cyclic chain ends after a bounded number of sector scans (`services/fs/fat/src/dir.rs`,
-  `read_file_data` in `services/fs/fat/src/fat.rs`).
+  a cyclic chain ends after a bounded number of sector scans (`ChainWalk` in
+  `services/fs/fat/fat-parse/src/dir_walk.rs`, `read_file_data` in
+  `services/fs/fat/src/fat.rs`). The hints of the `FSInfo` sector are taken only from a sector that
+  carries its three signatures, and only where they can be true of the volume (`parse_fsinfo` in
+  `services/fs/fat/fat-parse/src/fsinfo.rs`).
 - A disk's own partition table gives a role on the boot disk alone, the disk at the PCI location
   the bootloader reported that carries the boot ESP it booted (`find_boot_disk` in
   `services/vfsd/gpt/src/lib.rs`). Another disk takes a role only where the storage statement,
@@ -1041,6 +1050,31 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   not name, nor takes or denies a named role, nor makes the root lookup a tie
   ([storage.md](storage.md) § GPT Role-GUID Discovery). The statement is decoded by a
   pure crate, `shared/storage-statement`, which refuses the whole file on any error.
+- The inputs of a filesystem driver that can serve the root follow the four rules of a fatal service
+  ([supervision.md](supervision.md) § Filesystem Drivers That Can Serve the Root), against this
+  attacker, its clients (§ IPC Handlers) and the block driver. fatfs is the one such driver, and
+  meets them in the code named here; the gaps below list where it does not. (1) Decoders: of its
+  volume, `services/fs/fat/fat-parse`, as above; of its requests, the gate over
+  `namespace_protocol::driver::TABLE` and the decoders beside it
+  (`shared/namespace-protocol/src/driver.rs`) and `decode_endpoint` in
+  `shared/ipc/src/fs_labels.rs`, whose targets and proofs § IPC Handlers lists. (2) Waits: each log
+  message ends within `LOG_CALL_TIMEOUT_MS` (`shared/log/src/lib.rs`), and fatfs waits on no client:
+  it lends a client a copy of a file's bytes and needs no page back. (3) Per-client resources: the
+  records of a session and its opens, and each page lent, are charged to the client's budget node
+  (`services/fs/session/src/charged.rs`, `services/fs/session/src/sessions.rs`), one open holds at
+  most `PAGES_PER_OPEN` lent pages (`services/fs/session/src/lent.rs`), vfsd has the driver serve at
+  most `MAX_SESSION_ENDPOINTS` per-session endpoints (`services/fs/session/src/endpoints.rs`), and
+  one request ends at most `FIRST_CALLS` of the capabilities clients derived, with one call each
+  (`services/fs/session/src/ends.rs`). What fatfs pays itself it counts against the endpoint a
+  client's requests come in on, beneath totals sized by the machine's RAM: its sessions, with the
+  liveness Notification of each, and its capability slots (`services/fs/session/src/tally.rs`, by
+  the rule in `services/fs/session/src/share.rs`), whose counts bound its part of the index of ids
+  (`services/fs/session/src/pool.rs`) and of the reaper's queue too; and the nodes its walks reach
+  (`services/fs/fat/fat-parse/src/node_slab.rs`, `services/fs/fat/src/backend.rs`). [Resource
+  Limits](limits.md) § fs-fat gives the values, and what a session is sure of when many hold some.
+  (4) Replies: a transfer's through the reply gate (`ipc::reply::take`) and a region's state through
+  `ipc::blk_region::state`, both called in `services/fs/fat/src/cache.rs`, and logd's answer to a
+  log message through `StreamAnswer::take` (`shared/ipc/src/stream_labels.rs`).
 
 **Fuzz targets and proof harnesses.**
 
@@ -1049,24 +1083,30 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   whose change can affect it runs it locally (`cargo xtask fuzz gpt`), `kani-fuzz.yml`'s `fuzz`
   job runs it on each push to `master`, and the campaign for 30 minutes.
 - The `proofs` module of `services/vfsd/gpt/src/lib.rs` proves the property's check of a header and
-  of an entry over every input, the choice between the two copies, and, by induction, the CRC32, the
-  entry-array walk and the lookup ([testing.md](testing.md) § Bounded verification); CI's
-  `kani` jobs run them, and the boot-disk lookup and the named resolution over every disk
-  set they bound.
+  of an entry over every input, the choice between the two copies, the check of the partitions'
+  places over every list of up to 4 entries, and, by induction, the CRC32, the entry-array walk and
+  the lookup ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them, and the
+  boot-disk lookup and the named resolution over every disk set they bound.
 - `storage-statement` (`xtask/fuzz/targets/src/bin/storage-statement.rs`) drives
   `storage_statement::property::storage_statement_holds` from the seeds in
   `shared/storage-statement/fuzz/storage-statement/seeds/`, and the `proofs` module of
   `shared/storage-statement/src/lib.rs` proves the line parser, the GUID, path and disk forms and
   the conflict check. `kani-fuzz.yml` runs the target and the proofs on each push to `master`.
 - `fat` (`xtask/fuzz/targets/src/bin/fat.rs`) drives `fatfs_parse::property::fat_holds` over a
-  sector read as sector 0, as a FAT sector and as a directory sector, from the seeds in
-  `services/fs/fat/fat-parse/fuzz/fat/seeds/`: the BPB decode and the place of each data cluster,
-  the FAT entry read and write, the short entries, the long-name runs and their encoding, the
-  removal and free-run scans, and the numeric tails. The `proofs` module of
-  `services/fs/fat/fat-parse/src/lib.rs` proves the BPB decode, the cluster places, the FAT entries,
-  the short entries and their match over every input, and, by induction, the long-name run, its
-  UTF-8 assembly and the two slot scans. `kani-fuzz.yml` runs the target and the proofs on each push
-  to `master`.
+  sector read as sector 0, as an `FSInfo` sector, as a FAT sector and as a directory sector, from
+  the seeds in `services/fs/fat/fat-parse/fuzz/fat/seeds/`: the BPB decode and the place of each
+  data cluster, the `FSInfo` hints read and written, the FAT entry read and write and its reading as
+  a chain's link, the short entries and the short names an insert reads, the long-name runs and
+  their encoding, the removal and free-run scans, and the numeric tails.
+- `fat-volume` (`xtask/fuzz/targets/src/bin/fat-volume.rs`) drives
+  `fatfs_parse::property::volume_holds` over a whole small volume, from the seeds in
+  `services/fs/fat/fat-parse/fuzz/fat-volume/seeds/`, a cyclic chain and a link outside the data
+  region among them: each read-only directory walk answers what the directory holds, or the fault
+  that ends it, within a bounded number of reads.
+- The `proofs` module of `services/fs/fat/fat-parse/src/lib.rs` proves the BPB decode, the cluster
+  places, the `FSInfo` hints, the FAT entries, the short entries and their match over every input,
+  and, by induction, a directory's chain, the long-name run, its UTF-8 assembly and the two slot
+  scans. `kani-fuzz.yml` runs both targets and the proofs on each push to `master`.
 
 **Boundaries the storage design adds.** Design intent; not yet implemented. Each line names the
 Issue that lands it, and its decoders, limits and gaps are listed here when it does.
@@ -1087,8 +1127,7 @@ Issue that lands it, and its decoders, limits and gaps are listed here when it d
   capabilities are the partitions of one storage unit ([storage.md](storage.md) § Storage Units and
   the Statement). As built that is one partition; with units of several
   ([#1958](https://github.com/kottlerg/seraph/issues/1958)), one taken over reaches every mount of
-  its unit, every dataset of a pool included, and no other unit's blocks, overlapping partitions
-  (below) aside.
+  its unit, every dataset of a pool included, and no other unit's blocks.
 - **Pool labels** ([#2005](https://github.com/kottlerg/seraph/issues/2005)) are decoded by the
   pool's driver alone, and only on members a signed line names; the block layer compares the
   signature within them and decodes none. They cannot add a member. A written member can make its
@@ -1116,10 +1155,10 @@ Issue that lands it, and its decoders, limits and gaps are listed here when it d
 
 - A header's fields bound one another: `first_usable_lba` bounds the entry array the same header
   places, so an attacker who sets both, and recomputes the CRC32s, lengthens the entry walk to the
-  entries `num_parts` declares, which the device's capacity then bounds.
-- No check compares one partition entry with another, so two partitions can overlap, and a
-  filesystem driver given one reaches the other's blocks in the overlap
-  ([#1959](https://github.com/kottlerg/seraph/issues/1959)).
+  entries `num_parts` declares, which the device's capacity then bounds. The usable range that
+  bounds the partitions is the same header's claim: it leaves out that header and its array, and
+  can take in the blocks of the disk's other copy, so a partition can cover that copy, and a
+  filesystem driver given it can rewrite it.
 - A named partition is bound to the PCI location the statement names for its disk, which the
   machine's topology sets and no disk proves. A disk placed at that location while the named disk is
   absent (not attached, removed, or not yet served) that carries the named unique GUID and type,
@@ -1141,8 +1180,20 @@ Issue that lands it, and its decoders, limits and gaps are listed here when it d
   defines a finer location fact first. Where the bootloader's PCI segment and devmgr's differ (a
   Device-Tree-only platform with several ECAM host bridges and no `linux,pci-domain`), no disk is
   at the location and the boot halts the same way.
-- No target drives fatfs's own logic over a corrupt volume (its cache, allocation, chain walks and
-  write paths): the targets drive the parser crates only.
+- No target drives fatfs's own logic over a corrupt volume (its cache, allocation, file-chain walks
+  and write paths): the targets drive the parser crates only.
+- fatfs does not meet rule 2 for the block driver. Every block request is a call with no timeout
+  (`block_call` in `services/fs/fat/src/cache.rs`), made while the driver serves no other request of
+  its mount, and the wait for a region at the mount has no bound while the block driver answers that
+  it is pending (`region_ready` in the same file). A block driver that receives a request and never
+  answers stops the mount, for the root every later read of it
+  ([#2880](https://github.com/kottlerg/seraph/issues/2880)).
+- fatfs does not meet rule 4 for two replies of the block driver, which it reads outside the reply
+  gate: the geometry's, whose word count it does not check (`query_geometry` in
+  `services/fs/fat/src/main.rs`), and a region registration's (`register_buffer` in
+  `services/fs/fat/src/cache.rs`) ([#2880](https://github.com/kottlerg/seraph/issues/2880)).
+- The driver of the root filesystem's disk never restarts either, and its loss is system death, but
+  the four rules do not bind it ([#2883](https://github.com/kottlerg/seraph/issues/2883)).
 
 ---
 

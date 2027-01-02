@@ -410,7 +410,7 @@ impl UnreadDisk
         );
         let partitions = match read
         {
-            Ok(read) => used_entries(ordinal, read),
+            Ok(read) => used_entries(ordinal, self.location, read),
             Err(Mapped::Waiting) =>
             {
                 self.left = calls.left();
@@ -838,7 +838,7 @@ fn register_scratch(
 /// region cap `region`) and delete that cap and `liveness`: when the call
 /// fails, logged, the deletion of the liveness cap ends
 /// the region as the client's lease end does
-/// (services/drivers/virtio/blk/README.md § Label 6). The driver answers before the
+/// (shared/blk-server/README.md § Label 6). The driver answers before the
 /// device's access has ended, and vfsd does not wait for that end, nor does the
 /// answer decide anything: the page goes back to memmgr either way, which grants it
 /// to no one while the device may reach it ([`Scratch::give_back`]).
@@ -900,13 +900,18 @@ fn read_block_sector(
     }
 }
 
-/// Every used partition entry of what the GPT read of disk `ordinal` found, in
-/// on-disk order, logged: the primary GPT's, or the backup's when the primary
-/// fails its checks ([`gpt::read_gpt`], UEFI 2.10 § 5.3.2); none, logged, when
-/// neither copy verified. The list holds every used entry of the header's
-/// `num_parts` array, at most [`gpt::MAX_PARTITIONS`]: a copy whose array holds
-/// more is refused as a corrupt one is.
-fn used_entries(ordinal: u64, read: Result<DiskGpt, [GptFault; 2]>) -> Vec<GptEntry>
+/// Every used partition entry of what the GPT read of disk `ordinal`, at
+/// `location`, found, in on-disk order, logged: the primary GPT's, or the
+/// backup's when the primary fails its checks ([`gpt::read_gpt`], UEFI 2.10
+/// § 5.3.2); none, logged, when neither copy verified. The list holds every used
+/// entry of the header's `num_parts` array, at most [`gpt::MAX_PARTITIONS`]: a
+/// copy whose array holds more, or in which a partition leaves the usable range
+/// or overlaps another, is refused as a corrupt one is.
+fn used_entries(
+    ordinal: u64,
+    location: Option<PciLocation>,
+    read: Result<DiskGpt, [GptFault; 2]>,
+) -> Vec<GptEntry>
 {
     let gpt = match read
     {
@@ -914,7 +919,8 @@ fn used_entries(ordinal: u64, read: Result<DiskGpt, [GptFault; 2]>) -> Vec<GptEn
         Err([primary, backup]) =>
         {
             std::os::seraph::log!(
-                warn: "disk {ordinal}: GPT parse failed: primary {primary}; backup {backup}"
+                warn: "disk {ordinal}: GPT parse failed: primary {primary}; backup {backup}, location={}",
+                crate::Where(location)
             );
             return Vec::new();
         }

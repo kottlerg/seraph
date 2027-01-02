@@ -16,7 +16,7 @@ they may observe after an interrupted operation.
 | Operation | Per-block order | Post-crash visible states |
 |---|---|---|
 | `FS_WRITE` (extending) | per new cluster, taken only past the clusters the old size needs: mark it end-of-chain, then link it after the chain's last cluster (a file with no chain takes its first cluster unlinked) → in file order, the sectors from the old size (or from the offset, when lower) to the write's end: zeros up to the offset, then the data, in runs of up to a page of sectors that follow each other on the device, one device write each; at each cluster boundary the next cluster is allocated and linked (or read from the chain) before the run ending at the previous cluster is written, so that run joins the next cluster when it follows on the device, and a failed allocation or sector read leaves the pending run unwritten → directory `first_cluster` and `size` | (a) old size, nothing changed; (b) old size, new clusters past EOF holding an earlier owner's bytes, zeros, or part of the new data, in an orphan cluster (no chain before) or an orphaned chain past EOF, and data sectors below the old size possibly already rewritten; (c) new size, the gap between the old size and the offset zeroed, new data. A failed request on a live system ends the chain where it ended before and then frees the clusters it added: (a), or (b) when a write of that fails too. A request whose offset lies more than 64 KiB past the old size writes 64 KiB of zeros and no data, in the same order, and (c) is then the longer file of zeros |
-| `FS_WRITE` (in-place) | data cluster sectors, in runs of up to a page of contiguous sectors, one device write each | (a) old bytes; (b) new bytes; (c) within one run, some sectors new and the rest old, in any pattern, since the device may land a request's sectors in any order. A partial sector is read-modify-written: each sector holds its old bytes or its new ones, never a mix. |
+| `FS_WRITE` (in-place) | data cluster sectors, in runs of up to a page of contiguous sectors, one device write each | (a) old bytes; (b) new bytes; (c) some sectors new and the rest old, in any pattern, since the device may land the sectors of the write in any order until it is flushed. A partial sector is read-modify-written: each sector holds its old bytes or its new ones, never a mix. |
 | `FS_CREATE` | (none yet — first cluster allocated lazily by the first `FS_WRITE`) → directory entry | (a) no entry; (b) entry present with `first_cluster = 0`, `size = 0` |
 | `FS_MKDIR` | write "."/".." in a free cluster's first sector → zero its other sectors → mark it end-of-chain → directory entry | (a) no entry; (b) orphaned cluster holding "."/".." and zeros (looks like a stray empty directory by inode); (c) entry present pointing at the new cluster. A failed sector write leaves the FAT unchanged, and a failed mark is undone, so a failed request claims no cluster, except one whose entry's last write failed with the slot unreadable from the device, or whose undo failed too, which keeps it claimed: (b) or (c) |
 | `FS_REMOVE` | LFN slots → `0xE5`; 8.3 entry → `0xE5`; FAT chain → free; on a failed slot write with the 8.3 entry still live on the device: restore the LFN slots' first bytes | (a) entry present; (b) LFN run deleted, 8.3 entry present (visible only under its short alias); (c) entry deleted, chain still linked → orphan cluster chain; (d) entry deleted, chain freed |
@@ -77,6 +77,40 @@ but reconciles to FAT 0.
 
 ---
 
+## Order on the device
+
+The orders above hold on a device with a volatile write cache, whose
+completed writes may land in any order until a flush
+([shared/blk-server/README.md](../../../../shared/blk-server/README.md#durability)
+§ Durability). fatfs knows two kinds of write (`src/cache.rs`):
+
+* A write of the volume's **structure** (a FAT sector, a directory sector,
+  `FSInfo`, a zeroed directory cluster), `PageCache::write_sector`, is
+  sent only after everything written before it is durable, and is durable
+  itself before the next step (`WRITE_FUA`).
+* A write of **file data**, `PageCache::write_run`, may stay in the
+  device's cache. The next structure write flushes it first, so an entry
+  never names data that was lost; a write in place, which changes no
+  structure, flushes at its end.
+
+So every write a request made is durable before its success is answered,
+and the states of the table are the only ones a loss of power leaves. A
+flush that fails fails the request, with its data in the cache and on
+the device or not, as for a failed data write. A slot read back from the
+device to settle a failed write is read after a flush, so what it shows
+is what a remount would find.
+
+A device that offers no flush answers `NO_FLUSH`. fatfs logs that once
+per mount, `block device offers no flush, a loss of power may lose
+answered writes`, and writes on: the orders then hold over a crash of
+the system, and over a loss of power only as far as the device lands its
+writes in order. xtask has QEMU drop the guest's flushes of a disk image,
+so in its boots a write made durable may still sit in the host's page
+cache
+([xtask/README.md § Attached devices](../../../../xtask/README.md#attached-devices)).
+
+---
+
 ## Orphan classes
 
 * **Orphan cluster chain**: clusters marked allocated in the FAT but
@@ -101,17 +135,8 @@ but reconciles to FAT 0.
 
 ## What v0.1.0 does *not* do
 
-* No fsync wire label. Every `FS_WRITE` is write-through to the block
-  device by the time the reply lands; there is no "data acknowledged
-  but unflushed" window in fatfs itself. The block device may itself
-  buffer, and the design space includes drivers that do. QEMU's
-  virtio-blk offers `VIRTIO_BLK_F_FLUSH`, a volatile write cache, but
-  the driver does not negotiate it, so QEMU runs the device
-  writethrough; xtask has QEMU drop the guest's flushes of the image,
-  so a write the device completed may still sit in the host's page
-  cache
-  ([xtask/README.md § Attached devices](../../../../xtask/README.md#attached-devices)).
-  A separate `FS_FSYNC` label is a follow-up.
+* No fsync wire label, since a request that wrote is answered only once
+  its writes are durable (§ Order on the device).
 
 * No journal. The write-back-cache work tracked as a follow-up Issue
   would need its own crash-safety story before it lands; write-through
@@ -162,6 +187,13 @@ is dropped; one whose entry update lands and is reported failed succeeds;
 and one whose dropped entry update cannot be read back keeps its cluster
 claimed. A write more than two bounds past the end answers `EXTENDED` twice,
 each time with the file one bound longer and reading zeros.
+
+The RAM block device models a volatile write cache. `fs_block_faults_phase`
+confirms on it that every request that
+changes the volume leaves nothing in the cache when it is answered with
+success, that no structure write is made while an earlier write is still
+in the cache, that a failed flush fails the request, and that a device
+without the flush is served, and asked for one once.
 
 The `fat_parse` host tests of a file's write (`file_write.rs`) confirm that
 a file with a size and no chain, or with a chain shorter than its size, is

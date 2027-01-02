@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// services/drivers/virtio/blk/src/jobs.rs
+// shared/blk-server/src/jobs.rs
 
-//! The work the service loop hands the thread that calls devmgr
+//! The work the service loop hands the thread that maps and unmaps the regions
 //! ([`JobQueue`]).
 
-use std::collections::VecDeque;
+use alloc::collections::VecDeque;
 
 use crate::{RegionAccess, RegionId};
 
-/// One job of the devmgr thread. `K` is what the driver keeps for a region and `E`
+/// One job of the mapping thread. `K` is what the server keeps for a region and `E`
 /// what it keeps for a grant, its endpoint.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Work<K, E>
 {
-    /// Map a region just registered, and report devmgr's answer.
+    /// Map a region just registered, and report the mapper's answer.
     Map
     {
         /// The region.
@@ -33,7 +33,7 @@ pub enum Work<K, E>
         id: RegionId,
         /// What was kept for it.
         kept: K,
-        /// The device address devmgr gave.
+        /// The device address the mapper gave.
         device_addr: u64,
     },
     /// End the endpoint of a retired grant, every region of which has had its
@@ -49,7 +49,7 @@ struct Job<K, E>
     work: Work<K, E>,
 }
 
-/// The jobs waiting for the devmgr thread, served in the order they were handed
+/// The jobs waiting for the mapping thread, served in the order they were handed
 /// over, and the badge of the one it has.
 ///
 /// A region has one job here at a time at most, its unmapping after its mapping
@@ -109,7 +109,7 @@ impl<K, E> JobQueue<K, E>
     }
 
     /// Take back the mapping of the region `id`, which has ended. `false` when the
-    /// devmgr thread has it already, or has reported it.
+    /// mapping thread has it already, or has reported it.
     pub fn cancel(&mut self, id: RegionId) -> bool
     {
         let at = self
@@ -173,7 +173,7 @@ mod tests
         assert!(!q.owes(7));
     }
 
-    // Defect caught: a region that ended before devmgr was asked mapped all the
+    // Defect caught: a region that ended before the mapper was asked mapped all the
     // same, another region's job dropped in its place, or the unmapping of a
     // region taken for its mapping.
     #[test]
@@ -196,7 +196,7 @@ mod tests
     }
 
     // Defect caught: a job handed over that has to allocate, for which a full
-    // heap would end the driver.
+    // heap would end the server.
     #[test]
     fn room_made_once_holds_every_job()
     {

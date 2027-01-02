@@ -138,7 +138,7 @@ use alloc::{FatError, allocate_cluster, release_added};
 use backend::{FatfsBackend, NodeTable};
 use bpb::{FatState, MAX_SECTOR_SIZE};
 use cache::PageCache;
-use charge::ChargedPages;
+use charge::{ChargedPages, SESSION_REQUEST_SLOTS};
 use dir::{
     DeviceSlotState, DirEntryLocation, NewEntryKind, RemovedEntry, directory_is_empty,
     find_in_directory, free_entry_data, insert_entry, remove_entry, update_entry_metadata,
@@ -150,14 +150,15 @@ use file::{Opens, ReadState};
 use fs_session::charged::{Held, PageWindow};
 use fs_session::donation::{spawn_donation_end_thread, take_sweep, wake_loop};
 use fs_session::endpoints::{
-    ENDPOINTS_PER_SET, Endpoints, MAX_ENDPOINT_SETS, Refusal as EndpointRefusal, index_in_set,
-    set_of, slot_at, tag_of,
+    ENDPOINTS_PER_SET, Endpoints, MAX_ENDPOINT_SETS, MAX_SESSION_ENDPOINTS,
+    Refusal as EndpointRefusal, index_in_set, set_of, slot_at, tag_of,
 };
 use fs_session::lent::{self, Lent, LentBytes};
 use fs_session::request::{
     OpenRequest, Started, lend_page, record_open, request_session, start_session, sweep_sessions,
 };
 use fs_session::sweep::SweepSchedule;
+use fs_session::tally::{Counts, Limits, Tally};
 use ipc::fs_labels::{EndpointOp, EndpointRequest};
 use ipc::gate::Admitted;
 use ipc::serve::{Reply, next_request};
@@ -260,19 +261,29 @@ fn main() -> !
     let ram_pages = cache::query_system_ram_pages(info.memmgr_endpoint, ipc_buf).unwrap_or(0);
     let window = || PageWindow::reserve(ram_pages, info.self_aspace);
 
-    let Ok(ends) = fs_session::ends::start("fatfs-reaper")
+    // What each client holds of the driver, bounded by the machine's RAM.
+    let tally = u16::try_from(MAX_SESSION_ENDPOINTS)
+        .ok()
+        .and_then(|last| Tally::new(Limits::for_ram(ram_pages), last));
+    let Some(tally) = tally
+    else
+    {
+        std::os::seraph::log!(error: "the clients' tally was refused");
+        setup_failed();
+    };
+    let Ok(ends) = fs_session::ends::start("fatfs-reaper", tally)
     else
     {
         std::os::seraph::log!(error: "the reaper thread was refused");
         setup_failed();
     };
-    let nodes = NodeTable::new(ChargedPages::new(window(), charge_node));
+    let nodes = NodeTable::new(ChargedPages::new(window(), charge_node, cache), ram_pages);
     // A page a session keeps between reads goes back under memory pressure
     // ([`release_under_pressure`]).
     let opens = Mutex::new(
         Opens::new(
             Held::new(window(), ends),
-            ChargedPages::new(window(), charge_node),
+            ChargedPages::new(window(), charge_node, cache),
         )
         .keeping(),
     );
@@ -718,9 +729,10 @@ fn service_loop(sh: &'static Shared, ipc_buf: *mut u64) -> !
 
 /// The work a dispatching thread does after its turn's reply, under the
 /// driver lock: a session sweep the donation-end thread marked (module docs,
-/// Session end), and a release the pressure thread marked (module docs,
-/// Memory pressure). Each sends the thread's reply first, through `ep`, and
-/// settles its undo.
+/// Session end), a release the pressure thread marked (module docs,
+/// Memory pressure), and a batch of the node holds ended endpoints left
+/// ([`NodeTable::drain`]). Each sends the thread's reply first, through `ep`,
+/// and settles its undo.
 fn between_turns(
     sh: &Shared,
     d: &mut Dispatch,
@@ -743,6 +755,13 @@ fn between_turns(
         unsafe { reply.flush(ep.receive, ipc_buf) };
         settle_pending(pending, reply, &sh.opens);
         release_under_pressure(&sh.opens, sh.cache, ipc_buf);
+    }
+    if d.nodes.has_drain()
+    {
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        unsafe { reply.flush(ep.receive, ipc_buf) };
+        settle_pending(pending, reply, &sh.opens);
+        d.nodes.drain();
     }
 }
 
@@ -974,7 +993,7 @@ fn serve(
     {
         (DriverOp::Node(op), _) =>
         {
-            let mut backend = FatfsBackend::new(state, cache, ipc_buf, nodes);
+            let mut backend = FatfsBackend::new(state, cache, ipc_buf, nodes, ep.tag);
             namespace_protocol::dispatch_request(
                 &mut backend,
                 &NodeRequest::resolved(op, node_id, admitted),
@@ -1065,15 +1084,13 @@ fn serve(
         }
         (DriverOp::Rename, None) =>
         {
-            handle_rename_node_cap(
-                node_id, admitted, state, nodes, cache, ipc_buf, reply, ep.receive,
-            );
+            handle_rename_node_cap(node_id, admitted, state, nodes, cache, ipc_buf, reply, ep);
             release_orphaned_open_files(nodes, opens);
         }
         (DriverOp::ReadMemory, Some(open)) =>
         {
             *pending = handle_read_memory_open_cap(
-                node_id, open, admitted, state, nodes, opens, cache, ipc_buf, reply,
+                node_id, open, admitted, state, nodes, opens, cache, ep, ipc_buf, reply,
             )
             .map(|cookie| Undo::Page { open, cookie });
         }
@@ -1139,7 +1156,7 @@ fn serve_service(
         DriverOp::Unmount => handle_unmount(admitted, state, &sh.opens, sh.cache, ipc_buf, reply),
         DriverOp::Endpoint(op) =>
         {
-            handle_session_endpoint(op, admitted, &mut d.endpoints, &mut d.sets, sh, reply);
+            handle_session_endpoint(op, admitted, d, sh, reply);
             false
         }
         // The table admits none of these on the un-badged SEND.
@@ -1263,8 +1280,7 @@ fn renew_set(sets: &mut EndpointSets, index: usize, endpoints: &Endpoints<Sessio
 fn handle_session_endpoint(
     op: EndpointOp,
     admitted: &Admitted<'_, DriverOp>,
-    endpoints: &mut Endpoints<SessionEndpoint>,
-    sets: &mut EndpointSets,
+    d: &mut Dispatch,
     sh: &'static Shared,
     reply: &mut Reply,
 )
@@ -1273,9 +1289,9 @@ fn handle_session_endpoint(
     {
         Ok(EndpointRequest::Add { key, receive, send }) =>
         {
-            add_session_endpoint(key, SessionEndpoint { receive, send }, endpoints, sets, sh)
+            add_session_endpoint(key, SessionEndpoint { receive, send }, d, sh)
         }
-        Ok(EndpointRequest::End { key }) => end_session_endpoint(key, endpoints, sets, sh),
+        Ok(EndpointRequest::End { key }) => end_session_endpoint(key, d, sh),
         Err(code) =>
         {
             drop_caps(admitted.caps());
@@ -1285,7 +1301,10 @@ fn handle_session_endpoint(
     reply.set_status(code);
 }
 
-/// Serve `added` under `key`: take it a slot ([`Endpoints::add`]), make
+/// Serve `added` under `key`: take it a slot ([`Endpoints::add`]), never one
+/// whose last endpoint's node holds are still to be dropped, and one whose tag
+/// still counts sessions or slots only when every other is taken; fund the
+/// capability slots it holds, leaving those a service's restart needs; make
 /// its slot's wait set and receive thread when the set has none yet, and
 /// join its receive side to the set, the slot its badge; only then is the
 /// slot open, for the set's thread to find. Returns the status to answer;
@@ -1293,11 +1312,16 @@ fn handle_session_endpoint(
 fn add_session_endpoint(
     key: u64,
     added: SessionEndpoint,
-    endpoints: &mut Endpoints<SessionEndpoint>,
-    sets: &mut EndpointSets,
+    d: &mut Dispatch,
     sh: &'static Shared,
 ) -> u64
 {
+    let Dispatch {
+        nodes,
+        endpoints,
+        sets,
+        ..
+    } = d;
     let SessionEndpoint { receive, send } = added;
     let refuse = |code: u64| {
         drop_caps(&[receive, send]);
@@ -1309,12 +1333,34 @@ fn add_session_endpoint(
     {
         return refuse(ipc::fs_errors::INVALID_ARGUMENT);
     }
-    let joining = match endpoints.add(key, added)
+    let tally = sh
+        .opens
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .tally()
+        .clone();
+    let free_for = |slot: u16| {
+        let tag = tag_of(slot);
+        (!nodes.is_draining(tag)).then(|| tally.held(tag) != Counts::default())
+    };
+    let joining = match endpoints.add(key, added, free_for)
     {
         Ok(joining) => joining,
         Err((_, EndpointRefusal::Exists)) => return refuse(ipc::fs_errors::EXISTS),
         Err((_, EndpointRefusal::Full)) => return refuse(ipc::fs_errors::TOO_MANY_OPEN),
     };
+    // The endpoint holds both caps for its life, and its set's wait set and
+    // thread theirs for the driver's. No request of the session has to come for
+    // vfsd to add it, so they are funded here; after the key is read, since a
+    // second sending of an add already carried out is answered `EXISTS`
+    // whatever slots are free.
+    if !sh
+        .cache
+        .fund_run_time_headroom(startup_info().self_cspace, SESSION_REQUEST_SLOTS)
+    {
+        let _ = endpoints.abandon(joining);
+        return refuse(ipc::fs_errors::TOO_MANY_OPEN);
+    }
     let slot = joining.slot();
     let Some(set) = endpoint_set(sets, set_of(slot), endpoints, sh)
     else
@@ -1378,18 +1424,19 @@ fn endpoint_set<'a>(
 
 /// End the per-session endpoint of `key`: take its receive side out of its
 /// wait set, which is replaced when vfsd has revoked that side meanwhile
-/// ([`renew_set`]), delete both caps, and end every filesystem session started on
-/// it, with its opens. Under the driver lock no thread is in a request on the
+/// ([`renew_set`]), delete both caps, end every filesystem session started on
+/// it, with its opens, and then its holds of nodes ([`NodeTable::end_endpoint`]). Under the driver lock no thread is in a request on the
 /// endpoint, and with its receive side gone none takes another, so no request
 /// reaches those sessions again, whatever caps on it are left. Returns the
 /// status to answer.
-fn end_session_endpoint(
-    key: u64,
-    endpoints: &mut Endpoints<SessionEndpoint>,
-    sets: &mut EndpointSets,
-    sh: &Shared,
-) -> u64
+fn end_session_endpoint(key: u64, d: &mut Dispatch, sh: &Shared) -> u64
 {
+    let Dispatch {
+        nodes,
+        endpoints,
+        sets,
+        ..
+    } = d;
     let Some((slot, ended)) = endpoints.end(key)
     else
     {
@@ -1410,6 +1457,7 @@ fn end_session_endpoint(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .end_sessions_on(tag_of(slot));
+    nodes.end_endpoint(tag_of(slot));
     ipc::fs_errors::SUCCESS
 }
 
@@ -1490,8 +1538,8 @@ fn handle_read(
 /// nothing kept.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the read's node, open, offset and cookie, and each piece of driver state it touches \
-              (FAT state, opens, cache, IPC buffer)"
+    reason = "the read's node, open, offset, cookie and endpoint, and each piece of driver state \
+              it touches (FAT state, opens, cache, IPC buffer)"
 )]
 fn lend_file_page(
     node: &backend::FatNode,
@@ -1501,6 +1549,7 @@ fn lend_file_page(
     state: &mut FatState,
     opens: &Mutex<Opens>,
     cache: &PageCache,
+    endpoint: u64,
     ipc_buf: *mut u64,
 ) -> Result<Option<Lent>, u64>
 {
@@ -1594,7 +1643,7 @@ fn lend_file_page(
         at,
         len: left_in_file.min(pos.left_in_cluster).min(page_left),
     };
-    let lent = lend_page(open, cookie, opens, cache, |page| {
+    let lent = lend_page(open, endpoint, cookie, opens, cache, |page| {
         let run = usize::try_from(bytes.at)
             .ok()
             .zip(usize::try_from(bytes.len).ok())
@@ -1773,6 +1822,7 @@ fn handle_open_node_cap(
             node_id,
             rights,
             service: ep.mint,
+            endpoint: ep.tag,
         },
         opens,
         cache,
@@ -1884,6 +1934,7 @@ fn handle_read_memory_open_cap(
     nodes: &NodeTable,
     opens: &Mutex<Opens>,
     cache: &PageCache,
+    ep: Ep,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 ) -> Option<u64>
@@ -1899,8 +1950,10 @@ fn handle_read_memory_open_cap(
         .ok_or(ipc::fs_errors::INVALID_BADGE);
     let read = node.and_then(|node| {
         let (offset, cookie) = driver::decode_read_memory(admitted)?;
-        lend_file_page(&node, open, offset, cookie, state, opens, cache, ipc_buf)
-            .map(|page| (cookie, page))
+        lend_file_page(
+            &node, open, offset, cookie, state, opens, cache, ep.tag, ipc_buf,
+        )
+        .map(|page| (cookie, page))
     });
     match read
     {
@@ -2182,7 +2235,9 @@ enum WriteOutcome
 /// the new first cluster and size. When the entry cannot take them, the
 /// clusters the write allocated are given back, unless the device may hold the
 /// entry that names them ([`dir::UpdateFailure::entry_may_be_new`]): they then
-/// stay claimed (services/fs/fat/docs/crash-safety.md § Write ordering).
+/// stay claimed (services/fs/fat/docs/crash-safety.md § Write ordering). What was
+/// written is durable when this returns, on a device that flushes
+/// ([`PageCache::flush`]).
 ///
 /// # Errors
 /// The `fs_errors` code to reply.
@@ -2220,6 +2275,8 @@ fn write_file(
         }
         nodes.update_size_and_cluster(node_id, cluster, size);
     }
+    // The entry's write made the data before it durable; without one, this does.
+    cache.flush(ipc_buf).map_err(FatError::fs_code)?;
     Ok(
         if written.whole
         {
@@ -2889,7 +2946,7 @@ fn create_entry_common(
     };
     // The node's slot is taken before the entry is written, so a node table
     // that cannot grow refuses the create with no entry made.
-    if let Err(code) = nodes.reserve()
+    if let Err(code) = nodes.reserve(ep.tag)
     {
         reply_err(code, reply);
         return;
@@ -2909,12 +2966,13 @@ fn create_entry_common(
         NewEntryKind::Dir => NodeKind::Dir,
     };
     // The reservation leaves room, so the allocation does not fail.
-    let Some(new_node_id) = nodes.alloc_for_dispatch(backend::FatNode {
+    let node = backend::FatNode {
         cluster: start_cluster,
         size: 0,
         kind: kind_for_node,
         loc,
-    })
+    };
+    let Some(new_node_id) = nodes.alloc_for_dispatch(ep.tag, node)
     else
     {
         reply_err(ipc::fs_errors::TOO_MANY_OPEN, reply);
@@ -3003,7 +3061,7 @@ fn create_and_open(
         }
     };
     // The reservation leaves room, so the allocation does not fail.
-    let Some(file_node) = nodes.alloc_for_dispatch(node)
+    let Some(file_node) = nodes.alloc_for_dispatch(ep.tag, node)
     else
     {
         refuse(ipc::fs_errors::TOO_MANY_OPEN);
@@ -3081,6 +3139,7 @@ fn prepare_create_open(
         node_id: NodeId::ROOT,
         rights,
         service: ep.mint,
+        endpoint: ep.tag,
     };
     let parent_cluster = match resolve_dir_cluster(node_id, state, nodes)
     {
@@ -3100,7 +3159,7 @@ fn prepare_create_open(
             return None;
         }
     };
-    let refused = match nodes.reserve()
+    let refused = match nodes.reserve(ep.tag)
     {
         Ok(()) => open.mint(id).ok_or(ipc::fs_errors::IO_ERROR),
         Err(code) => Err(code),
@@ -3383,9 +3442,10 @@ fn handle_rename_node_cap(
     cache: &PageCache,
     ipc_buf: *mut u64,
     reply: &mut Reply,
-    service: u64,
+    ep: Ep,
 )
 {
+    let service = ep.receive;
     let request = resolve_dir_cluster(node_id, state, nodes)
         .and_then(|parent| rename_names(admitted).map(|names| (parent, names)));
     let (parent_cluster, (src_name, dst_name)) = match request
@@ -3425,8 +3485,9 @@ fn handle_rename_node_cap(
 
     // The destination's node is reserved before its entry is written, so a
     // table that cannot grow refuses the rename with nothing changed, and the
-    // renamed path is warm (`backend::NodeTable`, Invariant).
-    if let Err(code) = nodes.reserve()
+    // renamed path is warm while an endpoint that reached it lives
+    // (`backend::NodeTable`, Invariant).
+    if let Err(code) = nodes.reserve(ep.tag)
     {
         reply_err_now(code, reply, service, ipc_buf);
         return;
@@ -3487,7 +3548,7 @@ fn handle_rename_node_cap(
     // patch a `0xE5`-marked entry.
     nodes.invalidate_for_loc(src_loc);
     // The reservation leaves room, so the destination's node is minted.
-    let _ = nodes.alloc_for_dispatch(backend::FatNode {
+    let node = backend::FatNode {
         cluster: entry.cluster,
         size: entry.size,
         kind: match kind
@@ -3496,7 +3557,8 @@ fn handle_rename_node_cap(
             NewEntryKind::Dir => NodeKind::Dir,
         },
         loc: dst_loc,
-    });
+    };
+    let _ = nodes.alloc_for_dispatch(ep.tag, node);
 
     let reply_msg = IpcMessage::new(ipc::fs_errors::SUCCESS);
     reply_now(reply_msg, reply, service, ipc_buf);

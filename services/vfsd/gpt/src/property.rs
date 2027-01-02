@@ -184,7 +184,7 @@ pub(crate) fn header_holds(block: &[u8], lba: u64)
 /// fail names the refusal; and a header taken holds the block's own fields,
 /// an entry size that tiles the block, and an entry array from LBA 2 or later
 /// that ends by the first usable LBA, or starts after the last usable LBA and
-/// ends by the header's own.
+/// ends by the header's own, which lies outside the usable range.
 pub(crate) fn header_contract(block: &[u8], lba: u64, crc: u32)
 {
     let result = header_fields(block, lba, crc);
@@ -230,6 +230,8 @@ pub(crate) fn header_contract(block: &[u8], lba: u64, crc: u32)
     assert_eq!(le32(block, 80), Some(header.num_parts));
     assert_eq!(le32(block, 84), Some(header.entry_size));
     assert_eq!(le32(block, 88), Some(header.entries_crc));
+    assert_eq!(le64(block, 40), Some(header.first_usable_lba));
+    assert_eq!(le64(block, 48), Some(header.last_usable_lba));
     assert!(
         header.entry_size.is_power_of_two()
             && (128..=header.block_size).contains(&header.entry_size),
@@ -250,6 +252,11 @@ pub(crate) fn header_contract(block: &[u8], lba: u64, crc: u32)
     assert!(
         end <= first_usable || (start > last_usable && end <= u128::from(lba)),
         "an entry array in the usable range or past its header was accepted"
+    );
+    let own = u128::from(lba);
+    assert!(
+        own < first_usable || own > last_usable,
+        "a header in its own usable range was accepted"
     );
 }
 
@@ -299,6 +306,66 @@ fn expected_entries(disk: &[u8], header: &GptHeader) -> (Vec<GptEntry>, Option<u
     (entries, Some(crc32(&array)))
 }
 
+/// The blocks of `entry`, from its first to the one past its last.
+fn blocks_of(entry: &GptEntry) -> (u128, u128)
+{
+    let first = u128::from(entry.first_lba);
+    (first, first.saturating_add(u128::from(entry.length_lba)))
+}
+
+/// `result`, what [`collect_partitions`] returned for a verified array of
+/// `entries`, accepts them exactly when each lies inside the usable range of
+/// `header` and, taken in the order of their blocks, each ends before the next
+/// starts; and a refusal names an entry that leaves that range, or two that
+/// share a block.
+fn places_hold(entries: &[GptEntry], header: &GptHeader, result: Result<(), ScanStop>)
+{
+    let usable = (
+        u128::from(header.first_usable_lba),
+        u128::from(header.last_usable_lba).saturating_add(1),
+    );
+    let inside = |(first, end): (u128, u128)| usable.0 <= first && end <= usable.1;
+    let named = |number: u32| {
+        entries
+            .iter()
+            .find(|entry| entry.number == number)
+            .map(blocks_of)
+    };
+    match result
+    {
+        Err(ScanStop::OutsideUsable { number }) => assert!(
+            named(number).is_some_and(|blocks| !inside(blocks)),
+            "partition {number} was refused inside the usable range"
+        ),
+        Err(ScanStop::Overlap { first, second }) => assert!(
+            first < second
+                && named(first)
+                    .zip(named(second))
+                    .is_some_and(|(a, b)| a.0.max(b.0) < a.1.min(b.1)),
+            "partitions {first} and {second} were refused with no block in both"
+        ),
+        Ok(())
+        | Err(
+            ScanStop::ReadFailed { .. } | ScanStop::ChecksumMismatch | ScanStop::TooManyPartitions,
+        ) =>
+        {
+            let mut blocks: Vec<(u128, u128)> = entries.iter().map(blocks_of).collect();
+            blocks.sort_unstable();
+            assert!(
+                blocks.iter().all(|&partition| inside(partition)),
+                "a partition outside the usable range was accepted"
+            );
+            assert!(
+                blocks
+                    .iter()
+                    .zip(blocks.iter().skip(1))
+                    .all(|(before, after)| before.1 <= after.0),
+                "partitions that share a block were accepted"
+            );
+        }
+    }
+}
+
 /// Room for a disk's partitions, as vfsd reserves it before a read.
 #[expect(
     clippy::expect_used,
@@ -313,8 +380,9 @@ fn room() -> PartitionList
 /// array's blocks in order from its first, and returns every used entry of the
 /// slots before the first block past the disk's end; when its walk completes,
 /// the whole array lies inside the disk and the walk reports a CRC32 mismatch
-/// exactly when the array's CRC32 is not the header's, and when it stops, it
-/// stops at a block past the end. Those slots holding more than
+/// exactly when the array's CRC32 is not the header's, and otherwise judges the
+/// entries' places rightly ([`places_hold`]); and when it stops, it stops at a
+/// block past the end. Those slots holding more than
 /// [`MAX_PARTITIONS`] used entries, it ends at the first past it instead,
 /// with the ones before it. Returns the entries listed and what the walk
 /// returned.
@@ -356,7 +424,10 @@ fn disk_holds(disk: &[u8], header: &GptHeader) -> (Vec<GptEntry>, Result<(), Sca
     }
     match result
     {
-        Ok(()) | Err(ScanStop::ChecksumMismatch) =>
+        Ok(())
+        | Err(
+            ScanStop::ChecksumMismatch | ScanStop::OutsideUsable { .. } | ScanStop::Overlap { .. },
+        ) =>
         {
             assert!(array_crc.is_some(), "a walk past the disk's end completed");
             assert_eq!(
@@ -365,6 +436,10 @@ fn disk_holds(disk: &[u8], header: &GptHeader) -> (Vec<GptEntry>, Result<(), Sca
                 "the walk judged the array's CRC32 wrongly"
             );
             assert_eq!(entries, expected);
+            if result != Err(ScanStop::ChecksumMismatch)
+            {
+                places_hold(&entries, header, result);
+            }
         }
         Err(ScanStop::ReadFailed { lba }) =>
         {

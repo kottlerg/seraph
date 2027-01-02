@@ -21,18 +21,26 @@
 //! grow its `CSpace` past what it funds at start, so it tops the `CSpace` up
 //! with grants charged to the same sub-node ([`fund_cspace`]): at `CRITICAL`
 //! the top-up is refused, and a request is served while the slots it needs
-//! are free ([`REQUEST_SLOTS`]). A granted page is never evicted
+//! are free ([`REQUEST_SLOTS`]), a session's while it also leaves those a
+//! service's restart needs ([`SESSION_REQUEST_SLOTS`]), as does the add of a
+//! per-session endpoint. Each table page tops it up too, for the slot of its
+//! own grant. A granted page is never evicted
 //! (services/memmgr/docs/memory-pool.md § Eviction, Eligible pages), so a
 //! table page fatfs holds never faults.
 
 use fs_session::charged::{Grant, PageWindow, release_page, request_page};
+use fs_session::lent::PAGES_PER_OPEN;
 use fs_session::page::{Page, PageStore};
 use fs_session::paged::{PageSource, SOURCE_WORDS};
+use fs_session::tally::SESSION_SLOTS;
 use ipc::{IpcMessage, memmgr_labels};
+use std::os::seraph::startup_info;
 use syscall_abi::{
     CAP_INFO_CSPACE_BUDGET, CAP_INFO_CSPACE_CAPACITY, CAP_INFO_CSPACE_USED,
     CSPACE_IPC_RECV_RESERVE, cspace_topup_pages,
 };
+
+use crate::cache::PageCache;
 
 /// Make the sub-node fatfs charges its clients' growth to: `CREATE_SUB_NODE`
 /// under fatfs's own node, with no max and no flag, so outside the reserve.
@@ -63,6 +71,18 @@ pub fn make_charge_node(memmgr_ep: u64, ipc_buf: *mut u64) -> Option<u64>
 /// page request to memmgr takes (the handle's copy and the grant's cap).
 /// A request whose top-up memmgr refuses is served while this many are free.
 pub const REQUEST_SLOTS: u64 = 8;
+
+/// The slots that are free when a request on a session's endpoint is served,
+/// or the endpoint itself added, though memmgr refuses its top-up: its own
+/// (for an endpoint that is the first of its set, the wait set's and its
+/// receive thread's), and what reading a binary back
+/// on the service endpoint takes, a session ([`SESSION_SLOTS`]), one page more
+/// of its records, and the pages one open holds ([`PAGES_PER_OPEN`]), beside
+/// the slots of the request that lends the last. So while memory is critical
+/// no client's session takes the slots a service's restart reads its binary
+/// with.
+pub const SESSION_REQUEST_SLOTS: u64 =
+    REQUEST_SLOTS + SESSION_SLOTS + 1 + PAGES_PER_OPEN + REQUEST_SLOTS;
 
 /// The general headroom of `cspace`: its free slots less the IPC receive
 /// reserve (`CSPACE_IPC_RECV_RESERVE`), zero when the queries fail.
@@ -132,6 +152,8 @@ pub struct ChargedPages
     window: PageWindow,
     /// A node handle to the node the pages are charged to.
     handle: u64,
+    /// The cache, which tops the `CSpace` up past the slot each page takes.
+    cache: &'static PageCache,
     /// The `fs_errors` code of the last take refused since
     /// [`Self::take_refusal`] last read it.
     refusal: Option<u64>,
@@ -139,12 +161,14 @@ pub struct ChargedPages
 
 impl ChargedPages
 {
-    /// Pages charged to the node of `handle`, mapped into `window`.
-    pub const fn new(window: PageWindow, handle: u64) -> Self
+    /// Pages charged to the node of `handle`, mapped into `window`, their
+    /// capability slots funded through `cache`.
+    pub const fn new(window: PageWindow, handle: u64, cache: &'static PageCache) -> Self
     {
         Self {
             window,
             handle,
+            cache,
             refusal: None,
         }
     }
@@ -152,7 +176,9 @@ impl ChargedPages
     /// The `fs_errors` code that refused the last [`PageSource::take`]
     /// refused since this was last called, as `request_page` or the window's
     /// map answered it (`OUT_OF_MEMORY` only when memmgr or the kernel
-    /// refused memory); `None` when none was refused. Clears it.
+    /// refused memory), or `TOO_MANY_OPEN` when the page's capability slot is
+    /// one of those kept for a service's restart; `None` when none was
+    /// refused. Clears it.
     pub fn take_refusal(&mut self) -> Option<u64>
     {
         self.refusal.take()
@@ -176,6 +202,11 @@ impl PageStore for ChargedPages
 
 impl PageSource for ChargedPages
 {
+    /// The page's grant holds a slot of the `CSpace` while the table has the
+    /// page, so the `CSpace` is topped up past it, and the page given back when
+    /// it cannot be and the slot is one a service's restart needs
+    /// ([`SESSION_REQUEST_SLOTS`]), whichever endpoint's request grows the
+    /// table. At `CRITICAL` memmgr refuses the page itself first.
     fn take(&mut self) -> Option<u32>
     {
         // SAFETY: current_ipc_buf is this thread's registered IPC buffer.
@@ -188,6 +219,14 @@ impl PageSource for ChargedPages
                 return None;
             }
         };
+        if !self
+            .cache
+            .fund_run_time_headroom(startup_info().self_cspace, SESSION_REQUEST_SLOTS)
+        {
+            release_page(grant);
+            self.refusal = Some(ipc::fs_errors::TOO_MANY_OPEN);
+            return None;
+        }
         let no = match self.window.map(grant.cap)
         {
             Ok(no) => no,

@@ -18,8 +18,8 @@
 //! a name the directory does not hold from one it could not read.
 
 use crate::{
-    ATTR_LFN, DirEntry, FatType, LfnAccum, MAX_SECTOR_SIZE, cluster_to_sector, dir_chain_limit,
-    is_data_cluster, name_matches, parse_dir_entry,
+    ATTR_LFN, DirEntry, FatType, FreeRunScan, LfnAccum, MAX_SECTOR_SIZE, RemoveRunScan, RemoveStep,
+    cluster_to_sector, dir_chain_limit, is_data_cluster, name_matches, parse_dir_entry,
 };
 
 /// Physical location of a 32-byte directory entry on disk: the sector
@@ -218,6 +218,90 @@ pub fn next_link(
     Ok(Some(value))
 }
 
+/// A walk's place in a directory's cluster chain.
+///
+/// It holds a data cluster at every step and counts the clusters it has
+/// reached, never past [`dir_chain_limit`] of them, so a cyclic chain ends
+/// after a bounded number of steps.
+pub struct ChainWalk
+{
+    pub(crate) fat_type: FatType,
+    pub(crate) total_clusters: u32,
+    /// The most clusters the chain may hold.
+    pub(crate) limit: u32,
+    /// The cluster the walk stands at.
+    pub(crate) cluster: u32,
+    /// The clusters reached, `cluster` included.
+    pub(crate) clusters: u32,
+}
+
+impl ChainWalk
+{
+    /// The walk of the directory of `layout`'s volume whose chain starts at
+    /// `first`, standing at `first`.
+    ///
+    /// # Errors
+    /// [`ChainFault::StartOutsideData`] when `first` lies outside the data
+    /// region: a corrupt directory entry named it, and [`cluster_to_sector`]
+    /// would clamp it onto cluster 2, another directory's.
+    pub fn start(layout: &DirLayout, first: u32) -> Result<Self, ChainFault>
+    {
+        if !is_data_cluster(first, layout.total_clusters)
+        {
+            return Err(ChainFault::StartOutsideData { cluster: first });
+        }
+        Ok(Self {
+            fat_type: layout.fat_type,
+            total_clusters: layout.total_clusters,
+            limit: dir_chain_limit(
+                layout.total_clusters,
+                layout.sectors_per_cluster,
+                layout.bytes_per_sector,
+            ),
+            cluster: first,
+            clusters: 1,
+        })
+    }
+
+    /// The data cluster the walk stands at.
+    #[must_use]
+    pub fn cluster(&self) -> u32
+    {
+        self.cluster
+    }
+
+    /// Whether the chain holds as many clusters as a directory may, so that
+    /// one more would be [`ChainFault::TooLong`] to every later walk.
+    #[must_use]
+    pub fn at_limit(&self) -> bool
+    {
+        self.clusters >= self.limit
+    }
+
+    /// Move to the cluster the FAT entry `value` of [`Self::cluster`] names;
+    /// `false`, staying, when it ends the chain.
+    ///
+    /// # Errors
+    /// The faults of [`next_link`], and [`ChainFault::TooLong`] for a link
+    /// past the most clusters a directory holds. The walk stays.
+    pub fn step(&mut self, value: u32) -> Result<bool, ChainFault>
+    {
+        let Some(next) = next_link(self.fat_type, self.total_clusters, self.cluster, value)?
+        else
+        {
+            return Ok(false);
+        };
+        if self.at_limit()
+        {
+            return Err(ChainFault::TooLong { cluster: next });
+        }
+        self.cluster = next;
+        // Below the limit, so this never saturates.
+        self.clusters = self.clusters.saturating_add(1);
+        Ok(true)
+    }
+}
+
 /// Walk directory `dir`, calling `scan` with each sector's number and
 /// bytes in order, until it answers [`SectorScan::Found`] or
 /// [`SectorScan::EndOfDir`] or the directory ends.
@@ -265,24 +349,10 @@ where
         }
         Dir::Clustered(cluster) => cluster,
     };
-    // A cluster outside the data region would clamp onto cluster 2 in
-    // `cluster_to_sector`, so the walk would read another directory.
-    if !is_data_cluster(first, layout.total_clusters)
-    {
-        return Err(R::chain_fault(ChainFault::StartOutsideData {
-            cluster: first,
-        }));
-    }
-    let limit = dir_chain_limit(
-        layout.total_clusters,
-        layout.sectors_per_cluster,
-        layout.bytes_per_sector,
-    );
-    let mut cluster = first;
-    let mut clusters: u32 = 1;
+    let mut chain = ChainWalk::start(layout, first).map_err(R::chain_fault)?;
     loop
     {
-        for lba in layout.cluster_sectors(cluster)
+        for lba in layout.cluster_sectors(chain.cluster())
         {
             match visit(lba, reader)?
             {
@@ -292,24 +362,16 @@ where
                 {}
             }
         }
-        let value = reader.fat_entry(cluster)?;
-        let Some(next) = next_link(layout.fat_type, layout.total_clusters, cluster, value)
-            .map_err(R::chain_fault)?
-        else
+        let value = reader.fat_entry(chain.cluster())?;
+        if !chain.step(value).map_err(R::chain_fault)?
         {
             return Ok(None);
-        };
-        clusters = clusters.saturating_add(1);
-        if clusters > limit
-        {
-            return Err(R::chain_fault(ChainFault::TooLong { cluster: next }));
         }
-        cluster = next;
     }
 }
 
 /// The 32-byte directory slots of `sector`, each with its byte offset.
-pub fn sector_slots(sector: &[u8]) -> impl Iterator<Item = (usize, &[u8; 32])>
+fn sector_slots(sector: &[u8]) -> impl Iterator<Item = (usize, &[u8; 32])>
 {
     (0..).step_by(32).zip(sector.as_chunks::<32>().0)
 }
@@ -376,6 +438,153 @@ where
     walk(layout, dir, reader, |_, sector| {
         scan_sector_for_index(sector, index, &mut listed, &mut lfn)
     })
+}
+
+/// The entry `name` names in directory `dir`, with every slot it occupies:
+/// its first cluster, `scan`'s [`RemoveRunScan::run`] then listing the slots,
+/// its long-name run's and its 8.3 slot. `scan` comes new.
+///
+/// `Ok(None)` only when the whole directory was read and holds no such
+/// entry ([`walk`]).
+///
+/// # Errors
+/// As [`walk`].
+pub fn find_entry_run<R>(
+    layout: &DirLayout,
+    dir: Dir,
+    name: &[u8],
+    scan: &mut RemoveRunScan<DirEntryLocation>,
+    reader: &mut R,
+) -> Result<Option<u32>, R::Error>
+where
+    R: DirReader + ?Sized,
+{
+    walk(layout, dir, reader, |sector_lba, sector| {
+        for (offset_in_sector, raw) in sector_slots(sector)
+        {
+            let loc = DirEntryLocation {
+                sector_lba,
+                offset_in_sector,
+            };
+            match scan.step(raw, loc, name)
+            {
+                RemoveStep::Continue =>
+                {}
+                RemoveStep::EndOfDir => return SectorScan::EndOfDir,
+                RemoveStep::Found { cluster } => return SectorScan::Found(cluster),
+            }
+        }
+        SectorScan::Continue
+    })
+}
+
+/// Call `visit` with the 8.3 name of every live short entry of directory
+/// `dir`, volume labels included, in order, up to its end-of-directory
+/// marker or its end: the names a new short name may not repeat.
+///
+/// # Errors
+/// As [`walk`]; the names before the failure were visited.
+pub fn for_each_short_name<R>(
+    layout: &DirLayout,
+    dir: Dir,
+    reader: &mut R,
+    mut visit: impl FnMut(&[u8; 11]),
+) -> Result<(), R::Error>
+where
+    R: DirReader + ?Sized,
+{
+    walk(layout, dir, reader, |_, sector| {
+        scan_sector_short_names(sector, &mut visit)
+    })
+    .map(|_| ())
+}
+
+/// Call `visit` with the 8.3 name of every live short entry of `sector`:
+/// each slot before the end-of-directory marker that is neither deleted nor
+/// a long name's.
+pub(crate) fn scan_sector_short_names(
+    sector: &[u8],
+    visit: &mut impl FnMut(&[u8; 11]),
+) -> SectorScan<()>
+{
+    for (_, raw) in sector_slots(sector)
+    {
+        if raw[0] == 0x00
+        {
+            return SectorScan::EndOfDir;
+        }
+        if is_deleted_slot(raw) || raw[11] == ATTR_LFN
+        {
+            continue;
+        }
+        if let Some(name) = raw.first_chunk::<11>()
+        {
+            visit(name);
+        }
+    }
+    SectorScan::Continue
+}
+
+/// Whether directory `dir` holds no entry but `.` and `..`: only those,
+/// deleted, long-name and volume-label slots precede its end.
+///
+/// # Errors
+/// As [`walk`].
+pub fn directory_is_empty<R>(layout: &DirLayout, dir: Dir, reader: &mut R) -> Result<bool, R::Error>
+where
+    R: DirReader + ?Sized,
+{
+    walk(layout, dir, reader, |_, sector| {
+        scan_sector_for_entry(sector)
+    })
+    .map(|entry| entry.is_none())
+}
+
+/// Scan `sector` for an entry a listing shows ([`parse_dir_entry`]) other
+/// than `.` and `..`.
+pub(crate) fn scan_sector_for_entry(sector: &[u8]) -> SectorScan<()>
+{
+    for (_, raw) in sector_slots(sector)
+    {
+        if raw[0] == 0x00
+        {
+            return SectorScan::EndOfDir;
+        }
+        if parse_dir_entry(raw)
+            .is_some_and(|e| e.name != *b".          " && e.name != *b"..         ")
+        {
+            return SectorScan::Found(());
+        }
+    }
+    SectorScan::Continue
+}
+
+/// Feed every slot of the directory sector `sector`, at `sector_lba`, to
+/// `scan`, returning `true` once it needs no further slot. The sector's
+/// bytes are not looked at when the scan is past the directory's end
+/// ([`FreeRunScan::past_end`]), where only its length counts.
+pub fn scan_sector_free_run(
+    sector_lba: u32,
+    sector: &[u8],
+    scan: &mut FreeRunScan<DirEntryLocation>,
+) -> bool
+{
+    sector_slots(sector).any(|(offset_in_sector, raw)| {
+        scan.step(
+            raw[0],
+            DirEntryLocation {
+                sector_lba,
+                offset_in_sector,
+            },
+        )
+    })
+}
+
+/// Whether the directory slot `raw` carries the deleted marker.
+#[must_use]
+pub fn is_deleted_slot(raw: &[u8; 32]) -> bool
+{
+    raw[0] == 0xE5
 }
 
 /// Scan a sector's 32-byte directory entries for a name match, returning

@@ -1295,8 +1295,7 @@ impl Card
 
 /// The last card devmgr took from a managed slot, kept past its records, so
 /// that after a system sleep, which clears the slot's latches, a card present
-/// is told from it. A card that could not be read is `None`, and any card
-/// read later is another one.
+/// is told from it. A card that could not be read is `None`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LastCard
 {
@@ -1312,6 +1311,18 @@ pub enum LastCard
 
 impl LastCard
 {
+    /// The last card as the slot's removal job starts, before the slot loses
+    /// its power: one that was not read yet, its add job refused, is read now.
+    #[must_use]
+    pub fn removing(self, now: impl FnOnce() -> Option<Card>) -> Self
+    {
+        match self
+        {
+            Self::Unseen | Self::Added(None) => Self::Added(now()),
+            Self::Added(Some(_)) | Self::Removed(_) => self,
+        }
+    }
+
     /// The last card once the slot's removal job has run.
     #[must_use]
     pub const fn removed(self) -> Self
@@ -1324,27 +1335,37 @@ impl LastCard
     }
 
     /// Whether `now`, the card that answers behind the slot, is another one.
-    /// With no card answering there is none.
+    /// With no card answering there is none. Any card is another one than one
+    /// not read, but for one removed: what the slot's removal was asked for
+    /// stays off.
     #[must_use]
     pub fn another(self, now: Option<Card>) -> bool
     {
-        let last = match self
+        match self
         {
-            Self::Unseen => None,
-            Self::Added(card) | Self::Removed(card) => card,
-        };
-        now.is_some() && now != last
+            Self::Removed(None) => false,
+            Self::Unseen => now.is_some(),
+            Self::Added(last) | Self::Removed(last) => now.is_some() && now != last,
+        }
     }
 
     /// What lies behind the slot after a system sleep, `behind` being what the
-    /// live records make of it: with none, a card whose add job recorded
-    /// nothing is replaced when `now` reads another one. One whose removal job
+    /// live records make of it: a card whose removal job has not run is
+    /// replaced when `now` reads another one, which its serial number can tell
+    /// where the records, which hold none, do not. One not read is told from
+    /// another by the records alone, while there are any. One whose removal job
     /// ran may be powered off, so it is not read here: the poller has it
     /// checked ([`after_sleep`]).
     #[must_use]
     pub fn after_sleep(self, behind: Behind, now: impl FnOnce() -> Option<Card>) -> Behind
     {
-        if behind == Behind::Nothing && matches!(self, Self::Added(_)) && self.another(now())
+        let compared = match self
+        {
+            Self::Added(Some(_)) => behind != Behind::Replaced,
+            Self::Added(None) => behind == Behind::Nothing,
+            Self::Unseen | Self::Removed(_) => false,
+        };
+        if compared && self.another(now())
         {
             Behind::Replaced
         }
@@ -2735,14 +2756,16 @@ mod tests
         let last = LastCard::Added(card(edu, None));
         assert!(!last.another(card(edu, None)));
         assert!(!last.removed().another(card(edu, None)));
-        // A card that was never read is no card read now.
-        for unread in [
-            LastCard::Unseen,
-            LastCard::Unseen.removed(),
-            LastCard::Added(None),
-        ]
+        // A card that was never read is no card read now, but a removed one
+        // stays off.
+        for unread in [LastCard::Unseen, LastCard::Added(None)]
         {
             assert!(unread.another(card(edu, None)) && !unread.another(None));
+            assert!(!unread.removed().another(card(edu, None)));
+            // Its removal job reads it, and no card that was read before.
+            let read = unread.removing(|| card(edu, Some(7)));
+            assert_eq!(read, LastCard::Added(card(edu, Some(7))));
+            assert_eq!(read.removing(|| card(edu, Some(8))), read);
         }
     }
 
@@ -2985,10 +3008,13 @@ mod tests
     }
 
     /// What becomes of a slot's card while the machine sleeps.
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Asleep
     {
         Stays,
+        /// Replaced by one of its model, with another serial number.
+        SwappedForItsModel,
+        /// Replaced by one of another model.
         Swapped,
     }
 
@@ -3000,8 +3026,10 @@ mod tests
         control: u16,
         status: u16,
         card: bool,
-        /// Which card it is, or was.
+        /// Which model the card is, or was.
         edition: u8,
+        /// The card's serial number.
+        serial: u32,
         /// Cards QEMU unplugged (`DEVICE_DELETED`).
         deleted: usize,
     }
@@ -3017,6 +3045,7 @@ mod tests
                 status: 0,
                 card: false,
                 edition: 0,
+                serial: 0,
                 deleted: 0,
             }
         }
@@ -3032,15 +3061,17 @@ mod tests
                     class_code: 0x00_FF00,
                     subsystem: (0, 0),
                 },
-                serial: None,
+                serial: Some((self.serial, 0)),
             })
         }
 
-        /// The card replaced while the machine slept: no latch tells of it.
-        fn swap_asleep(&mut self)
+        /// The card replaced while the machine slept, by one of its own model
+        /// or of another: no latch tells of it.
+        fn swap_asleep(&mut self, card: Asleep)
         {
             self.card = true;
-            self.edition += 1;
+            self.edition += u8::from(card == Asleep::Swapped);
+            self.serial += 1;
             self.status = SLOTSTA_PRESENT;
         }
 
@@ -3144,6 +3175,8 @@ mod tests
         last: LastCard,
         /// Whether an add job records the card's function.
         records: bool,
+        /// Whether an add job is refused, for devmgr's `CSpace` headroom.
+        refused: bool,
         /// The live records behind the slot, each with its driver.
         live: usize,
         /// Functions withdrawn, each counted once.
@@ -3161,6 +3194,7 @@ mod tests
                 words: std::collections::VecDeque::new(),
                 last: LastCard::Unseen,
                 records: true,
+                refused: false,
                 live: 0,
                 withdrawn: 0,
             }
@@ -3237,6 +3271,7 @@ mod tests
             {
                 match job
                 {
+                    ModelJob::Added if self.refused => self.last = LastCard::Added(None),
                     ModelJob::Added =>
                     {
                         if self.slot.card && self.records
@@ -3247,6 +3282,7 @@ mod tests
                     }
                     ModelJob::Removed =>
                     {
+                        self.last = self.last.removing(|| self.slot.read());
                         self.withdrawn += self.live;
                         self.live = 0;
                         self.last = self.last.removed();
@@ -3265,17 +3301,26 @@ mod tests
         }
 
         /// A sleep, over which the card does as `card` says, and the
-        /// control thread's recheck after it, of a slot with no live record.
+        /// control thread's recheck after it. A live record tells a card of
+        /// another model alone.
         fn sleep(&mut self, card: Asleep)
         {
-            assert_eq!(self.live, 0);
             self.slot.read_and_clear();
-            if card == Asleep::Swapped
+            if card != Asleep::Stays
             {
-                self.slot.swap_asleep();
+                self.slot.swap_asleep(card);
             }
-            let behind = self.last.after_sleep(Behind::Nothing, || self.slot.read());
-            self.words.push_back(ModelWord::Slept(behind));
+            let behind = match (self.live, card)
+            {
+                (0, _) => Behind::Nothing,
+                (_, Asleep::Swapped) => Behind::Replaced,
+                _ => Behind::Recorded,
+            };
+            let behind = self.last.after_sleep(behind, || self.slot.read());
+            if behind != Behind::Recorded
+            {
+                self.words.push_back(ModelWord::Slept(behind));
+            }
         }
 
         /// Ask for the card's removal with the button and run its job.
@@ -3487,6 +3532,76 @@ mod tests
         assert_eq!(m.poll(), Action::None);
         m.control();
         assert_eq!(m.poll(), Action::PowerUp);
+    }
+
+    // A removed card that no add job read stays off over a sleep: its removal
+    // job read it. Another one is added.
+    #[test]
+    fn a_removed_card_whose_add_was_refused_stays_off_after_a_sleep()
+    {
+        let mut m = Model::new(Unplug::Never);
+        m.refused = true;
+        m.slot.plug();
+        m.poll();
+        m.control();
+        m.remove();
+        assert_eq!(m.poll(), Action::None);
+        m.refused = false;
+        m.sleep(Asleep::Stays);
+        assert_eq!(m.poll(), Action::Check);
+        m.control();
+        assert_eq!(m.poll(), Action::None);
+        assert_eq!((m.live, m.state), (0, SlotState::Off));
+        m.sleep(Asleep::SwappedForItsModel);
+        assert_eq!(m.poll(), Action::Check);
+        m.control();
+        assert_eq!(m.poll(), Action::PowerUp);
+    }
+
+    // A recorded card swapped in a sleep is removed and the new one added,
+    // whether its records or only its serial number tell it, and whether or
+    // not its removal was asked for before.
+    #[test]
+    fn a_recorded_card_swapped_in_a_sleep_is_removed_and_the_new_one_added()
+    {
+        for card in [Asleep::Stays, Asleep::SwappedForItsModel, Asleep::Swapped]
+        {
+            for polls in [0, 1, 1 + ABORT_POLLS]
+            {
+                let mut m = Model::new(Unplug::Never);
+                m.slot.plug();
+                m.poll();
+                m.control();
+                if polls > 0
+                {
+                    m.slot.press();
+                }
+                for _ in 0..polls
+                {
+                    m.poll();
+                }
+                m.sleep(card);
+                // Its removal, where one is due, ends within the abort window.
+                for _ in 0..=ABORT_POLLS
+                {
+                    m.poll();
+                    m.control();
+                }
+                m.poll();
+                m.control();
+                let stays = card == Asleep::Stays;
+                let (live, state) = if stays && polls > 0
+                {
+                    (0, SlotState::Off)
+                }
+                else
+                {
+                    (1, SlotState::Occupied)
+                };
+                assert_eq!((m.live, m.state), (live, state), "{card:?} {polls}");
+                assert_eq!(m.withdrawn, usize::from(!stays || polls > 0));
+            }
+        }
     }
 
     // Defect caught: a card swapped in a sleep for one no function of which was

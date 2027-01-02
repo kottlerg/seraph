@@ -136,10 +136,12 @@ tells the poller over the same channel, so after the word of the sleep. A card t
 it finds by the slot's status.
 
 The control thread also keeps the last card of each slot (`firmware::hotplug::LastCard`), read as it
-is added or the slot managed: what its function 0 states, its vendor and device ID, revision, class
-code, a type-0 header's subsystem vendor and ID, and its Device Serial Number where it has that
-capability. After a sleep a slot with no live record behind it is acted on by the state the poller
-holds it in:
+is added or the slot managed, or, when its add job was refused, as its removal job starts: what its
+function 0 states, its vendor and device ID, revision, class code, a type-0 header's subsystem
+vendor and ID, and its Device Serial Number where it has that capability. After a sleep the card in
+a slot whose removal job has not run is compared with it as well as with the records, which hold no
+serial number, and is another one when either says so. A slot with no live record behind it is acted
+on by the state the poller holds it in:
 
 - off: the removed card may have been swapped for another, and only a powered card can be read. The
   poller powers the slot up, its power indicator blinking, and posts a check job, in which the
@@ -153,7 +155,7 @@ holds it in:
   replaced, or a removal under way powers the card up after it, as with recorded functions.
 
 A card of the same identity as the last one, with no serial number or the same one, is not told
-apart from it.
+apart from it. Nor is any card told from a removed one that never answered, so the slot stays off.
 
 Every `HOTPLUG_POLL_MS` (1000) it reads each slot's Slot Status, clears the event latches it
 holds (Attention Button Pressed, Power Fault Detected, MRL Sensor Changed, Presence Detect

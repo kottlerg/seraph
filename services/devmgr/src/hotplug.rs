@@ -618,7 +618,7 @@ impl Hotplug
     /// Once a system sleep is over, before [`Self::resume`]: tell the poller
     /// each managed slot behind which a recorded function no longer reads as
     /// its record, or the wake did not take one back ([`behind`]), or whose
-    /// unrecorded card is another one ([`LastCard::after_sleep`]), so that it
+    /// card is another one than the last ([`LastCard::after_sleep`]), so that it
     /// asks for the slot's removal; and each other one with nothing recorded
     /// behind it, whose card it has checked when the slot is off
     /// ([`hp::after_sleep`]). The sleep cleared the latches that would tell
@@ -808,7 +808,8 @@ impl Hotplug
 
     /// Start the removal job of slot `index`, posted by `owner`: withdraw the
     /// drivers behind it ([`empty`]), and go on at once when their withdrawals
-    /// are over ([`Self::go_on_removing`]). An eject asked for again joins the
+    /// are over ([`Self::go_on_removing`]). The card of a managed slot is read
+    /// first when its add job did not ([`LastCard::removing`]). An eject asked for again joins the
     /// job whose owner was answered before its end; any other of a slot whose
     /// removal waits is answered `WITHDRAWING`.
     fn empty(
@@ -841,6 +842,10 @@ impl Hotplug
             }
             None =>
             {
+                if candidate.grant == Grant::Managed
+                {
+                    candidate.last = candidate.last.removing(|| read_card(&candidate.slot, caps));
+                }
                 let withdrawn = empty(
                     &candidate.slot,
                     registry,

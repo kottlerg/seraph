@@ -1032,23 +1032,7 @@ fn read_only_grant(a: &Region, disk: u64, partition: u64, per_page: u64)
     );
     region.unregister("a read-only grant's region");
     end_scratch(&scratch, "the retire of a read-only grant");
-    // The driver's reaper revokes the cap of a retired grant; until it has, the
-    // badge is answered as one that names no grant.
-    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-    let retired = unsafe { ipc::ipc_call(scratch.cap, &flush, current_ipc_buf()) };
-    match retired
-    {
-        Ok(reply) => assert_eq!(
-            reply.label,
-            blk_errors::OUT_OF_BOUNDS,
-            "blk_regions: BLK_FLUSH on a retired grant"
-        ),
-        Err(e) => assert!(
-            gone(scratch.cap),
-            "blk_regions: BLK_FLUSH on a retired grant failed with its cap held ({e})"
-        ),
-    }
-    await_gone(&[scratch.cap], "a retired grant's partition cap");
+    flush_when_retired(scratch.cap);
 
     for access in [0, 2, 4]
     {
@@ -1064,6 +1048,30 @@ fn read_only_grant(a: &Region, disk: u64, partition: u64, per_page: u64)
             "blk_regions: REGISTER_PARTITION with the access {access}"
         );
     }
+}
+
+/// A flush on `cap`, the partition cap of a grant just retired, is refused
+/// `OUT_OF_BOUNDS`, its badge naming no grant any more, until the driver's reaper
+/// revokes the cap.
+fn flush_when_retired(cap: u64)
+{
+    let flush = IpcMessage::new(blk_labels::BLK_FLUSH);
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let answered =
+        unsafe { ipc::ipc_call(cap, &flush, current_ipc_buf()) }.map(|reply| reply.label);
+    match answered
+    {
+        Ok(label) => assert_eq!(
+            label,
+            blk_errors::OUT_OF_BOUNDS,
+            "blk_regions: BLK_FLUSH on a retired grant"
+        ),
+        Err(e) => assert!(
+            gone(cap),
+            "blk_regions: BLK_FLUSH on a retired grant failed with its cap held ({e})"
+        ),
+    }
+    await_gone(&[cap], "a retired grant's partition cap");
 }
 
 /// virtio-blk serves one disk: `BLK_GET_DISK` on its whole-disk cap `disk` names

@@ -40,3 +40,25 @@ impl Outcome
         }
     }
 }
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    // Defect caught: an outcome answered with another's code, so that a client
+    // takes a failed transfer for done, or a device's refusal for its fault.
+    #[test]
+    fn each_outcome_replies_with_its_own_code()
+    {
+        for (outcome, label) in [
+            (Outcome::Done, blk_errors::SUCCESS),
+            (Outcome::DeviceError, blk_errors::DEVICE_STATUS_IOERR),
+            (Outcome::Unsupported, blk_errors::DEVICE_STATUS_UNSUPP),
+            (Outcome::Failed, blk_errors::DEVICE_FAULT),
+        ]
+        {
+            assert_eq!(outcome.reply_label(), label, "{outcome:?}");
+        }
+    }
+}

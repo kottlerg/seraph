@@ -138,12 +138,21 @@ const OTHER_HIDDEN_REFUSED: [&str; 3] = [
     "profile other-hidden not started, code=",
 ];
 
+/// The steps of a session's making sessiond logs, one line each
+/// ([`session_step`]), for a session it starts.
+const SESSION_STEPS: usize = 5;
+
+/// The steps it logs for `other-hidden`'s, which ends before its leader is
+/// made.
+const OTHER_HIDDEN_STEPS: usize = 3;
+
 /// What sessiond logs once it has started a boot session, after the
 /// session's number and `of profile <name>`.
 const STARTED_AT_BOOT: &str = " started at boot";
 
-/// The services layer's profiles whose sessions sessiond starts at boot, one
-/// line each ([`STARTED_AT_BOOT`]): the ones whose file says `start = boot`
+/// The services layer's profiles whose sessions sessiond starts at boot, each
+/// logged once started ([`STARTED_AT_BOOT`]) after its steps
+/// ([`SESSION_STEPS`]): the ones whose file says `start = boot`
 /// and which sessiond takes and starts (`bound-boot` and `restart-unbounded`
 /// it refuses, and `other-hidden` it cannot start
 /// ([`OTHER_HIDDEN_REFUSED`])).
@@ -156,6 +165,14 @@ const BOOT_PROFILES: [&str; 7] = [
     "revoke-server",
     "owner-server",
 ];
+
+/// The lines sessiond logs of its boot profiles: of each it starts and of
+/// `other-hidden`.
+const BOOT_PROFILE_LINES: usize = BOOT_PROFILES
+    .len()
+    .saturating_mul(SESSION_STEPS.saturating_add(1))
+    .saturating_add(OTHER_HIDDEN_STEPS)
+    .saturating_add(OTHER_HIDDEN_REFUSED.len());
 
 /// What sessiond logs once it has loaded its profiles and the owner registry
 /// and started its threads: the last line of its start. Its boot thread,
@@ -188,11 +205,30 @@ fn holds(bytes: &[u8], text: &str) -> bool
     bytes.windows(text.len()).any(|w| w == text.as_bytes())
 }
 
+/// Whether the entry `bytes` is one sessiond logs of a step of a session's
+/// making: `session <slot>: its <what the step made>`.
+fn session_step(bytes: &[u8]) -> bool
+{
+    let Some(rest) = bytes.strip_prefix(b"session ")
+    else
+    {
+        return false;
+    };
+    let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    digits != 0
+        && rest
+            .get(digits..)
+            .is_some_and(|rest| rest.starts_with(b": its "))
+}
+
 /// Whether the entry `bytes` is one sessiond logs of a boot profile, started
-/// or not, which its boot thread may log before sessiond's start is done.
+/// or not, which its boot thread may log before sessiond's start is done. It
+/// holds while no other session is opened.
 fn of_boot_profile(bytes: &[u8]) -> bool
 {
-    holds(bytes, STARTED_AT_BOOT) || OTHER_HIDDEN_REFUSED.iter().any(|text| holds(bytes, text))
+    session_step(bytes)
+        || holds(bytes, STARTED_AT_BOOT)
+        || OTHER_HIDDEN_REFUSED.iter().any(|text| holds(bytes, text))
 }
 
 /// One entry of logd's history as the profiles phase reads it.
@@ -304,14 +340,14 @@ fn assert_logged(entries: &[&Logged], text: &str, phase: &str)
 /// logd retains a sender's newest entries only, at least
 /// [`PER_SLOT_HISTORY_MIN`] of them. The phase reads sessiond's start (the
 /// first four items) once sessiond has logged its last line ([`LOAD_DONE`]),
-/// and nothing orders that read before the lines of the boot profiles, one for
-/// each started ([`BOOT_PROFILES`]) and three for the one that is not
-/// ([`OTHER_HIDDEN_REFUSED`]), so sessiond's start and those lines together
-/// must stay below the bound. The phase fails on every boot, with the count
-/// and the bound, when they reach it, and when the read shows sessiond's slot
-/// at the bound, where logd may have dropped its oldest line; a line missing from a
+/// and nothing orders that read before the lines of the boot profiles
+/// ([`BOOT_PROFILE_LINES`]), so sessiond's start and those lines together
+/// must stay below the bound. The phase fails on every boot, with the count and
+/// the bound, when they reach it, and when the read shows sessiond's slot at the
+/// bound, where logd may have dropped its oldest line; a line missing from a
 /// slot below the bound was never logged. The boot sessions it reads from a
-/// later read.
+/// later read, in which it also counts the lines of the boot profiles: it fails
+/// when sessiond logged another number of them than [`BOOT_PROFILE_LINES`].
 fn profiles_phase(caps: &Caps)
 {
     let phase = "sessiond_profiles";
@@ -347,12 +383,9 @@ fn profiles_phase(caps: &Caps)
         .iter()
         .filter(|entry| entry.seq <= done.seq && !of_boot_profile(&entry.bytes))
         .count();
-    let boot = BOOT_PROFILES
-        .len()
-        .saturating_add(OTHER_HIDDEN_REFUSED.len());
     assert!(
-        start.saturating_add(boot) < PER_SLOT_HISTORY_MIN,
-        "{phase}: sessiond's start holds {start} lines and its boot profiles log {boot}, which \
+        start.saturating_add(BOOT_PROFILE_LINES) < PER_SLOT_HISTORY_MIN,
+        "{phase}: sessiond's start holds {start} lines and its boot profiles log {BOOT_PROFILE_LINES}, which \
          reach the {PER_SLOT_HISTORY_MIN} entries logd retains of a sender at its per-slot bound's floor \
          (512 MiB of RAM or less): a read after the boot profiles' lines may find the oldest \
          lines of the start dropped"
@@ -377,6 +410,17 @@ fn profiles_phase(caps: &Caps)
                 && seen(APP_SERVER_GRANTS_TAKEN)
                 && OTHER_HIDDEN_REFUSED.iter().all(|text| seen(text))
         },
+    );
+    // Each line of a boot profile comes before the one the wait above saw last
+    // of it.
+    let lines = boot
+        .iter()
+        .filter(|entry| entry.serial == done.serial && of_boot_profile(&entry.bytes))
+        .count();
+    assert_eq!(
+        lines, BOOT_PROFILE_LINES,
+        "{phase}: sessiond logged {lines} lines of its boot profiles, not the {BOOT_PROFILE_LINES} the \
+         check against logd's {PER_SLOT_HISTORY_MIN} entries counts"
     );
     let first = |name: &str| {
         let text = format!("of profile {name}{STARTED_AT_BOOT}");

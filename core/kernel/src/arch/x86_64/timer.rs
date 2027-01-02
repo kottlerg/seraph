@@ -108,7 +108,7 @@ use super::interrupts;
 #[cfg(not(test))]
 use super::interrupts::{apic_read, apic_write};
 #[cfg(not(test))]
-use super::timer_rate::{self, Leaf15, NoSource, PitFault, PitWindow, Source, TscRate};
+use super::timer_rate::{self, Leaf15, NoSource, PitFault, PitWindow, Source, TimerWrite, TscRate};
 #[cfg(not(test))]
 use crate::clock::{self, MonotonicClock};
 
@@ -590,7 +590,8 @@ pub unsafe fn init(_period_us: u64) {}
 
 /// Start this CPU's local APIC timer in periodic mode, an interrupt every
 /// `period_us` from now, at `tps` timer ticks a second. `tps` is measured at
-/// divide-by-16, so the count needs no further division.
+/// divide-by-16, so the count needs no further division. The timer never runs in
+/// periodic mode with the count it was left with ([`timer_rate::periodic_start`]).
 ///
 /// # Safety
 /// Ring 0, with this CPU's local APIC enabled and its timer's divide ratio 16.
@@ -598,10 +599,16 @@ pub unsafe fn init(_period_us: u64) {}
 unsafe fn start_periodic(tps: u64, period_us: u64)
 {
     let count = (tps.saturating_mul(period_us) / 1_000_000).max(1);
-    // SAFETY: this CPU's APIC registers are valid (contract).
-    unsafe { apic_write(APIC_LVT_TIMER, LVT_TIMER_PERIODIC | TIMER_VECTOR as u32) };
-    // SAFETY: as above; the write starts the count.
-    unsafe { apic_write(APIC_TIMER_INITIAL, count as u32) };
+    for write in timer_rate::periodic_start(count as u32)
+    {
+        let (register, value) = match write
+        {
+            TimerWrite::InitialCount(count) => (APIC_TIMER_INITIAL, count),
+            TimerWrite::PeriodicMode => (APIC_LVT_TIMER, LVT_TIMER_PERIODIC | TIMER_VECTOR as u32),
+        };
+        // SAFETY: this CPU's APIC registers are valid (contract).
+        unsafe { apic_write(register, value) };
+    }
 }
 
 /// Start this CPU's preemption timer in the mode [`init`] chose: an AP's at its start,

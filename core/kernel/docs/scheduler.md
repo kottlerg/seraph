@@ -1681,6 +1681,10 @@ both.
 the local APIC timer's periodic mode, which re-arms in hardware. It stops its tick as every other
 CPU does: the stop puts the timer in one-shot mode with the count to the due time, and the restart
 puts it back in periodic mode, so a CPU that runs a thread writes no timer register at a tick. The
+restart stops the one-shot's count before it changes the mode and writes the period's count last
+(`timer_rate::periodic_start`): a timer put in periodic mode over that count, as little as 1 when
+the stop found its due time passed, interrupts without pause until the period's count is written,
+and an emulator that raises each of those interrupts can hold that write off for minutes. The
 fallback does not keep its tick on an idle CPU: such an x86-64 machine would idle as no other
 machine does, and QEMU's emulator, which has no TSC-deadline mode and on which most x86-64 boots of
 continuous integration run, would never run a stopped tick. A one-shot count that has run out raises

@@ -223,6 +223,52 @@ impl KeyIndex
         (word >> VALUE_BITS == key).then(|| value_of(word))
     }
 
+    /// The lowest entry whose key is at least `key`, and its value; `None` when
+    /// every key is below. Searches one node a level, and when the entry lies
+    /// past the leaf `key` belongs in, one more a level on the way to the next
+    /// leaf.
+    #[must_use]
+    pub fn first_from<S: PageSource>(&self, source: &S, key: u64) -> Option<(u64, u32)>
+    {
+        if key >> KEY_BITS != 0 || self.height == 0
+        {
+            return None;
+        }
+        let bound = last_of(key);
+        let mut node = self.root;
+        // The child after the one taken, and its level, of the lowest level
+        // that has one: every key in it is above `key`, and the keys between
+        // are in the nodes taken below.
+        let mut after = None;
+        for level in (1..self.height).rev()
+        {
+            let words = self.words(source, node)?;
+            let at = not_above(words, bound).saturating_sub(1);
+            if let Some(&next) = words.get(at.saturating_add(1)).filter(|&&w| w != EMPTY)
+            {
+                after = Some((value_of(next), level.saturating_sub(1)));
+            }
+            node = value_of(*words.get(at)?);
+        }
+        let words = self.words(source, node)?;
+        let below = entry(key, 0)
+            .checked_sub(1)
+            .map_or(0, |last| not_above(words, last));
+        let mut found = *words.get(below).unwrap_or(&EMPTY);
+        if found == EMPTY
+        {
+            // A leaf that is not the root holds an entry, so the first of the
+            // next one is the answer.
+            let (mut node, level) = after?;
+            for _ in 0..level
+            {
+                node = value_of(*self.words(source, node)?.first()?);
+            }
+            found = *self.words(source, node)?.first()?;
+        }
+        (found != EMPTY).then(|| (found >> VALUE_BITS, value_of(found)))
+    }
+
     /// Take the pages the next insert can need, whatever its key: that
     /// [`Self::insert`] then takes none and does not fail for one. `false`, with
     /// no entry changed, when the index holds [`MAX_LEN`] entries or the source
@@ -690,6 +736,15 @@ mod tests
         assert_eq!(index.is_empty(), model.is_empty());
         assert_eq!(nodes + index.free_len, index.made);
         assert_eq!(index.pages_held(), source.held());
+        // From each key, one past it, and both ends of the keys: the next one
+        // up, the one that starts the next leaf among them.
+        let ends = [0, (1 << KEY_BITS) - 1, 1 << KEY_BITS];
+        let starts = model.keys().flat_map(|&k| [k, k + 1]).chain(ends);
+        for from in starts
+        {
+            let next = model.range(from..).next().map(|(&k, &v)| (k, v));
+            assert_eq!(index.first_from(source, from), next, "from {from}");
+        }
         nodes
     }
 

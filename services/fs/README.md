@@ -66,17 +66,16 @@ a reply from a less-trusted server is decoded before it is acted on
 That is `fat/` today, whose gaps [`docs/threat-model.md`](../../docs/threat-model.md) § Disk Images
 lists.
 
-The root mount's driver is a node of the system reserve, since every
-binary a reserve service's restart reads is read through it, and every
-other mount's driver is outside it. A driver charges the stores that grow
-with what its clients do, and the growth of its capability space for them,
-to a sub-node of its own outside the reserve, never to its heap, so no
-client's request draws on the reserve past the slots one request takes, and it
-keeps an entry's node while the entry exists, so a walk of a path once
-reached takes no new memory
-([`memmgr/docs/memory-pool.md`](../memmgr/docs/memory-pool.md)
-§ Distribution policy, **System reserve**;
-[`fat/docs/storage-layout.md`](fat/docs/storage-layout.md) § Components).
+The root mount's driver is a node of the system reserve, since every binary a reserve service's
+restart reads is read through it, and every other mount's driver is outside it. A driver charges the
+stores that grow with what its clients do, and the growth of its capability space for them, to a
+sub-node of its own outside the reserve, never to its heap, so no client's request draws on the
+reserve past the slots one request takes, and it keeps a node its service endpoint reached while the
+entry exists, so a service's walk of a path once reached takes no new memory
+([`memmgr/docs/memory-pool.md`](../memmgr/docs/memory-pool.md) § Distribution policy, **System
+reserve**; [`fat/docs/storage-layout.md`](fat/docs/storage-layout.md) § Components). It counts the
+sessions, capability slots and nodes of each client and refuses a request past the client's bound
+([`session/README.md`](session/README.md) § Bounds on a client).
 
 ---
 

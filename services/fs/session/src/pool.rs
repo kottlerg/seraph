@@ -139,8 +139,9 @@ const H_OPENS: usize = 1;
 const H_NEXT: usize = 2;
 const H_FRAME_A: usize = 3;
 const H_FRAME_B: usize = 4;
-// Word 5 of a session's first page's header: the tag of the endpoint the
-// session was started on, zero for the driver's service endpoint.
+// Word 5 of the header of every page of a session, the one it keeps included:
+// the tag of the endpoint the session was started on, zero for the driver's
+// service endpoint.
 const H_ENDPOINT: usize = 5;
 // Word 6 of a session's first page's header: one more than the number of the
 // page the session keeps, zero for none.
@@ -179,6 +180,7 @@ const P_NEXT: usize = 1;
 const P_PAGE: usize = 2;
 const P_FRAME_A: usize = 3;
 const P_FRAME_B: usize = 4;
+const P_TAG: usize = 5;
 
 /// The slots the header and the session record take in a first page.
 const FIRST_PAGE_FIXED: u64 = 0b11;
@@ -223,6 +225,8 @@ pub struct SessionFields
     pub opens: u64,
     /// Pages held, the first included.
     pub pages: u64,
+    /// The endpoint tag ([`SessionPool::endpoint_of`]).
+    pub endpoint: u64,
 }
 
 /// Why a record could not be placed.
@@ -252,6 +256,9 @@ pub struct Frame
     pub page: u32,
     /// The words the caller gave with the page.
     pub words: [u64; 2],
+    /// The endpoint tag of the session the page is counted against
+    /// ([`SessionPool::endpoint_of`]).
+    pub tag: u64,
 }
 
 /// What a read can do next toward the page it lends
@@ -430,6 +437,7 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
         Frame {
             page,
             words: [self.header(page, H_FRAME_A), self.header(page, H_FRAME_B)],
+            tag: self.header(page, H_ENDPOINT),
         }
     }
 
@@ -614,7 +622,8 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
     }
 
     /// Record that the session `session` names was started on the endpoint
-    /// `tag` names, a value the caller chooses; a new session's is zero.
+    /// `tag` names, a value the caller chooses; a new session's is zero. Set
+    /// before the session has a further page, which takes the tag from it.
     pub fn set_endpoint(&mut self, session: Link, tag: u64)
     {
         self.set_header(session.page(), H_ENDPOINT, tag);
@@ -644,6 +653,7 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
             liveness_cap: self.word(session, S_LIVENESS),
             opens: self.word(session, S_OPENS),
             pages: self.word(session, S_PAGES),
+            endpoint: self.endpoint_of(session),
         }
     }
 
@@ -706,6 +716,7 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
         self.set_header(page, H_NEXT, after);
         self.set_header(page, H_FRAME_A, frame[0]);
         self.set_header(page, H_FRAME_B, frame[1]);
+        self.set_header(page, H_ENDPOINT, self.endpoint_of(session));
         self.set_header(first, H_NEXT, u64::from(page));
         let pages = self.word(session, S_PAGES).saturating_add(1);
         self.set_word(session, S_PAGES, pages);
@@ -1068,6 +1079,7 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
         self.set_word(link, P_PAGE, u64::from(page.frame.page));
         self.set_word(link, P_FRAME_A, page.frame.words[0]);
         self.set_word(link, P_FRAME_B, page.frame.words[1]);
+        self.set_word(link, P_TAG, page.frame.tag);
         self.set_word(link, P_NEXT, self.word(open, O_HELD));
         self.set_word(open, O_HELD, Link::word(Some(link)));
         self.set_word(open, O_HELD_COUNT, count.saturating_add(1));
@@ -1081,6 +1093,7 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
             frame: Frame {
                 page: u32::try_from(self.word(link, P_PAGE)).unwrap_or(MAX_PAGES),
                 words: [self.word(link, P_FRAME_A), self.word(link, P_FRAME_B)],
+                tag: self.word(link, P_TAG),
             },
         }
     }
@@ -1203,6 +1216,7 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
         }
         self.set_header(frame.page, H_FRAME_A, frame.words[0]);
         self.set_header(frame.page, H_FRAME_B, frame.words[1]);
+        self.set_header(frame.page, H_ENDPOINT, self.endpoint_of(session));
         let kept = u64::from(frame.page).saturating_add(1);
         self.set_header(session.page(), H_KEPT, kept);
         true
@@ -1376,6 +1390,7 @@ mod tests
         Frame {
             page,
             words: frame(page),
+            tag: 0,
         }
     }
 

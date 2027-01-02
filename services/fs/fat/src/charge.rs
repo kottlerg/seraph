@@ -21,13 +21,16 @@
 //! grow its `CSpace` past what it funds at start, so it tops the `CSpace` up
 //! with grants charged to the same sub-node ([`fund_cspace`]): at `CRITICAL`
 //! the top-up is refused, and a request is served while the slots it needs
-//! are free ([`REQUEST_SLOTS`]). A granted page is never evicted
+//! are free ([`REQUEST_SLOTS`]), a session's while it also leaves those a
+//! service's restart needs ([`SESSION_REQUEST_SLOTS`]). A granted page is never evicted
 //! (services/memmgr/docs/memory-pool.md § Eviction, Eligible pages), so a
 //! table page fatfs holds never faults.
 
 use fs_session::charged::{Grant, PageWindow, release_page, request_page};
+use fs_session::lent::PAGES_PER_OPEN;
 use fs_session::page::{Page, PageStore};
 use fs_session::paged::{PageSource, SOURCE_WORDS};
+use fs_session::tally::SESSION_SLOTS;
 use ipc::{IpcMessage, memmgr_labels};
 use syscall_abi::{
     CAP_INFO_CSPACE_BUDGET, CAP_INFO_CSPACE_CAPACITY, CAP_INFO_CSPACE_USED,
@@ -63,6 +66,16 @@ pub fn make_charge_node(memmgr_ep: u64, ipc_buf: *mut u64) -> Option<u64>
 /// page request to memmgr takes (the handle's copy and the grant's cap).
 /// A request whose top-up memmgr refuses is served while this many are free.
 pub const REQUEST_SLOTS: u64 = 8;
+
+/// The slots that are free when a request on a session's endpoint is served
+/// though memmgr refuses its top-up: its own, and what reading a binary back
+/// on the service endpoint takes, a session ([`SESSION_SLOTS`]), one page more
+/// of its records, and the pages one open holds ([`PAGES_PER_OPEN`]), beside
+/// the slots of the request that lends the last. So while memory is critical
+/// no client's session takes the slots a service's restart reads its binary
+/// with.
+pub const SESSION_REQUEST_SLOTS: u64 =
+    REQUEST_SLOTS + SESSION_SLOTS + 1 + PAGES_PER_OPEN + REQUEST_SLOTS;
 
 /// The general headroom of `cspace`: its free slots less the IPC receive
 /// reserve (`CSPACE_IPC_RECV_RESERVE`), zero when the queries fail.

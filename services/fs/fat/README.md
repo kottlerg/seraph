@@ -89,17 +89,17 @@ carry no rights (a parent with none of the file rights) is refused with
 ## Storage layout
 
 The driver's storage engine is a cluster allocator (`src/alloc.rs`), directory mutation
-(`src/dir.rs`), a write-through page cache whose slots take pages on demand and give idle ones
-back under memory pressure, up to 256 or 1/512 of RAM, whichever is more, and which fills a
-sequential scan's miss with a run of up to 16 pages in one block request and writes a file's
-contiguous sectors a page at a time in one block request (`src/cache.rs`), a
-node table that dedupes by on-disk slot, keeps a node while its entry exists and recycles the nodes
-of removed or renamed entries (`src/backend.rs`), the cache's pages, the node table and the session
-index all in pages charged to a sub-node of the driver's own outside the system reserve
-(`src/charge.rs`), and the sessions and the opens made in them, whose records and the pages they are
-lent are charged to a node of their client (`fs-session`, `src/file.rs`). Sectors are the
-device's logical blocks, 512 to 4096 bytes. Each component's behavior is specified in
-[docs/storage-layout.md](docs/storage-layout.md).
+(`src/dir.rs`), a write-through page cache whose slots take pages on demand and give idle ones back
+under memory pressure, up to 256 or 1/512 of RAM, whichever is more, and which fills a sequential
+scan's miss with a run of up to 16 pages in one block request and writes a file's contiguous sectors
+a page at a time in one block request (`src/cache.rs`), a node table that dedupes by on-disk slot,
+keeps a node while its entry exists and an endpoint that reached it lives, bounds what the
+per-session endpoints hold of it, and recycles the nodes that go (`src/backend.rs`), the cache's
+pages, the node table and the session index all in pages charged to a sub-node of the driver's own
+outside the system reserve (`src/charge.rs`), and the sessions and the opens made in them, whose
+records and the pages they are lent are charged to a node of their client (`fs-session`,
+`src/file.rs`). Sectors are the device's logical blocks, 512 to 4096 bytes. Each component's
+behavior is specified in [docs/storage-layout.md](docs/storage-layout.md).
 
 ---
 
@@ -122,7 +122,10 @@ own memory. A set is replaced when vfsd revoked the receive side of one of its e
 fatfs took it out ([fs-driver-protocol.md](../docs/fs-driver-protocol.md) § Label 26); when there is
 no memory to replace it, the set's thread pauses `RENEW_BACKOFF` (100 ms) before each request it
 serves, and tries again. vfsd hands no charge handle with an endpoint: a session's records are
-charged to the node its `FS_SESSION` names.
+charged to the node its `FS_SESSION` names. The sessions, capability slots and nodes one endpoint
+may hold of fatfs are bounded ([services/fs/session/README.md](../session/README.md) § Bounds on a
+client; [docs/limits.md](../../../docs/limits.md) § fs-fat), and an ended endpoint's slot of the
+table takes no new endpoint until the nodes it held are let go.
 
 ## Dispatch
 

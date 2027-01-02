@@ -30,6 +30,8 @@ The crate owns:
 - The table: `sessions::Sessions` puts the pool behind the operations a driver calls under one
   lock, and makes the cap calls each takes (the liveness inquiry, the revocation of a client's cap
   on a lent page and of a session's liveness copies).
+- The bounds: `tally::Tally` counts the sessions and the capability slots each client holds, and
+  `share::admits` is the rule that divides them (§ Bounds on a client).
 - The ends: `ends::Ends`, the process's one reaper thread, to which the revokes a request or a
   sweep does not finish go (§ Ends).
 - The request steps: `request` holds `FS_SESSION` after the driver's node check, the session and the
@@ -62,15 +64,19 @@ stores and hands back, and a lent page holds what the driver's closure copies in
 
 A driver implements `Driver`, and gives the crate these as data:
 
-- `Driver::fund_headroom()`: make free the `CSpace` slots one request takes; `false` is
-  answered `TOO_MANY_OPEN` before the request takes anything.
+- `Driver::fund_headroom(endpoint)`: make free the `CSpace` slots one request on that endpoint
+  takes; `false` is answered `TOO_MANY_OPEN` before the request takes anything. A driver whose
+  `CSpace` cannot grow may refuse a session's endpoint while it keeps the last slots for its service
+  endpoint, as the fat driver does.
 - An open's `OPEN_STATE_WORDS` state words, zero at a new open, read with `Sessions::state` and
   written with `Sessions::write_state`: where the open's reads stand, in the driver's form (the fat
   driver's next sequential offset and cluster-chain cursor).
 - The index's `PageSource` (the fat driver's pages charged to its store node outside the
   reserve), and the two windows: one for session pages, one for the source.
-- The reaper (`ends::start`), started before the driver serves and shared by every table of the
-  process (`charged::Held`).
+- The limits of its shares (`tally::Limits`) and its last endpoint tag, in the `Tally` it starts the
+  reaper with (§ Bounds on a client).
+- The reaper (`ends::start`), started before the driver serves and shared, with its tally, by every
+  table of the process (`charged::Held`).
 - What else a session's requests cost the driver, charged through the session's own charge-only
   handle, which `Sessions::charge_handle` reads by the session's id; the view service's app trees
   read it to learn that a session is live before they call a store for it.
@@ -85,6 +91,52 @@ the sessions unlocked. The call that takes a lent page from memmgr is one: memmg
 while it serves a request, so the driver lock waits on memmgr alone. Another thread of a driver can
 close opens meanwhile without that lock (`Sessions::close_nodes_where`, as the view service does
 when a job's `/scratch` ends), and a page of records leaves its session with its last record.
+
+---
+
+## Bounds on a client
+
+The pages of a session are its client's, charged to its node. What a driver pays for a session
+itself is a `Notification` object and the capability slots: 3 for the session (its charge-only
+handle, the parent of its liveness cap, its first page), and one for each further page of its
+records and each page lent or kept. `tally::Tally` counts both against the client, which is the
+endpoint the request came in on, by its tag. A request past a bound is refused `TOO_MANY_OPEN`
+before it asks memmgr for a page.
+
+There are two shares of sessions and two of slots: one the service endpoint's alone, and one the
+session endpoints divide. Each holds a session for 32 pages of the machine's RAM and a slot for 8,
+with a floor of 256 MiB (`Limits::for_ram`). The service endpoint may hold all of its share. A
+session endpoint takes of a share `S` by one rule (`share::admits`):
+
+- up to its **first part**, `S / 256`, while `S` has room;
+- past it, while it then holds no more than is free above `S / 2`. So it holds at most `S / 4`
+  alone, and less as others take more.
+
+Clients past their first part thus leave half of `S` free whenever they take, and that half holds
+128 first parts. What a client can count on:
+
+| Other session endpoints that hold any of `S` | A client is sure of |
+|---|---|
+| at most 128 | its first part, whatever the others took and in whatever order |
+| more than 128, up to the 1023 a driver can serve beside it | nothing: it takes what is free |
+
+vfsd makes an endpoint for a session, so one principal's endpoints are its sessions, at most 64 for
+an operator badge (`SESSIONS_PER_BADGE`, [docs/limits.md](../../../docs/limits.md)), which leave at
+least `S / 4` free. Two such principals leave the next client its first part; three are past the
+guarantee.
+
+A first part has to hold what a session of a few programs takes on the smallest machine: at 256 MiB
+it is 8 sessions and 32 slots, where a session with one page lent takes 4 slots. A part for each of
+the `MAX_SESSION_ENDPOINTS` (1024) endpoints would be one session and 4 slots there, one program
+that reads one page at a time.
+
+What a client holds is counted until the capability is gone, not until the reply: one the reaper has
+still to end counts meanwhile, and a page that will not unmap counts until the driver exits. An
+endpoint's tag keeps the counts of what an ended endpoint left, so a new endpoint takes such a slot
+of the table only when no other is free (`Endpoints::add`).
+
+The view service knows a client only as one of its two endpoints, tmpfs and apps, so each of these
+is one client of the rule there, and no bound of the driver's divides the clients within it.
 
 ---
 
@@ -157,7 +209,8 @@ copy of its liveness cap outside the driver, by `FS_UNMOUNT`, or by the driver's
 - **Endpoints.** A slot is *joining* from `Endpoints::add` until the driver has put its receive
   side in its wait set, and only then *open*: `get`, what the set's receive thread reads, finds
   an open slot alone. A key names at most one slot, and a slot no tag of the service endpoint. An
-  add past `MAX_SESSION_ENDPOINTS` is refused, and an end frees the slot for the next add. A
+  add past `MAX_SESSION_ENDPOINTS` is refused, and an end frees the slot for the next add, which
+  passes over a slot the driver says still counts what its last endpoint left, or takes it last. A
   session keeps the tag it was started with until it ends, and the end of an endpoint ends the
   sessions with its tag alone.
 - **Bounded work.** A request or a sweep makes at most `ends::FIRST_CALLS` calls to end
@@ -194,15 +247,18 @@ refuses every page, and an id counter that runs out:
 | A request or a sweep gives at most `FIRST_CALLS` ends a call and hands the rest over; a page is unmapped before its caps are ended | `src/sessions.rs`: `every_path_makes_a_requests_calls_at_most_and_hands_over_the_rest`, `a_close_of_a_full_open_ends_it_and_its_session_with_nothing_handed_over`, `a_release_one_call_does_not_end_gives_the_page_up`, `a_page_that_will_not_unmap_is_not_handed_over` |
 | A refused place in the reaper's queue refuses its request alone | `src/sessions.rs`: `a_refused_promise_answers_its_request_and_leaves_the_rest` |
 | A paged table keeps its records' words and pages | `src/paged.rs`: every test |
+| A client at its bound is refused before it takes a page, and no other client is; what ends is counted no more | `src/sessions.rs`: `a_client_at_its_bound_is_refused_and_another_is_not`; `src/tally.rs`: every test |
+| A first part is free for the next client while at most 128 hold any, in any order; 64 leave a quarter; one alone holds a quarter; past the guarantee a newcomer can find nothing | `src/share.rs`: `greedy_clients_leave_the_next_its_part_in_any_order`, `a_client_alone_holds_a_quarter`, `nothing_passes_the_share` |
+| A slot that still counts what an ended endpoint left is taken last, or not at all | `src/endpoints.rs`: `a_slot_with_something_left_is_taken_last_or_not_at_all` |
 | A session keeps its own endpoint tag | `a_session_keeps_its_own_endpoint_tag` |
 | An endpoint slot is found only once joined; a key names one slot; the bound refuses the next and an end makes room; no slot tags the service endpoint | `src/endpoints.rs`: `a_slot_is_found_only_once_joined`, `a_key_names_at_most_one_endpoint`, `the_bound_refuses_the_next_and_an_end_makes_room`, `no_slot_tags_the_service_endpoint` |
 
 Which sessions a sweep ends depends on the kernel's answer to `CAP_INFO_SOLE_REFERENCE`, and the
-release of a lent page on its revocation and its mapping count: the kernel's part, which
-svctest's `fs_opens`, `fs_sessions` and `fs_lent_pages` phases exercise through the fat driver
-([docs/testing.md](../../../docs/testing.md) § Coverage tiers). The `test-source` feature gives
-the host page source (`paged::test_source::BoxSource`) to the host tests of a driver's own paged
-tables (`fatfs-parse`'s node table); no service build enables it.
+release of a lent page on its revocation and its mapping count: the kernel's part, which svctest's
+`fs_opens`, `fs_sessions`, `fs_lent_pages` and `fs_client_bounds` phases exercise through the fat
+driver ([docs/testing.md](../../../docs/testing.md) § Coverage tiers). The `test-source` feature
+gives the host page source (`paged::test_source::BoxSource`) to the host tests of a driver's own
+paged tables (`fatfs-parse`'s node table); no service build enables it.
 
 ---
 
@@ -220,6 +276,8 @@ session/
     ├── pool_model.rs           # The pool's model-based property (test only)
     ├── sweep.rs                # SweepSchedule: when FS_SESSION sweeps; SweepMark: a donation's end
     ├── endpoints.rs            # Endpoints: the per-session endpoints vfsd adds
+    ├── share.rs               # admits: how the session endpoints divide a share
+    ├── tally.rs               # Tally: the sessions and slots each client holds, and their bounds
     ├── charged.rs              # PageWindow, Held, request_page, release_page (seraph)
     ├── ends.rs                 # FirstCalls, EndCaps, Backing; Ends: the reaper thread (seraph)
     ├── sessions.rs             # SessionTable, and Sessions: the driver's table and its cap calls
@@ -238,7 +296,7 @@ session/
 | [services/fs/fat/docs/storage-layout.md](../fat/docs/storage-layout.md) | The fat driver's use: its store node and read state |
 | [services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md) | Charge nodes and `REQUEST_CHARGE_NODE` |
 | [shared/cap-reaper/README.md](../../../shared/cap-reaper/README.md) | The reaper: its queue, its room and its turns |
-| [docs/limits.md](../../../docs/limits.md) | The pool's, the window's, the sweep's and the reaper's limits |
+| [docs/limits.md](../../../docs/limits.md) | The pool's, the window's, the sweep's, the reaper's and each client's limits |
 
 ---
 

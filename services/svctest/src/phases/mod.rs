@@ -35,6 +35,7 @@
 //!    for the same reason, and [`vfsd_sessions`] just before it: its owners
 //!    watch phase force-unmounts the data partition and mounts it again,
 //!    and its driver restart phase kills the data partition's driver.
+//!    [`fs_client_bounds`] uses the root filesystem alone.
 //! 9. [`logd_restart`] after every phase that reads logd's slots or
 //!    history before it ([`procmgr::logd_forward`], [`log_client`]): it
 //!    kills logd, whose next instance holds a fresh table, and runs the
@@ -170,6 +171,7 @@ pub mod entropyd;
 pub mod exit_code;
 pub mod fair_load;
 pub mod fixtures;
+pub mod fs_client_bounds;
 pub mod fs_create_open;
 pub mod fs_faults;
 pub mod fs_ipc;
@@ -350,6 +352,7 @@ fn device_phases(out: &mut Vec<Phase>)
 fn vfsd_session_phases(out: &mut Vec<Phase>)
 {
     out.extend_from_slice(vfsd_sessions::phases());
+    out.extend_from_slice(fs_client_bounds::phases());
     out.extend_from_slice(vfsd_relay_caps::phases());
 }
 

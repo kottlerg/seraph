@@ -423,7 +423,7 @@ struct Request<'a, 'm>
 
 impl fs_session::Driver for Apps
 {
-    fn fund_headroom(&self) -> bool
+    fn fund_headroom(&self, _endpoint: u64) -> bool
     {
         crate::tmpfs::pages::hold_headroom()
     }

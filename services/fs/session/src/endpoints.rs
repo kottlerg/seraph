@@ -84,7 +84,7 @@ pub enum Refusal
 {
     /// The key names an endpoint the table holds: `EXISTS`.
     Exists,
-    /// Every slot holds one: `TOO_MANY_OPEN`.
+    /// Every slot holds one, or is not to be reused yet: `TOO_MANY_OPEN`.
     Full,
 }
 
@@ -139,13 +139,20 @@ impl<T> Endpoints<T>
         Some(Self { slots })
     }
 
-    /// Take the lowest free slot for `value` under `key`, joining.
+    /// Take a free slot for `value` under `key`, joining: the one `reuse`
+    /// ranks lowest, the lowest slot of those it ranks alike, and never one it
+    /// answers `None` for, whose tag still counts what an ended endpoint left.
     ///
     /// # Errors
     ///
     /// `value` back, with [`Refusal::Exists`] when a joining or open slot
-    /// has `key`, or [`Refusal::Full`] when no slot is free.
-    pub fn add(&mut self, key: u64, value: T) -> Result<Joining, (T, Refusal)>
+    /// has `key`, or [`Refusal::Full`] when no slot can be taken.
+    pub fn add<R: Ord>(
+        &mut self,
+        key: u64,
+        value: T,
+        reuse: impl Fn(u16) -> Option<R>,
+    ) -> Result<Joining, (T, Refusal)>
     {
         if self.slots.iter().any(|held| match held
         {
@@ -155,17 +162,17 @@ impl<T> Endpoints<T>
         {
             return Err((value, Refusal::Exists));
         }
-        let Some(index) = self.slots.iter().position(|h| matches!(h, Held::Free))
+        let free = (0u16..)
+            .zip(&self.slots)
+            .filter(|(_, held)| matches!(held, Held::Free));
+        let Some((_, slot)) = free
+            .filter_map(|(slot, _)| reuse(slot).map(|rank| (rank, slot)))
+            .min()
         else
         {
             return Err((value, Refusal::Full));
         };
-        let Ok(slot) = u16::try_from(index)
-        else
-        {
-            return Err((value, Refusal::Full));
-        };
-        if let Some(held) = self.slots.get_mut(index)
+        if let Some(held) = self.slots.get_mut(usize::from(slot))
         {
             *held = Held::Joining(key, value);
         }
@@ -265,19 +272,50 @@ mod tests
         Endpoints::new().unwrap()
     }
 
+    /// Every free slot alike.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the answer `Endpoints::add` asks of a slot, which may be that it is not reused"
+    )]
+    fn any(_: u16) -> Option<()>
+    {
+        Some(())
+    }
+
+    // Defect caught: a new client given a slot whose tag still counts what an
+    // ended one left, while another is free, or one that is not to be reused.
+    #[test]
+    fn a_slot_with_something_left_is_taken_last_or_not_at_all()
+    {
+        let mut t = table();
+        let joining = t.add(1, 10, |slot| Some(slot < 2)).unwrap();
+        assert_eq!(joining.slot(), 2);
+        t.join(joining);
+        let joining = t
+            .add(2, 20, |slot| (slot < 3).then_some(slot == 0))
+            .unwrap();
+        assert_eq!(joining.slot(), 1);
+        t.join(joining);
+        assert_eq!(
+            t.add(3, 30, |_| None::<()>),
+            Err((30, Refusal::Full)),
+            "a slot not to be reused"
+        );
+    }
+
     // Defect caught: a slot served by its set's thread before its receive
     // side is in the set, or after the add was abandoned.
     #[test]
     fn a_slot_is_found_only_once_joined()
     {
         let mut t = table();
-        let joining = t.add(7, 70).unwrap();
+        let joining = t.add(7, 70, any).unwrap();
         let slot = joining.slot();
         assert_eq!(t.get(slot), None);
         assert_eq!(t.end(7), None, "a joining slot is not ended by its key");
         assert_eq!(t.join(joining), slot);
         assert_eq!(t.get(slot), Some((7, &70)));
-        let joining = t.add(8, 80).unwrap();
+        let joining = t.add(8, 80, any).unwrap();
         let other = joining.slot();
         assert_eq!(t.abandon(joining), Some(80));
         assert_eq!(t.get(other), None);
@@ -290,13 +328,13 @@ mod tests
     fn a_key_names_at_most_one_endpoint()
     {
         let mut t = table();
-        let joining = t.add(7, 70).unwrap();
-        assert_eq!(t.add(7, 71), Err((71, Refusal::Exists)));
+        let joining = t.add(7, 70, any).unwrap();
+        assert_eq!(t.add(7, 71, any), Err((71, Refusal::Exists)));
         let slot = t.join(joining);
-        assert_eq!(t.add(7, 72), Err((72, Refusal::Exists)));
+        assert_eq!(t.add(7, 72, any), Err((72, Refusal::Exists)));
         assert_eq!(t.end(7), Some((slot, 70)));
         assert_eq!(t.end(7), None, "an endpoint ends once");
-        assert!(t.add(7, 73).is_ok(), "an ended key may be added again");
+        assert!(t.add(7, 73, any).is_ok(), "an ended key may be added again");
     }
 
     // Defect caught: an add past the bound taken, or a freed slot not given
@@ -307,16 +345,16 @@ mod tests
         let mut t = table();
         for key in 1..=MAX_SESSION_ENDPOINTS as u64
         {
-            let joining = t.add(key, key).unwrap();
+            let joining = t.add(key, key, any).unwrap();
             t.join(joining);
         }
         assert_eq!(
-            t.add(u64::MAX, 0),
+            t.add(u64::MAX, 0, any),
             Err((0, Refusal::Full)),
             "a slot past MAX_SESSION_ENDPOINTS"
         );
         let (slot, _) = t.end(5).unwrap();
-        let joining = t.add(u64::MAX, 0).unwrap();
+        let joining = t.add(u64::MAX, 0, any).unwrap();
         assert_eq!(joining.slot(), slot);
         assert_eq!(set_of(slot), usize::from(slot) / ENDPOINTS_PER_SET);
         let last = u16::try_from(MAX_SESSION_ENDPOINTS - 1).unwrap();

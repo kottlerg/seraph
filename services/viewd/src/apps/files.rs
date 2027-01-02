@@ -56,6 +56,7 @@ use viewd_apps::{
 
 use super::{Apps, Request, Undo, reply_keeping_none};
 use crate::bound::Bound;
+use crate::tmpfs::APPS_TAG;
 
 /// Bytes of a block, the unit a read checks.
 const BLOCK: u64 = BLOCK_LEN as u64;
@@ -476,7 +477,14 @@ impl Apps
         {
             let _ = syscall::cap_delete(cap);
         }
-        let started = start_session(handle, self.endpoint, 0, &self.sessions, sweeps, self);
+        let started = start_session(
+            handle,
+            self.endpoint,
+            APPS_TAG,
+            &self.sessions,
+            sweeps,
+            self,
+        );
         match started
         {
             Ok(Started {
@@ -536,6 +544,7 @@ impl Apps
             node_id: request.node,
             rights: request.rights,
             service: self.endpoint,
+            endpoint: APPS_TAG,
         };
         match self.open_file((reader, request.bound), session, file, open)
         {
@@ -863,7 +872,7 @@ impl Apps
     {
         let at = offset % PAGE_SIZE;
         let len = (block.len() as u64).saturating_sub(at);
-        lend_page(open, cookie, &self.sessions, self, |page| {
+        lend_page(open, APPS_TAG, cookie, &self.sessions, self, |page| {
             let (held, _) = page
                 .bytes_mut()
                 .split_at_mut_checked(block.len())

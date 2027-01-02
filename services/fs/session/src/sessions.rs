@@ -32,7 +32,7 @@ use syscall_abi::SyscallError;
 
 #[cfg(target_os = "seraph")]
 use crate::charged::Held;
-use crate::ends::{Backing, EndCaps, FirstCalls};
+use crate::ends::{Back, Backing, EndCaps, FirstCalls};
 use crate::lent::{Lent, LentBytes, PAGES_PER_OPEN};
 use crate::page::{Grant, Page};
 use crate::paged::PageSource;
@@ -40,6 +40,14 @@ use crate::pool::{
     Frame, HeldPage, LendStep, Link, OPEN_STATE_WORDS, OpenFields, PoolError, SessionFields,
     SessionPool,
 };
+use crate::tally::{Charge, Claim, Tally};
+
+/// What the end of `grant`, a page lent to a client of the endpoint tag
+/// `tag`, gives back.
+fn back_of(grant: Grant, tag: u64) -> Back
+{
+    Back::new(NonZeroU64::new(grant.region_id), Charge::slot(tag))
+}
 
 /// End `page`, which an open held, as the pool takes it out: its mapping goes
 /// first, so what ends the client's caps on it needs neither the window nor the
@@ -53,7 +61,7 @@ fn take_back<B: Backing>(store: &mut B, first: &FirstCalls, page: HeldPage)
     {
         store
             .ends()
-            .end(grant.cap, NonZeroU64::new(grant.region_id), first);
+            .end(grant.cap, back_of(grant, page.frame.tag), first);
     }
     else
     {
@@ -62,7 +70,8 @@ fn take_back<B: Backing>(store: &mut B, first: &FirstCalls, page: HeldPage)
 }
 
 /// Leave a lent page that will not unmap, of the capability `cap`, where it is:
-/// charged until the driver exits, and never lent again. Its client's caps are
+/// charged, and counted against its client, until the driver exits, and never
+/// lent again. Its client's caps are
 /// revoked with one of the calls `first` has left. What a tree keeps past that
 /// call reads the bytes its client was lent and nothing else.
 fn keep_mapped<B: Backing>(store: &B, first: &FirstCalls, cap: u64)
@@ -75,13 +84,14 @@ fn keep_mapped<B: Backing>(store: &B, first: &FirstCalls, cap: u64)
 }
 
 /// Unmap `frame`, on which no client holds a cap, and return it to memmgr. A
-/// page that will not unmap is kept mapped, and stays charged, until the driver
-/// exits.
+/// page that will not unmap is kept mapped, and stays charged and counted
+/// against its client, until the driver exits.
 fn release_frame<B: Backing>(store: &mut B, frame: Frame)
 {
     if store.unmap(frame.page)
     {
         store.release(Grant::from_words(frame.words));
+        store.ends().tally().give(Charge::slot(frame.tag));
     }
 }
 
@@ -90,8 +100,10 @@ fn release_frame<B: Backing>(store: &mut B, frame: Frame)
 /// session's handle, which no client derives from.
 fn release_session_fields<B: Backing>(store: &B, first: &FirstCalls, fields: SessionFields)
 {
-    store.ends().end(fields.liveness_cap, None, first);
+    let back = Back::new(None, Charge::session(fields.endpoint));
+    store.ends().end(fields.liveness_cap, back, first);
     store.delete(fields.charge_cap);
+    store.ends().tally().give(Charge::slot(fields.endpoint));
 }
 
 /// Why a session could not take a record.
@@ -107,7 +119,8 @@ pub enum SessionRefusal
     /// session index cannot have another page ([`PoolError::Index`]), which
     /// the driver charges to its store sub-node outside the reserve: a bound
     /// of the driver that other clients' sessions and opens hold, answered
-    /// `TOO_MANY_OPEN` however the index would be funded.
+    /// `TOO_MANY_OPEN` however the index would be funded. Or the session's
+    /// client holds all it may of the driver ([`Tally`]).
     Spent,
     /// The page could not be had or mapped; the `fs_errors` code to answer:
     /// memmgr's refusal of a session's page as [`charged::request_page`]
@@ -170,6 +183,12 @@ impl<I: PageSource, B: Backing> SessionTable<I, B>
     {
         self.keeps = true;
         self
+    }
+
+    /// What each client holds of the driver.
+    pub fn tally(&self) -> &Tally
+    {
+        self.sessions.store().ends().tally()
     }
 
     /// The node the open `open` names was minted on; `None` when it is not
@@ -241,9 +260,7 @@ impl<I: PageSource, B: Backing> SessionTable<I, B>
         {
             if store.unmap(frame.page)
             {
-                store
-                    .ends()
-                    .hand(grant.cap, NonZeroU64::new(grant.region_id));
+                store.ends().hand(grant.cap, back_of(grant, frame.tag));
             }
             else
             {
@@ -377,8 +394,9 @@ impl<I: PageSource, B: Backing> SessionTable<I, B>
     /// Start a session in `grant`, its first page, with its charge-only
     /// handle and the parent of its liveness cap, started on the endpoint
     /// `endpoint` names (`crate::endpoints::tag_of`; zero for the driver's
-    /// service endpoint), which [`Self::end_sessions_on`] ends it with.
-    /// Returns its id.
+    /// service endpoint), which [`Self::end_sessions_on`] ends it with. The
+    /// caller claimed the session of that client ([`Tally::claim_session`]), and
+    /// keeps the claim when the session starts. Returns its id.
     ///
     /// # Errors
     ///
@@ -459,7 +477,27 @@ impl<I: PageSource, B: Backing> SessionTable<I, B>
         Some(self.sessions.session_fields(l).charge_cap)
     }
 
-    /// Add `grant` to the session `id` names as another page.
+    /// Count another page of records against the client of the session `id`
+    /// names, before memmgr is asked for the page.
+    ///
+    /// # Errors
+    ///
+    /// `Gone` when the session is not live, `Spent` past the client's bound.
+    pub(crate) fn claim_page(&self, id: u64) -> Result<Claim, SessionRefusal>
+    {
+        self.claim_slot(self.session(id)?)
+    }
+
+    fn claim_slot(&self, session: Link) -> Result<Claim, SessionRefusal>
+    {
+        self.tally()
+            .claim_slot(self.sessions.endpoint_of(session))
+            .ok_or(SessionRefusal::Spent)
+    }
+
+    /// Add `grant` to the session `id` names as another page, which the caller
+    /// claimed ([`Self::claim_page`]); it keeps the claim when this takes the
+    /// page.
     ///
     /// # Errors
     ///
@@ -611,8 +649,9 @@ impl<I: PageSource, B: Backing> SessionTable<I, B>
     /// # Errors
     ///
     /// `Gone` when the open is not live, `Spent` when it holds
-    /// [`PAGES_PER_OPEN`] pages, and `NeedPage` when its session's pages have
-    /// no room for the record; `granted` is then the caller's still.
+    /// [`PAGES_PER_OPEN`] pages or its client may hold no page more, and
+    /// `NeedPage` when its session's pages have no room for the record;
+    /// `granted` is then the caller's still.
     pub(crate) fn lend_from(
         &mut self,
         open: OpenRef,
@@ -625,25 +664,32 @@ impl<I: PageSource, B: Backing> SessionTable<I, B>
         match self.sessions.lend_step(l, PAGES_PER_OPEN, granted)
         {
             Ok(LendStep::Hold(frame)) => Ok(LendFrom::Page(frame)),
-            Ok(LendStep::Take) => Ok(LendFrom::Memmgr(handle)),
+            Ok(LendStep::Take) => Ok(LendFrom::Memmgr(handle, self.claim_slot(session)?)),
             Err(e) => Err(pool_refusal(e, || handle)),
         }
     }
 
     /// The frame of `grant`, a page memmgr granted a read, mapped in the
-    /// window.
+    /// window, which keeps `claim`, the read's claim of the page.
     ///
     /// # Errors
     ///
-    /// `Refused` when it cannot be mapped; the grant is then given back.
-    pub(crate) fn map_lent(&mut self, grant: Grant) -> Result<Frame, SessionRefusal>
+    /// `Refused` when it cannot be mapped; the grant is then given back, and
+    /// its claim with it.
+    pub(crate) fn map_lent(&mut self, grant: Grant, claim: Claim) -> Result<Frame, SessionRefusal>
     {
         match self.sessions.store_mut().map(grant.cap)
         {
-            Ok(page) => Ok(Frame {
-                page,
-                words: grant.words(),
-            }),
+            Ok(page) =>
+            {
+                let tag = claim.tag();
+                claim.keep();
+                Ok(Frame {
+                    page,
+                    words: grant.words(),
+                    tag,
+                })
+            }
             Err(code) =>
             {
                 self.sessions.store().release(grant);
@@ -747,8 +793,8 @@ pub(crate) enum LendFrom
     /// session kept.
     Page(Frame),
     /// memmgr, charged through this handle, the session's
-    /// ([`charged::request_page`]).
-    Memmgr(u64),
+    /// ([`charged::request_page`]), the page claimed of its client's bound.
+    Memmgr(u64, Claim),
 }
 
 #[cfg(test)]
@@ -761,6 +807,7 @@ mod tests
     use crate::ends::FIRST_CALLS;
     use crate::page::PageStore;
     use crate::paged::test_source::BoxSource;
+    use crate::tally::{Counts, Limits};
 
     /// The most calls a request makes, as a list's length.
     const CALLS: usize = 17;
@@ -779,20 +826,41 @@ mod tests
         deleted: RefCell<Vec<u64>>,
     }
 
-    #[derive(Default)]
     struct FakeEnds
     {
+        /// What each client holds.
+        tally: Tally,
         /// The capabilities whose tree outlasts one call.
         large: Vec<u64>,
         /// The capabilities given a call, in order.
         called: RefCell<Vec<u64>>,
         /// The ends the reaper has.
-        handed: RefCell<Vec<(u64, Option<NonZeroU64>)>>,
+        handed: RefCell<Vec<(u64, Back)>>,
         promised: Cell<usize>,
         /// The most the reaper promises; none for no bound.
         room: Option<usize>,
         /// The capabilities of the pages mapped now.
         mapped: RefCell<Vec<u64>>,
+    }
+
+    impl Default for FakeEnds
+    {
+        fn default() -> Self
+        {
+            let limits = Limits {
+                sessions: 16,
+                slots: 800,
+            };
+            Self {
+                tally: Tally::new(limits, 16).unwrap(),
+                large: Vec::new(),
+                called: RefCell::default(),
+                handed: RefCell::default(),
+                promised: Cell::default(),
+                room: None,
+                mapped: RefCell::default(),
+            }
+        }
     }
 
     impl FakeEnds
@@ -813,6 +881,11 @@ mod tests
 
     impl EndCaps for FakeEnds
     {
+        fn tally(&self) -> &Tally
+        {
+            &self.tally
+        }
+
         fn promise(&self) -> bool
         {
             let has_room = self.room.is_none_or(|room| self.promised.get() < room);
@@ -828,23 +901,24 @@ mod tests
             self.use_promise();
         }
 
-        fn begin(&self, cap: u64, region: Option<NonZeroU64>)
+        fn begin(&self, cap: u64, back: Back)
         {
             assert!(!self.mapped.borrow().contains(&cap), "still mapped");
             if self.call(cap)
             {
                 self.use_promise();
+                self.tally.give(back.charge());
             }
             else
             {
-                self.handed.borrow_mut().push((cap, region));
+                self.handed.borrow_mut().push((cap, back));
             }
         }
 
-        fn hand(&self, cap: u64, region: Option<NonZeroU64>)
+        fn hand(&self, cap: u64, back: Back)
         {
             assert!(!self.mapped.borrow().contains(&cap), "still mapped");
-            self.handed.borrow_mut().push((cap, region));
+            self.handed.borrow_mut().push((cap, back));
         }
     }
 
@@ -943,9 +1017,29 @@ mod tests
     }
 
     /// The end of the `n`th page.
-    const fn end_of(n: u64) -> (u64, Option<NonZeroU64>)
+    fn end_of(n: u64) -> (u64, Back)
     {
-        (100 + n, NonZeroU64::new(1000 + n))
+        (
+            100 + n,
+            Back::new(NonZeroU64::new(1000 + n), Charge::slot(ENDPOINT)),
+        )
+    }
+
+    /// What the sessions hold, all of [`ENDPOINT`]: a slot for each page
+    /// mapped, for each session's handle and for its liveness cap.
+    fn held(table: &Table) -> Counts
+    {
+        let sessions = table.sessions.session_count() as u64;
+        Counts {
+            sessions,
+            slots: fake(table).pages.len() as u64 + 2 * sessions,
+        }
+    }
+
+    /// What the client of [`ENDPOINT`] is counted as holding.
+    fn counted(table: &Table) -> Counts
+    {
+        table.tally().held(ENDPOINT)
     }
 
     fn table() -> Table
@@ -962,7 +1056,10 @@ mod tests
     /// its handle 2.
     fn start(table: &mut Table, page: u64) -> u64
     {
-        table.start_session(grant(page), 2, 1, ENDPOINT).unwrap()
+        let claim = table.tally().claim_session(ENDPOINT).unwrap();
+        let id = table.start_session(grant(page), 2, 1, ENDPOINT).unwrap();
+        claim.keep();
+        id
     }
 
     fn open(table: &mut Table, session: u64) -> OpenRef
@@ -974,7 +1071,8 @@ mod tests
     /// Lend the page `page` on `open` under the cookie of its number.
     fn lend(table: &mut Table, open: OpenRef, page: u64) -> Result<Option<Lent>, SessionRefusal>
     {
-        let frame = table.map_lent(grant(page)).unwrap();
+        let claim = table.tally().claim_slot(ENDPOINT).unwrap();
+        let frame = table.map_lent(grant(page), claim).unwrap();
         let Ok(LendFrom::Page(frame)) = table.lend_from(open, Some(frame))
         else
         {
@@ -1002,6 +1100,7 @@ mod tests
             }
         }
         assert!(fake(&t).ends.called.borrow().is_empty());
+        assert_eq!(counted(&t), held(&t));
         (t, sessions)
     }
 
@@ -1050,8 +1149,14 @@ mod tests
             let fake = fake(&t);
             assert_eq!(fake.ends.called.borrow().len(), CALLS, "{name}");
             assert_eq!(fake.ends.handed.borrow().len(), ends - CALLS, "{name}");
-            // An end the reaper has keeps its promise.
+            // An end the reaper has keeps its promise, and its slot counts
+            // against its client until the reaper gives it back.
             assert_eq!(fake.ends.promised.get(), 66 - CALLS, "{name}");
+            for (_, back) in fake.ends.handed.take()
+            {
+                t.tally().give(back.charge());
+            }
+            assert_eq!(counted(&t), held(&t), "{name}");
         }
     }
 
@@ -1077,6 +1182,7 @@ mod tests
         assert_eq!(*fake.deleted.borrow(), [2], "the handle");
         assert_eq!(*fake.released.borrow(), [grant(900)], "the record page");
         assert!(fake.pages.is_empty());
+        assert_eq!(counted(&t), Counts::default());
     }
 
     // Defect caught: a page a client still holds caps on kept for the next
@@ -1093,7 +1199,10 @@ mod tests
         lend(&mut t, open, 1).unwrap().unwrap();
         assert!(t.release_held(open, 0));
         assert_eq!(*fake(&t).ends.handed.borrow(), [end_of(0)]);
-        assert!(matches!(t.lend_from(open, None), Ok(LendFrom::Memmgr(2))));
+        assert!(matches!(
+            t.lend_from(open, None),
+            Ok(LendFrom::Memmgr(2, _))
+        ));
         // The one whose caps ended is kept, its promise taken back.
         assert!(t.release_held(open, 1));
         assert_eq!(*fake(&t).ends.called.borrow(), [100, 101]);
@@ -1101,6 +1210,50 @@ mod tests
         assert!(fake(&t).released.borrow().is_empty());
         assert!(t.add_kept(session));
         assert!(!t.add_kept(session));
+        // Page 0 counts until the reaper has ended it.
+        let Counts { sessions, slots } = held(&t);
+        assert_eq!(
+            counted(&t),
+            Counts {
+                sessions,
+                slots: slots + 1
+            }
+        );
+    }
+
+    // Defect caught: a client at its bound that memmgr is asked a page for, or
+    // whose refusal reaches another client, or that stays refused once it gave
+    // a page back.
+    #[test]
+    fn a_client_at_its_bound_is_refused_and_another_is_not()
+    {
+        const OTHER: u64 = 9;
+        let mut t = table();
+        let session = start(&mut t, 900);
+        let open = open(&mut t, session);
+        lend(&mut t, open, 0).unwrap().unwrap();
+        while let Some(claim) = t.tally().claim_slot(ENDPOINT)
+        {
+            claim.keep();
+        }
+        assert!(matches!(
+            t.lend_from(open, None),
+            Err(SessionRefusal::Spent)
+        ));
+        assert!(matches!(t.claim_page(session), Err(SessionRefusal::Spent)));
+        assert!(t.tally().claim_session(ENDPOINT).is_none());
+        assert!(t.release_held(open, 0));
+        t.claim_page(session).unwrap().keep();
+        assert!(matches!(t.claim_page(session), Err(SessionRefusal::Spent)));
+
+        let claim = t.tally().claim_session(OTHER).unwrap();
+        let other = t.start_session(grant(901), 4, 3, OTHER).unwrap();
+        claim.keep();
+        let theirs = self::open(&mut t, other);
+        assert!(matches!(
+            t.lend_from(theirs, None),
+            Ok(LendFrom::Memmgr(4, claim)) if claim.tag() == OTHER
+        ));
     }
 
     // Defect caught: a page lent, or a session made, whose end has no room, and
@@ -1117,6 +1270,7 @@ mod tests
         assert_eq!(lend(&mut t, open, 1), Err(REFUSED));
         assert_eq!(*fake(&t).released.borrow(), [grant(1)]);
         assert_eq!(t.start_session(grant(901), 4, 3, ENDPOINT), Err(REFUSED));
+        assert_eq!(counted(&t), held(&t));
         assert_eq!(fake(&t).ends.promised.get(), 2);
         assert!(fake(&t).ends.called.borrow().is_empty());
         // The page lent before is still held, and its release makes room.
@@ -1139,8 +1293,8 @@ mod tests
                 let session = start(&mut t, 900);
                 let open = open(&mut t, session);
                 lend(&mut t, open, 0).unwrap().unwrap();
-                let held = t.sessions.store().next_page - 1;
-                t.sessions.store_mut().stuck = Some(held);
+                let lent = t.sessions.store().next_page - 1;
+                t.sessions.store_mut().stuck = Some(lent);
                 assert!(if close
                 {
                     t.close(open)
@@ -1153,7 +1307,9 @@ mod tests
                 assert!(fake.ends.handed.borrow().is_empty());
                 assert_eq!(fake.ends.called.borrow().first(), Some(&100));
                 assert!(!fake.released.borrow().contains(&grant(0)));
-                assert!(fake.pages.contains_key(&held));
+                assert!(fake.pages.contains_key(&lent));
+                // What stays mapped stays counted.
+                assert_eq!(counted(&t), held(&t));
                 // The liveness cap's promise, until the close ends it.
                 assert_eq!(fake.ends.promised.get(), usize::from(!close));
             }

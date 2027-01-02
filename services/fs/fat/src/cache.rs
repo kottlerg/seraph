@@ -530,12 +530,13 @@ impl PageCache
     /// node, grows no `CSpace` from the reserve for its clients. A no-op beyond
     /// reading the `CSpace`'s headroom while it suffices. `true` when the
     /// target is funded, or, when memmgr refuses the top-up, as it does at
-    /// `CRITICAL`, while the slots one request takes are still free
-    /// ([`crate::charge::REQUEST_SLOTS`]); `false` otherwise, which a request
+    /// `CRITICAL`, while `spare` slots are still free: those one request takes
+    /// ([`crate::charge::REQUEST_SLOTS`]), or more where the request is a
+    /// session's ([`crate::charge::SESSION_REQUEST_SLOTS`]); `false` otherwise, which a request
     /// is answered `TOO_MANY_OPEN`: the slots are a bound of the driver that
     /// other clients' sessions and opens hold, however their growth would be
     /// funded.
-    pub fn fund_run_time_headroom(&self, cspace: u64) -> bool
+    pub fn fund_run_time_headroom(&self, cspace: u64, spare: u64) -> bool
     {
         // At most the ceiling holds a page. The sum is a count of capability
         // slots, which past `usize` no CSpace holds: the saturated request
@@ -544,7 +545,7 @@ impl PageCache
         let slots = without_page.saturating_add(RUN_TIME_CSPACE_HEADROOM);
         let slots = u64::try_from(slots).unwrap_or(u64::MAX);
         crate::charge::fund_cspace(cspace, slots, self.charge_node)
-            || crate::charge::general_headroom(cspace) >= crate::charge::REQUEST_SLOTS
+            || crate::charge::general_headroom(cspace) >= spare
     }
 
     /// The slots that can hold a page: the provisioned prefix of `slots`.

@@ -188,10 +188,11 @@ driver. The first is free capability slots: while memory is critical the driver 
 a session's endpoint that would leave fewer than reading one binary takes, so no session spends
 them, but the other system services, whose opens come in on the same service endpoint, can, within
 that endpoint's share ([Resource Limits](limits.md) § fs-fat). A read refused so is a binary not
-read, which the launch retry makes again (§ Restart Authority). The second is the page cache, whose
-every page other clients can hold, which makes the read slower and refuses it only when the driver
-holds no page it can reuse. It waits first for procmgr to have reclaimed the last instance, which
-the same retry outlasts ([Restart
+read, which the launch retry makes again (§ Restart Authority). The second is the page cache, which
+other clients' reads can fill with their own files' pages. No client holds a page of it, so the read
+takes one back and is only slower; it is refused only when the driver holds no page it can reuse.
+The restart waits first for procmgr to have reclaimed the last instance, which the same retry
+outlasts ([Restart
 Protocol](../services/svcmgr/docs/restart-protocol.md#decision-tree)). A first launch has no such
 walk behind it: while memory is critical, the driver refuses the walk of a path no live endpoint has
 reached by a walk, create or rename, when it takes a new page (`walk error=out-of-memory`), and

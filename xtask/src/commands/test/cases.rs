@@ -272,15 +272,16 @@ pub fn case(case: TestCase) -> Case
             run: hotplug::run,
         },
         // The split layout's boot, the boot with its data disk at a slot the
-        // storage statement does not name, then one beside each of a foreign
+        // storage statement does not name, the boot with that disk's
+        // partitions overlapping, then one beside each of a foreign
         // disk above the boot disk's priority, one at it, and a copy of the
         // boot disk.
         TestCase::StorageRoles => Case {
-            arches: &[(Arch::X86_64, 5), (Arch::Riscv64, 5)],
+            arches: &[(Arch::X86_64, 6), (Arch::Riscv64, 6)],
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[],
-            weight: Some(125),
+            weight: Some(150),
             run: storage_roles::run,
         },
         // One boot: a stalled disk, then a masked interrupt vector.

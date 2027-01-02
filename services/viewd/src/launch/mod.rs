@@ -84,7 +84,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use app_manifest::{Ask, Compat, Declarations, Manifest};
-use fs_session::ends::{self, EndCaps, FirstCalls};
+use fs_session::ends::{self, Back, EndCaps, FirstCalls};
 use ipc::badge::Badge;
 use ipc::gate::Admitted;
 use ipc::viewd_labels::{self as vl, ViewOp};
@@ -586,7 +586,8 @@ impl Launches
         };
         let released = state.referrals.free_view(gone.job, gone.view);
         drop(state);
-        self.ends.end(gone.kept.badge, None, &FirstCalls::new());
+        self.ends
+            .end(gone.kept.badge, Back::uncounted(None), &FirstCalls::new());
         settle(released);
     }
 
@@ -649,10 +650,10 @@ impl Launches
                 let released = state.referrals.free_job(serial);
                 drop(state);
                 let first = FirstCalls::new();
-                self.ends.end(job.badge, None, &first);
+                self.ends.end(job.badge, Back::uncounted(None), &first);
                 for view in views
                 {
-                    self.ends.end(view.badge, None, &first);
+                    self.ends.end(view.badge, Back::uncounted(None), &first);
                 }
                 settle(released);
                 Some(job.scratch)

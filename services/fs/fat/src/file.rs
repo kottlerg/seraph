@@ -16,7 +16,7 @@ use namespace_protocol::OpenRef;
 use std::os::seraph::startup_info;
 
 use crate::cache::PageCache;
-use crate::charge::ChargedPages;
+use crate::charge::{ChargedPages, REQUEST_SLOTS, SESSION_REQUEST_SLOTS};
 
 /// Every session of the driver and every open made in one, the id index
 /// charged outside the system reserve (`crate::charge`).
@@ -24,9 +24,17 @@ pub type Opens = Sessions<ChargedPages>;
 
 impl Driver for PageCache
 {
-    fn fund_headroom(&self) -> bool
+    fn fund_headroom(&self, endpoint: u64) -> bool
     {
-        self.fund_run_time_headroom(startup_info().self_cspace)
+        let spare = if endpoint == 0
+        {
+            REQUEST_SLOTS
+        }
+        else
+        {
+            SESSION_REQUEST_SLOTS
+        };
+        self.fund_run_time_headroom(startup_info().self_cspace, spare)
     }
 }
 

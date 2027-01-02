@@ -192,9 +192,11 @@ A seal file is not held: the whole file a read of it checks is in a buffer on th
 heap, at most `objsig::app::SEAL_OBJECT_MAX` (about 160 KiB), for that request alone, and one
 request is served at a time (§ Threads and locks).
 
-No count bounds the opens: what refuses a client an open is the max of its own node, which pays for
-the record. One open is lent `fs_session::lent::PAGES_PER_OPEN` (16) pages at once, past which a
-read is refused `TOO_MANY_OPEN` ([docs/limits.md](../../../docs/limits.md)).
+The max of a client's own node, which pays for the record of each open, bounds its opens, and the
+slots the view service holds for the sessions of the apps endpoint are bounded for all its clients
+together ([tmpfs.md](tmpfs.md)); either refuses an open. One open is lent
+`fs_session::lent::PAGES_PER_OPEN` (16) pages at once, past which a read is refused `TOO_MANY_OPEN`
+([docs/limits.md](../../../docs/limits.md)).
 
 A lent page goes back at `FS_RELEASE_MEMORY`, the open's close or the session's end, and an open's
 record at the open's close or the session's end. Each grant the view service holds takes a slot of

@@ -633,7 +633,7 @@ an unresolved name leaves. With no creator endpoint, every slot stays zero.
 | `caps[23]` | `logd.follow` (`SEND\|GRANT`) | `logd_follow` phase: `LOG_FOLLOW_AUTHORITY`-badged cap on the master log endpoint; fills the external sinks' subscription pool beside the subscription logdisk holds, requires one more refused `QUERY_FULL`, and a subscription accepted once logd has ended one whose token was deleted; svcmgr seed-only check |
 | `caps[24]` | `logd.control` (`SEND`) | `logd_control` phase: `SINK_LIST` and `SINK_SET`, which sets the framebuffer sink's level and back and turns it off and on again; `logd_gate` phase: the refusals of logd's request gate on it; `logd_flood` phase: `SINK_LIST`, to read whether the `hold` sinks are served; `logd_sinks` and `logd_flush` phases: `SINK_LIST`, to log the burst before each flush of their running case only while the `hold` sinks are served; `logd_restart` and `logd_crash_block` phases: `SINK_LIST`, for the same wait as the `logd_sinks` phase's; svcmgr seed-only check |
 | `caps[25]` | `devmgr.class.block` | `blk_regions` phase: the `block` class SEND, on which `QUERY_DEVICE` answers with the first live device's `MOUNT_AUTHORITY`-badged whole-disk cap, to register a scratch partition in the GPT gap; `devmgr_sleep` phase: the disk held, asked during the hold, and served again; `system_sleep_abort` and `system_sleep` phases: the block driver from before still serves |
-| `caps[26]` | `vfsd.sessions.test` | `vfsd_gate` phase: a request with a capability too many refused, the capability deleted; `vfsd_session_minter` phase: every client label of vfsd's service endpoint through it refused for its kind; `vfsd_session_open_end`, `vfsd_session_roots`, `vfsd_session_receive_revoked`, `vfsd_session_silent_driver`, `vfsd_session_bounds`, `vfsd_session_reset`, `vfsd_owners_watch`, `vfsd_relay_caps` and `vfsd_held_disk` phases: the session-minter labels; svcmgr seed-only check |
+| `caps[26]` | `vfsd.sessions.test` | `vfsd_gate` phase: a request with a capability too many refused, the capability deleted; `vfsd_session_minter` phase: every client label of vfsd's service endpoint through it refused for its kind; `vfsd_session_open_end`, `vfsd_session_roots`, `vfsd_session_receive_revoked`, `vfsd_session_silent_driver`, `vfsd_session_bounds`, `vfsd_session_reset`, `vfsd_owners_watch`, `vfsd_relay_caps`, `vfsd_held_disk` and `fs_client_bounds` phases: the session-minter labels; svcmgr seed-only check |
 | `caps[27]` | `logd.sessions.test` (identity 1) | `logd_session_minter` phase: logd's request gate refuses every label through it but the minter's own; `logd_dead_senders` phase: it opens the session whose senders' slots a resync evicts; `logd_sessions` phase: its session-minter labels open, end and reset a test session; `logd_session_receive_revoked` phase: it opens three sessions, one of whose receive sides svctest revokes; `logd_readers` phase: it opens the sessions whose readers it checks; `crash_report_badges` phase: it opens the two sessions on whose endpoint it derives a crash report's SEND; svcmgr seed-only check |
 | `caps[28]` | `acpid.power.test` (`SEND\|GRANT`) | `acpid_gate` phase: acpid's gate refuses requests of a wrong shape through it, caps deleted; `swap_sleep` phase: acpid asked while the disk is held; svcmgr seed-only check |
 | `caps[29]` | `swapd.restore` (`SEND\|GRANT`) | `swapd` phase: the refusals of swapd's request gate, which admits nothing on its badge; svcmgr seed-only check |
@@ -820,21 +820,20 @@ path; then, on `caps[4]`, `BUSY` with svctest's open files counted, a forced unm
 services/vfsd/docs/vfs-ipc-interface.md § Label 11 owns the wire shape. Once the forced unmount, and
 the teardown after the fs-driver death phase's spent restart budget, have removed the mount at
 `/data/owners`, sessiond must answer an `OPEN_SESSION` of the `operator` profile, which uses owner
-storage, with a session of the services layer's recovery console, `scratch`
-(`recovery.remote`), its reply carrying `OPENED_RECOVERY`, whose leader echoes and writes and reads
-back a file of its in-memory `/files`, and so must a second open beside it and an open of
-`needs-server`, whose required server uses owner storage too; every other open of a named profile
-must reply `OPENED_ASKED`; a session of the operator profile opened before the forced unmount must
-be hung up, its relay giving an end its leader's `exit` did not; and once the data partition is
-mounted there again it must open one, whose leader echoes
-([sessiond](../sessiond/README.md)). `caps[14]` is a SEND on the same endpoint badged
-`SWAP_AUTHORITY`; the `vfsd_gate` phase requires the gate to refuse `GET_SWAP_PARTITION` on
-`caps[4]` and `caps[5]` for the right, and on `caps[14]` for a data word it does not take; no
-hand-out is made, since a hand-out would revoke the partition cap swapd holds. The `vfsd.mount` and
-`vfsd.deny` seeds ride in a second bootstrap round, so every svctest boot receives a seed list
-longer than one round, and the svcmgr second-seed-round phase fails the run when either arrives
-empty. The `vfsd_session_minter` and `logd_session_minter` phases, registered right after vfsd's
-phases ([`session_minters.rs`](src/phases/session_minters.rs)), check the session minters,
+storage, with a session of the services layer's recovery console, `scratch` (`recovery.remote`), its
+reply carrying `OPENED_RECOVERY`, whose leader echoes and writes and reads back a file of its
+in-memory `/files`, and so must a second open beside it and an open of `needs-server`, whose
+required server uses owner storage too; every other open of a named profile must reply
+`OPENED_ASKED`; a session of the operator profile opened before the forced unmount must be hung up,
+its relay giving an end its leader's `exit` did not; and once the data partition is mounted there
+again it must open one, whose leader echoes ([sessiond](../sessiond/README.md)). `caps[14]` is a
+SEND on the same endpoint badged `SWAP_AUTHORITY`; the `vfsd_gate` phase requires the gate to refuse
+`GET_SWAP_PARTITION` on `caps[4]` and `caps[5]` for the right, and on `caps[14]` for a data word it
+does not take; no hand-out is made, since a hand-out would revoke the partition cap swapd holds. The
+`vfsd.mount` and `vfsd.deny` seeds ride in a second bootstrap round, so every svctest boot receives
+a seed list longer than one round, and the svcmgr second-seed-round phase fails the run when either
+arrives empty. The `vfsd_session_minter` and `logd_session_minter` phases, registered right after
+vfsd's phases ([`session_minters.rs`](src/phases/session_minters.rs)), check the session minters,
 `caps[26]` and `caps[27]`, each a SEND of its server's session-minter kind, on which vfsd serves
 only its session-minter labels (the `vfsd_sessions` phases) and logd only its (the `logd_sessions`
 phase, [`logd_sessions.rs`](src/phases/logd_sessions.rs)). The first requires every client label of
@@ -844,22 +843,29 @@ lacks. The second requires logd's request gate to refuse every label of the mast
 the minter's own, the stream labels among them, through `logd.sessions.test` for the badge's kind,
 and `QUERY_SLOTS` through `logd.query` to list no slot under its badge. The `vfsd_session_bounds`
 phase opens one session with a root at each of `MAX_ANCHORS` anchors and requires one more refused,
-then opens sessions until vfsd refuses one `TABLE_FULL`, and ends them all. The `logd_dead_senders`
-phase sends a line on each of up to 256 process badges no process has, through a session's endpoint,
-and requires logd to evict one of their slots by a resync. The `logd_sessions` phase opens a session
-through `logd.sessions.test` and requires logd to show the lines of a process and a service of the
-session under its origin, `QUERY_ORIGIN` to read its class, owner and profile, ended once the
-session ends, and the endpoint's table to refuse its labels outside their badge's kind. It then ends
-a session in sessiond's order while a thread sends lines on the SEND of one of the session's
-processes: once logd has answered seventeen lines, one past its hold window, or refused one
-`WINDOW_FULL`, which the thread sends again after its retry hint, it revokes every SEND derived from
-the session's parent SEND, then sends `END_SESSION`; past 24 answered lines, fewer than logd keeps
-of one sender, the thread waits for the revoke before its next line. The sending thread's last call
-must fail within the unserved bound, every line logd answered must be in the history of the
-process's badge, and a SEND derived from the session's endpoint after the end must go unanswered:
-the endpoint is drained and dead. The `logd_session_receive_revoked` phase revokes the receive side
-logd holds for one of two sessions while a call is queued on its endpoint, and requires logd to end
-that session, serve the other, and serve one opened after. The `logd_readers` phase
+then opens sessions until vfsd refuses one `TABLE_FULL`, and ends them all. The `fs_client_bounds`
+phase ([`fs_client_bounds.rs`](src/phases/fs_client_bounds.rs)) opens a session, takes filesystem
+sessions of the root's driver in it until one is refused `TOO_MANY_OPEN`, then lent pages until one
+is refused the same on an open that holds fewer than an open may, and requires an inline read still
+served and a page given back to make room for one. With that client at both bounds it requires a
+second session's filesystem session, open and lent-page read, and an open and a read through std on
+the service endpoint, to succeed, and every page charged to the first's node to come back once it
+ends. The bounds grow with the guest's RAM, and the phase reaches them at any size. The
+`logd_dead_senders` phase sends a line on each of up to 256 process badges no process has, through a
+session's endpoint, and requires logd to evict one of their slots by a resync. The `logd_sessions`
+phase opens a session through `logd.sessions.test` and requires logd to show the lines of a process
+and a service of the session under its origin, `QUERY_ORIGIN` to read its class, owner and profile,
+ended once the session ends, and the endpoint's table to refuse its labels outside their badge's
+kind. It then ends a session in sessiond's order while a thread sends lines on the SEND of one of
+the session's processes: once logd has answered seventeen lines, one past its hold window, or
+refused one `WINDOW_FULL`, which the thread sends again after its retry hint, it revokes every SEND
+derived from the session's parent SEND, then sends `END_SESSION`; past 24 answered lines, fewer than
+logd keeps of one sender, the thread waits for the revoke before its next line. The sending thread's
+last call must fail within the unserved bound, every line logd answered must be in the history of
+the process's badge, and a SEND derived from the session's endpoint after the end must go
+unanswered: the endpoint is drained and dead. The `logd_session_receive_revoked` phase revokes the
+receive side logd holds for one of two sessions while a call is queued on its endpoint, and requires
+logd to end that session, serve the other, and serve one opened after. The `logd_readers` phase
 ([`logd_readers.rs`](src/phases/logd_readers.rs)) opens three sessions whose read scopes are their
 own owner's, their own and the system's, and another session's owner's, and requires each session's
 reader to list only the slots and lines its scope shows, `QUERY_ORIGIN` and `QUERY_SLOT_IDENTITY` of
@@ -913,15 +919,14 @@ pointer to 0, and resumes it, so the thread faults and the fault takes the path 
 takes, to crashd when the boot stages it, else to procmgr's decliner, and svcmgr restarts logd. It
 writes no log line until it finds, through `caps[6]`, svcmgr's `service died: logd` and `service
 restarted: logd` lines in the new instance's history, which svcmgr writes once the instance's gate
-is open, and fails when the restart stops making progress first
-([Waits on the system](#waits-on-the-system)). It then requires svcmgr's open line of the
-new instance, `log sink open: logd`, stamped after the kill: svcmgr logs it once it reads the
-instance's gate bit, so the bit reached svcmgr and ended its watch of the instance's gate (Restart
-Protocol, [§ Log sink start and emergency
-print](../svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)); the `logd_reserve`
-phase requires it too. It logs how long the restart took, as svctest's first line to the new
-instance, whose table holds no name for svctest, and requires that line retained once, in a live
-slot named `svctest`: the line carried `SENDER_NAMED`, so the new instance refused it until
+is open, and fails when the restart stops making progress first ([Waits on the
+system](#waits-on-the-system)). It then requires svcmgr's open line of the new instance, `log sink
+open: logd`, stamped after the kill: svcmgr logs it once it reads the instance's gate bit, so the
+bit reached svcmgr and ended its watch of the instance's gate (Restart Protocol, [§ Log sink start
+and emergency print](../svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)); the
+`logd_reserve` phase requires it too. It logs how long the restart took, as svctest's first line to
+the new instance, whose table holds no name for svctest, and requires that line retained once, in a
+live slot named `svctest`: the line carried `SENDER_NAMED`, so the new instance refused it until
 svctest's log client registered the name again ([logd IPC interface](../logd/docs/ipc-interface.md)
 § `stream_labels::STREAM_REGISTER_NAME`). A `logd-name-probe-child` then sends the new instance raw
 stream messages: it registers an empty name, so its live slot holds none, and requires a line
@@ -1061,30 +1066,31 @@ svctest's own raw `CREATE_FROM_FILE` of `/system/tests/fixtures/programs/spawn-t
 reserve, must be refused with `OUT_OF_MEMORY` and no other label, the one label svcmgr's memory wait
 for a restart holds; the phase destroys each child it creates, waits for memhog's next tick to take
 back what the destroy freed, and tries up to four times. Check 2 runs when the set declares
-`reserve-creator`: the fixture, a service in the system reserve, makes a
-`CREATE_FROM_FILE | CREATE_RESERVE` of `/system/tests/fixtures/programs/spawn-target` inside the
-window, which must succeed. After the kill, check 3 runs when the set declares `crasher-worker`: the
-phase has the fixture's worker fault inside the window, through a call that fails the check when the
-fixture does not answer it within the time left to 300 s after the kill, and requires the fixture's
-next instance to answer, after the window, with a new nonce. Check 3 passes whether or not its
-restart falls in the gap the killed instances' freed frames open before memhog's next tick, as for
-logd above, so it shows the restart is held and made, not that the refusal was `OUT_OF_MEMORY`,
-which check 1 shows. Check 4 runs with check 2: before the window svctest copies `spawn-target` to
+`reserve-creator`: the fixture, a service in the system reserve, makes a `CREATE_FROM_FILE |
+CREATE_RESERVE` of `/system/tests/fixtures/programs/spawn-target` inside the window, which must
+succeed. After the kill, check 3 runs when the set declares `crasher-worker`: the phase has the
+fixture's worker fault inside the window, through a call that fails the check when the fixture does
+not answer it within the time left to 300 s after the kill, and requires the fixture's next instance
+to answer, after the window, with a new nonce. Check 3 passes whether or not its restart falls in
+the gap the killed instances' freed frames open before memhog's next tick, as for logd above, so it
+shows the restart is held and made, not that the refusal was `OUT_OF_MEMORY`, which check 1 shows.
+Check 4 runs with check 2: before the window svctest copies `spawn-target` to
 `/data/owners/svctest/reserve-staged` and renames the copy to `/data/owners/svctest/reserve-target`,
 and inside it the fixture walks to the renamed file and makes a `CREATE_FROM_FILE | CREATE_RESERVE`
-of it, which must succeed: a rename makes the destination's node, so the walk is warm and takes no
-page of the driver's node table (svctest cannot write the root volume, and the `/data/owners` driver
-runs the same code). Check 5, first in the window, before the kill: svctest walks each of the 192
-empty files under `/system/tests/fixtures/cold-names/`, which the build installs on the root volume
-of a services-layer image or a test image and nothing walks before (`svctest_fixtures::COLD_NAMES`);
-each walk must succeed or be refused `OutOfResources`, and at least one must be refused, since their
+of it, which must succeed: a rename makes the destination's node for the endpoint it came in on, the
+one the fixture walks on too, so the walk is warm and takes no page of the driver's node table
+(svctest cannot write the root volume, and the `/data/owners` driver runs the same code). Check 5,
+first in the window, before the kill: svctest walks each of the 192 empty files under
+`/system/tests/fixtures/cold-names/`, which the build installs on the root volume of a
+services-layer image or a test image and nothing walks before (`svctest_fixtures::COLD_NAMES`); each
+walk must succeed or be refused `OutOfResources`, and at least one must be refused, since their
 nodes need a page of the root mount's driver's node table, which the driver charges to a sub-node
 outside the reserve. After the window the first name refused must walk, so a refused walk leaves no
 entry behind. The walks precede every step of the window that frees frames (the kill, the destroys
 of checks 1 and 2, the worker's fault): memhog takes back freed frames only at its next tick, and a
-walk in that gap would take its page from them whatever its node. The phase's line
-`logd_reserve: creates at critical memory, ...` reports `renamed_create`,
-`cold_walks_refused=<n>/192` and `cold_walks_ms`, how long the walks delayed the kill.
+walk in that gap would take its page from them whatever its node. The phase's line `logd_reserve:
+creates at critical memory, ...` reports `renamed_create`, `cold_walks_refused=<n>/192` and
+`cold_walks_ms`, how long the walks delayed the kill.
 
 Every seed is seed-only in svcmgr's registry. The no-authority `pwrmgr.deny` cap, which pwrmgr's
 test recipe publishes in the svctest images, is public, so svctest resolves it through

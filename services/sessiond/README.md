@@ -735,7 +735,7 @@ opening the operator profile again once the partition is mounted. They also show
 keeps owner storage restarted once the partition is mounted again, the restart lost with the mount
 not charged to its limit. Its `sessiond_restart` phase kills sessiond and shows the next instance
 holding none of the older sessions, starting the boot servers again, and answering a new client of a
-server under a new identity. The `storage-roles` case's boot without the data partition shows the
+server under a new identity. The `storage-roles` case's boots without the data partition show the
 terminal's session opened as the recovery console. `cargo xtask test terminal` drives the terminal's
 session end to end, and the `shutdown` case's reboot and power-button boots show the shutdown step
 ([xtask/README.md](../../xtask/README.md)).

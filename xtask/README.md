@@ -1182,7 +1182,7 @@ options it takes:
 | `enrolment` | x86_64 (23), riscv64 (23) | init | usertest | none |
 | `secureboot` | x86_64 (5), riscv64 (5) | init | usertest | `--release` |
 | `hotplug` | x86_64 (4), riscv64 (3) | init | host run | none |
-| `storage-roles` | x86_64 (5), riscv64 (5) | init | usertest | none |
+| `storage-roles` | x86_64 (6), riscv64 (6) | init | usertest | none |
 | `blk-stall` | x86_64 (1), riscv64 (1) | init | usertest | none |
 | `launch-stall` | x86_64 (1), riscv64 (1) | init | usertest | none |
 
@@ -2091,10 +2091,10 @@ host runs ([docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage tier
 
 Check that vfsd gives each storage role to the boot disk or to the partition the storage statement
 names on the disk it binds it to, and none to another disk, on either arch. Boots the default boot
-set headless five times, each with a second disk (`virtio-blk-pci`, drive `hd1`), to the terminal's
+set headless six times, each with a second disk (`virtio-blk-pci`, drive `hd1`), to the terminal's
 `terminal: READY for injection` line, sessiond's `of profile console started` line, or its `of
-profile recovery started` line in the boot that takes no data partition, and swapd's `swap
-partition:` line, or its `no swap partition` line in that boot, and reads vfsd's `boot
+profile recovery started` line in a boot that takes no data partition, and swapd's `swap
+partition:` line, or its `no swap partition` line in such a boot, and reads vfsd's `boot
 controller:`, `boot disk found,` and role lines (`root:`, `/esp:`, `/data/owners:`, `swap:`, each
 naming its disk's location):
 
@@ -2106,11 +2106,18 @@ naming its disk's location):
    partition named by the storage statement, bound=` line naming the disk it was seen on, and the
    terminal's session the recovery console, sessiond's `opened as the recovery console in place
    of console` line logged and no session of the console profile started;
-3. the single image, and a foreign disk (`target/xtask/storage-roles/foreign.img`, authored by
+3. the same images, and on the second slot, in place of `disk-data.img`, a copy of it
+   (`target/xtask/storage-roles/overlap.img`, authored by `disk::create_overlapping_data_image`)
+   whose GPT, in both copies, ends the data partition in the first block of the swap partition: the
+   root and `/esp` on the boot disk, `/data/owners` and swap not taken, each with vfsd's `no
+   partition named by the storage statement on` line ending `none found`, vfsd's `GPT parse failed:`
+   line naming partitions 1 and 2 and that disk's location, and the terminal's session as in
+   boot 2;
+4. the single image, and a foreign disk (`target/xtask/storage-roles/foreign.img`, authored by
    `disk::create_foreign_image`) on the second slot whose four partitions carry priority `0xFFFF`
    under unique GUIDs of their own: every role on the boot disk;
-4. the same at priority 0, the boot disk's: every role on the boot disk;
-5. a copy of `disk.img` (`target/xtask/storage-roles/disk-copy.img`) on the second slot: the boot
+5. the same at priority 0, the boot disk's: every role on the boot disk;
+6. a copy of `disk.img` (`target/xtask/storage-roles/disk-copy.img`) on the second slot: the boot
    disk at the boot controller's location, and every role on it.
 
 A `no boot disk:` line, a role on another disk than the boot says or taken where it says none is,

@@ -27,7 +27,7 @@ use core::num::NonZeroU64;
 use std::os::seraph::{CSpaceHeadroom, startup_info};
 
 use fs_session::charged::{Grant, PageWindow, release_page, request_page};
-use fs_session::ends::{EndCaps, Ends, FirstCalls};
+use fs_session::ends::{Back, EndCaps, Ends, FirstCalls};
 use fs_session::page::{Page, PageStore};
 use fs_session::paged::{PageSource, SOURCE_WORDS};
 use shmem::SpscHeader;
@@ -313,7 +313,11 @@ impl Pages
             Ok(objects) => Some((own, page.region_id, objects)),
             Err(e) =>
             {
-                ends.end(own, NonZeroU64::new(page.region_id), &self.first);
+                ends.end(
+                    own,
+                    Back::uncounted(NonZeroU64::new(page.region_id)),
+                    &self.first,
+                );
                 self.refuse_retype(e);
                 None
             }
@@ -348,7 +352,11 @@ impl Pages
         {
             if let Some((_, ends)) = &self.objects
             {
-                ends.end(anchor, NonZeroU64::new(region), &self.first);
+                ends.end(
+                    anchor,
+                    Back::uncounted(NonZeroU64::new(region)),
+                    &self.first,
+                );
             }
             return None;
         };
@@ -433,16 +441,24 @@ impl Pages
             Kind::Socket =>
             {
                 let socket = SocketObject::of(object);
-                ends.end(socket.anchor, NonZeroU64::new(socket.region), &self.first);
+                ends.end(
+                    socket.anchor,
+                    Back::uncounted(NonZeroU64::new(socket.region)),
+                    &self.first,
+                );
             }
             Kind::Fifo =>
             {
                 let fifo = FifoObject::of(object);
-                ends.end(fifo.anchor, NonZeroU64::new(fifo.region), &self.first);
+                ends.end(
+                    fifo.anchor,
+                    Back::uncounted(NonZeroU64::new(fifo.region)),
+                    &self.first,
+                );
                 if self.window.unmap(fifo.ring_no)
                 {
                     let region = NonZeroU64::new(fifo.ring.region_id);
-                    ends.end(fifo.ring.cap, region, &self.first);
+                    ends.end(fifo.ring.cap, Back::uncounted(region), &self.first);
                 }
                 else
                 {

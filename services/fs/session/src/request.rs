@@ -57,11 +57,13 @@ pub struct Started
 /// handle's node, which the session keeps for its life, and mint its session
 /// cap on `service`, the SEND of the endpoint the request came in on,
 /// carrying `RIGHTS_EP_IDENTIFY` beside `SEND`. The session is tagged with
-/// `endpoint`, that endpoint's tag (`Sessions::start_session`).
+/// `endpoint`, that endpoint's tag (`Sessions::start_session`), and counted
+/// against its client ([`crate::tally`]).
 ///
 /// # Errors
 /// The `fs_errors` code to answer, in the order the steps refuse:
-/// `TOO_MANY_OPEN` when the driver's `CSpace` cannot take the request's
+/// `TOO_MANY_OPEN` when the client holds all the sessions or slots it may, or
+/// when the driver's `CSpace` cannot take the request's
 /// caps ([`Driver::fund_headroom`]); memmgr's refusal of the page as
 /// [`charged::request_page`] maps it; the liveness Notification's refusal;
 /// `OUT_OF_MEMORY` when the reaper's queue has no room for the end of its
@@ -85,7 +87,17 @@ pub fn start_session<I: PageSource>(
     {
         sweep_sessions(sessions, sweeps);
     }
-    if !driver.fund_headroom()
+    let claim = sessions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .tally()
+        .claim_session(endpoint);
+    let Some(claim) = claim
+    else
+    {
+        return Err(refuse(ipc::fs_errors::TOO_MANY_OPEN));
+    };
+    if !driver.fund_headroom(endpoint)
     {
         return Err(refuse(ipc::fs_errors::TOO_MANY_OPEN));
     }
@@ -107,7 +119,11 @@ pub fn start_session<I: PageSource>(
         .start_session(grant, handle, liveness.parent, endpoint);
     let id = match started
     {
-        Ok(id) => id,
+        Ok(id) =>
+        {
+            claim.keep();
+            id
+        }
         Err(refusal) =>
         {
             liveness.discard();
@@ -193,6 +209,8 @@ pub struct OpenRequest
     pub rights: NamespaceRights,
     /// The endpoint the open cap is minted on.
     pub service: u64,
+    /// That endpoint's tag (`crate::endpoints::tag_of`).
+    pub endpoint: u64,
 }
 
 impl OpenRequest
@@ -217,7 +235,8 @@ impl OpenRequest
 ///
 /// # Errors
 /// The `fs_errors` code to answer: `TOO_MANY_OPEN` when the `CSpace` cannot be
-/// topped up or the driver is spent, `LIMIT` when the page would exceed the max
+/// topped up, the driver is spent or the session's client holds all the slots
+/// it may, `LIMIT` when the page would exceed the max
 /// of the session's node or an ancestor's, `INVALID_BADGE` when the session has
 /// ended, and memmgr's other refusals as [`charged::request_page`] maps them.
 pub fn record_open<I: PageSource>(
@@ -227,7 +246,7 @@ pub fn record_open<I: PageSource>(
     driver: &impl Driver,
 ) -> Result<u64, u64>
 {
-    if !driver.fund_headroom()
+    if !driver.fund_headroom(open.endpoint)
     {
         return Err(ipc::fs_errors::TOO_MANY_OPEN);
     }
@@ -249,8 +268,9 @@ pub fn record_open<I: PageSource>(
 }
 
 /// When `refusal` asks for a page, take the session `session` names one: the
-/// page it keeps for its next read, or else one charged through the handle
-/// the refusal carries, with the sessions unlocked for the memmgr call.
+/// page it keeps for its next read, or else one claimed of its client's bound
+/// and charged through the handle the refusal carries, with the sessions
+/// unlocked for the memmgr call.
 ///
 /// # Errors
 /// The refusal to answer when no page could be added.
@@ -265,14 +285,13 @@ fn take_page<I: PageSource>(
     {
         return Err(refusal);
     };
-    let kept = sessions
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .add_kept(session);
-    if kept
+    let mut locked = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+    if locked.add_kept(session)
     {
         return Ok(());
     }
+    let claim = locked.claim_page(session)?;
+    drop(locked);
     // Only the thread holding the driver lock ends a session, so the handle
     // outlives the call.
     // SAFETY: current_ipc_buf is this thread's registered IPC buffer.
@@ -282,9 +301,10 @@ fn take_page<I: PageSource>(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .add_page(session, grant);
-    if added.is_err()
+    match added
     {
-        charged::release_page(grant);
+        Ok(()) => claim.keep(),
+        Err(_) => charged::release_page(grant),
     }
     added
 }
@@ -303,7 +323,8 @@ pub const fn refusal_code(refusal: SessionRefusal) -> u64
     }
 }
 
-/// Lend the client of `open` a page under `cookie`, as `FS_READ_MEMORY` does
+/// Lend the client of `open`, whose requests come in on the endpoint the tag
+/// `endpoint` names, a page under `cookie`, as `FS_READ_MEMORY` does
 /// ([`crate::lent`]): `fill` writes the bytes of the file the page is to hold
 /// into a zeroed page no client reaches, and answers where they lie, or
 /// `None` when there is no byte to lend. The answer is what
@@ -318,19 +339,20 @@ pub const fn refusal_code(refusal: SessionRefusal) -> u64
 /// # Errors
 /// The `fs_errors` code to answer, nothing then held: `fill`'s own;
 /// `INVALID_BADGE` for an open that is not live; `TOO_MANY_OPEN` when the open
-/// holds [`crate::lent::PAGES_PER_OPEN`] pages or the driver's `CSpace` or
-/// page window is full; `OUT_OF_MEMORY` when the reaper's queue has no room for
+/// holds [`crate::lent::PAGES_PER_OPEN`] pages, its client holds all the slots
+/// it may, or the driver's `CSpace` or page window is full; `OUT_OF_MEMORY` when the reaper's queue has no room for
 /// the page's end; and memmgr's refusal of a page as
 /// [`charged::request_page`] maps it.
 pub fn lend_page<I: PageSource>(
     open: OpenRef,
+    endpoint: u64,
     cookie: u64,
     sessions: &Mutex<Sessions<I>>,
     driver: &impl Driver,
     fill: impl FnOnce(&mut Page) -> Result<Option<LentBytes>, u64>,
 ) -> Result<Option<Lent>, u64>
 {
-    if !driver.fund_headroom()
+    if !driver.fund_headroom(endpoint)
     {
         return Err(ipc::fs_errors::TOO_MANY_OPEN);
     }
@@ -349,14 +371,14 @@ pub fn lend_page<I: PageSource>(
             {
                 return locked.lend(open, cookie, frame, fill).map_err(refusal_code);
             }
-            Ok(LendFrom::Memmgr(handle)) =>
+            Ok(LendFrom::Memmgr(handle, claim)) =>
             {
                 drop(locked);
                 // As in `take_page`, the handle outlives the call.
                 // SAFETY: current_ipc_buf is this thread's registered IPC buffer.
                 let grant =
                     unsafe { charged::request_page(handle, std::os::seraph::current_ipc_buf()) }?;
-                granted = Some(lock().map_lent(grant).map_err(refusal_code)?);
+                granted = Some(lock().map_lent(grant, claim).map_err(refusal_code)?);
             }
             Err(refusal) =>
             {

@@ -739,13 +739,13 @@ mod tests
             },
         ];
         let total = 2 * MIB + 3 * 17 * MIB;
-        let regions = gpt::encode(&gpt::Table {
+        let table = gpt::Table {
             block_size: 512,
             total_blocks: total / 512,
             disk_guid: [3; 16],
             partitions: &partitions,
-        })
-        .unwrap();
+        };
+        let regions = gpt::encode(&table, gpt::Overlaps::Refused).unwrap();
         let mut file = File::create(image).unwrap();
         file.set_len(total).unwrap();
         for region in regions

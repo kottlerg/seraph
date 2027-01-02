@@ -26,6 +26,20 @@ The procedure for adding a filesystem driver under `services/fs/`. The driver mo
    [`docs/fs-driver-protocol.md`](fs-driver-protocol.md) § Bootstrap caps).
 5. For in-memory filesystems (e.g. tmpfs), no block device endpoint
    is needed; the storage layer lives in driver-private RAM.
+6. Decide whether the driver can serve the root: whether a boot bundle can carry it as the root
+   filesystem's driver. If it can, it follows the four rules of
+   [`docs/supervision.md`](../../../docs/supervision.md) § Filesystem Drivers That Can Serve the
+   Root in every mount it serves:
+   - each decoder of the volume's structures, of a request and of a reply lands with its property,
+     fuzz target and proof harnesses
+     ([`docs/testing.md`](../../../docs/testing.md) § Fuzzing, Parser rule);
+   - each block request, and each other wait on a less-trusted server, ends within a stated bound;
+   - each resource held for a client is counted against that client, beneath a total;
+   - each reply of the block driver is decoded before any part of it is used.
+
+   List the code that meets each rule in
+   [`docs/threat-model.md`](../../../docs/threat-model.md) § Disk Images. A driver that cannot serve
+   the root still follows the parser rule of `docs/testing.md`.
 
 ---
 

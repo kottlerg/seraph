@@ -568,7 +568,8 @@ fn init_view(
     let [scratch, jobs] = init.charges;
     let window = tmpfs::session_window_pages(jobs)?;
 
-    let ends = fs_session::ends::start("viewd-reaper").map_err(|e| {
+    let tally = tmpfs::session_tally(window).ok_or(viewd_errors::OUT_OF_MEMORY)?;
+    let ends = fs_session::ends::start("viewd-reaper", tally).map_err(|e| {
         std::os::seraph::log!(error: "the reaper thread was not started: {e}");
         viewd_errors::OUT_OF_MEMORY
     })?;

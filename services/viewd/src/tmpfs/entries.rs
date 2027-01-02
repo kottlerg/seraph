@@ -19,7 +19,7 @@ use viewd_tmpfs::{Kind, NodeRef};
 
 use super::backend::{ceiling, node_id, node_kind, node_ref};
 use super::files::reply_keeping_none;
-use super::{Request, Tmpfs, Undo};
+use super::{Request, TMPFS_TAG, Tmpfs, Undo};
 
 /// The rights the cap on a new entry of `kind` carries: those of the
 /// directory cap `request` came on, narrowed to the kind's ceiling;
@@ -96,7 +96,14 @@ impl Tmpfs
         {
             let _ = syscall::cap_delete(cap);
         }
-        match start_session(handle, self.endpoint, 0, &self.sessions, sweeps, self)
+        match start_session(
+            handle,
+            self.endpoint,
+            TMPFS_TAG,
+            &self.sessions,
+            sweeps,
+            self,
+        )
         {
             Ok(Started {
                 id,
@@ -155,6 +162,7 @@ impl Tmpfs
             node_id: request.node,
             rights: request.rights,
             service: self.endpoint,
+            endpoint: TMPFS_TAG,
         };
         match self.record(session, open)
         {
@@ -276,6 +284,7 @@ impl Tmpfs
             node_id: NodeId::ROOT,
             rights,
             service: self.endpoint,
+            endpoint: TMPFS_TAG,
         };
         let (id, open_cap) = match self.record(session, open)
         {

@@ -20,6 +20,7 @@ use core::num::NonZeroU64;
 
 use crate::lent::PAGES_PER_OPEN;
 use crate::page::{Grant, PageStore};
+use crate::tally::{Charge, Tally};
 
 /// The most capabilities one request, or one sweep, gives a call of its own
 /// thread: the pages an open can hold and the liveness cap of the session its
@@ -56,12 +57,66 @@ impl Default for FirstCalls
     }
 }
 
+/// What is given back once a capability is gone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Back
+{
+    /// The region id of a page memmgr granted, zero for none, as its bytes, so
+    /// an entry of the reaper's queue holds it beside the charge in 12 bytes.
+    region: [u8; 8],
+    /// What the capability counts as against its client.
+    charge: Charge,
+}
+
+impl Back
+{
+    /// The page of `region`, when it is one, of a capability that counts as
+    /// `charge`.
+    #[must_use]
+    pub const fn new(region: Option<NonZeroU64>, charge: Charge) -> Self
+    {
+        let id = match region
+        {
+            Some(id) => id.get(),
+            None => 0,
+        };
+        Self {
+            region: id.to_ne_bytes(),
+            charge,
+        }
+    }
+
+    /// The region id of the page, when it is one memmgr granted.
+    #[must_use]
+    pub const fn region(self) -> Option<NonZeroU64>
+    {
+        NonZeroU64::new(u64::from_ne_bytes(self.region))
+    }
+
+    /// What the capability counts as against its client.
+    #[must_use]
+    pub const fn charge(self) -> Charge
+    {
+        self.charge
+    }
+
+    /// The page of `region`, when it is one, of a capability no client bound
+    /// counts.
+    #[must_use]
+    pub const fn uncounted(region: Option<NonZeroU64>) -> Self
+    {
+        Self::new(region, Charge::None)
+    }
+}
+
 /// Who ends capabilities: [`Ends`], or a test's record of the calls.
 ///
-/// An end names its capability and, for a page memmgr granted, the region id
-/// that gives the page back once the capability is gone.
+/// An end names its capability and what its being gone gives back.
 pub trait EndCaps
 {
+    /// The counts an end gives its charge back to.
+    fn tally(&self) -> &Tally;
+
     /// Promise room for one more end, before its capability is handed to a
     /// client; `false`, promising nothing, when there is none. Each promise is
     /// used by one end or taken back by [`Self::withdraw`].
@@ -70,24 +125,24 @@ pub trait EndCaps
     /// Take back a promise no end will use.
     fn withdraw(&self);
 
-    /// Give the end of `cap` and `region` one call on this thread, and hand
-    /// over what it left.
-    fn begin(&self, cap: u64, region: Option<NonZeroU64>);
+    /// Give the end of `cap`, which gives `back` back, one call on this
+    /// thread, and hand over what it left.
+    fn begin(&self, cap: u64, back: Back);
 
-    /// Hand the end of `cap` and `region` over, with no call.
-    fn hand(&self, cap: u64, region: Option<NonZeroU64>);
+    /// Hand the end of `cap`, which gives `back` back, over, with no call.
+    fn hand(&self, cap: u64, back: Back);
 
-    /// End `cap` and `region` with one of the calls `first` has left, or hand
-    /// them over when it has none.
-    fn end(&self, cap: u64, region: Option<NonZeroU64>, first: &FirstCalls)
+    /// End `cap`, which gives `back` back, with one of the calls `first` has
+    /// left, or hand it over when it has none.
+    fn end(&self, cap: u64, back: Back, first: &FirstCalls)
     {
         if first.take()
         {
-            self.begin(cap, region);
+            self.begin(cap, back);
         }
         else
         {
-            self.hand(cap, region);
+            self.hand(cap, back);
         }
     }
 }
@@ -143,66 +198,81 @@ pub use reaper::{Ends, start};
 mod reaper
 {
     use core::convert::Infallible;
-    use core::num::NonZeroU64;
     use std::io;
     use std::sync::Arc;
 
     use cap_reaper::{End, Reap};
 
-    use super::EndCaps;
+    use super::{Back, EndCaps};
     use crate::charged::release_region;
-
-    /// The region id a finished end gives back to memmgr, when it has one.
-    type Region = Option<NonZeroU64>;
+    use crate::tally::Tally;
 
     // An entry's size is what one page lent costs the driver while it is lent
     // (docs/limits.md): the 63 pages one page of session records can name take
     // at most a page of the queue, its spare half included.
-    const _: () = assert!(core::mem::size_of::<Reap<Region, 1>>() * 63 * 2 <= 4096);
+    const _: () = assert!(core::mem::size_of::<Reap<Back, 1>>() * 63 * 2 <= 4096);
 
     /// The process's reaper thread, shared by the threads that hand ends over.
     #[derive(Clone)]
-    pub struct Ends(Arc<cap_reaper::Reaper<Region, Infallible, 1>>);
+    pub struct Ends
+    {
+        reaper: Arc<cap_reaper::Reaper<Back, Infallible, 1>>,
+        tally: Tally,
+    }
 
-    /// Start the reaper thread, named `name`, for the process's life.
+    /// Give back what a capability that is gone held.
+    fn give(tally: &Tally, back: Back)
+    {
+        if let Some(region) = back.region()
+        {
+            release_region(region);
+        }
+        tally.give(back.charge());
+    }
+
+    /// Start the reaper thread, named `name`, for the process's life, which
+    /// gives what it ends back to `tally`.
     ///
     /// # Errors
     /// The thread cannot be started.
-    pub fn start(name: &str) -> io::Result<Ends>
+    pub fn start(name: &str, tally: Tally) -> io::Result<Ends>
     {
-        cap_reaper::Reaper::start(name, |region: Region, _| {
-            if let Some(region) = region
-            {
-                release_region(region);
-            }
+        let counted = tally.clone();
+        let reaper = cap_reaper::Reaper::start(name, move |back: Back, _| {
+            give(&counted, back);
             None
-        })
-        .map(Ends)
+        })?;
+        Ok(Ends { reaper, tally })
     }
 
     impl EndCaps for Ends
     {
+        fn tally(&self) -> &Tally
+        {
+            &self.tally
+        }
+
         fn promise(&self) -> bool
         {
-            self.0.promise()
+            self.reaper.promise()
         }
 
         fn withdraw(&self)
         {
-            self.0.withdraw();
+            self.reaper.withdraw();
         }
 
-        fn begin(&self, cap: u64, region: Region)
+        fn begin(&self, cap: u64, back: Back)
         {
-            if let Some((Some(region), _)) = self.0.begin(Reap::new(region, [(cap, End::Revoke)]))
+            if let Some((back, _)) = self.reaper.begin(Reap::new(back, [(cap, End::Revoke)]))
             {
-                release_region(region);
+                give(&self.tally, back);
             }
         }
 
-        fn hand(&self, cap: u64, region: Region)
+        fn hand(&self, cap: u64, back: Back)
         {
-            self.0.hand(Reap::new(region, [(cap, End::Revoke)]));
+            self.reaper.hand(Reap::new(back, [(cap, End::Revoke)]));
         }
     }
 }

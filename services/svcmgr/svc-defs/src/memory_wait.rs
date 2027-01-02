@@ -327,7 +327,7 @@ pub enum WalkError
     Io,
     /// The file server refused the walk for want of memory (`OutOfMemory`):
     /// the root filesystem's driver could not take the page a node of a path
-    /// not walked since the mount needs. That page is charged outside the
+    /// no live endpoint has reached needs. That page is charged outside the
     /// system reserve (services/fs/fat/docs/storage-layout.md § Components), so the refusal
     /// does not show the reserve spent.
     OutOfMemory,

@@ -19,7 +19,7 @@ use syscall_abi::{PAGE_SIZE, RIGHTS_MEM_MAP};
 use viewd_tmpfs::NodeRef;
 
 use super::backend::node_ref;
-use super::{Request, Tmpfs, Undo};
+use super::{Request, TMPFS_TAG, Tmpfs, Undo};
 
 /// Reply `code` holding none of the request's caps: an `FS_WRITE_MEMORY`
 /// source page goes back, as the protocol promises in every outcome, and
@@ -304,7 +304,7 @@ impl Tmpfs
             return Ok(None);
         }
         let at = offset % PAGE_SIZE;
-        lend_page(open, cookie, &self.sessions, self, |page| {
+        lend_page(open, TMPFS_TAG, cookie, &self.sessions, self, |page| {
             let held = self.trees().apply(file.tree, |tree, src| {
                 tree.copy_page(src, file, offset, page)
             })?;

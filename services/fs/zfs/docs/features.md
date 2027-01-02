@@ -259,6 +259,8 @@ The pinned set is closed under the dependencies of the registry:
 `lz4_compress`, `sha512`, `spacemap_histogram`, `spacemap_v2`, `vdev_zaps_v2`, `zilsaxattr`,
 `zstd_compress`.
 
+Source: Seraph's own plan for the driver; what an active state means is in § Registry.
+
 ---
 
 ## Registry

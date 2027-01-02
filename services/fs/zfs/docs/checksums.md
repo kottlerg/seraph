@@ -199,14 +199,56 @@ Source: OpenZFS `module/zcommon/zfs_fletcher.c`.
 - The key block of `edonr` is 128 bytes, one block of the function: H(salt) followed by H(H(salt)),
   where H is Edon-R-512 without a key and gives 64 bytes. The checksum is the first 32 bytes of
   H(key block followed by the data).
-
-Not established: that the Edon-R function in OpenZFS equals the one in the submission to NIST's
-SHA-3 competition. OpenZFS names an implementation with the NIST interface as its base. A reader of
-`edonr` blocks needs a check against a pool written by OpenZFS.
+- The Edon-R of this table is **not** the function of the submission to NIST's SHA-3 competition. It
+  has the later change that its authors published as Edon-R', which feeds each block and the former
+  state into the new state. An implementation of the submission gives other digests. § Edon-R-512
+  specifies the function in full.
 
 Source: OpenZFS `module/zfs/sha2_zfs.c`, `module/zfs/skein_zfs.c`, `module/icp/algs/skein/skein.c`,
-`module/zfs/edonr_zfs.c`, `module/icp/algs/edonr/edonr.c`, `module/zfs/blake3_zfs.c`; the standards
-named in the table.
+`module/zfs/edonr_zfs.c`, `module/zfs/blake3_zfs.c`; the standards named in the table.
+
+### Edon-R-512
+
+All arithmetic is on 64-bit words, modulo 2^64. The message, the state and the digest are taken as
+words in little-endian order.
+
+**Padding.** Append the byte 0x80, then zeros until the length is 120 modulo 128 bytes, then the
+length of the message in **bits** as 8 bytes, little-endian. The result is a whole number of blocks
+of 128 bytes, each 16 words D0 to D15.
+
+**State.** 16 words P0 to P15. At the start the word Pi has the value whose bytes, from the most
+significant to the least, are 0x80 + 8i, 0x80 + 8i + 1, and so on to 0x80 + 8i + 7.
+
+**The operation X * Y** takes two lists of 8 words and gives a third, Z. Compute eight words s from
+X and eight words t from Y. Each is the sum of five words, rotated left. The constant K =
+0xAAAAAAAAAAAAAAAA is added to the sum for s0, and its complement 0x5555555555555555 to that for t0.
+The words of Z are then exclusive-ors, added in pairs:
+
+| i | si: sum of the words of X | Rotate by | ti: sum of the words of Y | Rotate by | Zi |
+|---|---|---|---|---|---|
+| 0 | 0, 1, 2, 4, 7, and K | 0 | 0, 1, 2, 5, 7, and the complement | 0 | (s0 ^ s1 ^ s4) + (t0 ^ t1 ^ t5) |
+| 1 | 0, 1, 3, 4, 7 | 5 | 0, 1, 3, 4, 6 | 10 | (s0 ^ s4 ^ s7) + (t2 ^ t6 ^ t7) |
+| 2 | 0, 1, 4, 6, 7 | 15 | 0, 1, 2, 3, 5 | 19 | (s1 ^ s6 ^ s7) + (t0 ^ t1 ^ t3) |
+| 3 | 2, 3, 5, 6, 7 | 22 | 2, 3, 4, 6, 7 | 29 | (s2 ^ s3 ^ s4) + (t0 ^ t3 ^ t4) |
+| 4 | 1, 2, 3, 5, 6 | 31 | 0, 1, 3, 4, 5 | 36 | (s0 ^ s1 ^ s7) + (t1 ^ t2 ^ t5) |
+| 5 | 0, 2, 3, 4, 5 | 40 | 2, 4, 5, 6, 7 | 44 | (s3 ^ s5 ^ s6) + (t3 ^ t4 ^ t6) |
+| 6 | 0, 1, 5, 6, 7 | 50 | 1, 2, 5, 6, 7 | 48 | (s2 ^ s5 ^ s6) + (t2 ^ t5 ^ t7) |
+| 7 | 2, 3, 4, 5, 6 | 59 | 0, 3, 4, 6, 7 | 55 | (s2 ^ s3 ^ s5) + (t4 ^ t6 ^ t7) |
+
+**One block.** Write L for D0 to D7, H for D8 to D15, L' and H' for the same words in reverse order,
+V for P0 to P7 and W for P8 to P15. With two lists A and B, in this order:
+
+1. A = H' * L, then B = A * H.
+2. A = W * A, then B = A * B.
+3. A = A * V, then B = B * A.
+4. A = L' * A, then B = A * B.
+5. The new V is V ^ A ^ H, and the new W is W ^ B ^ L, word by word.
+
+**Digest.** P8 to P15 after the last block, 64 bytes. A checksum uses P8 to P11.
+
+Source: OpenZFS `module/icp/algs/edonr/edonr.c`. Observed: with this function and the key block
+above, the checksums of blocks in a pool of OpenZFS 2.4.5 are reproduced, and without step 5's
+change they are not.
 
 ---
 

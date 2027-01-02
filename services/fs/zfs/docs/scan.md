@@ -513,10 +513,16 @@ An error log lists the blocks that could not be read correctly and not repaired.
 | Key | What it lists |
 |---|---|
 | `errlog_last` | The errors found by the last scrub or resilver that ended, and those met since outside a scan |
-| `errlog_scrub` | The errors found by the scan that is running |
+| `errlog_scrub` | The errors found by the scan that is running, and those that OpenZFS met after background work began, below |
 
 The value of each is the object number of a ZAP of type 28 (`ERROR_LOG`). An absent key and the
 value 0 both mean an empty log. The list of errors of the pool is the union of the two.
+
+The two are not a clean division. OpenZFS enters an error in `errlog_scrub` from the first
+transaction group in which it did any background work, the freeing of a destroyed dataset or
+snapshot included, until a scrub, resilver or error scrub ends. A pool that was never scanned can
+therefore have entries in `errlog_scrub` and none in `errlog_last`. A reader MUST NOT conclude from
+`errlog_scrub` that a scan runs; § Scan State says that.
 
 The logs have two forms. Which one is used is decided by the feature `head_errlog` alone, and for
 both logs: the first if it is not enabled, the second if it is. It becomes active when it is
@@ -579,8 +585,9 @@ Source: OpenZFS `module/zfs/spa_errlog.c`, `include/sys/zio.h`, `module/zfs/spa.
 
 A writer that keeps the logs:
 
-1. Adds an error that a scan finds to `errlog_scrub`, and any other to `errlog_last`. It creates the
-   ZAPs, at both levels, when the first entry needs them.
+1. Adds an error that a scan finds to `errlog_scrub`, and any other to `errlog_last`, or to
+   `errlog_scrub` as OpenZFS does in the case above. It creates the ZAPs, at both levels, when the
+   first entry needs them.
 2. Removes the entry of a block that it has since repaired from both logs.
 3. **Rotates** the logs when a scrub, resilver or error scrub ends or is canceled: frees the log
    `errlog_last` with all ZAPs below it, stores the object of `errlog_scrub` under `errlog_last`,

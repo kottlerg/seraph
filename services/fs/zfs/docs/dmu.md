@@ -328,6 +328,7 @@ Source: OpenZFS `include/sys/dmu.h`, `module/zfs/dmu.c`, `module/zfs/dmu_object.
 | 16 `DSL_DATASET` | 16, or 0xC4 | [dsl.md](dsl.md) |
 | 17 `ZNODE` | The files and directories of a file system without system attributes | [zpl.md](zpl.md) |
 | 30 `SPA_HISTORY_OFFSETS` | 29 | [dsl.md](dsl.md) |
+| 34 `SYSACL` | 33. The buffer holds nothing | [zpl.md](zpl.md) |
 | 36 `FUID_SIZE` | 35 | [zpl.md](zpl.md) |
 | 44 `SA` | The files and directories of a file system with system attributes | [zpl.md](zpl.md) |
 | 51 `DEADLIST_HDR` | 50 | [dsl.md](dsl.md) |
@@ -472,7 +473,8 @@ the indirect blocks of the meta-dnode, and of the object set block. At the end o
   counts once.
 - The spill block counts 1 in its own pointer, and nothing above adds it up.
 - The pointer to the object set block has the sum over the meta-dnode's pointers: the number of
-  allocated objects, without the meta-dnode and the accounting objects.
+  allocated objects, without the meta-dnode and the accounting objects. Pools of version 1 to 14
+  hold one more.
 
 OpenZFS finds the next object, the next data and the next hole from these counts alone. A wrong
 count makes it pass over objects and data that exist.

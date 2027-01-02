@@ -65,8 +65,9 @@ Second word:
   single-disk vdev that space starts `0x400000` bytes (4 MiB) after the start of the device, behind
   the two front labels and the boot area ([labels.md](labels.md)), so the device byte is
   `(OFFSET << 9) + 0x400000`.
-- The ASIZE of an ordinary block is the space taken from the vdev, which is PSIZE rounded up to what
-  the vdev can allocate. In a gang DVA it also counts the children (§ Gang Blocks).
+- The ASIZE of an ordinary block is the space taken from the vdev. It is at least PSIZE rounded up
+  to what the vdev can allocate, and can be more (§ Allocation on a Single-Disk Vdev). In a gang DVA
+  it also counts the children (§ Gang Blocks).
 - A DVA with an ASIZE of 0 is not valid and names nothing. The DVAs in use come first and are
   contiguous.
 - The DVAs of one pointer hold identical copies. Any one that passes the checksum is the block.
@@ -81,11 +82,15 @@ Source: OpenZFS `include/sys/spa.h`, `module/zfs/metaslab.c`, `module/zfs/zio.c`
   configuration ([labels.md](labels.md)). Its range is 9 to 16 (512 bytes to 64 KiB).
 - Every allocation starts on a multiple of `1 << ashift` and has a size that is a multiple of it.
   The smallest allocation is `1 << ashift`.
-- The ASIZE of a block of PSIZE bytes is PSIZE rounded up to a multiple of `1 << ashift`.
+- A writer gives a block of PSIZE bytes an ASIZE of PSIZE rounded up to a multiple of `1 << ashift`.
+  The one exception is a child of a gang block with several copies, where OpenZFS can leave the
+  ASIZE of some DVAs larger (§ Children).
 - When PSIZE is not a multiple of `1 << ashift`, the writer fills the rest of the last sector with
-  zeros. The checksum covers the PSIZE bytes and not this tail, and a reader MUST ignore the tail.
-- Mirror and RAID-Z geometry is out of scope. There the ASIZE follows other rules, so a reader takes
-  the allocated size from the ASIZE field and does not compute it from PSIZE.
+  zeros. Sectors after that one, under a larger ASIZE, are not written and hold anything. The
+  checksum covers the PSIZE bytes only, and a reader MUST ignore what follows them.
+- The allocated size is the ASIZE field. A reader or writer MUST NOT compute it from PSIZE: it would
+  leak the rest of a larger allocation, and mirror and RAID-Z vdevs, whose geometry is out of scope,
+  follow other rules.
 
 Source: OpenZFS `module/zfs/vdev.c`, `include/sys/vdev.h`, `include/sys/vdev_impl.h`,
 `module/zfs/zio.c`, `module/zfs/metaslab.c`.
@@ -184,13 +189,18 @@ exact.
 | A hole | 0 |
 | Embedded data | 1. It is implied, since the word holds payload |
 
+- Two kinds of pointer do not belong to an object's tree and have the fill count 0: a pointer to an
+  intent-log block ([intent-log.md](intent-log.md)) and a child pointer of a gang header. A reader
+  MUST NOT expect 1 there.
+- Pools of version 1 to 14 hold, in the pointer to an object set block, one more than the table
+  says, for the meta object set and for every dataset. A reader accepts both values there.
 - In an encrypted pointer only the low 32 bits hold the fill count; the high 32 bits hold part of
   the IV.
 - Where a list of freed blocks holds block pointers, bit 0 of this word can have a meaning of its
   own ([dsl.md](dsl.md)). That use never reaches an object's tree.
 
 Source: OpenZFS `include/sys/spa.h`, `module/zfs/dbuf.c`, `module/zfs/dmu_objset.c`,
-`module/zfs/dnode.c`, `include/sys/bpobj.h`.
+`module/zfs/dnode.c`, `module/zfs/zio.c`, `include/sys/bpobj.h`. The value in older pools: observed.
 
 ---
 
@@ -312,7 +322,9 @@ is a property of the type ([dmu.md](dmu.md) § Object Types):
 
 | Level | Type | Contents of the block |
 |---|---|---|
-| 0 | An encrypted type | Ciphertext |
+| 0 | Dnode (10) | Plain, except the bonus buffers that are encrypted, below |
+| 0 | Intent log (9) | Plain, except parts of the records ([intent-log.md](intent-log.md) § Encryption) |
+| 0 | Any other encrypted type | Ciphertext |
 | 0 | Any other type | Plain, with a message authentication code (MAC) |
 | Above 0 | Any | Plain, with a digest over the MACs of the pointers it holds |
 
@@ -324,16 +336,23 @@ is a property of the type ([dmu.md](dmu.md) § Object Types):
 | 12 and 13 | `0x60` | The checksum, shortened to two words ([checksums.md](checksums.md) § Blocks of Encrypted Datasets) |
 | 14 and 15 | `0x70` | The 16-byte MAC |
 
+- In a dnode block the bonus area of a dnode is ciphertext when the dnode is allocated, its
+  `dn_bonustype` is an encrypted type and its `dn_bonuslen` is not 0. It is encrypted over the whole
+  bonus area, up to the spill pointer if there is one, and not only over `dn_bonuslen` bytes.
+  Everything else in the block is plain: the fields, the block pointers, the spill pointer and the
+  other bonus areas. A reader without the key can thus walk every tree of an encrypted dataset, and
+  account for its space, but not read the attributes of its files.
 - An encrypted level 0 pointer has at most two DVAs, and a reader MUST NOT take `blk_dva[2]` for
   one.
-- The plain kinds (the last two rows of the first table) use only the last two rows of the second:
-  the shortened checksum and, in words 14 and 15, the MAC or digest.
+- The pointers of dnode and intent-log blocks carry salt, IV and MAC as those of ciphertext do. The
+  plain kinds (the last two rows of the first table) use only the last two rows of the second: the
+  shortened checksum and, in words 14 and 15, the MAC or digest.
 - A pointer to an object set block has the crypt bit set but keeps all four checksum words, since
   that block holds its MACs itself.
 - The checksum covers the stored bytes, so a reader without the key can verify the shortened
   checksum of every block, and can read the plain kinds.
-- A reader without support for encryption treats a pointer with the crypt bit as not readable. It
-  meets one only in a pool in which the feature `encryption` is active.
+- A reader without support for encryption treats file contents and the other ciphertext as not
+  readable. It meets the crypt bit only in a pool in which the feature `encryption` is active.
 
 Source: OpenZFS `include/sys/spa.h`, `module/os/linux/zfs/zio_crypt.c`, `module/zfs/zio.c`,
 `module/zfs/zio_checksum.c`.
@@ -453,17 +472,21 @@ Each used pointer of a header names one piece of the stored bytes:
 | Crypt | 0, also when the whole block belongs to an encrypted dataset. The checksum of a piece is never shortened |
 | Births | The transaction group of the write |
 | DVAs | At least one, and never more than the pointer to the header has |
+| Fill count | 0 |
 
 - The pieces are in order: the first pointer names the first bytes of the block, and each later one
   continues where the last ended. The PSIZEs of the children add up to the PSIZE of the pointer to
   the header.
+- The DVAs of a child can have different ASIZEs. OpenZFS gives each copy a range of its own length,
+  at most that of the copy before it, and makes the piece as long as the shortest. An earlier DVA
+  keeps its longer range, which is allocated, charged and freed by its ASIZE.
 - A child pointer that has the gang bit set is itself a gang pointer: it names a header whose
   children add up to the child's PSIZE. Its `blk_cksum` covers that child's bytes put together.
 - The checksum of the whole block, in the top pointer, decides whether the assembled bytes are
   right. OpenZFS verifies the headers, the pieces that are not gangs, and the whole, and does not
   compare the `blk_cksum` of a nested gang pointer.
 
-Source: OpenZFS `module/zfs/zio.c`.
+Source: OpenZFS `module/zfs/zio.c`, `module/zfs/metaslab.c`.
 
 ### Reading a Gang Block
 

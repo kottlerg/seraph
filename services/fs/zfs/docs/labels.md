@@ -188,9 +188,15 @@ A reader:
 1. Takes the first copy whose checksum is valid, from any label of any leaf. All copies are written
    to be the same. OpenZFS does not look for the newest.
 2. Decodes it by its version.
-3. For any other version, and for a version 1 payload that does not decode: when byte 0 of the block
+3. When the first word is the number 0x000002F5B007B10C in either byte order, the block is the boot
+   header of an old writer, and the environment is empty. Four 8-byte words in the writer's byte
+   order stand there: that number, 1, 0x80000 and 0x380000, the last two being the offset and the
+   size in bytes of the boot reserve of § Label Regions.
+4. For any other version, and for a version 1 payload that does not decode: when byte 0 of the block
    is zero, the environment is empty. Otherwise the block holds from byte 0 a NUL-terminated string,
    a boot-once command of older FreeBSD loaders.
+
+Step 3 is not in OpenZFS, which takes a little-endian boot header for a boot-once string.
 
 A writer writes the same block to all four labels of every leaf it can write, outside any
 transaction group. An encoded version 1 list MUST be smaller than 8,144 bytes. A new label gets a
@@ -201,7 +207,8 @@ unless it was asked to change it.
 
 Source: OpenZFS `include/sys/vdev_impl.h`, `include/sys/zfs_bootenv.h`,
 `include/os/linux/zfs/sys/zfs_bootenv_os.h`, `include/os/freebsd/zfs/sys/zfs_bootenv_os.h`,
-`lib/libzfsbootenv/lzbe_device.c`, `lib/libzfsbootenv/lzbe_pair.c`, `module/zfs/vdev_label.c`.
+`lib/libzfsbootenv/lzbe_device.c`, `lib/libzfsbootenv/lzbe_pair.c`, `module/zfs/vdev_label.c`. The
+boot header: older pools, observed.
 
 ---
 
@@ -501,14 +508,16 @@ Source: OpenZFS `include/sys/nvpair.h`, `module/nvpair/nvpair.c`.
 
 - Every one of these begins with the stream header, and OpenZFS decodes each by what the header
   says. A reader MUST do the same, and a writer SHOULD write the encoding of the table.
-- The history object is thus the one place in the MOS where a reader needs the native decoder.
+- The history object is thus the one place in the MOS where a reader needs the native decoder. In
+  pools of version 4 to 15 its records are XDR.
 - A packed nvlist object of the MOS holds its list from object offset 0. Its bonus buffer holds the
   length of the encoded list in bytes, one 64-bit word in native byte order. Object types are in
   [dmu.md](dmu.md), the directory keys in [dsl.md](dsl.md), the FUID table and system attributes in
   [zpl.md](zpl.md).
 
 Source: OpenZFS `module/zfs/spa.c`, `module/zfs/spa_history.c`, `module/zfs/vdev_label.c`,
-`module/zfs/zfs_fuid.c`, `module/zfs/zfs_sa.c`, `module/os/linux/zfs/zpl_xattr.c`.
+`module/zfs/zfs_fuid.c`, `module/zfs/zfs_sa.c`, `module/os/linux/zfs/zpl_xattr.c`. The older
+encoding: older pools, observed.
 
 ---
 
@@ -520,8 +529,10 @@ from the labels of all members (§ Assembling a Pool), and replaced by the confi
 once that is readable.
 
 "Import" says what OpenZFS needs from a label to import the pool: **R** required, **C** required
-when the condition in the last column holds, **O** optional. A writer MUST write every key whose
-presence is "always".
+when the condition in the last column holds, **O** optional. Presence, here and in § Vdev Tree Keys,
+is what a writer MUST do. A reader MUST NOT refuse a label that lacks an optional key: pools of
+older writers lack those that came later, `vdev_children`, `features_for_read`, `hostname`,
+`errata`, `min_alloc` and `max_alloc` among them.
 
 | Key | Type | Presence | Import | Meaning |
 |---|---|---|---|---|
@@ -622,6 +633,9 @@ Keys of a top-level vdev:
 | `com.delphix:indirect_object` | uint64 | When not 0 | MOS object of the mapping of a vdev that is removed or being removed (out of scope) |
 | `com.delphix:indirect_births` | uint64 | When not 0 | MOS object of the mapping's birth times (out of scope) |
 | `com.delphix:prev_indirect_vdev` | uint64 | When there is one | Slot number of the vdev removed before this one |
+
+An absent `is_log` means 0, and an absent `min_alloc` means `1 << ashift` on a vdev that is not a
+dRAID. Older writers left both out.
 
 Keys of a leaf, all optional:
 
@@ -900,9 +914,13 @@ It holds the heartbeat (§ Multihost Activity).
 
 **A new ring.** When a device is labelled, each ring is written as **one** region of 131,072 bytes:
 an uberblock with `ub_txg` 0 at offset 0, zeros, and one trailer at the end of the ring. No single
-slot of it verifies, so all slots read as empty until commits fill them.
+slot of it verifies, so all slots read as empty until commits fill them. Older writers gave every
+slot a trailer of its own: there an unused slot verifies, and holds either zeros or an uberblock
+with the right magic and `ub_txg` 0. A reader therefore takes a slot as empty when its magic is
+wrong or its `ub_txg` is 0, and never concludes from a valid checksum alone that a commit wrote it.
 
-Source: OpenZFS `include/sys/vdev_impl.h`, `module/zfs/vdev_label.c`, `module/zfs/mmp.c`.
+Source: OpenZFS `include/sys/vdev_impl.h`, `module/zfs/vdev_label.c`, `module/zfs/mmp.c`. The slots
+of older writers: older pools, observed.
 
 ---
 

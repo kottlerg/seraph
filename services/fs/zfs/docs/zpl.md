@@ -313,6 +313,10 @@ format:
   size is not a multiple of 8 is padding.
 - A length is a 2-byte number, so no attribute is longer than 65,535 bytes.
 - An attribute occurs at most once in an object, bonus and spill together.
+- The bytes after the last value, up to the bonus length or the end of the spill block, are not
+  defined and can hold remains of earlier values. In an object with a spill block OpenZFS sets the
+  bonus length to the size that all attributes together would need, or to the whole bonus area if
+  that is smaller, so the gap can be hundreds of bytes long.
 
 ### Reading an Attribute
 
@@ -877,7 +881,7 @@ cannot be stored.
 | 0x00 | 8 | `z_acl_extern_obj` | Object number of the external ACL object; 0 when the entries are in this structure |
 | 0x08 | 4 | `z_acl_size` | Version 1: size of all entries in bytes. Version 0: number of entries |
 | 0x0C | 2 | `z_acl_version` | 0 or 1 |
-| 0x0E | 2 | `z_acl_count` | Version 1: number of entries. Version 0: ignored; OpenZFS writes the size in bytes |
+| 0x0E | 2 | `z_acl_count` | Version 1: number of entries. Version 0: ignored. OpenZFS writes the size in bytes, and older writers wrote 0 |
 | 0x10 | 72 | `z_ace_data` | The entries, when they fit: six of version 0 |
 
 ### External ACL Object
@@ -895,7 +899,13 @@ belongs to is freed, and when that object is converted to bonus type 44.
 
 ### ACL and Mode
 
-The mode and the ACL are two views of the same permissions, and a writer MUST keep them consistent.
+The mode and the ACL are two views of the same permissions, and a writer MUST keep them consistent,
+with one exception. In a dataset whose property `acltype` is `posix`, access is decided by the mode
+and the POSIX ACL attributes (§ Extended Attributes), and OpenZFS on Linux changes the mode without
+the ACL when it creates an object: it makes the ACL first and then takes the caller's file mode
+mask, or the parent's default POSIX ACL, out of the mode. The ACL then grants more than the mode,
+with `ZFS_ACL_TRIVIAL` set. So a reader MUST take the mode, and not the ACL, whenever that flag is
+set, and a checker MUST NOT report such a difference as damage.
 
 **From ACL to mode.** The type bits and the bits 07000 stay. Each of the nine permission bits is
 decided by the first entry, in order, that is not inherit-only, speaks of the class and has the mask
@@ -915,7 +925,9 @@ anyone without reading the ACL. A writer that does not compute it clears it.
 
 **From mode to ACL.** An object created without inherited entries has the ACL below, in this order.
 Each mask is the constant OR the bits for the permissions named: read 0x1, execute 0x20, write 0x6
-on a file and 0x46 on a directory.
+on a file and 0x46 on a directory. Other writers made other ACLs for the same mode: six entries,
+alternately deny and allow, in pools of version 1 to 15, and write as 0x6 on a directory or 0x46 on
+a file in some of version 5000. A reader evaluates what is stored and expects no particular form.
 
 | Entry | Type | Mask | Present |
 |---|---|---|---|
@@ -982,7 +994,9 @@ reduces the masks of the inherited allow entries without 0x8 to those of the new
 These are policies of a writer. A reader needs none of them: the stored ACL is complete.
 
 Source: OpenZFS `include/sys/zfs_acl.h`, `include/os/linux/spl/sys/acl.h`,
-`module/os/linux/zfs/zfs_acl.c`.
+`module/os/linux/zfs/zfs_acl.c`, `module/os/linux/zfs/zpl_xattr.c`,
+`module/os/linux/zfs/zpl_inode.c`. The other forms of the ACL, and the ACL that differs from the
+mode: older pools and a pool of OpenZFS 2.4.5, observed.
 
 ---
 

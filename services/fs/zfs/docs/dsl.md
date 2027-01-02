@@ -97,7 +97,7 @@ The object under `config` holds the pool's configuration as one packed nvlist, w
 | Data block | 16,384 bytes when OpenZFS creates it; a reader takes what the dnode says |
 | Bonus type | 4 (`PACKED_NVLIST_SIZE`) |
 | Bonus | 8 bytes: the length of the packed nvlist in bytes, a native 8-byte integer |
-| Contents | The nvlist in the XDR encoding, then zeros to the end of the last block |
+| Contents | The nvlist in the XDR encoding. What follows it, to the end of the last block, is not defined |
 
 A reader:
 
@@ -111,11 +111,13 @@ A reader:
 A writer rewrites the object, and its bonus, in the same commit as any change to the configuration:
 the vdev tree, the version, or a property that is kept in it
 ([transaction-groups.md](transaction-groups.md)). Writing it in full and padding it with zeros to a
-multiple of 16,384 bytes is what OpenZFS does; only the bonus length is binding.
+multiple of 16,384 bytes is what OpenZFS does; only the bonus length is binding. Older writers left
+the end of an earlier, longer list behind the new one.
 
 The objects under `spares` and `l2cache` have the same form.
 
-Source: OpenZFS `module/zfs/spa.c`, `module/zfs/spa_config.c`, `module/zfs/spa_misc.c`.
+Source: OpenZFS `module/zfs/spa.c`, `module/zfs/spa_config.c`, `module/zfs/spa_misc.c`. The bytes
+after the list: older pools, observed.
 
 ---
 
@@ -860,8 +862,8 @@ Three sizes are charged for a block pointer:
 | Sum | Size for one block |
 |---|---|
 | Space (`used`, `referenced`, `unique`, `bytes`) | The sum over its DVAs of the **deflated** allocated size, below |
-| Compressed | PSIZE in bytes. For an embedded pointer, the length of its payload |
-| Uncompressed | LSIZE in bytes for a level 0 block of a type without the metadata property. PSIZE for metadata: a level above 0, or a type with that property |
+| Compressed | PSIZE in bytes. 0 for an embedded pointer |
+| Uncompressed | LSIZE in bytes for a level 0 block of a type without the metadata property, embedded or not. For metadata, which is a level above 0 or a type with that property, the same as Compressed, so 0 when embedded |
 
 The deflated size of a DVA is ASIZE / 512 * R, where R belongs to the DVA's top-level vdev: 131,072
 divided by the number of 512-byte units that the vdev allocates for a block of 131,072 bytes,
@@ -871,7 +873,7 @@ size is ASIZE on every vdev.
 
 - All copies are charged: a block with three DVAs costs the sum of three.
 - A hole and a redacted pointer are charged nothing. An embedded pointer has no DVA, so no space is
-  charged, but its compressed and uncompressed sizes are.
+  charged; of its sizes only the uncompressed one of data is.
 - Blocks of an intent log are not charged to any dataset.
 
 Source: OpenZFS `include/sys/spa.h`, `module/zfs/spa_misc.c`, `module/zfs/vdev.c`,
@@ -1097,7 +1099,9 @@ with the logical offset x is at the offset x in the object if x < C, and at C + 
 otherwise. A record, and its length, can therefore be cut at M and go on at C.
 
 A record is an 8-byte **little-endian** length, in pools of either byte order, and then a packed
-nvlist of that many bytes in the native encoding ([labels.md](labels.md) § The Native Encoding).
+nvlist of that many bytes. OpenZFS writes it in the native encoding ([labels.md](labels.md) § The
+Native Encoding). Older writers wrote XDR, as in the pools of version 4 to 15 that were observed, so
+a reader goes by the stream header of each record.
 
 To read the history: read the records from 0 to C, then those from `sh_bof` to `sh_eof`.
 
@@ -1139,7 +1143,7 @@ the pool. A pool without the object is valid, and a writer MAY add no records; o
 object damaged leaves it alone.
 
 Source: OpenZFS `include/sys/spa_impl.h`, `module/zfs/spa_history.c`, `include/sys/fs/zfs.h`,
-`module/zfs/zfs_ioctl.c`.
+`module/zfs/zfs_ioctl.c`. The older encoding: older pools, observed.
 
 ---
 

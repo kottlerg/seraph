@@ -341,7 +341,7 @@ What a writer counts under each feature of the pinned set, and when the feature 
 |---|---|---|---|
 | `async_destroy` | 1 while the block-tree object of the background destroy exists ([dsl.md](dsl.md)) | A dataset's blocks are handed to the background destroy and no such object exists | The object is empty and is destroyed |
 | `blake3`, `large_blocks`, `large_dnode`, `sha512`, `zstd_compress` | Datasets holding the feature's entry | § Features Recorded per Dataset | The last such dataset is destroyed |
-| `dynamic_gang_header` | 1 | A writer whose gang block was limited by the 512-byte header turns to larger ones | Never |
+| `dynamic_gang_header` | At least 1, and of no meaning beyond that | A writer whose gang block was limited by the 512-byte header turns to larger ones | Never |
 | `embedded_data`, `head_errlog`, `hole_birth`, `lz4_compress`, `spacemap_v2` | 1 | The feature is enabled | Never |
 | `empty_bpobj` | References to the one shared empty block-pointer object ([dsl.md](dsl.md)) | The first reference, with which the object and its directory entry `empty_bpobj` are created | The last reference goes, with which both are removed |
 | `enabled_txg` | The entries of `feature_enabled_txg`: the feature itself and those enabled since | The feature is enabled | Never |
@@ -351,6 +351,9 @@ What a writer counts under each feature of the pinned set, and when the feature 
 | `vdev_zaps_v2` | 1 | The root vdev's ZAP is created ([space-maps.md](space-maps.md)) | Never |
 | `zilsaxattr` | Datasets holding the feature's entry | § Features Recorded per Dataset | The last such dataset loses its entry or is destroyed |
 
+- OpenZFS raises the count of `dynamic_gang_header` once for each gang block that asks for the
+  feature before the first increase is done, so the count can be any number above 0. A count of 8
+  was observed.
 - OpenZFS accepts `lz4_compress` enabled with the count 0, which older writers left, and raises the
   count to 1 in the first transaction group after a read-write import. A reader MUST NOT conclude
   from the count 0 of this one feature that the pool holds no LZ4 block.
@@ -358,7 +361,7 @@ What a writer counts under each feature of the pinned set, and when the feature 
 Source: OpenZFS `module/zfs/zfeature.c`, `module/zfs/spa.c`, `module/zfs/dsl_destroy.c`,
 `module/zfs/dsl_scan.c`, `module/zfs/bpobj.c`, `module/zfs/dmu_object.c`, `module/zfs/space_map.c`,
 `module/zfs/spa_log_spacemap.c`, `module/zfs/vdev.c`, `module/zfs/zio.c`, `module/zfs/zil.c`,
-`module/zfs/dsl_dataset.c`.
+`module/zfs/dsl_dataset.c`. The count of 8: a pool of OpenZFS 2.4.5, observed.
 
 ---
 

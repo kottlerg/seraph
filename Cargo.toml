@@ -197,7 +197,7 @@ members = [
 default-members = ["xtask"]
 
 [workspace.package]
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 publish = false
 

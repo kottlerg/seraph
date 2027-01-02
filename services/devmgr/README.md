@@ -59,7 +59,7 @@ devmgr/
 │   ├── ends.rs                     # devmgr's reaper: the ends of what drivers derive from
 │   ├── headroom.rs                 # devmgr's own CSpace held above its low-water mark
 │   ├── hotplug.rs                  # PCI Express hotplug: managed slots, poller, acpid's jobs,
-│   │                               #   add and removal jobs
+│   │                               #   add, removal and check jobs
 │   ├── intremap.rs                 # VT-d interrupt remapping: enable, per-source remapping entries
 │   ├── iommu.rs                    # IOMMU units, driver spawn/restart, attach, fail-closed client
 │   ├── pci.rs                      # ECAM configuration-space accessor for the PCI scan

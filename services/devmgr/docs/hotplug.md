@@ -135,6 +135,26 @@ took the place of the one being removed is powered up after the completion, whic
 tells the poller over the same channel, so after the word of the sleep. A card that left or arrived
 it finds by the slot's status.
 
+The control thread also keeps the last card of each slot (`firmware::hotplug::LastCard`), read as it
+is added or the slot managed: what its function 0 states, its vendor and device ID, revision, class
+code, a type-0 header's subsystem vendor and ID, and its Device Serial Number where it has that
+capability. After a sleep a slot with no live record behind it is acted on by the state the poller
+holds it in:
+
+- off: the removed card may have been swapped for another, and only a powered card can be read. The
+  poller powers the slot up, its power indicator blinking, and posts a check job, in which the
+  control thread compares the card with the one removed (`hotplug::Hotplug::check`). The slot is
+  then powered off. The removed card stays off, as before the sleep; another one is powered up and
+  added. A removal that completed as the sleep began, its completion not yet taken, makes the slot
+  off first and is checked the same way;
+- failed: the card present is tried again;
+- occupied, pressed or removing, none of the card's functions having been recorded: when another
+  card answers, or any does and the add job could not read the one before, the slot is held as
+  replaced, or a removal under way powers the card up after it, as with recorded functions.
+
+A card of the same identity as the last one, with no serial number or the same one, is not told
+apart from it.
+
 Every `HOTPLUG_POLL_MS` (1000) it reads each slot's Slot Status, clears the event latches it
 holds (Attention Button Pressed, Power Fault Detected, MRL Sensor Changed, Presence Detect
 Changed, Data Link Layer State Changed; all RW1C, so a poll loses no event), and acts
@@ -153,6 +173,9 @@ Changed, Data Link Layer State Changed; all RW1C, so a poll loses no event), and
 | removing | anything else | nothing, until the removal job completes (§ Removal) |
 | off, failed | Attention Button Pressed, or Presence Detect Changed, with a card present | power up, as for an empty slot |
 | off, failed | presence lost | the slot is empty |
+| off in a sleep | Attention Button Pressed, or Presence Detect Changed, with a card present | power up, as for an empty slot |
+| off in a sleep | presence lost | the slot is empty |
+| off in a sleep | anything else | power up with the power indicator blinking, then post the check job; the slot is removing until it completes, or off when the link does not come up |
 
 The link is lost when the port reports Data Link Layer Link Active, Data Link Layer State Changed
 is latched, and Link Active reads clear. A Slot Status of all ones, from a port that does not
@@ -166,9 +189,9 @@ Link Layer Link Active, the poller waits up to `SLOT_WAIT_MS` for the link and t
 (100) before any configuration request goes below the port (PCI Express Base Specification r4.0 §
 6.6.1); where it does not report it, it waits `SLOT_WAIT_MS`. A link that does not come up is
 logged, the slot powered off, and the slot held failed until the card is removed, replaced, or asked
-for again with the attention button. A job, add or removal, is posted to the control thread over one
-channel, with a signal of its job notification; the control thread runs the jobs in the order they
-were posted, each to its end before the next.
+for again with the attention button, or the machine sleeps. A job, add, removal or check, is posted
+to the control thread over one channel, with a signal of its job notification; the control thread
+runs the jobs in the order they were posted, each to its end before the next.
 
 ---
 
@@ -255,7 +278,8 @@ of its BARs. While devmgr's `CSpace` headroom is short of its mark and its top-u
 refused before it reads a function (`firmware::headroom::hotplug_refusal`), logged `card not
 added`: acpid's is answered `OUT_OF_RESOURCES`, and a managed slot's card stays
 powered and unrecorded until its removal, after which a press or a new insertion adds it again
-(§ Removal). A removal job runs whatever the headroom.
+(§ Removal), or until a system sleep, after which it is removed and added again (§ Poller). A
+removal job runs whatever the headroom.
 
 The aperture table is the one record of what is free. A page devmgr granted acpid
 ([acpid's devmgr.md](../../acpid/docs/devmgr.md) § Region grants), carved for itself or a driver,
@@ -345,13 +369,15 @@ slot, whose every live record, bound or not, is marked leaving.
 It logs `removal done` with `functions=` the number of records removed, `drivers_withdrawn=` and
 `bar_spans_returned=`, the held spans returned. acpid's job then ends with its reply (§ ACPI
 Hotplug); the poller's posts the slot back to the poller, which powers it off in two Slot Control
-writes: the power controller off, then the power indicator off, logged `powered off`. QEMU unplugs
-the card on the write that leaves both off. The slot is then off while the card the removal removed
-is still present, until a press or a new insertion asks for it; it is empty when no card is present,
-or when a card was inserted or the button pressed while it was removing or by the power-off, so the
-next poll powers that card up (`firmware::hotplug::completed`). A slot is powered up again only from
-empty or off, so no add job for it runs before its previous occupant's DMA, IOMMU mappings and
-interrupt routes are gone. A removal job posted while the slot's add job waits runs after it, and
+writes: the power controller off, then, `POWER_OFF_MS` (1000) later, once the slot's power is gone
+(PCI Express Base Specification r4.0 § 6.7.1.8), the power indicator off, logged `powered off`. QEMU
+unplugs the card on the write that leaves both off. The slot is then off while the card the removal
+removed is still present, until a press or a new insertion asks for it, or the check after a system
+sleep finds another card there (§ Poller); it is empty when no card is present, or when a card was
+inserted or the button pressed while it was removing or by the power-off, so the next poll powers
+that card up (`firmware::hotplug::completed`). A slot is powered up again only from empty, off or
+failed, so no add job for it runs before its previous occupant's DMA, IOMMU mappings and interrupt
+routes are gone. A removal job posted while the slot's add job waits runs after it, and
 withdraws what the add bound; a second removal job of a slot finds no live record and returns
 nothing.
 

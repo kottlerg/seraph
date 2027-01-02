@@ -6,7 +6,8 @@
 //! PCI Express hotplug: the slots devmgr manages under a native-control
 //! grant and the poller thread that watches their Slot Status, the slots
 //! whose firmware drives hotplug and acpid's events for them, and the add and
-//! removal jobs the control thread runs for each arrival and departure, as
+//! removal jobs the control thread runs for each arrival and departure and its
+//! check jobs for a card a sleep may have changed, as
 //! [hotplug.md](../docs/hotplug.md) specifies. The register logic, the BAR
 //! assignment and the poller's decisions are the host-tested
 //! `firmware::hotplug`; this module maps the configuration pages and runs
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant};
 use firmware::acpid::{Address, Bridges, Osc, address};
 use firmware::acpid_request::HotplugEvent;
 use firmware::hotplug::{
-    self as hp, Action, Admission, LINK_ACTIVE, LINK_STATUS, SLOT_CONTROL, SLOT_STATUS,
+    self as hp, Action, Admission, LINK_ACTIVE, LINK_STATUS, LastCard, SLOT_CONTROL, SLOT_STATUS,
     SLOTCTL_EVENT_ENABLES, SLOTSTA_COMMAND_COMPLETED, SLOTSTA_LATCHES, Slot, SlotState,
 };
 use firmware::pci_records::RecordState;
@@ -78,6 +79,9 @@ struct Candidate
     /// Its removal job, from its start until the withdrawals it waits for are
     /// over ([`Hotplug::empty`]).
     leaving: Option<Leaving>,
+    /// The last card taken from it, which a card present after a system sleep
+    /// is compared with.
+    last: LastCard,
 }
 
 /// A removal job that waits for the withdrawals of the drivers behind its slot.
@@ -115,6 +119,10 @@ enum Job
     /// The card in slot `.0` is leaving: withdraw and remove the functions
     /// behind it ([`Hotplug::empty`]), then complete the job as its owner says.
     Removed(usize, Owner),
+    /// The poller powered up slot `.0`, which was off as the machine slept:
+    /// tell it whether the card is another one than the removed one
+    /// ([`Hotplug::check`]).
+    Check(usize),
 }
 
 /// Who posted a job, which is who drives the slot, and so how the job
@@ -166,12 +174,12 @@ enum Handed
 {
     /// A slot to manage, taken over ([`take_over`]).
     Slot(Polled),
-    /// After a system sleep, what lies behind the slot of this index, when a
-    /// recorded function no longer reads as its record or the wake did not take
-    /// one back.
+    /// After a system sleep, what lies behind the slot of this index, when it
+    /// is not every recorded function as it was ([`Hotplug::recheck`]); or that
+    /// its check job found another card ([`Hotplug::check`]).
     Slept(usize, hp::Behind),
-    /// The removal job of the slot of this index completed, so the poller powers
-    /// it off.
+    /// The removal or check job of the slot of this index completed, so the
+    /// poller powers it off.
     Removed(usize),
 }
 
@@ -201,8 +209,8 @@ pub struct Hotplug
 /// The control thread's ends of what it shares with the poller.
 struct Poller
 {
-    /// The slots to manage, those a sleep changed, and those whose removal job
-    /// completed, in the order the poller is to take them.
+    /// The slots to manage, those a sleep may have changed, and those whose
+    /// removal or check job completed, in the order the poller is to take them.
     slots: mpsc::Sender<Handed>,
     /// Whether the poller leaves the slots alone, for a system sleep. The
     /// poller holds it for each pass over the slots, and the control thread
@@ -300,6 +308,7 @@ impl Hotplug
                 held_back: false,
                 adds: RestartBudget::new(),
                 leaving: None,
+                last: LastCard::Unseen,
             });
         }
         let (posted, jobs) = mpsc::channel();
@@ -490,11 +499,21 @@ impl Hotplug
         {
             self.poller = start_poller(self.posted.clone(), self.job_note, self.aspace);
         }
+        let behind = behind(&slot, records, caps);
+        // A replaced card is removed before one is added, which reads it.
+        let last = if behind == hp::Behind::Recorded
+        {
+            LastCard::Added(read_card(&slot, caps))
+        }
+        else
+        {
+            LastCard::Unseen
+        };
         let mut polled = Polled {
             index,
             slot,
             page,
-            behind: behind(&slot, records, caps),
+            behind,
             state: SlotState::Empty,
         };
         if self.poller.is_some()
@@ -522,6 +541,10 @@ impl Hotplug
         // control thread, which runs this, also serves acpid's configuration
         // accesses, so none is made between the hand-over and the hold.
         hp::hold_port(&mut records.pci, slot.port);
+        if let Some(candidate) = self.candidates.get_mut(index)
+        {
+            candidate.last = last;
+        }
         std::os::seraph::log!(
             "hotplug: slot {}:{}:{}.{} managed, granted_by={}",
             s,
@@ -594,8 +617,11 @@ impl Hotplug
 
     /// Once a system sleep is over, before [`Self::resume`]: tell the poller
     /// each managed slot behind which a recorded function no longer reads as
-    /// its record, or the wake did not take one back ([`behind`]), so that it
-    /// asks for the slot's removal. The sleep cleared the latches that would tell
+    /// its record, or the wake did not take one back ([`behind`]), or whose
+    /// unrecorded card is another one ([`LastCard::after_sleep`]), so that it
+    /// asks for the slot's removal; and each other one with nothing recorded
+    /// behind it, whose card it has checked when the slot is off
+    /// ([`hp::after_sleep`]). The sleep cleared the latches that would tell
     /// it of another card, nothing in the slot's registers tells it of a card
     /// not taken back, and the rest the poller reads by itself.
     pub fn recheck(&self, records: &bind::Records, caps: &mut caps::DevmgrCaps)
@@ -612,10 +638,53 @@ impl Hotplug
                 continue;
             }
             let behind = behind(&candidate.slot, records, caps);
-            if matches!(behind, hp::Behind::Replaced | hp::Behind::Refused)
+            let behind = candidate
+                .last
+                .after_sleep(behind, || read_card(&candidate.slot, caps));
+            if behind != hp::Behind::Recorded
             {
                 let _ = poller.slots.send(Handed::Slept(index, behind));
             }
+        }
+    }
+
+    /// The check job of slot `index`, which was off as the machine slept and
+    /// which the poller has powered up: tell the poller whether the card in it is
+    /// another one than the one removed from it ([`LastCard::another`]), then
+    /// that the job completed, so it powers the slot off and another card up.
+    fn check(&self, index: usize, caps: &mut caps::DevmgrCaps)
+    {
+        let Some(candidate) = self.candidates.get(index)
+        else
+        {
+            return;
+        };
+        let another = candidate.last.another(read_card(&candidate.slot, caps));
+        let (s, b, d, f) = candidate.slot.port;
+        std::os::seraph::log!(
+            "hotplug: slot {}:{}:{}.{}: card checked after a sleep, {}",
+            s,
+            b,
+            d,
+            f,
+            if another
+            {
+                "another card"
+            }
+            else
+            {
+                "not another card"
+            }
+        );
+        if let Some(poller) = &self.poller
+        {
+            if another
+            {
+                let _ = poller
+                    .slots
+                    .send(Handed::Slept(index, hp::Behind::Replaced));
+            }
+            let _ = poller.slots.send(Handed::Removed(index));
         }
     }
 
@@ -646,6 +715,8 @@ impl Hotplug
     /// nothing (`firmware::headroom::hotplug_refusal`): acpid's is answered
     /// `OUT_OF_RESOURCES`, and a managed slot's card stays unrecorded until
     /// its removal. A removal job runs whatever the headroom.
+    ///
+    /// A check job, the poller's, only reads the card ([`Self::check`]).
     pub fn run(
         &mut self,
         registry: &Registry,
@@ -667,6 +738,11 @@ impl Hotplug
             {
                 Job::Added(index, owner) => (index, owner, false),
                 Job::Removed(index, owner) => (index, owner, true),
+                Job::Check(index) =>
+                {
+                    self.check(index, carve.caps);
+                    continue;
+                }
             };
             let Some(candidate) = self.candidates.get_mut(index)
             else
@@ -816,6 +892,7 @@ impl Hotplug
                 continue;
             };
             let removed = remove(&slot, leaving.withdrawn, records, caps, &clear);
+            candidate.last = candidate.last.removed();
             match &leaving.owner
             {
                 Owner::Native =>
@@ -932,7 +1009,8 @@ impl Hotplug
 /// records a function; any add job is refused, recording nothing, while
 /// devmgr's `CSpace` headroom is short and its top-up refused
 /// (`firmware::headroom::hotplug_refusal`); else [`add`], then [`bind_added`]
-/// when it recorded a function.
+/// when it recorded a function. The card is the slot's last one from then on
+/// (`Candidate::last`), not read when the job is refused.
 fn run_add(
     candidate: &mut Candidate,
     owner: &Owner,
@@ -992,10 +1070,12 @@ fn run_add(
             d,
             f
         );
+        candidate.last = LastCard::Added(None);
         owner.reply(Reply::status(code));
         return;
     }
     let added = add(&slot, records, carve.caps);
+    candidate.last = LastCard::Added(read_card(&slot, carve.caps));
     if added > 0
     {
         candidate.adds = charged;
@@ -1148,9 +1228,9 @@ fn poll_loop(
 }
 
 /// Take what the control thread handed over: a slot to poll, taken over already
-/// ([`take_over`]); word that a sleep changed the card in one, or that the wake
-/// did not take it back, whose next poll then removes it; or a slot whose
-/// removal job completed, powered off ([`power_off`]).
+/// ([`take_over`]); word of what a sleep left in one, whose next poll then acts
+/// on it ([`hp::after_sleep`]); or a slot whose removal or check job completed,
+/// powered off ([`power_off`]).
 fn take_handed(managed: &mut Vec<Polled>, handed: Handed, aspace: u64)
 {
     match handed
@@ -1295,25 +1375,21 @@ fn poll(slot: &mut Polled, aspace: u64, posted: &mpsc::Sender<Job>, job_note: u6
                 post(Job::Removed(slot.index, Owner::Native));
                 state
             }
-            Action::PowerUp if power_up(regs, &s) =>
+            Action::PowerUp if power_up(regs, &s, hp::power_on) =>
             {
                 std::os::seraph::log!("hotplug: slot {}:{}:{}.{}: card added", seg, b, d, f);
                 post(Job::Added(slot.index, Owner::Native));
                 SlotState::Occupied
             }
-            Action::PowerUp =>
+            Action::Check
+                if power_up(regs, &s, |control, capabilities| {
+                    hp::blink(hp::power_on(control, capabilities), capabilities)
+                }) =>
             {
-                std::os::seraph::log!(
-                    warn: "hotplug: slot {}:{}:{}.{}: powered off, card link down",
-                    seg,
-                    b,
-                    d,
-                    f
-                );
-                let control = control();
-                set_control(regs, &s, control, hp::power_off(control, s.capabilities));
-                SlotState::Failed
+                post(Job::Check(slot.index));
+                state
             }
+            Action::PowerUp | Action::Check => link_failed(regs, &s, action),
         }
     });
     if let Some(state) = state
@@ -1322,10 +1398,32 @@ fn poll(slot: &mut Polled, aspace: u64, posted: &mpsc::Sender<Job>, job_note: u6
     }
 }
 
-/// Power off a slot whose removal job completed: the power controller off,
-/// then the power indicator off, two Slot Control writes, so a slot that
-/// acts on the write leaving both off (QEMU's) does so once the controller
-/// is off. The slot is then off while the card the removal removed is
+/// Power off a slot whose card's link did not come up on `action`, a power-up
+/// or a check, logged; the state it is then held in: off for a check, which
+/// learned nothing of the card, else failed.
+fn link_failed(regs: &ConfigRegs, slot: &Slot, action: Action) -> SlotState
+{
+    let (seg, b, d, f) = slot.port;
+    std::os::seraph::log!(
+        warn: "hotplug: slot {}:{}:{}.{}: powered off, card link down",
+        seg,
+        b,
+        d,
+        f
+    );
+    turn_off(regs, slot);
+    if action == Action::Check
+    {
+        SlotState::Off
+    }
+    else
+    {
+        SlotState::Failed
+    }
+}
+
+/// Power off a slot whose removal or check job completed ([`turn_off`]). The
+/// slot is then off while the card the removal removed is
 /// present, else empty, a card inserted or asked for meanwhile powered up
 /// on the next poll ([`hp::completed`]), its latches cleared.
 fn power_off(slot: &mut Polled, aspace: u64)
@@ -1334,10 +1432,7 @@ fn power_off(slot: &mut Polled, aspace: u64)
     let (seg, b, d, f) = s.port;
     let current = slot.state;
     let state = with_port(slot, aspace, |regs| {
-        let control = regs.read16(s.register(SLOT_CONTROL));
-        let off = hp::power_controller_off(control, s.capabilities);
-        set_control(regs, &s, control, off);
-        set_control(regs, &s, off, hp::indicator_off(off, s.capabilities));
+        turn_off(regs, &s);
         let status = regs.read16(s.register(SLOT_STATUS));
         clear_latches(regs, &s, status);
         (hp::completed(current, status), hp::present(status))
@@ -1365,6 +1460,22 @@ fn power_off(slot: &mut Polled, aspace: u64)
     slot.state = state;
 }
 
+/// Turn a slot off: the power controller off, then, once its power is gone
+/// ([`hp::POWER_OFF_MS`]), the power indicator off, two Slot Control writes, so
+/// a slot that acts on the write leaving both off (QEMU's) does so once the
+/// controller is off.
+fn turn_off(regs: &ConfigRegs, slot: &Slot)
+{
+    let control = regs.read16(slot.register(SLOT_CONTROL));
+    let off = hp::power_controller_off(control, slot.capabilities);
+    set_control(regs, slot, control, off);
+    if off != control
+    {
+        let _ = syscall::thread_sleep(hp::POWER_OFF_MS);
+    }
+    set_control(regs, slot, off, hp::indicator_off(off, slot.capabilities));
+}
+
 /// Write Slot Control `value` ([`write_control`]) when it differs from
 /// `control`, the value read, and the port answered.
 fn set_control(regs: &ConfigRegs, slot: &Slot, control: u16, value: u16)
@@ -1385,20 +1496,16 @@ fn clear_latches(regs: &ConfigRegs, slot: &Slot, status: u16)
     }
 }
 
-/// Power the slot on and wait for its link: up to [`hp::SLOT_WAIT_MS`] for
+/// Power the slot on, Slot Control written as `on` makes it of its value and the
+/// slot's capabilities, and wait for its link: up to [`hp::SLOT_WAIT_MS`] for
 /// Data Link Layer Link Active, then [`hp::LINK_SETTLE_MS`], where the port
 /// reports it; [`hp::SLOT_WAIT_MS`] where it does not. Returns whether the
 /// link came up (always, where it is not reported). The latches the
 /// power-up set are cleared.
-fn power_up(regs: &ConfigRegs, slot: &Slot) -> bool
+fn power_up(regs: &ConfigRegs, slot: &Slot, on: impl FnOnce(u16, u32) -> u16) -> bool
 {
     let control = regs.read16(slot.register(SLOT_CONTROL));
-    set_control(
-        regs,
-        slot,
-        control,
-        hp::power_on(control, slot.capabilities),
-    );
+    set_control(regs, slot, control, on(control, slot.capabilities));
     let up = if slot.link_reporting
     {
         let link = || {
@@ -1923,6 +2030,16 @@ fn behind(slot: &Slot, records: &bind::Records, caps: &mut caps::DevmgrCaps) -> 
         Some((reads, state))
     });
     hp::Behind::of(functions)
+}
+
+/// The card in `slot`, as its function 0 reads ([`hp::Card::read`]); `None`
+/// when none answers, or its configuration page cannot be read.
+fn read_card(slot: &Slot, caps: &mut caps::DevmgrCaps) -> Option<hp::Card>
+{
+    let bus = slot.secondary;
+    with_function(caps, (slot.port.0, bus, 0, 0), |cfg| {
+        hp::Card::read(cfg, bus)
+    })?
 }
 
 /// Run `access` on the function at `at` (segment, bus, device, function),

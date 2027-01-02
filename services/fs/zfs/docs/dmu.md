@@ -206,15 +206,15 @@ Swap classes:
 | Value | Name | How the contents are swapped |
 |---|---|---|
 | 0 | `UINT8` | Not at all |
-| 1 | `UINT16` | As an array of 2-byte integers |
-| 2 | `UINT32` | As an array of 4-byte integers |
+| 1 | `UINT16` | As an array of 2-byte integers (unobserved) |
+| 2 | `UINT32` | As an array of 4-byte integers (unobserved) |
 | 3 | `UINT64` | As an array of 8-byte integers |
 | 4 | `ZAP` | By the structure of a ZAP block ([zap.md](zap.md)) |
 | 5 | `DNODE` | As an array of dnodes (§ Byte Order) |
 | 6 | `OBJSET` | As an object set block (§ Byte Order) |
 | 7 | `ZNODE` | As a znode bonus buffer ([zpl.md](zpl.md)) |
-| 8 | `OLDACL` | As an ACL of the old form ([zpl.md](zpl.md)) |
-| 9 | `ACL` | As an ACL ([zpl.md](zpl.md)) |
+| 8 | `OLDACL` | As an ACL of the old form ([zpl.md](zpl.md)) (unobserved) |
+| 9 | `ACL` | As an ACL ([zpl.md](zpl.md)) (unobserved) |
 
 ### Numbered types
 
@@ -240,14 +240,14 @@ Swap classes:
 | 15 | `DSL_PROPS` | ZAP | yes | no | Properties of a directory or snapshot |
 | 16 | `DSL_DATASET` | UINT64 | yes | no | A DSL dataset, held in its bonus |
 | 17 | `ZNODE` | ZNODE | yes | no | Bonus: file attributes of the old form |
-| 18 | `OLDACL` | OLDACL | yes | yes | An ACL of the old form |
+| 18 | `OLDACL` | OLDACL | yes | yes | An ACL of the old form (unobserved) |
 | 19 | `PLAIN_FILE_CONTENTS` | UINT8 | no | yes | The data of a file |
 | 20 | `DIRECTORY_CONTENTS` | ZAP | yes | yes | A directory |
 | 21 | `MASTER_NODE` | ZAP | yes | no | The master node of a file system |
 | 22 | `UNLINKED_SET` | ZAP | yes | yes | Files that are unlinked and not yet freed |
 | 23 | `ZVOL` | UINT8 | no | yes | The data of a volume |
 | 24 | `ZVOL_PROP` | ZAP | yes | no | Properties of a volume |
-| 25 | `PLAIN_OTHER` | UINT8 | no | yes | Test data |
+| 25 | `PLAIN_OTHER` | UINT8 | no | yes | Test data (unobserved) |
 | 26 | `UINT64_OTHER` | UINT64 | no | yes | Test data |
 | 27 | `ZAP_OTHER` | ZAP | yes | no | Test data |
 | 28 | `ERROR_LOG` | ZAP | yes | no | A persistent error log |
@@ -255,10 +255,10 @@ Swap classes:
 | 30 | `SPA_HISTORY_OFFSETS` | UINT64 | yes | no | Bonus of type 29 |
 | 31 | `POOL_PROPS` | ZAP | yes | no | The pool's properties |
 | 32 | `DSL_PERMS` | ZAP | yes | no | Delegated permissions |
-| 33 | `ACL` | ACL | yes | yes | An ACL |
-| 34 | `SYSACL` | UINT8 | yes | yes | A system ACL |
-| 35 | `FUID` | UINT8 | yes | yes | The FUID domain table, a packed nvlist |
-| 36 | `FUID_SIZE` | UINT64 | yes | no | Bonus of type 35: the length in bytes |
+| 33 | `ACL` | ACL | yes | yes | An ACL (unobserved) |
+| 34 | `SYSACL` | UINT8 | yes | yes | A system ACL (unobserved) |
+| 35 | `FUID` | UINT8 | yes | yes | The FUID domain table, a packed nvlist (unobserved) |
+| 36 | `FUID_SIZE` | UINT64 | yes | no | Bonus of type 35: the length in bytes (unobserved) |
 | 37 | `NEXT_CLONES` | ZAP | yes | no | Clones that follow a snapshot |
 | 38 | `SCAN_QUEUE` | ZAP | yes | no | The work queue of a scan |
 | 39 | `USERGROUP_USED` | ZAP | yes | yes | An accounting object |
@@ -270,12 +270,12 @@ Swap classes:
 | 45 | `SA_MASTER_NODE` | ZAP | yes | yes | The root of the system attribute tables |
 | 46 | `SA_ATTR_REGISTRATION` | ZAP | yes | yes | System attribute registry |
 | 47 | `SA_ATTR_LAYOUTS` | ZAP | yes | yes | System attribute layouts |
-| 48 | `SCAN_XLATE` | ZAP | yes | no | Dataset renumbering during a scan |
+| 48 | `SCAN_XLATE` | ZAP | yes | no | Dataset renumbering during a scan (unobserved) |
 | 49 | `DEDUP` | UINT8 | no | yes | Not the type of an object: a pseudo-type used for deduplicated blocks |
 | 50 | `DEADLIST` | ZAP | yes | no | A deadlist |
 | 51 | `DEADLIST_HDR` | UINT64 | yes | no | Bonus of type 50 |
 | 52 | `DSL_CLONES` | ZAP | yes | no | Clones of a directory |
-| 53 | `BPOBJ_SUBOBJ` | UINT64 | yes | no | Object numbers of the lists nested in a block pointer list |
+| 53 | `BPOBJ_SUBOBJ` | UINT64 | yes | no | Object numbers of the lists nested in a block pointer list (unobserved) |
 
 The values 54 to 127 are not assigned. No type is added to this table: what is newer uses the
 encoding below.
@@ -292,7 +292,7 @@ it.
 |---|---|---|
 | 7 | new type | 1 |
 | 6 | metadata | The metadata flag |
-| 5 | encrypted | The encryption flag |
+| 5 | encrypted | The encryption flag (unobserved) |
 | 4:0 | class | The swap class, 0 to 9. A value of 10 or above is invalid |
 
 The values OpenZFS gives names to, as data, metadata, encrypted data and encrypted metadata:
@@ -304,6 +304,8 @@ The values OpenZFS gives names to, as data, metadata, encrypted data and encrypt
 | `UINT32` | 0x82 | 0xC2 | 0xA2 | 0xE2 |
 | `UINT64` | 0x83 | 0xC3 | 0xA3 | 0xE3 |
 | `ZAP` | 0x84 | 0xC4 | 0xA4 | 0xE4 |
+
+Observed pools hold 0xC3 and 0xC4. Every other value of the table: (unobserved).
 
 These documents write such a type as `DMU_OTN_` and its class and kind, for example
 `DMU_OTN_ZAP_METADATA` (0xC4).
@@ -328,8 +330,8 @@ Source: OpenZFS `include/sys/dmu.h`, `module/zfs/dmu.c`, `module/zfs/dmu_object.
 | 16 `DSL_DATASET` | 16, or 0xC4 | [dsl.md](dsl.md) |
 | 17 `ZNODE` | The files and directories of a file system without system attributes | [zpl.md](zpl.md) |
 | 30 `SPA_HISTORY_OFFSETS` | 29 | [dsl.md](dsl.md) |
-| 34 `SYSACL` | 33. The buffer holds nothing | [zpl.md](zpl.md) |
-| 36 `FUID_SIZE` | 35 | [zpl.md](zpl.md) |
+| 34 `SYSACL` | 33. The buffer holds nothing | [zpl.md](zpl.md) (unobserved) |
+| 36 `FUID_SIZE` | 35 | [zpl.md](zpl.md) (unobserved) |
 | 44 `SA` | The files and directories of a file system with system attributes | [zpl.md](zpl.md) |
 | 51 `DEADLIST_HDR` | 50 | [dsl.md](dsl.md) |
 | 0xC3 `DMU_OTN_UINT64_METADATA` | 0xC3, 0xC4 | The document of the object |

@@ -228,8 +228,13 @@ be enabled. An extended object is never turned back; when it is freed the count 
 
 With `filesystem_limits` active, a writer that creates or destroys a directory or snapshot adds the
 change to the count of each directory from the parent (for a snapshot, its own directory) upward,
-and stops at the first that has no count. Directories whose names start with `$` and temporary
-snapshots whose names start with `%` are not counted.
+and stops at the first that has no count. Directories whose names start with `$` are not counted.
+
+The counts come to exist in two ways. A directory that is created while the feature is active gets
+both with the value 0 (§ Creating a Dataset). Setting the first limit on a directory that has none
+computes them for it and for every directory below it that has none, from the children and the
+snapshots. That computation leaves out temporary snapshots, whose names start with `%`. Creating or
+destroying one changes the counts like any other snapshot.
 
 Checks of a decoder: the bonus type is 12 and the bonus has at least 256 bytes; each object number
 that is not 0 names an object of the type the table gives. Otherwise the directory is damaged.
@@ -296,8 +301,8 @@ A DSL dataset names one object set. It is either the **head** of a directory, wh
 
 | Bits | Field | Meaning |
 |---|---|---|
-| 0 | `INCONSISTENT` | The contents are incomplete: a receive or a destroy has not finished |
-| 1 | `NOPROMOTE` | The clone must not be promoted |
+| 0 | `INCONSISTENT` | The contents are incomplete: a receive or a destroy has not finished (unobserved) |
+| 1 | `NOPROMOTE` | The clone must not be promoted (unobserved) |
 | 2 | `UNIQUE_ACCURATE` | `ds_unique_bytes` is correct. Set in every dataset from version 9 |
 | 3 | `DEFER_DESTROY` | A snapshot that is destroyed when its last hold and last clone go |
 | 15:4 | reserved | Zero |
@@ -563,9 +568,9 @@ The header is native 8-byte integers. Its size depends on the software that crea
 | 0x08 | 8 | `bpo_bytes` | Space charged for the listed blocks, those of the subobjects included | All sizes |
 | 0x10 | 8 | `bpo_comp` | The sum of their physical sizes | 32 bytes and above |
 | 0x18 | 8 | `bpo_uncomp` | The sum of their sizes before compression | 32 bytes and above |
-| 0x20 | 8 | `bpo_subobjs` | The object that lists the subobjects, or 0 | 48 bytes and above |
-| 0x28 | 8 | `bpo_num_subobjs` | Entries in it | 48 bytes and above |
-| 0x30 | 8 | `bpo_num_freed` | Entries marked as frees. Only in livelists | 56 bytes |
+| 0x20 | 8 | `bpo_subobjs` | The object that lists the subobjects, or 0. Not 0: (unobserved) | 48 bytes and above |
+| 0x28 | 8 | `bpo_num_subobjs` | Entries in it. Above 0: (unobserved) | 48 bytes and above |
+| 0x30 | 8 | `bpo_num_freed` | Entries marked as frees. Only in livelists. Above 0: (unobserved) | 56 bytes |
 
 | Header size | Created when |
 |---|---|
@@ -586,17 +591,17 @@ block pointer with these changes, which a reader has to expect:
 | Ordinary pointer | The checksum is zero, so the block cannot be read through the entry. The fill count is zero |
 | Pointer with the dedup bit | The checksum is kept. The fill count is zero |
 | Embedded pointer | Only the properties word and the logical birth; the rest is zero |
-| An entry that records a free, in a livelist | Bit 0 of the fill-count word is set |
+| An entry that records a free, in a livelist | Bit 0 of the fill-count word is set (unobserved) |
 
 Nothing but the properties, births and DVAs is valid in an entry. A gang entry cannot be verified
 from the entry alone: its header is checked by its own embedded checksum
 ([block-pointers.md](block-pointers.md) § Gang Blocks).
 
-**Subobjects.** `bpo_subobjs` names an object of type 53 (`BPOBJ_SUBOBJ`): an array of native 8-byte
-integers, each the number of another bpobj, whose entries belong to the list too. A subobject can
-have subobjects. `bpo_bytes`, `bpo_comp` and `bpo_uncomp` of the outer list include those of its
-subobjects; `bpo_num_blkptrs` does not. A list is empty when both counts are 0; `bpo_subobjs` can
-still name an object then.
+**Subobjects** (unobserved). `bpo_subobjs` names an object of type 53 (`BPOBJ_SUBOBJ`): an array of
+native 8-byte integers, each the number of another bpobj, whose entries belong to the list too. A
+subobject can have subobjects. `bpo_bytes`, `bpo_comp` and `bpo_uncomp` of the outer list include
+those of its subobjects; `bpo_num_blkptrs` does not. A list is empty when both counts are 0;
+`bpo_subobjs` can still name an object then.
 
 **Order.** The order of entries means nothing. OpenZFS frees from the last entry to the first,
 subobjects after the object's own entries, and shortens the list as it goes, so that the lists are
@@ -709,8 +714,8 @@ The bonus, 40 bytes of native 8-byte integers:
 
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
-| 0x00 | 8 | `bt_begin` | The index of the first entry not finished |
-| 0x08 | 8 | `bt_end` | The index after the last entry |
+| 0x00 | 8 | `bt_begin` | The index of the first entry not finished. Above 0: (unobserved) |
+| 0x08 | 8 | `bt_end` | The index after the last entry. Above 1: (unobserved) |
 | 0x10 | 8 | `bt_bytes` | Space charged for the blocks still to be freed |
 | 0x18 | 8 | `bt_comp` | The sum of their physical sizes |
 | 0x20 | 8 | `bt_uncomp` | The sum of their sizes before compression |
@@ -720,8 +725,8 @@ Entry i is 168 bytes at byte offset 168 * i, and can lie across two blocks:
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
 | 0x00 | 128 | `be_bp` | The pointer to the object set block |
-| 0x80 | 8 | `be_birth_txg` | Only blocks born after this transaction group are freed: the older ones belong to a snapshot |
-| 0x88 | 32 | `be_zb` | The place to continue from: objset, object, level and block id ([scan.md](scan.md)), or all zeros before the first block is freed |
+| 0x80 | 8 | `be_birth_txg` | Only blocks born after this transaction group are freed: the older ones belong to a snapshot. Above 1: (unobserved) |
+| 0x88 | 32 | `be_zb` | The place to continue from: objset, object, level and block id ([scan.md](scan.md)), or all zeros (unobserved) before the first block is freed |
 
 Processing, in a transaction group in which the writer frees blocks:
 
@@ -1001,7 +1006,7 @@ A writer that creates a file system below the directory D, in the transaction gr
    | `ds_deadlist_obj` | A new deadlist with a key for every key of the `$ORIGIN` head's deadlist that is less than `ds_prev_snap_txg`, which is the key 0. Each refers to an empty bpobj (§ The Shared Empty List) |
    | `ds_fsid_guid` | A random 56-bit number that is not 0 and is not in use |
    | `ds_guid` | A random 64-bit number |
-   | `ds_flags` | `UNIQUE_ACCURATE`, and `CI_DATASET` for a file system whose `casesensitivity` is not `sensitive` |
+   | `ds_flags` | `UNIQUE_ACCURATE`, and `CI_DATASET` for a file system whose `casesensitivity` is `insensitive`, not for `mixed` |
    | `ds_bp` and the sums | Those of the origin: a hole and 0 |
    | All others | 0 |
 
@@ -1009,7 +1014,8 @@ A writer that creates a file system below the directory D, in the transaction gr
    `ds_next_clones_obj` (type 37), which it creates if it is 0.
 6. Adds the dataset to the integer set `dd_clones` (type 52) of the directory `$ORIGIN`, which it
    creates if it is 0, and sets `dd_origin_obj` of the new directory to the `$ORIGIN` snapshot.
-7. Sets `dd_head_dataset_obj` of the new directory.
+7. Sets `dd_head_dataset_obj` of the new directory. When `filesystem_limits` is active, extends the
+   directory and adds both counts with the value 0 (§ Extended directory).
 8. Writes the object set ([dmu.md](dmu.md), [zpl.md](zpl.md)), whose pointer replaces `ds_bp` at the
    commit, and the properties given.
 

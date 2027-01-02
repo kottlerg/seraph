@@ -80,7 +80,10 @@ block. The bytes from its end to PSIZE are padding.
 
 What the format requires of a compressed block that is not embedded:
 
-- PSIZE is a multiple of 512 bytes and smaller than LSIZE.
+- PSIZE is a multiple of 512 bytes and at most LSIZE. The two can be equal: a received stream can
+  hold blocks that are compressed already, and OpenZFS rounds their size up to the smallest
+  allocation of the receiving pool, LSIZE at most, and keeps the algorithm. The compression number
+  alone says whether to decompress.
 - The output decodes to exactly LSIZE bytes.
 - The padding is covered by the checksum, so it has to be what the writer checksummed. A writer
   fills it with zeros. A reader ignores its contents.

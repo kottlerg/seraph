@@ -22,7 +22,7 @@ The first 8 bytes of every block of a ZAP, a native integer, say what the block 
 | 0x8000000000000003 | `ZBT_MICRO` | The block of a micro ZAP |
 | 0x8000000000000001 | `ZBT_HEADER` | Block 0 of a fat ZAP |
 | 0x8000000000000000 | `ZBT_LEAF` | A leaf of a fat ZAP |
-| Anything else | | In a fat ZAP, a block of the external pointer table. It has no type word: its first 8 bytes are a pointer |
+| Anything else | | In a fat ZAP, a block of the external pointer table. It has no type word: its first 8 bytes are a pointer (unobserved) |
 
 To open a ZAP:
 
@@ -65,7 +65,7 @@ Entry (64 bytes), at 0x40 * (i + 1) for entry i:
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
 | 0x00 | 8 | `mze_value` | The value: one 8-byte integer, native |
-| 0x08 | 4 | `mze_cd` | The collision differentiator (§ Collisions) |
+| 0x08 | 4 | `mze_cd` | The collision differentiator (§ Collisions). Above 0: (unobserved) |
 | 0x0C | 2 | padding | Zero |
 | 0x0E | 50 | `mze_name` | The name, ended by a NUL. At most 49 bytes without it |
 
@@ -173,7 +173,7 @@ Two keys can have the same hash. The **collision differentiator** (CD) tells the
 entries of a ZAP with the same hash, each CD occurs once. The pair (hash, CD) is thus a position
 that names one entry, which iteration rests on.
 
-- A new entry takes the lowest CD that no entry with its hash has.
+- A new entry takes the lowest CD that no entry with its hash has. A CD above 0: (unobserved).
 - An entry keeps its CD for as long as it exists. A writer MUST NOT renumber the others when one is
   removed.
 - The CD is no part of the key. A lookup compares keys, not CDs.
@@ -210,7 +210,7 @@ name is stored as it was given.
 
 | Value | Name | Effect |
 |---|---|---|
-| 0x02 | `TOUPPER` | Letters are folded to upper case |
+| 0x02 | `TOUPPER` | Letters are folded to upper case. Other letters than ASCII, and together with a Unicode form: (unobserved) |
 | 0x10 | `CANON_DECOMP` | Canonical decomposition |
 | 0x20 | `COMPAT_DECOMP` | Compatibility decomposition |
 | 0x40 | `CANON_COMP` | Canonical composition |
@@ -274,11 +274,11 @@ All blocks of a fat ZAP have the object's data block size, a power of two of 2^B
 |---|---|---|---|
 | 0x00 | 8 | `zap_block_type` | 0x8000000000000001 |
 | 0x08 | 8 | `zap_magic` | 0x00000002F52AB2AB |
-| 0x10 | 8 | `zt_blk` | First block of the external pointer table. 0 when the table is embedded |
-| 0x18 | 8 | `zt_numblks` | Blocks of the external table, a power of two. 0 when the table is embedded |
+| 0x10 | 8 | `zt_blk` | First block of the external pointer table. 0 when the table is embedded. Not 0: (unobserved) |
+| 0x18 | 8 | `zt_numblks` | Blocks of the external table, a power of two. 0 when the table is embedded. Not 0: (unobserved) |
 | 0x20 | 8 | `zt_shift` | S: the table has 2^S entries |
-| 0x28 | 8 | `zt_nextblk` | First block of the larger table that is being built. 0 when none is |
-| 0x30 | 8 | `zt_blks_copied` | Blocks of the current table already copied to the larger one |
+| 0x28 | 8 | `zt_nextblk` | First block of the larger table that is being built. 0 when none is. Not 0: (unobserved) |
+| 0x30 | 8 | `zt_blks_copied` | Blocks of the current table already copied to the larger one. Above 0: (unobserved) |
 | 0x38 | 8 | `zap_freeblk` | One above the highest block in use: the next block to allocate |
 | 0x40 | 8 | `zap_num_leafs` | Number of leaves |
 | 0x48 | 8 | `zap_num_entries` | Number of entries in all leaves |
@@ -317,7 +317,7 @@ The pointer table is an array of 2^S native 8-byte integers, each the block numb
 | Place | When | Entry i is at |
 |---|---|---|
 | Embedded | `zt_numblks` is 0. S is then B - 4 | Byte 2^(B - 1) + 8 * i of block 0 |
-| External | `zt_numblks` is not 0. S is then B - 3 + log2(`zt_numblks`) | Byte 8 * i from the start of block `zt_blk`. The blocks of the table are consecutive |
+| External | `zt_numblks` is not 0. S is then B - 3 + log2(`zt_numblks`) | Byte 8 * i from the start of block `zt_blk`. The blocks of the table are consecutive (unobserved) |
 
 - A leaf with prefix length P is named by the 2^(S - P) consecutive entries whose index starts with
   its prefix. Entries that differ in number but not in value thus stand next to each other.
@@ -327,7 +327,8 @@ The pointer table is an array of 2^S native 8-byte integers, each the block numb
 
 ### Growing
 
-The table doubles when a leaf has to split and its prefix length is already S.
+Every step here is (unobserved). The table doubles when a leaf has to split and its prefix length is
+already S.
 
 From embedded to external:
 
@@ -417,7 +418,7 @@ Entry (type 252, 24 bytes):
 | 0x06 | 2 | `le_name_numints` | Length of the key: for a name its bytes **with the NUL**, for a `UINT64_KEY` ZAP its 8-byte integers |
 | 0x08 | 2 | `le_value_chunk` | First array chunk of the value. 0xFFFF for a value of no integers |
 | 0x0A | 2 | `le_value_numints` | Number of integers of the value |
-| 0x0C | 4 | `le_cd` | The collision differentiator |
+| 0x0C | 4 | `le_cd` | The collision differentiator. Above 0: (unobserved) |
 | 0x10 | 8 | `le_hash` | The hash of the key, with its unused low bits zero |
 
 Array (type 251, 24 bytes):
@@ -575,9 +576,9 @@ A position is kept outside the ZAP as one 64-bit integer, the **cursor**, with H
 | H - 1 to 0 | The hash, shifted right by 64 - H |
 | 63 to H | The CD |
 
-All ones means the end. A cursor whose CD is not valid is taken to have the CD 0. OpenZFS gives
-cursors of directories to user programs, and through NFS to other machines, which bring them back
-later ([zpl.md](zpl.md)).
+All ones means the end. With an H of 28, a cursor other than that: (unobserved). A cursor whose CD
+is not valid is taken to have the CD 0. OpenZFS gives cursors of directories to user programs, and
+through NFS to other machines, which bring them back later ([zpl.md](zpl.md)).
 
 What a writer MUST keep for a saved position to stay good, so that an iteration sees each entry that
 exists throughout exactly once:
@@ -636,7 +637,7 @@ Header of a fat ZAP:
 | `zt_shift` | At most H - 2 |
 | `zt_nextblk` not 0, before writing | `zt_numblks` is not 0, `zt_blks_copied` is less than it, and the 2 * `zt_numblks` blocks from `zt_nextblk` do not overlap the current table |
 | `zap_freeblk` | At least 2 |
-| A pointer table entry | Not 0, and less than `zap_freeblk` |
+| A pointer table entry | Less than `zap_freeblk`. 0 is not damage: it reads as "no such key" (§ The Pointer Table) |
 
 Leaf:
 

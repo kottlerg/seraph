@@ -168,9 +168,9 @@ Total size: 8,192 bytes.
 | Version | Payload |
 |---|---|
 | 0 | Text, ended by a NUL. It is the environment block of the GRUB boot loader. A reader treats the payload's last byte as NUL whatever it holds |
-| 1 | An nvlist in the XDR encoding, stream header included (§ The XDR Encoding). The bytes after it are zero |
+| 1 | An nvlist in the XDR encoding, stream header included (§ The XDR Encoding). The bytes after it are zero (unobserved) |
 
-The keys of a version 1 list that OpenZFS names. A reader MUST keep any other:
+The keys of a version 1 list that OpenZFS names (unobserved). A reader MUST keep any other:
 
 | Key | Type | Meaning |
 |---|---|---|
@@ -194,7 +194,7 @@ A reader:
    size in bytes of the boot reserve of § Label Regions.
 4. For any other version, and for a version 1 payload that does not decode: when byte 0 of the block
    is zero, the environment is empty. Otherwise the block holds from byte 0 a NUL-terminated string,
-   a boot-once command of older FreeBSD loaders.
+   a boot-once command of older FreeBSD loaders (unobserved).
 
 Step 3 is not in OpenZFS, which takes a little-endian boot header for a boot-once string.
 
@@ -286,6 +286,9 @@ without its NUL:
 | 25 | int8 array | `n` | `n` |
 | 26 | uint8 array | `n` | `n` |
 | 27 | double: IEEE 754, 64 bits | 1 | 8 |
+
+Observed pools hold the types 1, 5, 7 to 10 and 19 to 21: 5, 7 and 21 in the native encoding only,
+and 10 and 20 in the XDR encoding only. Every other type: (unobserved).
 
 Number 0 is not a valid type. OpenZFS's kernel module rejects number 27, so a writer MUST NOT store
 it in a pool. An array's element count MAY be 0.
@@ -706,9 +709,9 @@ Source: OpenZFS `include/sys/fs/zfs.h`, `module/zfs/vdev_label.c`, `module/zfs/v
 |---|---|---|
 | 0 | Active | The pool is in use, or its host stopped without exporting it |
 | 1 | Exported | The pool was exported cleanly |
-| 2 | Destroyed | The pool was destroyed. Its content is still there, and OpenZFS can import it on request |
+| 2 | Destroyed | The pool was destroyed. Its content is still there, and OpenZFS can import it on request (unobserved) |
 | 3 | Spare | The label is that of an unused hot spare |
-| 4 | L2ARC | The label is that of an L2ARC device |
+| 4 | L2ARC | The label is that of an L2ARC device (unobserved) |
 
 Higher numbers never reach the disk. A reader that meets one treats the label as not valid.
 
@@ -956,15 +959,18 @@ older writer ends earlier, and the later fields then read as 0.
 | 2 | Fail intervals valid | Bits 63:48 hold a value |
 | 7:3 | Reserved | 0 |
 | 31:8 | Interval | Time between heartbeats, in milliseconds |
-| 47:32 | Sequence | Tells apart uberblocks written in the same second |
-| 63:48 | Fail intervals | Intervals without a successful heartbeat after which the writer stops using the pool. 0: it never stops |
+| 47:32 | Sequence | Tells apart uberblocks written in the same second. Above 1: (unobserved) |
+| 63:48 | Fail intervals | Intervals without a successful heartbeat after which the writer stops using the pool. 0: it never stops. Above 0: (unobserved) |
+
+Every observed uberblock with a value here has the three valid bits set. One with a valid bit clear:
+(unobserved).
 
 `ub_raidz_reflow_info`:
 
 | Bits | Field | Meaning |
 |---|---|---|
 | 54:0 | Offset | How far the expansion has come, in 512-byte units |
-| 63:55 | Scratch state | 0 the scratch area is not in use. 1 it holds valid data that the vdev's start does not. 2, 3, 4 it no longer matters, after a normal run, after an import, and during the main copy |
+| 63:55 | Scratch state | 0 the scratch area is not in use. 1 it holds valid data that the vdev's start does not. 2, 3, 4 it no longer matters, after a normal run, after an import, and during the main copy. 3 and 4: (unobserved) |
 
 - The whole field is 0 when no expansion is running. A reader that does not support RAID-Z expansion
   MUST refuse a pool in which it is not 0.

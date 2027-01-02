@@ -120,7 +120,8 @@ Source: OpenZFS `module/zfs/vdev.c`, `include/sys/vdev.h`, `include/sys/vdev_imp
 - LSIZE is the size of the block after decompression. PSIZE is the size of what the checksum covers:
   the block after compression and padding ([compression.md](compression.md) § Stored Size). It is
   the same value for every DVA. It is not the allocated size.
-- PSIZE equals LSIZE when the compression is `off` (2), and is smaller otherwise.
+- PSIZE equals LSIZE when the compression is `off` (2), and is at most LSIZE otherwise. Equal sizes
+  do not mean that the block is uncompressed ([compression.md](compression.md) § Stored Size).
 - The byte-order bit describes the block the pointer names, never the pointer's own words. A writer
   sets it to its native order.
 - The dedup bit does not change how a block is read. A writer without support for deduplication
@@ -137,11 +138,11 @@ Source: OpenZFS `include/sys/spa.h`, `include/sys/fs/zfs.h`, `module/zfs/zio.c`.
 |---|---|---|
 | Logical birth | Word 10 (`0x50`) | The transaction group in which the contents last changed, as the dataset sees it |
 | Physical birth | Word 9 (`0x48`), or word 10 when word 9 is 0 | The transaction group in which the bytes at the DVAs were written |
-| Allocation birth | The physical birth when the rewrite flag is 1, else the logical birth | The transaction group in which the dataset came to own this allocation |
+| Allocation birth | The physical birth when the rewrite flag is 1, else the logical birth | The transaction group in which the dataset came to own this allocation (unobserved) |
 
 - A writer stores word 9 as 0 whenever the two births are equal. It is always 0 in a pool without
   deduplication, block cloning, device removal and physical rewrite.
-- The rewrite flag is bit 63 of word 7 (`0x38`).
+- The rewrite flag is bit 63 of word 7 (`0x38`) (unobserved).
 - The logical birth decides what changed since a given transaction group. The allocation birth
   decides whether a block belongs to a snapshot or to the head dataset when it is freed
   ([dsl.md](dsl.md)). The physical birth keys anything that depends on the bytes at an address: the
@@ -153,8 +154,8 @@ How the two can differ:
 |---|---|---|---|
 | Ordinary write | The writing txg | Word 9 is 0 | 0 |
 | Deduplicated or cloned block | The txg of the new reference | Lower: the txg of the first write | 0 |
-| Block moved by device removal | Unchanged | Higher: the txg of the removal | 0 |
-| Physical rewrite (feature `physical_rewrite`) | Unchanged | Higher: the txg of the rewrite | 1 |
+| Block moved by device removal | Unchanged | Higher: the txg of the removal | 0 (unobserved) |
+| Physical rewrite (feature `physical_rewrite`) | Unchanged | Higher: the txg of the rewrite | 1 (unobserved) |
 
 - A physical rewrite writes a data block again with unchanged contents, to a new place and possibly
   with other compression, checksum or copies. Only level 0 pointers carry the flag. The indirect
@@ -286,7 +287,7 @@ without any padding.
 |---|---|---|
 | 0 | data | The payload is the contents of the block |
 | 1 | reserved | Not used by any writer |
-| 2 | redacted | The block was left out on purpose, so its contents are not in the pool (feature `redacted_datasets`). Out of scope: a reader returns an error for the range, never zeros |
+| 2 | redacted | The block was left out on purpose, so its contents are not in the pool (feature `redacted_datasets`). Out of scope: a reader returns an error for the range, never zeros (unobserved) |
 
 Reading a pointer of embedded type 0:
 

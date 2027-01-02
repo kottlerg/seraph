@@ -43,7 +43,7 @@ The header is at offset 0x200 of the object-set block, after the metadnode ([dmu
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
 | 0x00 | 8 | `zh_claim_txg` | The txg in which the log was claimed; 0 when it is not claimed |
-| 0x08 | 8 | `zh_replay_seq` | The highest record sequence number already replayed; 0 when none is |
+| 0x08 | 8 | `zh_replay_seq` | The highest record sequence number already replayed; 0 when none is. Above 0: (unobserved) |
 | 0x10 | 128 | `zh_log` | Block pointer of the first log block; a hole when there is no chain |
 | 0x90 | 8 | `zh_claim_blk_seq` | The highest block sequence number that was claimed |
 | 0x98 | 8 | `zh_flags` | Flags, below |
@@ -228,7 +228,7 @@ Each record starts with 32 bytes (0x20):
 
 | Bits of `lrc_txtype` | Field | Meaning |
 |---|---|---|
-| 63 | `TX_CI` | The caller asked for names to be looked up without regard to case. Only on types that hold names. In a dataset with `casesensitivity` 1 it can be clear (§ Replaying Each Type) |
+| 63 | `TX_CI` | The caller asked for names to be looked up without regard to case. Only on types that hold names. In a dataset with `casesensitivity` 1 it can be clear (§ Replaying Each Type) (unobserved) |
 | 62:0 | | The transaction type |
 
 - `lrc_reclen` is a multiple of 8. A writer pads a record with zeros to it, so a record starts at a
@@ -272,6 +272,8 @@ Source: OpenZFS `include/sys/zil.h`, `module/zfs/zil.c`.
 | 22 | `TX_RENAME_EXCHANGE` | Exchange two names | § Remove, Link and Rename Records | no |
 | 23 | `TX_RENAME_WHITEOUT` | Rename and leave a whiteout at the source name | § Remove, Link and Rename Records | no |
 | 24 | `TX_CLONE_RANGE` | Make a file's range share the blocks of another | § Clone-Range Record | yes |
+
+No observed log holds a record of the types 3, 12 to 20 and 22: (unobserved).
 
 25 (`TX_MAX_TYPE`) is the first number that is not a type. No type exists for vdev operations or for
 the release of free space.
@@ -329,7 +331,7 @@ The fixed part of `TX_CREATE`, `TX_MKDIR`, `TX_MKXATTR`, `TX_SYMLINK`, `TX_CREAT
 | 0x68 | | `lr_data` | Variable parts |
 
 `TX_CREATE_ACL`, `TX_CREATE_ACL_ATTR`, `TX_MKDIR_ACL` and `TX_MKDIR_ACL_ATTR` have the same fields
-to 0x67, then 40 bytes more, 144 (0x90) in all:
+to 0x67, then 40 bytes more, 144 (0x90) in all (unobserved):
 
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
@@ -344,10 +346,10 @@ The variable parts, in this order, each present only where the row says:
 
 | Part | Types | Length |
 |---|---|---|
-| Attribute extension | The `_ATTR` types | 72 bytes (§ Attribute Extension) |
-| ACL entries | The `_ACL` types | `lr_acl_bytes` rounded up to a multiple of 8 |
-| FUID array | The `_ACL` types | 8 bytes for each of `lr_fuidcnt` |
-| Domain strings | All but `TX_SYMLINK` | In the `_ACL` types `lr_domcnt` strings; in the others as many as the owner and group need (§ FUIDs and Domains) |
+| Attribute extension | The `_ATTR` types | 72 bytes (§ Attribute Extension) (unobserved) |
+| ACL entries | The `_ACL` types | `lr_acl_bytes` rounded up to a multiple of 8 (unobserved) |
+| FUID array | The `_ACL` types | 8 bytes for each of `lr_fuidcnt` (unobserved) |
+| Domain strings | All but `TX_SYMLINK` | In the `_ACL` types `lr_domcnt` strings; in the others as many as the owner and group need (§ FUIDs and Domains) (unobserved) |
 | Name | All | NUL-terminated. `TX_MKXATTR` has the empty name, one NUL |
 | Link target | `TX_SYMLINK` | NUL-terminated |
 
@@ -371,8 +373,8 @@ The optional attributes of the `_ATTR` create types and of `TX_SETATTR`. 72 byte
 | 0x00 | 4 | `lr_attr_masksize` | Number of 32-bit words in the bitmap: 3 |
 | 0x04 | 12 | `lr_attr_bitmap` | Which attributes the record sets: three 32-bit words |
 | 0x10 | 8 | `lr_attr_attrs` | Values of the attributes that are flags |
-| 0x18 | 16 | `lr_attr_crtime` | Creation time: seconds, then nanoseconds |
-| 0x28 | 32 | `lr_attr_scanstamp` | The anti-virus scan stamp, or in its first 8 bytes the project id |
+| 0x18 | 16 | `lr_attr_crtime` | Creation time: seconds, then nanoseconds. Not 0: (unobserved) |
+| 0x28 | 32 | `lr_attr_scanstamp` | The anti-virus scan stamp (unobserved), or in its first 8 bytes the project id |
 
 The first bitmap word and `lr_attr_attrs` number the attributes alike. The other two bitmap words
 are zero.
@@ -399,8 +401,10 @@ are zero.
 | 17 | `XAT0_PROJINHERIT` | `lr_attr_attrs` |
 | 18 | `XAT0_PROJID` | `lr_attr_scanstamp`, one 64-bit word |
 
+Observed records set the bits 6, 8 and 18. Every other bit: (unobserved).
+
 - A bitmap bit that is clear leaves the attribute as it is, whatever `lr_attr_attrs` holds. A bit
-  that is set there and clear in `lr_attr_attrs` clears the attribute.
+  that is set there and clear in `lr_attr_attrs` clears the attribute (unobserved).
 - The bitmap can be all zero. Such a record sets no optional attribute, and a decoder MUST NOT take
   it for damage.
 - `XAT0_AV_SCANSTAMP` and `XAT0_PROJID` are never set together.
@@ -417,7 +421,7 @@ Source: OpenZFS `include/sys/zil.h`, `include/sys/xvattr.h`, `module/zfs/zfs_log
 ### FUIDs and Domains
 
 An owner, a group or an ACL subject that has no numeric id on the writing system is logged as a
-FUID:
+FUID (unobserved):
 
 | Bits | Field | Meaning |
 |---|---|---|
@@ -441,7 +445,7 @@ Source: OpenZFS `include/sys/zfs_fuid.h`, `module/zfs/zfs_fuid.c`, `module/zfs/z
 ### ACL Data
 
 An ACL entry in a record is not in the form the file system stores ([zpl.md](zpl.md)). It is 12
-bytes (0x0C), native:
+bytes (0x0C), native (unobserved):
 
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
@@ -481,7 +485,7 @@ Source: OpenZFS `include/os/linux/spl/sys/acl.h`, `include/sys/zfs_acl.h`,
 | 0x28 | 8 | `lr_link_obj` | Object of the file the name is for |
 | 0x30 | | `lr_data` | The new name |
 
-`TX_RENAME` and `TX_RENAME_EXCHANGE`:
+`TX_RENAME` and `TX_RENAME_EXCHANGE` (unobserved):
 
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
@@ -534,7 +538,7 @@ The form of a write is told by the type and the length of the record:
 |---|---|---|---|
 | Inline | 9 | Above 0xC0 | `lr_data` holds the `lr_length` bytes written, padded with zeros to a multiple of 8. `lr_blkptr` is zero |
 | Indirect | 9 | Exactly 0xC0 | `lr_blkptr` points at the file's data block that holds the written range, as it was after the write |
-| Extent only | 20 | Exactly 0xC0 | Neither data nor pointer. An earlier indirect record's block already holds this write's data, since both changed the same block in one txg. This record gives the new end of the file |
+| Extent only | 20 | Exactly 0xC0 | Neither data nor pointer. An earlier indirect record's block already holds this write's data, since both changed the same block in one txg. This record gives the new end of the file (unobserved) |
 
 - The flags are used only in inline records. Writers set no flag in the other forms.
 - An indirect write lies within one block of the file: a write over several blocks gives one record
@@ -544,7 +548,7 @@ The form of a write is told by the type and the length of the record:
   checksum and copies of the dataset. Its birth is the record's `lrc_txg`, or a later txg when that
   one was already syncing as the block was written for the log. The pointer can be a hole when the
   data is all zeros, and then has the block's LSIZE set
-  ([block-pointers.md](block-pointers.md) § Holes), and it can be embedded.
+  ([block-pointers.md](block-pointers.md) § Holes), and it can be embedded (unobserved).
 - A record does not show whether its inline data was copied at the time of the write or read from
   the file when the log was written.
 
@@ -589,13 +593,13 @@ Source: OpenZFS `include/sys/zil.h`, `module/zfs/zfs_log.c`, `module/os/linux/zf
 
 **The numbering of `lr_mask` depends on the operating system that wrote the log:**
 
-| Meaning | Written on Linux | Written on FreeBSD and illumos |
+| Meaning | Written on Linux | Written on FreeBSD and illumos (unobserved) |
 |---|---|---|
 | Mode | 0x1 | 0x2 |
 | Owner | 0x2 | 0x4 |
 | Group | 0x4 | 0x8 |
 | Size | 0x8 | 0x80 |
-| Access time | 0x10 | 0x100 |
+| Access time | 0x10 (unobserved) | 0x100 |
 | Modification time | 0x20 | 0x200 |
 | Change time | 0x40 | 0x400 |
 | Attribute extension present | 0x80000000 | 0x10000 |
@@ -618,7 +622,7 @@ kernel.
 
 ### Set-ACL Records
 
-`TX_ACL`, with a fixed part of 80 bytes (0x50):
+`TX_ACL`, with a fixed part of 80 bytes (0x50) (unobserved):
 
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
@@ -631,7 +635,8 @@ kernel.
 | 0x48 | 8 | `lr_acl_flags` | ACL flags |
 | 0x50 | | `lr_data` | The entries padded to a multiple of 8, the FUID array, the domain strings |
 
-`TX_ACL_V0`, with a fixed part of 48 bytes (0x30), is written in file systems of version below 3:
+`TX_ACL_V0`, with a fixed part of 48 bytes (0x30), is written in file systems of version below 3
+(unobserved):
 
 | Offset | Size | Field | Meaning |
 |---|---|---|---|

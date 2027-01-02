@@ -42,7 +42,7 @@ scan, running or not. Word i is at byte offset 8 * i:
 
 | Word | Field | Meaning |
 |---|---|---|
-| 0 | `scn_func` | What the scan does: 0 none, 1 scrub, 2 resilver. 3 is the number of the error scrub, which is not kept here |
+| 0 | `scn_func` | What the scan does: 0 none, 1 scrub, 2 resilver (unobserved). 3 is the number of the error scrub, which is not kept here |
 | 1 | `scn_state` | 0 none, 1 running, 2 finished, 3 canceled. 4 is the running state of the error scrub |
 | 2 | `scn_queue_obj` | The object of the scan queue (§ Scan Queue). 0 when no scan runs |
 | 3 | `scn_min_txg` | Blocks with a physical birth at or below this are not read |
@@ -69,7 +69,7 @@ scan, running or not. Word i is at byte offset 8 * i:
 
 | Bits | Field | Meaning |
 |---|---|---|
-| 0 | `VISIT_DS_AGAIN` | The dataset of the bookmark has to be visited once more after this pass (§ Changes During a Scan) |
+| 0 | `VISIT_DS_AGAIN` | The dataset of the bookmark has to be visited once more after this pass (§ Changes During a Scan) (unobserved) |
 | 1 | `SCRUB_PAUSED` | The scrub is paused by the user. The state stays 1 |
 | 63:2 | reserved | Zero |
 
@@ -80,10 +80,10 @@ Checks of a decoder:
 
 1. The key is absent: the pool was never scanned. All words are 0.
 2. The entry has 24 integers of 8 bytes: use it.
-3. The entry has **25** integers of 8 bytes: some software stored an extra word before the flags, so
-   word 24 holds the flags and word 23 nothing. Accept it only if word 24 has no bit set but bit 0,
-   **and** `async_destroy` is not active. Use words 0 to 22, and word 24 as the flags. Otherwise
-   OpenZFS does not open the pool, and a writer MUST NOT open it read-write.
+3. The entry has **25** integers of 8 bytes (unobserved): some software stored an extra word before
+   the flags, so word 24 holds the flags and word 23 nothing. Accept it only if word 24 has no bit
+   set but bit 0, **and** `async_destroy` is not active. Use words 0 to 22, and word 24 as the
+   flags. Otherwise OpenZFS does not open the pool, and a writer MUST NOT open it read-write.
 4. Any other shape is damage. OpenZFS does not open the pool.
 5. A state of 1 needs a function of 1 or 2 and a queue object of type 38. A writer that finds
    something else MUST NOT continue the scan.
@@ -110,12 +110,15 @@ object set, object, level, block id. It occurs in the scan state, in the block-t
 | A block of an intent log chain | As above | 0 | -2 | Its sequence number ([intent-log.md](intent-log.md) § Log Blocks) |
 | A block that a write record of a log names | As above | The file's object | -2 | The record's offset divided by the block's LSIZE |
 
+Observed pools hold places of the first kind, and of the third for the user object only. Every other
+kind: (unobserved).
+
 Two values of the whole have a meaning of their own in the scan state:
 
 - All four words 0: the scan starts with the MOS.
-- Object set all ones, 0xFFFFFFFFFFFFFFFF: no dataset is being visited, and what is left is in the
-  queue. A writer that saves the state between two datasets stores this and MUST NOT store zeros,
-  which would start the scan again at the MOS.
+- Object set all ones, 0xFFFFFFFFFFFFFFFF (unobserved): no dataset is being visited, and what is
+  left is in the queue. A writer that saves the state between two datasets stores this and MUST NOT
+  store zeros, which would start the scan again at the MOS.
 
 Source: OpenZFS `include/sys/zio.h`, `include/sys/dmu.h`, `module/zfs/dsl_scan.c`.
 
@@ -620,14 +623,14 @@ array of 9 integers of 8 bytes, 72 bytes in all:
 | Word | Field | Meaning |
 |---|---|---|
 | 0 | `dep_func` | 3, or 0 if none has run since the last scan started |
-| 1 | `dep_state` | 0 none, 4 running, 2 finished, 3 canceled |
-| 2 | `dep_cursor` | The place: a ZAP cursor ([zap.md](zap.md) § Iteration) in the ZAP that `errlog_last` names, the top one with `head_errlog` |
+| 1 | `dep_state` | 0 none, 4 running (unobserved), 2 finished, 3 canceled (unobserved) |
+| 2 | `dep_cursor` | The place: a ZAP cursor ([zap.md](zap.md) § Iteration) in the ZAP that `errlog_last` names, the top one with `head_errlog`. Any but 0 and the end mark: (unobserved) |
 | 3 | `dep_start_time` | Seconds since 1970-01-01 UTC |
 | 4 | `dep_end_time` | The same. 0 while it runs |
 | 5 | `dep_to_examine` | At the start, the number of entries of that ZAP. It falls by 1 with each block read |
 | 6 | `dep_examined` | Blocks read |
 | 7 | `dep_errors` | Blocks that were still bad |
-| 8 | `dep_paused_flags` | 1 if paused, else 0 |
+| 8 | `dep_paused_flags` | 1 if paused (unobserved), else 0 |
 
 - With `head_errlog` word 5 starts from the number of heads and not of blocks, so it can fall below
   0 and wrap. It is for display only.

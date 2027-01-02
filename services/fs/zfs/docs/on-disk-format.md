@@ -44,6 +44,11 @@ named.
 - **Older pools.** What is said of "older writers" and of "pools of version 1 to 15" was observed in
   the pool images that the reference release carries for its own tests, under
   `tests/zfs-tests/tests/functional/cli_root/zpool_upgrade/blockfiles/`.
+- **"(unobserved)"** marks a field, a value or a rule of a layout that no observed pool has in use.
+  The statement rests on the pinned source alone, until a test of the driver meets it in a pool that
+  OpenZFS wrote. The marker follows what it marks. In a table it stands at the end of the row, or in
+  a sentence beside the table. It covers the fixed layouts, their bit fields and their lists of
+  values. Its absence from a ZAP key, a property or a vdev type says nothing.
 - **"Not established"** marks a fact the sources did not settle. It is not a permission to guess: an
   implementer who needs it asks for the specification to be extended.
 

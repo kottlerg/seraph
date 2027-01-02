@@ -100,7 +100,8 @@ The short header is the first 0x18 (24) bytes of the table. The long header is t
   feature's count for each such object. Freeing an object whose bonus is not 24 bytes long
   subtracts 1.
 - `smp_alloc` is the allocated space of a metaslab's map, and is then between 0 and the metaslab
-  size. It is negative in a checkpoint map, which holds only FREE entries (§ Other Space Maps).
+  size. It is negative (unobserved) in a checkpoint map, which holds only FREE entries
+  (§ Other Space Maps).
 - OpenZFS creates all space maps with 16 KiB indirect blocks. A reader takes both block sizes from
   the dnode.
 
@@ -545,7 +546,7 @@ The 12 integers of `org.openzfs:vdev_rebuild`, 0x60 (96) bytes:
 
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
-| 0x00 | 8 | `vrp_rebuild_state` | 0 none, 1 active, 2 canceled, 3 complete |
+| 0x00 | 8 | `vrp_rebuild_state` | 0 none, 1 active, 2 canceled (unobserved), 3 complete |
 | 0x08 | 8 | `vrp_last_offset` | The end of the last range known to be rebuilt, a vdev offset in bytes. More can be on the disk |
 | 0x10 | 8 | `vrp_min_txg` | The rebuild covers blocks born after this txg |
 | 0x18 | 8 | `vrp_max_txg` | And born before this one |
@@ -556,7 +557,7 @@ The 12 integers of `org.openzfs:vdev_rebuild`, 0x60 (96) bytes:
 | 0x40 | 8 | `vrp_bytes_issued` | Bytes |
 | 0x48 | 8 | `vrp_bytes_rebuilt` | Bytes |
 | 0x50 | 8 | `vrp_bytes_est` | Estimated total, bytes |
-| 0x58 | 8 | `vrp_errors` | Count of errors |
+| 0x58 | 8 | `vrp_errors` | Count of errors. Above 0: (unobserved) |
 
 ### Entries of a leaf's ZAP
 

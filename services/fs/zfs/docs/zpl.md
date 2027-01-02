@@ -164,7 +164,7 @@ When FUIDs are in use, every stored user and group id is a 64-bit FUID:
 
 | Bits | Field | Meaning |
 |---|---|---|
-| 63:32 | Domain index | 0: the id is a plain POSIX id. Otherwise the index of a domain in the FUID table |
+| 63:32 | Domain index | 0: the id is a plain POSIX id. Otherwise the index of a domain in the FUID table (unobserved) |
 | 31:0 | Relative id | The POSIX id, or the id within the domain |
 
 When FUIDs are not in use, the field holds the plain id.
@@ -172,7 +172,8 @@ When FUIDs are not in use, the field holds the plain id.
 The table maps domain indexes to domain names (security identifier prefixes of SMB clients). It is
 an object of type 35 with data blocks of 16,384 bytes. Its bonus has type 36 and holds one native
 8-byte integer: the size in bytes of the packed nvlist that starts at offset 0 of the data. Size 0
-is an empty table. The nvlist is in the XDR encoding ([labels.md](labels.md)):
+is an empty table. The nvlist is in the XDR encoding ([labels.md](labels.md)). The whole table:
+(unobserved).
 
 | Pair | Type | Meaning |
 |---|---|---|
@@ -468,7 +469,7 @@ Source: OpenZFS `include/sys/zfs_znode.h`, `include/sys/zfs_acl.h`, `module/zfs/
 | `ZPL_XATTR` | Optional | Object number of the extended attribute directory |
 | `ZPL_DXATTR` | Optional | Packed extended attributes (§ Extended Attributes) |
 | `ZPL_SYMLINK` | Symbolic links | The target, without a terminating NUL |
-| `ZPL_SCANSTAMP` | Optional | 32 opaque bytes of a virus scanner. A writer preserves them |
+| `ZPL_SCANSTAMP` | Optional | 32 opaque bytes of a virus scanner (unobserved). A writer preserves them |
 
 - **Times** are two 8-byte integers: seconds since 1970-01-01 00:00:00 UTC, signed, then
   nanoseconds, 0 to 999,999,999.
@@ -498,28 +499,28 @@ Source: OpenZFS `module/zfs/zfs_sa.c`, `module/zfs/zfs_znode.c`, `include/sys/zf
 | Bit | Value | Name | Meaning |
 |---|---|---|---|
 | 0 | 0x1 | `ZFS_XATTR` | The object is an extended attribute directory or a file in one |
-| 1 | 0x2 | `ZFS_INHERIT_ACE` | A directory whose ACL has entries to inherit |
+| 1 | 0x2 | `ZFS_INHERIT_ACE` | A directory whose ACL has entries to inherit (unobserved) |
 | 2 | 0x4 | `ZFS_ACL_TRIVIAL` | The ACL says no more than the mode (§ ACL and Mode) |
-| 3 | 0x8 | `ZFS_ACL_OBJ_ACE` | The ACL has an object entry |
-| 4 | 0x10 | `ZFS_ACL_PROTECTED` | The ACL does not take inherited entries |
-| 5 | 0x20 | `ZFS_ACL_DEFAULTED` | The ACL was set by default |
+| 3 | 0x8 | `ZFS_ACL_OBJ_ACE` | The ACL has an object entry (unobserved) |
+| 4 | 0x10 | `ZFS_ACL_PROTECTED` | The ACL does not take inherited entries (unobserved) |
+| 5 | 0x20 | `ZFS_ACL_DEFAULTED` | The ACL was set by default (unobserved) |
 | 6 | 0x40 | `ZFS_ACL_AUTO_INHERIT` | The ACL was made by automatic inheritance |
-| 7 | 0x80 | `ZFS_BONUS_SCANSTAMP` | A legacy object has a scan stamp after its attributes |
+| 7 | 0x80 | `ZFS_BONUS_SCANSTAMP` | A legacy object has a scan stamp after its attributes (unobserved) |
 | 8 | 0x100 | `ZFS_NO_EXECS_DENIED` | No one is denied execute permission (§ ACL and Mode) |
-| 32 | 0x0000000100000000 | `ZFS_READONLY` | The contents may not be written, whatever the ACL allows. Ignored on a directory |
-| 33 | 0x0000000200000000 | `ZFS_HIDDEN` | SMB attribute |
-| 34 | 0x0000000400000000 | `ZFS_SYSTEM` | SMB attribute |
+| 32 | 0x0000000100000000 | `ZFS_READONLY` | The contents may not be written, whatever the ACL allows. Ignored on a directory (unobserved) |
+| 33 | 0x0000000200000000 | `ZFS_HIDDEN` | SMB attribute (unobserved) |
+| 34 | 0x0000000400000000 | `ZFS_SYSTEM` | SMB attribute (unobserved) |
 | 35 | 0x0000000800000000 | `ZFS_ARCHIVE` | SMB attribute: changed since the last backup |
 | 36 | 0x0000001000000000 | `ZFS_IMMUTABLE` | Contents, size, owner, group, mode, ACL and the times other than the access time may not change, and the object may not be unlinked or renamed |
-| 37 | 0x0000002000000000 | `ZFS_NOUNLINK` | The object may not be unlinked or renamed. On a directory: nor may the entries in it |
+| 37 | 0x0000002000000000 | `ZFS_NOUNLINK` | The object may not be unlinked or renamed. On a directory: nor may the entries in it (unobserved) |
 | 38 | 0x0000004000000000 | `ZFS_APPENDONLY` | Writes only at or after the end of the file |
 | 39 | 0x0000008000000000 | `ZFS_NODUMP` | A backup program should skip the object |
-| 40 | 0x0000010000000000 | `ZFS_OPAQUE` | Opaque directory of a union mount |
-| 41 | 0x0000020000000000 | `ZFS_AV_QUARANTINED` | A virus scanner quarantined the file |
+| 40 | 0x0000010000000000 | `ZFS_OPAQUE` | Opaque directory of a union mount (unobserved) |
+| 41 | 0x0000020000000000 | `ZFS_AV_QUARANTINED` | A virus scanner quarantined the file (unobserved) |
 | 42 | 0x0000040000000000 | `ZFS_AV_MODIFIED` | Changed since the last virus scan |
-| 43 | 0x0000080000000000 | `ZFS_REPARSE` | SMB reparse point |
-| 44 | 0x0000100000000000 | `ZFS_OFFLINE` | SMB attribute |
-| 45 | 0x0000200000000000 | `ZFS_SPARSE` | SMB attribute. Cleared when the file is truncated to 0 |
+| 43 | 0x0000080000000000 | `ZFS_REPARSE` | SMB reparse point (unobserved) |
+| 44 | 0x0000100000000000 | `ZFS_OFFLINE` | SMB attribute (unobserved) |
+| 45 | 0x0000200000000000 | `ZFS_SPARSE` | SMB attribute. Cleared when the file is truncated to 0 (unobserved) |
 | 46 | 0x0000400000000000 | `ZFS_PROJINHERIT` | Objects created in the directory take its project id |
 | 47 | 0x0000800000000000 | `ZFS_PROJID` | The object has `ZPL_PROJID`. It does not say that the id differs from 0 |
 
@@ -559,9 +560,9 @@ are directory entries. A value is one 8-byte integer:
 | 6 | Block device |
 | 8 | Regular file |
 | 10 | Symbolic link |
-| 12 | Socket |
-| 13 | Door (Solaris) |
-| 14 | Event port (Solaris) |
+| 12 | Socket (unobserved) |
+| 13 | Door (Solaris) (unobserved) |
+| 14 | Event port (Solaris) (unobserved) |
 
 - The type is a copy for listing a directory without reading each object. The mode is authoritative.
   A reader that gets 0 or an unlisted type reads the object's mode.
@@ -782,9 +783,9 @@ An entry is 8, 16 or 48 bytes. All have the same start:
 | 0x00 | 2 | `z_type` | Entry type |
 | 0x02 | 2 | `z_flags` | Entry flags, which also say whom the entry is for |
 | 0x04 | 4 | `z_access_mask` | Access mask |
-| 0x08 | 8 | `z_fuid` | FUID of the user or group. Absent in an 8-byte entry |
-| 0x10 | 16 | `z_object_type` | Object GUID. Only in a 48-byte entry |
-| 0x20 | 16 | `z_inherit_type` | Inherited object GUID. Only in a 48-byte entry |
+| 0x08 | 8 | `z_fuid` | FUID of the user or group. Absent in an 8-byte entry (unobserved) |
+| 0x10 | 16 | `z_object_type` | Object GUID. Only in a 48-byte entry (unobserved) |
+| 0x20 | 16 | `z_inherit_type` | Inherited object GUID. Only in a 48-byte entry (unobserved) |
 
 The size is decided in this order:
 
@@ -814,8 +815,8 @@ Whom an entry is for, from the bits 0x7040 of the flags:
 | 0x1000 | `owner@`: the file's owner |
 | 0x2040 | `group@`: the file's group |
 | 0x4000 | `everyone@`: all, owner and group included |
-| 0x0040 | The group named by the id |
-| 0x0000 | The user named by the id |
+| 0x0040 | The group named by the id (unobserved) |
+| 0x0000 | The user named by the id (unobserved) |
 
 Any other value is invalid for the types 0 to 3. The id of an entry for the owner, the group or
 everyone is ignored where it is present.
@@ -830,7 +831,8 @@ everyone is ignored where it is present.
 | 0x0020 | Failed access | For audit and alarm: on failure |
 | 0x0080 | Inherited | The entry came from the parent directory |
 
-0x0004 and 0x0008 are valid only together with 0x0001 or 0x0002.
+Every flag of this table: (unobserved). 0x0004 and 0x0008 are valid only together with 0x0001 or
+0x0002.
 
 | Type | Meaning |
 |---|---|
@@ -844,6 +846,8 @@ everyone is ignored where it is present.
 | 11, 12 | The same for one object type |
 | 13, 14 | Audit, alarm with a callback |
 | 15, 16 | The same for one object type |
+
+Observed pools hold the types 0 and 1. Every other type: (unobserved).
 
 Only types 0 and 1 decide access. A type above 16 is invalid. A writer preserves entries of the
 types 2 to 16.
@@ -878,7 +882,7 @@ cannot be stored.
 
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
-| 0x00 | 8 | `z_acl_extern_obj` | Object number of the external ACL object; 0 when the entries are in this structure |
+| 0x00 | 8 | `z_acl_extern_obj` | Object number of the external ACL object; 0 when the entries are in this structure. Not 0: (unobserved) |
 | 0x08 | 4 | `z_acl_size` | Version 1: size of all entries in bytes. Version 0: number of entries |
 | 0x0C | 2 | `z_acl_version` | 0 or 1 |
 | 0x0E | 2 | `z_acl_count` | Version 1: number of entries. Version 0: ignored. OpenZFS writes the size in bytes, and older writers wrote 0 |
@@ -886,8 +890,8 @@ cannot be stored.
 
 ### External ACL Object
 
-An ACL of more than 72 bytes of a legacy object is in an object of its own, at offset 0 of its data,
-with the size that the structure above gives:
+An ACL of more than 72 bytes of a legacy object is in an object of its own (unobserved), at offset 0
+of its data, with the size that the structure above gives:
 
 | ACL version | Object type | Bonus type |
 |---|---|---|

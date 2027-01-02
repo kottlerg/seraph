@@ -24,7 +24,7 @@ number in bits 47:40 of its pointer's properties word ([block-pointers.md](block
 | 7 | `fletcher4` | Fletcher-4 | Data and metadata | none |
 | 8 | `sha256` | SHA-256 | Data and metadata | none |
 | 9 | `zilog2` | Fletcher-4, embedded | Intent-log blocks | none |
-| 10 | `noparity` | Four zero words | Data | none |
+| 10 | `noparity` | Four zero words | Data | none (unobserved) |
 | 11 | `sha512` | SHA-512/256 | Data and metadata | `org.illumos:sha512` |
 | 12 | `skein` | Skein-512-256, keyed | Data and metadata | `org.illumos:skein` |
 | 13 | `edonr` | Edon-R-512, keyed, first half | Data and metadata | `org.illumos:edonr` |

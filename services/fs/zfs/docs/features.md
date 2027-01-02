@@ -114,7 +114,7 @@ the feature's GUID:
 | Value type | Features | Entry |
 |---|---|---|
 | Boolean | Every one but `redacted_datasets` | One 8-byte integer, written as 0. Presence means active; the value carries nothing |
-| Array | `redacted_datasets` | Zero or more 8-byte integers, the GUIDs of the snapshots the dataset was redacted with respect to. Presence means active, an empty array included |
+| Array | `redacted_datasets` | Zero or more 8-byte integers, the GUIDs of the snapshots the dataset was redacted with respect to. Presence means active, an empty array included (unobserved) |
 
 - The pool-wide count of such a feature is the number of datasets, snapshots included, that hold the
   entry.
@@ -189,7 +189,7 @@ A compatibility file lists features by short name. OpenZFS reads one when it cre
 enables features on it, and enables no feature outside the list. The file's name is the value of the
 pool property `compatibility` ([dsl.md](dsl.md)), a string; the file itself is not in the pool.
 
-Format of the file:
+Format of the file (unobserved):
 
 1. Its size is 1 to 16,384 bytes, and its last byte is a newline (`0x0a`).
 2. It is a sequence of lines. In each line, a `#` and everything after it is a comment.
@@ -197,7 +197,7 @@ Format of the file:
    Empty lines are valid.
 4. Each word is a feature's short name. Order and repetition mean nothing.
 
-The property's value:
+The property's value (unobserved):
 
 | Value | Meaning |
 |---|---|

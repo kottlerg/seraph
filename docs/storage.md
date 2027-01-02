@@ -668,8 +668,8 @@ Both hold only while the statement is read. A writer of the root disk can delete
 statement and cannot forge one. The roles it gave to other disks are then not taken, but the boot
 disk's own data partition mounts by its type GUID, read-write and with no ceiling, whatever the
 statement said of it ([threat-model.md](threat-model.md) § Disk Images, Gaps).
-[#1958](https://github.com/kottlerg/seraph/issues/1958), which implements the two restrictions,
-decides whether a missing or refused statement is to fail closed.
+[#2895](https://github.com/kottlerg/seraph/issues/2895) makes a missing or refused statement fail
+closed, or records why the gap stays.
 
 ---
 

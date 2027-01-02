@@ -1132,8 +1132,9 @@ Issue that lands it, and its decoders, limits and gaps are listed here when it d
   takes from other disks the roles it gave them, and every role then resolves on the boot disk. It
   would also lift a restriction the statement puts on the boot disk's own data partition, which then
   mounts by its type GUID, read-write with every right: `ro` on a unit and `rights=` on a mount
-  (design intent; not yet implemented, [#1958](https://github.com/kottlerg/seraph/issues/1958),
-  which decides whether a missing statement fails closed; [storage.md](storage.md) § Mount Policy).
+  (design intent; not yet implemented, [#1958](https://github.com/kottlerg/seraph/issues/1958);
+  [storage.md](storage.md) § Mount Policy). [#2895](https://github.com/kottlerg/seraph/issues/2895)
+  decides what a missing or refused statement does.
 - Two disks at the boot controller's location that both carry the boot ESP (two namespaces or
   units behind one controller), or, with a controller that reports no PCI location, a copy of the
   boot disk anywhere, leave no boot disk, and the boot halts: a driver of such a controller

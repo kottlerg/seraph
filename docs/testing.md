@@ -3692,9 +3692,10 @@ harnesses, proving none (`cargo xtask kani --build-only --since <commit>`;
 `cargo xtask cells` lists them (`==> kani-build job owed`), and a change that selects none gets no
 job. The build fails when the crate's test build does not compile under Kani, when Kani's compiler
 stops with an internal error, and when it lists no harness. It finds no failing proof, and no
-harness that fails only once CBMC runs. By the steps of `kani-fuzz.yml` run 53194643974, the job
-takes about 1.5 minutes for the kernel, 4.5 for a change to `shared/ipc` and 5.5 for every crate, of
-which checking out, compiling xtask and installing Kani take about 70 s.
+harness that fails only once CBMC runs. In `build-test` run 53315813592 the job took 5.2 minutes for
+every crate, 73 s of it checking out, compiling xtask and installing Kani; by the build times of
+that run, a change to the kernel alone takes about 1.4 minutes and one to `shared/ipc`, which 15
+other crates depend on, about 3.9.
 
 **Shards.** A crate whose harnesses' verification times sum to more than about 10 minutes on CI's
 runner is proved in several jobs, its shards: the fewest that keep each shard's sum under 450 s by

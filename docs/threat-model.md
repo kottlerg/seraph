@@ -167,7 +167,8 @@ capabilities it carries, and whether and when it comes.
 **Assets.** The service's memory, state and availability to its other clients; the capabilities it
 holds; the objects and data of its other clients. For a fatal service (memmgr, procmgr, svcmgr,
 devmgr and vfsd), whose death is system death, the availability of the whole system
-([supervision.md](supervision.md) § Fatal Services).
+([supervision.md](supervision.md) § Fatal Services), and likewise for a filesystem driver that can
+serve the root (§ Disk Images).
 
 **Assumptions.** The kernel delivers messages and badges as § Syscall Interface states. Every
 service executes as built, since procmgr verified it.
@@ -1003,7 +1004,9 @@ Implementation status: provisional until v0.13.0
 a filesystem on it ([signing.md](signing.md) § Threat Model, the same storage writer).
 
 **Assets.** The integrity and availability of vfsd and of each filesystem driver; the blocks of the
-other partitions and disks; the boot, which needs the root filesystem mounted.
+other partitions and disks; the boot, which needs the root filesystem mounted; for a filesystem
+driver that can serve the root, whose death is system death, the availability of the whole system
+([supervision.md](supervision.md) § Filesystem Drivers That Can Serve the Root).
 
 **Assumptions.** The block driver and its device return the blocks the disk holds (§ Devices covers
 a device that does not). Executables and policy files on a filesystem are signed and verified before
@@ -1045,6 +1048,25 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   not name, nor takes or denies a named role, nor makes the root lookup a tie
   ([storage.md](storage.md) § GPT Role-GUID Discovery). The statement is decoded by a
   pure crate, `shared/storage-statement`, which refuses the whole file on any error.
+- The inputs of a filesystem driver that can serve the root follow the four rules of a fatal
+  service ([supervision.md](supervision.md) § Filesystem Drivers That Can Serve the Root), against
+  this attacker, its clients (§ IPC Handlers) and the block driver. fatfs is the one such driver,
+  and meets them in the code named here; the gaps below list where it does not.
+  (1) Decoders: of its volume, `services/fs/fat/fat-parse`, as above; of its requests, the gate over
+  `namespace_protocol::driver::TABLE` and the decoders beside it
+  (`shared/namespace-protocol/src/driver.rs`) and `decode_endpoint` in
+  `shared/ipc/src/fs_labels.rs`, whose targets and proofs § IPC Handlers lists.
+  (2) Waits: each log message ends within `LOG_CALL_TIMEOUT_MS` (`shared/log/src/lib.rs`), and fatfs
+  waits on no client: it lends a client a copy of a file's bytes and needs no page back.
+  (3) Per-client resources: the records of a session and its opens, and each page lent, are charged
+  to the client's budget node (`services/fs/session/src/charged.rs`,
+  `services/fs/session/src/sessions.rs`), one open holds at most `PAGES_PER_OPEN` lent pages
+  (`services/fs/session/src/lent.rs`), vfsd has the driver serve at most `MAX_SESSION_ENDPOINTS`
+  per-session endpoints (`services/fs/session/src/endpoints.rs`), and one request ends at most
+  `FIRST_CALLS` of the capabilities clients derived, with one call each
+  (`services/fs/session/src/ends.rs`).
+  (4) Replies: a transfer's through the reply gate (`ipc::reply::take`) and a region's state through
+  `ipc::blk_region::state`, both called in `services/fs/fat/src/cache.rs`.
 
 **Fuzz targets and proof harnesses.**
 
@@ -1095,6 +1117,30 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   at the location and the boot halts the same way.
 - No target drives fatfs's own logic over a corrupt volume (its cache, allocation, chain walks and
   write paths): the targets drive the parser crates only.
+- fatfs does not meet rule 1 for three decoders of its volume, which carry no property, fuzz target
+  or proof: the FSInfo sector's signatures and hints (`load_fsinfo` in
+  `services/fs/fat/src/alloc.rs`), the chain links and bound of a directory walk (`next_link` and
+  `walk` in `services/fs/fat/fat-parse/src/dir_walk.rs`), and the short names an insert reads to
+  choose a numeric tail (`for_each_short_name` in `services/fs/fat/src/dir.rs`)
+  ([#2882](https://github.com/kottlerg/seraph/issues/2882)).
+- fatfs does not meet rule 2 for the block driver. Every block request is a call with no timeout
+  (`block_call` in `services/fs/fat/src/cache.rs`), made while the driver serves no other request of
+  its mount, and the wait for a region at the mount has no bound while the block driver answers that
+  it is pending (`region_ready` in the same file). A block driver that receives a request and never
+  answers stops the mount, for the root every later read of it
+  ([#2880](https://github.com/kottlerg/seraph/issues/2880)).
+- fatfs does not meet rule 3 for what it pays itself. The capability slots of sessions, opens and
+  lent pages come from one supply all clients share, past which every client is refused
+  `TOO_MANY_OPEN`; each session's liveness Notification is retyped from the driver's own memory
+  (`services/fs/session/src/request.rs`); and the node table keeps a node for each entry any client
+  reached, 2^24 - 1 in all (`services/fs/fat/src/backend.rs`). None is counted against the client
+  ([#2881](https://github.com/kottlerg/seraph/issues/2881)).
+- fatfs does not meet rule 4 for two replies of the block driver, which it reads outside the reply
+  gate: the geometry's, whose word count it does not check (`query_geometry` in
+  `services/fs/fat/src/main.rs`), and a region registration's (`register_buffer` in
+  `services/fs/fat/src/cache.rs`) ([#2880](https://github.com/kottlerg/seraph/issues/2880)).
+- The driver of the root filesystem's disk never restarts either, and its loss is system death, but
+  the four rules do not bind it ([#2883](https://github.com/kottlerg/seraph/issues/2883)).
 
 ---
 

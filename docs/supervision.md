@@ -170,7 +170,9 @@ remounted in a running system ([Boot Media](boot-media.md) § Bootstrap-Only Boo
 of either is system death through vfsd: the death of the root mount's driver, or the loss of its
 disk (devmgr withdraws the disk when its driver dies or the device is removed), ends vfsd, whose
 death svcmgr routes to the graceful shutdown above ([Storage § Failure and Revocation
-Invariants](storage.md#failure-and-revocation-invariants)).
+Invariants](storage.md#failure-and-revocation-invariants)). The inputs of every filesystem driver
+that can serve the root therefore follow the four rules of a fatal service
+(§ Filesystem Drivers That Can Serve the Root).
 
 Both drivers are nodes of the system reserve, so a pressure episode does not end the system
 through them, and every process a reserve service's restart reads its binary through is a reserve
@@ -180,14 +182,14 @@ what its clients make it store on a sub-node outside the reserve
 reserve**). A restart's walk to its binary takes no new memory of that driver, since the first start
 walked the same path and the driver keeps a node while its entry exists, so a reserve service's
 restart depends on no memory outside the reserve. It does depend on a few free capability slots of
-that driver, which other clients' opens can spend while memory is critical, as they can hold every
-page of its cache; a read refused so is a binary not read, which the launch retry makes again (§
-Restart Authority). It waits first for procmgr to have reclaimed the last instance, which the same
-retry outlasts ([Restart Protocol](../services/svcmgr/docs/restart-protocol.md#decision-tree)). A
-first launch has no such walk behind it: while memory is critical, the driver refuses the walk of a
-path no walk, create or rename has reached since the mount (`walk error=out-of-memory`), and neither
-the launch retry nor the memory wait takes a first launch so refused, so a reserve service svcmgr
-first launches then is given up, logged `launch failed: <name>` ([Restart Protocol § Decision
+that driver, which other clients' opens can spend while memory is critical; a read refused so is a
+binary not read, which the launch retry makes again (§ Restart Authority). It waits first for
+procmgr to have reclaimed the last instance, which the same retry outlasts ([Restart
+Protocol](../services/svcmgr/docs/restart-protocol.md#decision-tree)). A first launch has no such
+walk behind it: while memory is critical, the driver refuses the walk of a path no walk, create or
+rename has reached since the mount (`walk error=out-of-memory`), and neither the launch retry nor
+the memory wait takes a first launch so refused, so a reserve service svcmgr first launches then is
+given up, logged `launch failed: <name>` ([Restart Protocol § Decision
 tree](../services/svcmgr/docs/restart-protocol.md#decision-tree)).
 
 The path from a core or critical death to power-off MUST NOT depend on the service that died.
@@ -299,6 +301,47 @@ lends or can still write) and the blocks of a disk, which the storage writer cho
 
 [Threat Model § IPC Handlers](threat-model.md#ipc-handlers) lists the code that meets each rule. A
 call or a per-client resource of a fatal service that this list does not cover breaks the rule.
+
+### Filesystem Drivers That Can Serve the Root
+
+The driver of the root filesystem is no fatal service, and the fatal services treat it as
+less-trusted, but it never restarts and its death ends vfsd, which is system death (§ Core Set and
+System Death). An input that panics, hangs or exhausts it is the same denial of service of the whole
+system, so the four rules above bind the inputs of every filesystem driver that can serve the root.
+
+A filesystem driver can serve the root when a boot bundle can carry it as the root filesystem's
+driver, since vfsd starts the root mount's driver from the bundle alone
+([Boot Media § The Bootstrap Closure](boot-media.md#the-bootstrap-closure)). That is `fatfs` alone
+today. Design intent adds the driver of a root on a storage pool (#2012) and any later driver whose
+declaration lets vfsd choose it for the root (#884). The rules bind the driver's binary, not the
+mount, so an instance that serves another mount follows them too.
+
+Less-trusted to such a driver is every process but the fatal services: each holder of a capability
+on its endpoints, and the block driver, or a block service above it, that its transfers reach. The
+blocks of its volume are less-trusted input as well, whoever serves them.
+
+1. **Decoders.** Rule 1 binds the decoder of each structure the driver reads from its volume, of
+   each request it serves, and of each reply it takes.
+2. **Waits.** Rule 2 binds every block request, every wait for the block driver to make a region
+   ready, every log message, and any call or wait on a client. The driver answers the request whose
+   wait expired with an error and serves the next. An expired transfer can still reach the buffer it
+   named, so the driver uses that buffer for nothing else until the transfer can no longer do so.
+3. **Per-client resources.** Rule 3 binds what the driver holds for a client's sessions, opens, lent
+   pages and nodes: their records, their capability slots, and every kernel object made for them.
+   The badge of the capability a client sends on, or the endpoint vfsd made for its session,
+   identifies the client. A page charged to the client's budget node is counted against the client,
+   by the node's max; what the driver pays itself needs a count of its own.
+4. **Replies.** Rule 4 binds the replies of the block driver or block service, and of any client the
+   driver calls.
+
+The proof harnesses rule 1 requires have a review point for the decoders of filesystem drivers. If
+writing and keeping the proofs materially slows development, the requirement of proof harnesses is
+dropped for these decoders, here and in [Testing § Fuzzing](testing.md#fuzzing), Parser rule; the
+property and the fuzz target stay required. Until then the requirement holds. #149 records when the
+review is held, and its outcome.
+
+[Threat Model § Disk Images](threat-model.md#disk-images) lists the code of `fatfs` that meets each
+rule, and the rules `fatfs` does not meet.
 
 ---
 
@@ -488,6 +531,9 @@ Each item below is specified above or in the document it names, and is not yet i
 - procmgr tears down the processes a dead pager other than memmgr served: #229.
 - The enumeration of USB devices runs in a restartable process, and devmgr parses no USB
   descriptor: #1985.
+- `fatfs` meets the four rules in full, where [Threat Model § Disk
+  Images](threat-model.md#disk-images) lists a gap: #2880, #2881 and #2882.
+- A driver other than `fatfs` serves the root: #884 and #2012.
 
 ---
 
@@ -496,6 +542,8 @@ Each item below is specified above or in the document it names, and is not yet i
 [Architecture Overview](architecture.md), [Boot Media](boot-media.md),
 [Process Lifecycle](process-lifecycle.md),
 [Session Supervision](session-supervision.md), [Threat Model](threat-model.md),
+[services/fs/README.md](../services/fs/README.md),
+[Adding a Filesystem](../services/fs/docs/adding-a-filesystem.md),
 [services/procmgr/README.md](../services/procmgr/README.md),
 [services/pwrmgr/README.md](../services/pwrmgr/README.md),
 [services/svcmgr/README.md](../services/svcmgr/README.md),

@@ -117,10 +117,12 @@
 //!
 //! ### Selection
 //!
-//! A run whose recipe sets `SVCTEST_PHASES` (the `crash-endpoint` set's
-//! staging, `svctest_fixtures::Set::phases`) makes the [`startup`] and
-//! [`fixtures`] phases and, of the rest, only the phases that record names,
-//! in this order; a name no phase has fails the run.
+//! A run whose recipe sets `SVCTEST_PHASES` (the `crash-endpoint` and
+//! `fs-persist` sets' staging, `svctest_fixtures::Set::phases`) makes the
+//! [`startup`] and [`fixtures`] phases and, of the rest, only the phases that
+//! record names, in this order; a name no phase has fails the run. The
+//! [`fs_persist`] phases follow the others and run only when a selection names
+//! them: they leave files on the disk for the next boot of the image.
 
 use crate::runner::Phase;
 
@@ -177,6 +179,7 @@ pub mod fs_faults;
 pub mod fs_ipc;
 pub mod fs_lent_pages;
 pub mod fs_opens;
+pub mod fs_persist;
 pub mod fs_sessions;
 pub mod fs_std;
 pub mod heap_commit;
@@ -303,6 +306,7 @@ pub fn all() -> Vec<Phase>
     {
         return out;
     };
+    out.extend_from_slice(fs_persist::phases());
     for name in selection.split(',')
     {
         assert!(

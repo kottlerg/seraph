@@ -50,7 +50,7 @@ use crate::qmp;
 use crate::socket_dir::SocketDir;
 use crate::util::{require_tool, step};
 
-use super::pstore::{KernelLine, Serial, launch, open_log, parse_kernel_line};
+use super::pstore::{KernelLine, OnReset, Serial, launch, open_log, parse_kernel_line};
 use super::wedge::{Image, image_spans, move_idle_cpu, parse_boot};
 
 /// The fixture's recipe, as `cargo xtask build` installs it under
@@ -171,6 +171,7 @@ fn boots(
         data_image.as_deref(),
         &qmp_sock,
         GdbMode::Unix(&gdb_sock),
+        OnReset::Restart,
     )?;
     let mut serial = Serial {
         guest,

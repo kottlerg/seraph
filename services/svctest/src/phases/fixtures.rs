@@ -15,10 +15,10 @@
 //! ([`skip`]); a declared fixture's phase runs.
 //!
 //! The phase also requires crashd staged exactly when the run makes every
-//! phase: a run whose recipe selects phases (`SVCTEST_PHASES`, the
-//! `crash-endpoint` set) needs procmgr's crash endpoint free, and every other
-//! run's crashd phases need crashd's svctest recipe (`super::all` applies
-//! the selection).
+//! phase: of the sets that select phases (`SVCTEST_PHASES`), `crash-endpoint`
+//! needs procmgr's crash endpoint free and `fs-persist` drives no crash, and
+//! every other run's crashd phases need crashd's svctest recipe (`super::all`
+//! applies the selection).
 
 use std::sync::OnceLock;
 

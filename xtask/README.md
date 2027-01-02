@@ -50,7 +50,8 @@ xtask/
 │   ├── guest.rs                # A QEMU process a host-driven harness drives, its serial reader,
 │   │                           #   and the report of QEMU's exit under a harness
 │   ├── host_lock.rs            # Host launch rules: the lock, the load check, admission
-│   ├── image_check.rs          # The check every pack makes of the images it wrote (fsck.fat, ESP)
+│   ├── image_check.rs          # The check every pack makes of the images it wrote (fsck.fat, ESP);
+│   │                           #   its volume checks, which the fs-persist case makes too
 │   ├── release_note.rs         # The release note's rule for each binary; the release fixtures
 │   ├── layers.rs               # The layer record: the class of each path, which sets the CI
 │   │                           #   cells a change to it owes (cells)
@@ -99,7 +100,8 @@ xtask/
 │   │       ├── host.rs         # The unit tests (TEST_RELAXED_LINTS)
 │   │       ├── terminal.rs     # One module per case: terminal, wedge, machine_check, cet,
 │   │       │                   #   vmgenid, tpm, kaslr, signing, dma_confinement,
-│   │       │                   #   rollback, enrolment, secureboot, hotplug, zicfiss
+│   │       │                   #   rollback, enrolment, secureboot, hotplug, zicfiss,
+│   │       │                   #   fs_persist
 │   │       ├── debug_port/     # The debug-port case: mod.rs; echo.rs (the transport boot),
 │   │       │                   #   gdb.rs (the GDB stub boot)
 │   │       └── shutdown/       # The shutdown case: mod.rs; reboot.rs, power_button.rs,
@@ -1183,6 +1185,7 @@ options it takes:
 | `secureboot` | x86_64 (5), riscv64 (5) | init | usertest | `--release` |
 | `hotplug` | x86_64 (4), riscv64 (3) | init | host run | none |
 | `storage-roles` | x86_64 (6), riscv64 (6) | init | usertest | none |
+| `fs-persist` | x86_64 (2), riscv64 (2) | init | svctest | none |
 | `blk-stall` | x86_64 (1), riscv64 (1) | init | usertest | none |
 | `launch-stall` | x86_64 (1), riscv64 (1) | init | usertest | none |
 
@@ -1216,7 +1219,7 @@ QEMU writes them, not as a marker that did not appear.
 
 `cargo xtask test --cell T` runs every case the registry assigns to CI tester T's cells (the Cell
 column above), on the architecture and in the registry's order, each whatever another's outcome, and
-fails naming the cases that failed; for a tester with no case, `svctest` today, it says so and
+fails naming the cases that failed; for a tester with no case on the architecture it says so and
 succeeds. A cell takes no case option but `--release`, which it passes on to `signing`, `rollback`
 and `secureboot`. The cell table of [docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage
 tiers lists every cell with the cases it runs.
@@ -1234,8 +1237,8 @@ tree (`git ls-files`, untracked files not ignored included) and the state the ca
 
 | State | Cases that write it |
 |---|---|
-| `sysroot/` | every case, whose boots repack the images from it; `signing`, `rollback`, `enrolment` and `secureboot` also stage substitutes, requests, key files or knobs on its ESP |
-| `disk.img`, `disk-data.img` | every case, through its packs |
+| `sysroot/` | every case but `fs-persist`, which packs from a copy, whose boots repack the images from it; `signing`, `rollback`, `enrolment` and `secureboot` also stage substitutes, requests, key files or knobs on its ESP |
+| `disk.img`, `disk-data.img` | every case but `fs-persist`, through its packs |
 | `symbols/` | none; a case's crash reports are symbolized against it |
 | `target/xtask/signing/` | every case, whose packs sign under the trust store (with `SERAPH_SIGNING_DIR` set, CI's signing keys are outside the checkout and shared read-only) |
 | `target/x86_64-unknown-uefi/`, `target/riscv64imac-seraph-uefi/`, and the host's `target/debug/build/` and `target/release/build/` | `signing`, `rollback` and `secureboot`, which build their bootloaders there, with their build scripts |
@@ -2132,6 +2135,29 @@ cargo xtask test storage-roles [--arch x86_64|riscv64] [--cpus N] [--mem MIB]
 
 See [docs/testing.md](../docs/testing.md#storage-roles-storage-roles-case) § Storage roles for what
 each boot covers.
+
+#### The `fs-persist` case
+
+Check that files svctest writes in one boot are on the disk after it and are what the next boot
+reads, on either arch. `cargo xtask test fs-persist [--arch A]`:
+
+1. Copy `sysroot/` to `target/xtask/fs-persist/sysroot/`, stage svctest there with the `fs-persist`
+   fixture set, which holds no logdisk, no crashd and no profile that starts its session at boot,
+   and the trust request every svctest boot takes, and pack a single image,
+   `target/xtask/fs-persist/disk.img`. The checkout's sysroot and images are not written.
+2. Boot it headless to `[svctest] ALL TESTS PASSED` and on to QEMU's exit at the guest's power-off.
+   The log must hold `fs_persist_write: every file written`.
+3. Copy the image to `after-boot-1.img` beside it, and check the copy: the FAT volumes as [§ The
+   image check](#the-image-check) does (`image_check::check_volumes`), then the files of
+   `svctest_fixtures::persist`, which the two phases take their names and bytes from too.
+4. Boot the image again with the same variable store. The log must hold `fs_persist_verify: every
+   file of the previous boot verified`.
+
+A boot has 4 minutes to reach svctest's terminal marker. Each boot's log must also lack the other's
+line. The serial logs are `target/xtask/test/fs-persist/<arch>/boot-1.log` and `boot-2.log`;
+`target/xtask/fs-persist/` is removed when the case passes and kept when it fails. See
+[docs/testing.md](../docs/testing.md#filesystem-changes-across-a-reboot-fs-persist-case)
+§ Filesystem changes across a reboot for what the case covers.
 
 #### The `blk-stall` case
 

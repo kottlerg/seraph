@@ -1652,6 +1652,10 @@ value_enum! {
         /// the signed storage statement names, and none to a foreign disk or a
         /// copy of the boot disk.
         StorageRoles,
+        /// What a boot writes to the root and data partitions is on the disk
+        /// once it has powered off, the volumes pass the host's checks, and the
+        /// next boot reads it back.
+        FsPersist,
         /// The virtio-blk driver logs a request that stays in flight, and finds
         /// a completion whose interrupt never arrives.
         BlkStall,

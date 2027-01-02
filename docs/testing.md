@@ -154,14 +154,14 @@ images and the layer rules above are unchanged.
   session's view for the creates whose seal procmgr reads from such a tree. The svctest and ubench
   images' sessions are started by sessiond from the services layer's profiles and image policy,
   which their staging puts over the image's, and are led by the `leader` fixture, but for those
-  [services/sessiond/README.md](../services/sessiond/README.md) § Role lists; the ubench staging
-  drops each profile that starts its session at boot, with its image grants. The job-leader fixture
-  app, the fixtures set's hidden entry, leads a session of the services layer's `job-leader`
-  profile, and svctest's phases that start an app child start it through it: the leader binds a
-  socket in its view's `/runtime`, which svctest reaches through the session's view root (sessiond's
-  `HOLD_ROOTS`), makes the procmgr requests svctest sends there as its own, and has the session's
-  view service launch each child it creates (`JOB_BADGE`, `LAUNCH_VIEW`), or a job's first process
-  it launched does so as a member of its job
+  [services/sessiond/README.md](../services/sessiond/README.md) § Role lists; the ubench staging and
+  the `fs-persist` set's drop each profile that starts its session at boot, with its image grants.
+  The job-leader fixture app, the fixtures set's hidden entry, leads a session of the services
+  layer's `job-leader` profile, and svctest's phases that start an app child start it through it:
+  the leader binds a socket in its view's `/runtime`, which svctest reaches through the session's
+  view root (sessiond's `HOLD_ROOTS`), makes the procmgr requests svctest sends there as its own,
+  and has the session's view service launch each child it creates (`JOB_BADGE`, `LAUNCH_VIEW`), or a
+  job's first process it launched does so as a member of its job
   ([services/svctest/README.md](../services/svctest/README.md) § Fixtures). svctest shows a
   program-role `CREATE_PROCESS` relayed through the job leader refused `SIGNATURE_REFUSED`. No
   fixture holds a session creator: sessiond is the kind's one holder, which the image check holds
@@ -592,6 +592,7 @@ recipe with the fixtures of one named set, removes every other fixture's recipe 
 | `burn-in` | `memhog`, `reserve-creator`, `stopsrc` | those the four `crasher` fixtures and `initflood` drive | the burn-in svctest cell |
 | `none` | none | those any fixture drives | a boot of svctest alone |
 | `crash-endpoint` | none | every phase it does not select | the crash-endpoint boot: no crashd, and svctest runs only its startup phases, `svctest_fixtures` and `crash_endpoint` |
+| `fs-persist` | none | every phase it does not select | the two boots of the `fs-persist` case, which alone stages it (`mkdisk --svctest` does not take it): no crashd, no logdisk and no session started at boot, and svctest runs only its startup phases, `svctest_fixtures`, `fs_persist_verify` and `fs_persist_write` ([Filesystem changes across a reboot](#filesystem-changes-across-a-reboot-fs-persist-case)) |
 
 svctest's `svctest_fixtures` phase, right after its startup phases, fails the run unless the image
 stages exactly the fixtures the record declares, naming each recipe that disagrees: a declared
@@ -604,21 +605,24 @@ staged` for one check of the phase.
 
 Every set stages oomd's test recipe, `tests/oomd.svc`, over the default one: the same service with
 `OOMD_COOLDOWN_MS=1000` in place of the default's 5000, the grace (2000 ms) and `OOMD_STOP=yes`
-unchanged. Every set also stages logdisk's test recipe, `tests/logdisk.svc`, over the default one:
-the same service with `LOGDISK_FILE_BYTES=32768` and `LOGDISK_FILES=64` in place of the default's
-1048576 and 4, so svctest's `logdisk` phase sees a rotation within the lines it logs and its restart
-of logdisk leaves the earlier file in place. The ubench staging removes logdisk's recipe, whose
-writes would run beside the measurements, and each profile that starts its session at boot, whose
-view service and leader would too. The `ci`, `burn-in` and `none` sets stage crashd's test
-recipe, `tests/crashd.svc`, over the default one: the same service with `CORE_DUMP=crashme`, so
+unchanged. Every set but `fs-persist` also stages logdisk's test recipe, `tests/logdisk.svc`, over
+the default one: the same service with `LOGDISK_FILE_BYTES=32768` and `LOGDISK_FILES=64` in place of
+the default's 1048576 and 4, so svctest's `logdisk` phase sees a rotation within the lines it logs
+and its restart of logdisk leaves the earlier file in place. The ubench staging removes logdisk's
+recipe, whose writes would run beside the measurements, and each profile that starts its session at
+boot, whose view service and leader would too. The `ci`, `burn-in` and `none` sets stage crashd's
+test recipe, `tests/crashd.svc`, over the default one: the same service with `CORE_DUMP=crashme`, so
 crashd writes a core of each `crashme` death, `CORE_DIR_BYTES=4194304`, a core directory svctest's
 `crash_origin` phase fills past one owner's share, and `CRASHD_OOM_STALL_MS=5000`, which svctest's
-`crashd_oom_hold` phase reads as the least time a fault memmgr has no memory for is held
-before the hold times out, still longer than oomd's grace and cooldown together (3000 ms); svctest's
-`crashd_*` phases check them ([Crash reports](#crash-reports)), and its `crashd.core` seed is the
-authority for the live cores. The `crash-endpoint` set stages no crashd, so procmgr's crash endpoint
-is free for svctest's `crash_endpoint` phase; the set records `SVCTEST_PHASES=crash_endpoint` in
-svctest's recipe, and `svctest_fixtures` fails an image with crashd staged when that record is set,
+`crashd_oom_hold` phase reads as the least time a fault memmgr has no memory for is held before the
+hold times out, still longer than oomd's grace and cooldown together (3000 ms); svctest's `crashd_*`
+phases check them ([Crash reports](#crash-reports)), and its `crashd.core` seed is the authority for
+the live cores. The `crash-endpoint` set stages no crashd, so procmgr's crash endpoint is free for
+svctest's `crash_endpoint` phase; the set records `SVCTEST_PHASES=crash_endpoint` in svctest's
+recipe. The `fs-persist` set, whose phases drive no crash, stages no crashd either and records its
+own two phases; it stages no logdisk, which writes the log to the root partition until the
+power-off, and no profile that starts its session at boot, whose owner's directories vfsd makes on
+the data partition. `svctest_fixtures` fails an image with crashd staged when that record is set,
 and one without crashd when it is not.
 
 The usertest boot stages no crashd test recipe and runs no faulting fixture. Its testers are the 21
@@ -2126,6 +2130,37 @@ the images are repacked in the layout they had, whatever the outcome. See
 [xtask/README.md § The `storage-roles` case](../xtask/README.md#the-storage-roles-case) for the
 command.
 
+### Filesystem changes across a reboot (`fs-persist` case)
+
+A phase that reads back what it wrote in the same boot can be answered from memory. `cargo xtask
+test fs-persist [--arch]` (both arches) boots one disk image twice and requires what the first boot
+wrote to be on the disk, and to be what the second reads. The image is svctest's with the
+`fs-persist` fixture set, so after its startup svctest runs two phases alone, `fs_persist_verify`
+and then `fs_persist_write`. Whether the marker file, the last file written, exists tells the boots
+apart:
+
+1. **Boot 1** finds no marker. `fs_persist_write` makes one directory on the root partition and one
+   on the data partition and, in each, through `std::fs`: creates a file short enough for the inline
+   `FS_WRITE` and one that goes through `FS_WRITE_MEMORY`, creates a file and renames it to a longer
+   name, and creates a file and removes it. It then creates the marker, svctest ends with its pass
+   marker, and the guest powers off.
+2. **On the host**, a copy of the image is checked. `fsck.fat -n` and xtask's FAT reader, as in the
+   check every pack makes of its images, must pass the ESP, the root and the data partition, and
+   each directory must hold exactly the files the boot left there, byte for byte: the renamed file
+   under its new name only, and the removed file gone.
+3. **Boot 2** starts from the image as boot 1 left it, on the same variable store, and finds the
+   marker. `fs_persist_verify` reads every file back, the short ones through `FS_READ` and the
+   others through `FS_READ_MEMORY`, and requires the same bytes and the same directory listings.
+
+Each boot must log the line of its own phase's work and not the other's, so a second boot that lost
+the marker, and would write the files again, fails. A power-off waits for no write in flight, so the
+case leaves none: svctest asks for it once each of its writes has been answered, and the image
+stages neither logdisk nor crashd, which write to the root partition whenever a line or a fault
+comes, nor a profile that starts its session at boot, for whose owner vfsd makes directories on the
+data partition. The case therefore does not show what a write cut short leaves, and the host's cache
+of the image file is never dropped between the boots. See [xtask/README.md § The `fs-persist`
+case](../xtask/README.md#the-fs-persist-case) for the command.
+
 ### Block stall (`blk-stall` case)
 
 The virtio-blk driver logs a request that is still in flight 5 s after its submission, and a request
@@ -2355,9 +2390,8 @@ removes it and repacks with `cargo xtask mkdisk --repack-only` (a normal
 repack re-mirrors `rootfs/`, which would restore it); `mkdisk --svctest` and
 `mkdisk --ubench` remove it by name, beside every recipe that starts a program.
 The terminal is exercised in its own boot (the `terminal` case) and runs in the
-real default boot. The `crash-endpoint` svctest boot stages no crashd, so one
-boot per cell runs the image without the crash service (see Crash reports
-above).
+real default boot. The `crash-endpoint` svctest boot stages no crashd, so it
+runs the image without the crash service (see Crash reports above).
 
 CI matrix cells follow these rules per boot. The `usertest` cell boots `usertest` first (via `run
 --runs`, terminal dropped), then, after `cargo xtask mkdisk` restores the default boot (terminal
@@ -2372,7 +2406,8 @@ case's six boots, the `blk-stall` case's boot, the `launch-stall` case's boot, a
 case's boots, twelve on x86_64 (the reboot, the power button, the failed wake, the seven core deaths
 and the two memmgr wedges) and eleven on riscv64. The `ktest` cell's cases are the `kaslr` case's
 three boots, the `pstore` case's three, the `varstore` case's, five on x86_64 and one on riscv64,
-and on riscv64 the `zicfiss` case's two; the `svctest` cell has none. The terminal, wedge and
+and on riscv64 the `zicfiss` case's two; the `svctest` cell's is the `fs-persist` case's two boots,
+which svctest powers off. The terminal, wedge and
 machine-check boots have *no* shutdown-invoking harness: the `terminal`, `wedge` and `machine-check`
 cases compute the verdict host-side and kill QEMU themselves. The reboot boot's fixture invokes
 `REBOOT`, the host reads the reset over QMP, and QEMU exits on its own. Each core-death boot is
@@ -2482,7 +2517,7 @@ registry runs it on (its `md-test-cells` rule).
 
 | Cell | Tier | Architectures | Launch | Cases | Covers |
 |---|---|---|---|---|---|
-| `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`), with `--suspend`; svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `initflood`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
+| `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`), with `--suspend`; svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `initflood`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | `fs-persist` | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), the console's whole lines ([Console whole lines](#console-whole-lines)), and in the case files written in one boot and read in the next ([Filesystem changes across a reboot](#filesystem-changes-across-a-reboot-fs-persist-case)) |
 | `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `pstore-logd`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `machine-check` (x86_64), `vmgenid` (x86_64), `storage-roles`, `blk-stall`, `launch-stall`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
 | `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob, with `--suspend`; on riscv64 debug with `--idle-wait on`; and on x86_64 debug a second boot of the same image under KVM and a third, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore`, `varstore`, `zicfiss` (riscv64) | the kernel tests, on riscv64 on the kernel's shadow stacks and, in the case, a changed return address and the kernel without them ([Zicfiss shadow stacks](#zicfiss-shadow-stacks-zicfiss-case)), the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)), and on x86_64 debug the kernel on the runner's own CPU ([KVM boot](#kvm-boot-ktest-cell)) |
 | `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, judged at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--srcicountrs)) |

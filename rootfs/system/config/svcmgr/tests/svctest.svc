@@ -76,7 +76,7 @@
 # as every holder, declares itself undebuggable at startup; the
 # crash_endpoint phase registers with it as the crash service, which the
 # `crash-endpoint` set's boot, staging no crashd, leaves free (a boot of any
-# other set stages crashd, and the phase then checks only the refusal); the
+# set without a phase selection stages crashd, and the phase then checks only the refusal); the
 # logd_restart phase kills logd through an attach with it, and the
 # logd_sinks phase stops the serial and framebuffer drivers and kills the
 # framebuffer driver the same way, as the logd_flush phase stops the serial

@@ -123,9 +123,9 @@ pub fn case(case: TestCase) -> Case
 {
     use super::dma_confinement;
     use super::{
-        blk_stall, cet, debug_port, enrolment, hotplug, kaslr, launch_stall, machine_check, pstore,
-        pstore_logd, rollback, secureboot, shutdown, signing, storage_roles, terminal, tpm,
-        varstore, vmgenid, wedge, zicfiss,
+        blk_stall, cet, debug_port, enrolment, fs_persist, hotplug, kaslr, launch_stall,
+        machine_check, pstore, pstore_logd, rollback, secureboot, shutdown, signing, storage_roles,
+        terminal, tpm, varstore, vmgenid, wedge, zicfiss,
     };
     match case
     {
@@ -283,6 +283,16 @@ pub fn case(case: TestCase) -> Case
             options: &[],
             weight: Some(150),
             run: storage_roles::run,
+        },
+        // The boot that writes the files and powers off, then the one that
+        // reads them from the same image.
+        TestCase::FsPersist => Case {
+            arches: &[(Arch::X86_64, 2), (Arch::Riscv64, 2)],
+            bundle: Harness::Init,
+            cell: Cell::Ci(Tester::Svctest),
+            options: &[],
+            weight: None,
+            run: fs_persist::run,
         },
         // One boot: a stalled disk, then a masked interrupt vector.
         TestCase::BlkStall => Case {
@@ -851,7 +861,7 @@ mod tests
         );
         for arch in [Arch::X86_64, Arch::Riscv64]
         {
-            assert_eq!(cell_cases(Tester::Svctest, arch), []);
+            assert_eq!(cell_cases(Tester::Svctest, arch), [FsPersist]);
         }
     }
 

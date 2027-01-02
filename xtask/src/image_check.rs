@@ -105,14 +105,7 @@ pub fn check(
     work: &Path,
 ) -> Result<()>
 {
-    let fsck = require_tool("fsck.fat")?;
-    fs::create_dir_all(work).with_context(|| format!("failed to create {}", work.display()))?;
-    let mut checked = 0usize;
-    for image in std::iter::once(main).chain(data)
-    {
-        checked = checked.saturating_add(check_image(&fsck, image, work)?);
-    }
-    let volumes = Volumes::read(main, data)?;
+    let (volumes, checked) = check_volumes(main, data, work)?;
     check_contents(&volumes, image)
         .with_context(|| format!("the images of {} (a {})", main.display(), image.label()))?;
     check_releases(&volumes)
@@ -147,17 +140,40 @@ pub fn check(
     Ok(())
 }
 
-/// The files of the ESP, the root and the data partition of a pack's images,
-/// read with xtask's FAT reader, by path from each volume's root, and the
+/// The checks of an image's FAT volumes that hold whoever wrote them, a pack or
+/// a guest: each FAT volume of `main`, and of `data` when there is one, copied
+/// under `work` and passed by `fsck.fat -n`, then the ESP, the root and the data
+/// partition walked by xtask's FAT reader, which checks the structure it walks
+/// ([`fat_read::read_volume`]). Returns what those three hold, and how many
+/// volumes `fsck.fat` passed. Every pack's check ([`check`]) and the
+/// `fs-persist` case, between its boots, make them here.
+///
+/// # Errors
+/// Fails when `fsck.fat` is not on `PATH`, an image's GPT does not parse, a
+/// partition cannot be copied or read, or either refuses a volume.
+pub fn check_volumes(main: &Path, data: Option<&Path>, work: &Path) -> Result<(Volumes, usize)>
+{
+    let fsck = require_tool("fsck.fat")?;
+    fs::create_dir_all(work).with_context(|| format!("failed to create {}", work.display()))?;
+    let mut checked = 0usize;
+    for image in std::iter::once(main).chain(data)
+    {
+        checked = checked.saturating_add(check_image(&fsck, image, work)?);
+    }
+    Ok((Volumes::read(main, data)?, checked))
+}
+
+/// The files of the ESP, the root and the data partition of an image, read
+/// with xtask's FAT reader, by path from each volume's root, and the
 /// architecture the root partition's type names.
-struct Volumes
+pub struct Volumes
 {
     arch: Arch,
     esp: BTreeMap<String, Vec<u8>>,
-    root: BTreeMap<String, Vec<u8>>,
+    pub root: BTreeMap<String, Vec<u8>>,
     /// The directories of the root partition, by the same paths.
     root_dirs: BTreeSet<String>,
-    data: BTreeMap<String, Vec<u8>>,
+    pub data: BTreeMap<String, Vec<u8>>,
 }
 
 impl Volumes

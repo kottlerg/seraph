@@ -170,7 +170,11 @@ remounted in a running system ([Boot Media](boot-media.md) § Bootstrap-Only Boo
 of either is system death through vfsd: the death of the root mount's driver, or the loss of its
 disk (devmgr withdraws the disk when its driver dies or the device is removed), ends vfsd, whose
 death svcmgr routes to the graceful shutdown above ([Storage § Failure and Revocation
-Invariants](storage.md#failure-and-revocation-invariants)). The inputs of every filesystem driver
+Invariants](storage.md#failure-and-revocation-invariants)). One driver serves a whole storage unit,
+so with the root on a pool every dataset of that pool ends with the root's driver, while the loss of
+one disk of a redundant root pool is not the loss of the root (design intent; not yet implemented,
+[#2012](https://github.com/kottlerg/seraph/issues/2012); [Storage § Storage Units and
+the Statement](storage.md#storage-units-and-the-statement)). The inputs of every filesystem driver
 that can serve the root therefore follow the four rules of a fatal service
 (§ Filesystem Drivers That Can Serve the Root).
 
@@ -440,7 +444,8 @@ capabilities name, or its recipe states why its loss is critical.
 | crashd | svcmgr | persistent endpoint (procmgr's crash endpoint), held by procmgr, which declines faults while no crash service is registered and hands the endpoint to the restarted crashd when it registers ([crashd Operation § Startup](../services/crashd/docs/operation.md#startup)) |
 | drivers | devmgr | revoke and re-resolve, at the class's next ordinal, within a per-record budget ([devmgr responsibilities](../services/devmgr/docs/responsibilities.md#driver-restart); [restart-budget](../shared/restart-budget/README.md)); a driver's create procmgr refuses with an error a later create can outlive, a start's or a restart's, is retried within a bound of its own, the budget charged nothing ([devmgr responsibilities](../services/devmgr/docs/responsibilities.md#create-retry)); the IOMMU driver restarts beneath its units, not by revoke and re-resolve ([Device Management § IOMMU Driver Restart](device-management.md#iommu-driver-restart)); the driver of the root filesystem's disk never restarts (§ Core Set and System Death) |
 | server sessions | sessiond | either shape, by the profile's `endpoint_restart`: persistent endpoint (`keep`, the default), sessiond holding each endpoint the profile declares across its sessions and handing each session's leader a fresh RECV; or revoke and re-resolve (`revoke`), sessiond revoking the originals at each end of the profile's session, making fresh ones for the next, and each client resolving the endpoint again on the resolver it holds; in both, the originals are revoked when the profile's restart limit is spent ([Session Supervision § Per-session endpoints](session-supervision.md#per-session-endpoints)) |
-| fs drivers | vfsd | revoke and re-resolve, at the same mount path, within a per-mount budget ([vfsd namespace composition § Driver restart](../services/vfsd/docs/namespace-composition.md#driver-restart); [restart-budget](../shared/restart-budget/README.md)); the root filesystem's driver never restarts (§ Core Set and System Death) |
+| block layer (design intent; not yet implemented, [#1957](https://github.com/kottlerg/seraph/issues/1957)) | vfsd | revoke and re-resolve, within a restart budget, from its installed path; it is off the data path, so its death ends no transfer and no mount, the root's included; until the next instance serves, a request that needs a partition fails with an error, and the restart of an fs driver waits for it within a bound ([Storage § Block Layer](storage.md#block-layer)) |
+| fs drivers | vfsd | revoke and re-resolve, at the same mount path, within a budget per storage unit, which is one mount as built; the driver of a unit with several mounts (design intent; not yet implemented, [#2005](https://github.com/kottlerg/seraph/issues/2005)) restarts for all of them at once ([vfsd namespace composition § Driver restart](../services/vfsd/docs/namespace-composition.md#driver-restart); [restart-budget](../shared/restart-budget/README.md)); the root filesystem's driver never restarts (§ Core Set and System Death) |
 
 A launch svcmgr makes, a first launch or a restart, whose create failed because the service's
 binary was not read, the file server having stalled or failed the read, is made again within a bound
@@ -542,6 +547,9 @@ Each item below is specified above or in the document it names, and is not yet i
 - `fatfs` meets the four rules in full, where [Threat Model § Disk
   Images](threat-model.md#disk-images) lists a gap: #2880.
 - A driver other than `fatfs` serves the root: #884 and #2012.
+- vfsd starts and restarts the block layer, and partition tables are parsed in it: #1957.
+- A storage unit holds several partitions and serves several mounts, and restarts as one: #1958,
+  #2005; with the root on one, #2012.
 
 ---
 
@@ -549,7 +557,8 @@ Each item below is specified above or in the document it names, and is not yet i
 
 [Architecture Overview](architecture.md), [Boot Media](boot-media.md),
 [Process Lifecycle](process-lifecycle.md),
-[Session Supervision](session-supervision.md), [Threat Model](threat-model.md),
+[Session Supervision](session-supervision.md), [Storage](storage.md),
+[Threat Model](threat-model.md),
 [services/fs/README.md](../services/fs/README.md),
 [Adding a Filesystem](../services/fs/docs/adding-a-filesystem.md),
 [services/procmgr/README.md](../services/procmgr/README.md),

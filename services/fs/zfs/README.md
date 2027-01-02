@@ -88,7 +88,7 @@ The component is named for the format it reads and writes.
 | [docs/intent-log.md](docs/intent-log.md) | The intent log |
 | [docs/scan.md](docs/scan.md) | Scrub state and error logs |
 | [docs/features.md](docs/features.md) | Feature flags and the feature registry |
-| [docs/storage.md](../../../docs/storage.md) | Storage composition, fs↔block contract, failure invariants |
+| [docs/storage.md](../../../docs/storage.md) | Storage composition, fs-driver and block contracts, failure invariants |
 | [services/fs/docs/fs-driver-protocol.md](../docs/fs-driver-protocol.md) | IPC protocol between vfsd and fs drivers |
 
 ---

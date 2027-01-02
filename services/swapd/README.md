@@ -23,8 +23,8 @@ registers the partition's slots with memmgr, so memmgr owns the slots and swapd 
 never maps a slot's bytes: the block driver moves them by DMA between the partition and swapd's
 buffers, which swapd registers with the driver as block regions at start, and which memmgr writes
 into through the kernel (`SYS_MEMORY_WRITE`) and reads from through its own read-only mapping. The
-bytes are ciphertext under memmgr's per-boot key ([docs/storage.md](../../docs/storage.md) § Data at
-Rest).
+bytes are ciphertext under memmgr's per-boot key ([docs/storage.md](../../docs/storage.md) §
+Encryption Placement).
 
 svcmgr starts swapd from `rootfs/system/config/svcmgr/services/swapd.svc`, which provides its
 endpoint, seeds `vfsd.swap` and `memmgr.swap`, and sets `reserve = yes`: swapd acts to end a

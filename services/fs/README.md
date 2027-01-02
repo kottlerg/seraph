@@ -108,7 +108,7 @@ A new filesystem is a subdirectory of `fs/` holding a binary crate that implemen
 | [docs/namespace-model.md](../../docs/namespace-model.md) | Cap-as-namespace principles |
 | [docs/ipc-design.md](../../docs/ipc-design.md) | IPC semantics, message format |
 | [docs/device-management.md](../../docs/device-management.md) | Block device endpoint origin |
-| [docs/storage.md](../../docs/storage.md) | Storage composition, fs↔block contract, failure invariants |
+| [docs/storage.md](../../docs/storage.md) | Storage composition, fs-driver and block contracts, failure invariants |
 | [docs/supervision.md](../../docs/supervision.md) | Rules for the inputs of a driver that can serve the root |
 | [docs/coding-standards.md](../../docs/coding-standards.md) | Formatting, naming, safety rules |
 | [shared/namespace-protocol/README.md](../../shared/namespace-protocol/README.md) | `NS_*` wire surface and `NamespaceBackend` trait |

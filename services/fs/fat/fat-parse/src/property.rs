@@ -30,8 +30,9 @@ use alloc::vec::Vec;
 
 use crate::dir_walk::{
     ChainFault, ChainWalk, Dir, DirEntryLocation, DirLayout, DirReader, SectorScan,
-    directory_is_empty, entry_at_index, find_entry, find_entry_run, for_each_short_name, next_link,
-    scan_sector_for_entry, scan_sector_free_run, scan_sector_short_names,
+    directory_is_empty, entry_at_index, find_entry, find_entry_run, for_each_short_name,
+    is_deleted_slot, next_link, scan_sector_for_entry, scan_sector_free_run,
+    scan_sector_short_names,
 };
 use crate::fsinfo::{FsInfo, FsInfoError, parse_fsinfo, write_fsinfo};
 use crate::{
@@ -890,6 +891,7 @@ pub(crate) fn short_slot_holds(raw: &[u8; SLOT_BYTES])
 {
     let name = raw.first_chunk::<11>();
     let end = raw[0] == 0x00;
+    assert_eq!(is_deleted_slot(raw), raw[0] == 0xE5);
     let used = !end && raw[0] != 0xE5;
     let mut visited = None;
     let mut visits = 0usize;

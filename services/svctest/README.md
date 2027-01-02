@@ -575,15 +575,17 @@ a longer silence: 60 s for oomd's stops and the boot servers' starts, for logdis
 restart, and for a round of `devmgr_sleep`'s files, 60 s to 120 s for what memmgr, swapd or a
 filesystem driver gives back, evicts or writes, and 90 s for devmgr's restart of a driver, with its
 retries. A wait that is one call to a service, such as that of `timed_rtc_restart` for the restarted
-timed, ends only at the 300 s when the service stays down. In the critical window of `logd_reserve`
-svctest reads no progress: the wait ends on what svcmgr and procmgr do
-([Capabilities](#capabilities), `caps[6]`), and after the 300 s when they do nothing. A phase that
-compares memmgr's totals, which other processes move too, runs several windows, and one ends without
-a match once the runs it gave back have left memmgr's deferred list and the totals still differ. A
-child of svctest that waits for a count has no history to read, and only the count's steps. A wait
-on one step of a child has a bound of its own, and so have a time a phase judges and each wait this
-document gives a time for. A process whose recipe seeds no `logd.query`, or that has not armed it
-(`progress::arm`), would see no step, so such a wait fails there at once and says so.
+timed, ends only at the 300 s when the service stays down. The sessions `sessiond_share` opens
+beside its flood are calls and reads with no bound: a thread of the phase fails it, naming the step,
+when one of their steps takes 300 s. In the critical window of `logd_reserve` svctest reads no
+progress: the wait ends on what svcmgr and procmgr do ([Capabilities](#capabilities), `caps[6]`),
+and after the 300 s when they do nothing. A phase that compares memmgr's totals, which other
+processes move too, runs several windows, and one ends without a match once the runs it gave back
+have left memmgr's deferred list and the totals still differ. A child of svctest that waits for a
+count has no history to read, and only the count's steps. A wait on one step of a child has a bound
+of its own, and so have a time a phase judges and each wait this document gives a time for. A
+process whose recipe seeds no `logd.query`, or that has not armed it (`progress::arm`), would see no
+step, so such a wait fails there at once and says so.
 
 ---
 

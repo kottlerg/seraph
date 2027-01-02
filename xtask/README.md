@@ -89,7 +89,8 @@ xtask/
 │   │   │                       #   interactive boot; run/classified.rs, --runs),
 │   │   │                       #   ktest_timing, bench_check, bench_baseline, path_account,
 │   │   │                       #   symbolize, hash_tree,
-│   │   │                       #   mkdisk, clean, crypto_vectors, fuzz, kani, cells,
+│   │   │                       #   mkdisk, clean, crypto_vectors, fuzz, kani,
+│   │   │                       #   kani_build, cells,
 │   │   │                       #   compare_images, lint_docs, runs_report, pr_check, review,
 │   │   │                       #   release_scope, threat_scope, issue, orch, hook, host,
 │   │   │                       #   trust_request, wake)
@@ -2375,6 +2376,7 @@ verification) with the pinned Kani release.
 cargo xtask kani [--component <CRATE> [--harness <NAME> | --shard <K/N>]] [--list]
 cargo xtask kani --component <CRATE> --shard <K/N> --pass-record <DIR> [--reuse-parts]
 cargo xtask kani --since <COMMIT> [--list]
+cargo xtask kani --build-only [--component <CRATE> | --since <COMMIT>]
 cargo xtask kani --plan [--since <COMMIT>] [--skip-passed] [--github-output <FILE>]
 cargo xtask kani --pin
 ```
@@ -2386,6 +2388,7 @@ cargo xtask kani --pin
 | `--since <COMMIT>` | every crate that holds a harness | Verify the crates the change from the merge base of this commit and `HEAD` to the working tree can affect (below); takes no `--component` |
 | `--shard <K/N>` | every harness | Verify the K-th of N parts of the crate's harnesses (below); needs `--component`, takes no `--harness` |
 | `--list` | `false` | Print the package of each crate the run would verify, one a line, and exit, verifying nothing; needs no Kani |
+| `--build-only` | `false` | Build each crate the run would verify under Kani and list its harnesses, proving none (below); takes `--component` or `--since` only |
 | `--plan` | `false` | Print the jobs CI's matrix runs for the crates the run would verify (below), one `<package> <K/N>` a line, and exit, verifying nothing; needs no Kani; takes `--since` only |
 | `--skip-passed` | `false` | With `--plan`, leave out each job whose pass a run of this repository stored (below), printing the run that proved it; reads GitHub with `gh` |
 | `--pass-record <DIR>` | none | With `--shard`, write the record of each harness that passes, as its outcome becomes final, to `DIR/kani-part-<key>.txt`, and, when every harness of the shard passed or a stored part holds it, the record of the job's pass to `DIR/kani-pass-<key>.txt` (below) |
@@ -2531,6 +2534,15 @@ splits whose time lies past twice its weight or under half of it, by at least `W
 (30 s), or that reached `WEIGHT_THRESHOLD_SECS` (60 s) with no weight, when there is one, and fails
 naming each crate that failed.
 
+With `--build-only`, the command checks the installed release and asks Kani for the list of each
+crate's harnesses, as `--shard` does, which compiles the crate's whole test build under Kani and
+runs no CBMC. It prints the harnesses, goes on past a crate that fails, and fails naming each crate
+that does not build or whose build lists no harness. With `--since` it leaves out of the change the
+files altered in comment and blank lines alone and those under `.github/`, which no build reads
+(`src/commands/kani_build.rs`). It writes no record of a run, since it proves nothing. The
+`kani-build` job of a pull request's `build-test.yml` run makes it
+([docs/testing.md](../docs/testing.md#bounded-verification) § Bounded verification, Proof builds).
+
 CI's `kani` jobs (`.github/workflows/kani.yml`) run the command. Their `plan` job runs `--plan` with
 `--github-output`, and with `--skip-passed` unless a dispatch's `kani-prove-all` input asks for
 every job, and with no `--since`: in `kani-fuzz.yml`, on every push to `master` and each manual
@@ -2574,7 +2586,7 @@ cargo xtask cells [--since <COMMIT> | --since-green <REV> | --since-covered <REV
 | `--since <COMMIT>` | no base | The change from the merge base of this commit and `HEAD` to the working tree |
 | `--since-green <REV>` | no base | The change from the newest commit of `REV`'s first-parent history, 200 commits at most, whose `build-test` run on a push to `master` passed (`gh run list`, the 200 newest runs); every cell, after a `WARNING:` line, when there is none or the runs cannot be read. A push to `master` takes this base, so `master`'s own runs prove every commit, and a cell a red or cancelled run left unproven stays owed |
 | `--since-covered <REV>` | no base | As `--since-green`, but a commit whose run has not finished counts too, unless a newer commit of the history has a red or cancelled run, which took that change in and failed: a pull request takes this base, so it is not charged the change a running `master` run is proving; a red or cancelled run's change stays owed, and a merge on a running tip joins its batch under the merge gate's rule (`gate-base-green`) |
-| `--github-output <FILE>` | none | Append the workflow's outputs to `FILE` (`$GITHUB_OUTPUT`): `validate`, `one-cpu`, `build` and `bench`, each a matrix's `include` list, `one-cpu` holding each architecture when the svctest cells are owed, `build` holding one tree per architecture and profile a `validate` cell is owed in and the release trees when the `bench` cell is owed, those with `bench` true; `validate-owed`, `one-cpu-owed`, `build-owed` and `bench-owed`, whether the list is not empty; `ktest-bench`, whether the `bench` cell's ktest boots are owed; `base`, the base commit the selection measured from, empty when there is none |
+| `--github-output <FILE>` | none | Append the workflow's outputs to `FILE` (`$GITHUB_OUTPUT`): `validate`, `one-cpu`, `build` and `bench`, each a matrix's `include` list, `one-cpu` holding each architecture when the svctest cells are owed, `build` holding one tree per architecture and profile a `validate` cell is owed in and the release trees when the `bench` cell is owed, those with `bench` true; `validate-owed`, `one-cpu-owed`, `build-owed` and `bench-owed`, whether the list is not empty; `ktest-bench`, whether the `bench` cell's ktest boots are owed; `kani-build-owed`, whether a build under Kani is; `base`, the base commit the selection measured from, empty when there is none |
 
 Without a base, every cell is owed. With one, the command places each changed file (`git diff
 --name-only` from the merge base of the base and `HEAD` to the working tree, a rename as both its
@@ -2632,21 +2644,24 @@ which is a bound, all of its crate or of one the crate depends on by path, direc
 another. The harness is owed when any of these differs, so a change to comments or layout owes none,
 nor does a harness moved with nothing of it changed. A harness a macro declares takes its entry in
 the macro's call as its body. A change to the code a harness verifies owes no run: `kani-fuzz.yml`
-proves every crate on each push to `master` (§ `cargo xtask kani`), and no Kani job is selected
-here. The sources are read without the compiler, so a name is not resolved, but matched: it stands
-for each item so named, or renamed to it by an `as`, of the harness's own crate; for each such
-integer constant and `type` of any crate read; for each such member of proof code of any crate, when
-it is read as a method or by a path; and, where the name or its path can lead into another crate,
-for each such item of the proof code there. The list is what this rule finds. It can hold a harness
-the change leaves alone, for another item of the same name, and it is not complete:
-`kani-fuzz.yml`'s run of `master` proves a harness it leaves out, and the merge gate prints that
-run's failure (§ `cargo xtask pr-check`). The rule does not follow what a lower-case name means
-where an item binds that name itself; the fields of a type of the code under proof, whose size a
-`kani::any` can take; an item or a rename a macro defines, save the harnesses it declares; or what a
-macro joins from its arguments, a method given to it by its bare name among them. The command prints
-`==> local proof runs owed:`, then each harness with its package, its path and what the change did
-to it, and the `run:` line of its command. Without a base it lists none, since a run is owed for a
-change.
+proves every crate on each push to `master` (§ `cargo xtask kani`). The sources are read without the
+compiler, so a name is not resolved, but matched: it stands for each item so named, or renamed to it
+by an `as`, of the harness's own crate; for each such integer constant and `type` of any crate read;
+for each such member of proof code of any crate, when it is read as a method or by a path; and,
+where the name or its path can lead into another crate, for each such item of the proof code there.
+The list is what this rule finds. It can hold a harness the change leaves alone, for another item of
+the same name, and it is not complete: `kani-fuzz.yml`'s run of `master` proves a harness it leaves
+out, and the merge gate prints that run's failure (§ `cargo xtask pr-check`). The rule does not
+follow what a lower-case name means where an item binds that name itself; the fields of a type of
+the code under proof, whose size a `kani::any` can take; an item or a rename a macro defines, save
+the harnesses it declares; or what a macro joins from its arguments, a method given to it by its
+bare name among them. The command prints `==> local proof runs owed:`, then each harness with its
+package, its path and what the change did to it, and the `run:` line of its command. Without a base
+it lists none, since a run is owed for a change.
+
+The crates whose build under Kani the change owes (§ `cargo xtask kani`, `--build-only`) are listed
+last, as `==> kani-build job owed:` with each crate and the file that owes it: a job of the pull
+request's own run, and no local run. Without a base every crate that holds a harness is owed.
 
 ---
 
@@ -3286,20 +3301,20 @@ cargo xtask runs-report [--head REV] [--body-file FILE]
 | `--body-file` | | Write the block into this file of the body, in place of the one it holds or at the end of its `## Validation` section, instead of printing it |
 
 **Records.** Each of these commands writes a record of its run: `run --runs`, `test <case>` and
-`test --cell`, `fuzz` (`--list` and `--self-test` aside), `kani` (`--list` aside), `compare-images`,
-and `bench-check --mode host`, which also keeps its whole report. The unit tests and `lint-docs`
-write none, since CI runs both. A record is a JSON file in `seraph-runs/` of the git common
-directory, which every worktree of the checkout shares and which outlives a worktree. It holds the
-command line, the commit the run counts at, the image's own build and pack commands and harnesses,
-the accelerator, the clocksource, whether another QEMU ran beside it, one of the command's own
-included, the outcome, and each thing the command ran (a boot, a case, a target, a harness, a cell,
-a measurement off its baseline) with its outcome, its time and what its kind adds: a target's
-executions, a harness's unwind bound and the run's peak resident memory. The record is written when
-the host admits the command, with the outcome `UNFINISHED`, and again when the command ends, so a
-killed run shows. A command the host refuses leaves none, nor does a CI runner. A run that an
-interrupt ended, or that failed before anything it runs had ended, stays `UNFINISHED`; one that an
-interrupt ended after a run of the set had failed by its log or its timeout, a case or a fuzz target
-had failed, or a harness was refuted, is a failure.
+`test --cell`, `fuzz` (`--list` and `--self-test` aside), `kani` (`--list` and `--build-only`
+aside), `compare-images`, and `bench-check --mode host`, which also keeps its whole report. The unit
+tests and `lint-docs` write none, since CI runs both. A record is a JSON file in `seraph-runs/` of
+the git common directory, which every worktree of the checkout shares and which outlives a worktree.
+It holds the command line, the commit the run counts at, the image's own build and pack commands and
+harnesses, the accelerator, the clocksource, whether another QEMU ran beside it, one of the
+command's own included, the outcome, and each thing the command ran (a boot, a case, a target, a
+harness, a cell, a measurement off its baseline) with its outcome, its time and what its kind adds:
+a target's executions, a harness's unwind bound and the run's peak resident memory. The record is
+written when the host admits the command, with the outcome `UNFINISHED`, and again when the command
+ends, so a killed run shows. A command the host refuses leaves none, nor does a CI runner. A run
+that an interrupt ended, or that failed before anything it runs had ended, stays `UNFINISHED`; one
+that an interrupt ended after a run of the set had failed by its log or its timeout, a case or a
+fuzz target had failed, or a harness was refuted, is a failure.
 
 A command that writes a record first removes each one older than 30 days that no open pull request
 can need: one that counts at no commit, or at a commit `origin/master` holds, or at one no branch
@@ -3998,7 +4013,7 @@ error prints no `tip:` lines. An argument that is not valid UTF-8 is refused wit
 `InvalidUtf8` error wherever it stands, a path value among them, which clap passed on as its
 bytes.
 
-`src/argparse/reference/` holds the evidence: every help screen of the table (115), and 7352 command
+`src/argparse/reference/` holds the evidence: every help screen of the table (115), and 7356 command
 lines with their outcome (the command and the values parsed, or the error's kind and message),
 recorded from clap 4.6 before the parser replaced it. `cargo xtask test` parses each command line
 and prints each screen through the table, and fails on any difference. A change to the table that

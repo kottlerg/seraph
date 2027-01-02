@@ -3659,7 +3659,7 @@ and it closes with every harness's verdict and verification time, then the ten s
 **Where the proofs run.** In CI's `kani` jobs (`.github/workflows/kani.yml`), which `kani-fuzz.yml`
 calls on every push to `master` and each manual dispatch
 ([build-system.md](build-system.md#continuous-integration) § Continuous Integration). No pull
-request's run and no push run of `build-test.yml` holds a proof job: the proofs gate no merge, a
+request's run and no push run of `build-test.yml` proves a harness: the proofs gate no merge, a
 newer push to `master` waits for the run in progress and cancels none that started, and a failure is
 a defect of `master`, recorded and fixed before the release
 ([conventions.md](conventions.md#ci-gating) § CI Gating). A `plan` job selects the jobs (`cargo
@@ -3683,6 +3683,18 @@ locally each harness it adds or changes, and each whose property its change chan
 cells` lists them (`==> local proof runs owed`; Local sizing, below). A release needs a passing run
 of `master`'s newest tip ([conventions.md](conventions.md#release-production) § Release Production,
 step 2).
+
+**Proof builds.** A pull request's run builds under Kani, in the `kani-build` job of
+`build-test.yml`, each crate that holds a harness and that its change can affect, and lists its
+harnesses, proving none (`cargo xtask kani --build-only --since <commit>`;
+[conventions.md](conventions.md#ci-gating) § CI Gating). The crates are those `--since` selects
+(above), save that a file changed in comments and blank lines alone and a workflow select none;
+`cargo xtask cells` lists them (`==> kani-build job owed`), and a change that selects none gets no
+job. The build fails when the crate's test build does not compile under Kani, when Kani's compiler
+stops with an internal error, and when it lists no harness. It finds no failing proof, and no
+harness that fails only once CBMC runs. By the steps of `kani-fuzz.yml` run 53194643974, the job
+takes about 1.5 minutes for the kernel, 4.5 for a change to `shared/ipc` and 5.5 for every crate, of
+which checking out, compiling xtask and installing Kani take about 70 s.
 
 **Shards.** A crate whose harnesses' verification times sum to more than about 10 minutes on CI's
 runner is proved in several jobs, its shards: the fewest that keep each shard's sum under 450 s by

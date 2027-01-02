@@ -1399,6 +1399,12 @@ args! {
         #[arg(long, conflicts_with = "harness")]
         pub list: bool,
 
+        /// Build each crate under Kani in its test configuration and list its
+        /// harnesses, proving none. With --since, a file changed in comments
+        /// alone and a workflow select no crate.
+        #[arg(long, conflicts_with_all = ["list", "harness", "shard", "plan", "pin"])]
+        pub build_only: bool,
+
         /// Verify this harness only, by its path in the crate
         /// (`cpu_mask::proofs::<name>`), as Kani's `--harness` filter takes it.
         #[arg(long, value_name = "NAME", requires = "component")]

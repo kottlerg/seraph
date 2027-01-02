@@ -757,9 +757,15 @@ the pull request merged into the batch while that run went on, the cell is prove
 fix the batch rule admits. When no such commit is found, or the runs cannot
 be read, every cell is owed.
 
-`host-tests` runs on every change. No pull request's run and no push run of `master` holds a Kani or
-a fuzz job: the bounded proofs and the fuzz tier run in `kani-fuzz.yml`, on every push to `master`
-and on a manual dispatch, and gate no merge, so the length of a proof or a fuzz run holds no merge.
+`host-tests` runs on every change. A pull request's run also builds under Kani each crate that holds
+a proof harness and that its change, comments and workflows aside, can affect (the `kani-build` job
+of `build-test.yml`), which lists the crate's harnesses and proves none; a change that can affect no
+such crate gets no Kani job. So a change that breaks a proof crate's build is found before it
+merges.
+
+No pull request's run and no push run of `build-test.yml` proves a harness or holds a fuzz job: the
+bounded proofs and the fuzz tier run in `kani-fuzz.yml`, on every push to `master` and on a manual
+dispatch, and gate no merge, so the length of a proof or a fuzz run holds no merge.
 One run of a push runs at a time and none that started is cancelled, so each ends with a verdict:
 the run of a newer push waits for it, and a still newer push replaces the waiting run, which ends as
 cancelled, without a verdict. The run that starts next is thus of the newest tip, and proves and

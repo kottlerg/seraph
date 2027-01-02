@@ -238,6 +238,7 @@ pub const FILE_ROWS: &[(&str, Class, &str)] = &[
     ("xtask/src/commands/host.rs", Class::Host, HOST_TOOL),
     ("xtask/src/commands/issue.rs", Class::Host, HOST_TOOL),
     ("xtask/src/commands/kani.rs", Class::Host, HOST_TOOL),
+    ("xtask/src/commands/kani_build.rs", Class::Host, HOST_TOOL),
     ("xtask/src/commands/lint_docs/", Class::Host, HOST_TOOL),
     ("xtask/src/commands/orch.rs", Class::Host, HOST_TOOL),
     ("xtask/src/commands/path_account.rs", Class::Host, HOST_TOOL),
@@ -1331,6 +1332,14 @@ mod tests
         "xtask/src/commands/mod.rs",
     ];
 
+    /// The host-only modules the `cells` command uses, each a file and the
+    /// module: it reads them for the local runs and the build under Kani a
+    /// change owes, never for the cells it owes, and no cell runs it.
+    const REPORTED: &[(&str, &str)] = &[
+        ("xtask/src/commands/cells.rs", "kani_build"),
+        ("xtask/src/commands/cells.rs", "pr_check"),
+    ];
+
     /// The module a Host row of `xtask/src/` names: the file's stem or the
     /// directory's name.
     fn module_of(row: &str) -> Option<&str>
@@ -1341,8 +1350,8 @@ mod tests
     }
 
     /// Whether `text` names `module` of xtask's crate root or of its commands:
-    /// a `crate::`, `crate::commands::` or `super::` path to it, or a name in
-    /// the braces of a `use crate::` or `use super::` group.
+    /// a `crate::`, `crate::commands::` or `super::` path to it or through
+    /// it, or a name in the braces of a `use crate::` or `use super::` group.
     fn names_module(text: &str, module: &str) -> bool
     {
         let word = |s: &str| {
@@ -1354,7 +1363,8 @@ mod tests
             format!("crate::commands::{module}::"),
             format!("super::{module}::"),
         ];
-        paths.iter().any(|p| text.contains(p.as_str()))
+        let itself = |p: &String| text.contains(&format!("{};", p.trim_end_matches("::")));
+        paths.iter().any(|p| text.contains(p.as_str()) || itself(p))
             || text
                 .split("use ")
                 .skip(1)
@@ -1387,7 +1397,7 @@ mod tests
             let text = std::fs::read_to_string(root.join(file)).unwrap();
             for module in &host
             {
-                if names_module(&text, module)
+                if names_module(&text, module) && !REPORTED.contains(&(file.as_str(), module))
                 {
                     uses.push(format!("{file} uses {module}"));
                 }

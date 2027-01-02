@@ -19,6 +19,7 @@ pub mod hook;
 pub mod host;
 pub mod issue;
 pub mod kani;
+pub mod kani_build;
 pub mod ktest_timing;
 pub mod lint_docs;
 pub mod mkdisk;

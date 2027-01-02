@@ -32,28 +32,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use svctest_fixtures::Set;
 use svctest_fixtures::persist::{DIRS, Dir, Partition, VERIFIED, WRITTEN, held};
 
-use crate::arch::Arch;
 use crate::commands::test::cases::CaseArgs;
 use crate::context::Context;
 use crate::disk::{DataPlacement, DiskLayout};
 use crate::error::{Context as _, Result, bail, ensure};
-use crate::guest::Guest;
 use crate::image_check;
-use crate::qemu::{
-    Firmware, GdbMode, InterruptRemapping, Iommu, QemuDisplay, QemuLaunchSpec, build_qemu_argv,
-    validate_sysroot_for_launch,
-};
+use crate::qemu::{Firmware, GdbMode, validate_sysroot_for_launch};
+use crate::socket_dir::SocketDir;
 use crate::svctest_stage;
 use crate::util::{require_tool, step};
 
 use super::lanes::copy_tree;
-use super::pstore::open_log;
+use super::pstore::{OnReset, launch, open_log};
 
 /// svctest's terminal markers (docs/testing.md § Reporting marker).
 const PASS_MARKER: &str = "[svctest] ALL TESTS PASSED";
@@ -177,7 +172,19 @@ fn boot(
 ) -> Result<Vec<String>>
 {
     let mut log = open_log(logs, name)?;
-    let mut guest = launch(own, args, &firmware.code, vars)?;
+    // Removed on every return, after the guest declared below is reaped.
+    let sockets = SocketDir::create()?;
+    let mut guest = launch(
+        &require_tool(args.arch.qemu_binary())?,
+        own,
+        args,
+        firmware,
+        vars,
+        None,
+        &sockets.socket("fs-persist.qmp")?,
+        GdbMode::Off,
+        OnReset::Exit,
+    )?;
     let start = Instant::now();
     let mut lines = Vec::new();
     loop
@@ -207,51 +214,6 @@ fn boot(
         .with_context(|| format!("{name}: no power-off within {EXIT_TIMEOUT:?} of the marker"))?;
     ensure!(status.success(), "{name}: QEMU ended with {status}");
     Ok(lines)
-}
-
-/// Launch QEMU on the image of `own`, with the variable store `vars`.
-fn launch(own: &Context, args: &CaseArgs, firmware_code: &Path, vars: &Path) -> Result<Guest>
-{
-    let qemu_binary = require_tool(args.arch.qemu_binary())?;
-    let disk_path = own.disk_image();
-    let spec = QemuLaunchSpec {
-        arch: args.arch,
-        disk_path: &disk_path,
-        disk_block_size: crate::disk::logical_block_size(&disk_path)?,
-        second_disk: None,
-        firmware_code_path: firmware_code,
-        firmware_vars_path: vars,
-        smm: false,
-        cpus: args.cpus,
-        threads_per_core: 1,
-        numa_nodes: 1,
-        mem_mib: args.mem,
-        display: QemuDisplay::Headless,
-        gdb: GdbMode::Off,
-        qmp_socket: None,
-        qmp_wait: false,
-        vmgenid_guid: (args.arch == Arch::X86_64).then_some("auto"),
-        incoming: None,
-        riscv_mmu: args.riscv_mmu,
-        riscv_zkr: crate::qemu::RiscvZkr::On,
-        riscv_zicfiss: crate::qemu::RiscvZicfiss::On,
-        idle_wait: crate::qemu::IdleWait::Off,
-        x86_paging: args.x86_paging,
-        x86_shadow_stack: crate::qemu::X86ShadowStack::Off,
-        iommu: Iommu::Attached,
-        interrupt_remapping: InterruptRemapping::for_sysroot(own),
-        debug_port: None,
-        test_devices: false,
-        hotplug_port: None,
-    };
-    let child = Command::new(&qemu_binary)
-        .args(build_qemu_argv(&spec)?)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("spawning {}", qemu_binary.display()))?;
-    Guest::from_child(child)
 }
 
 /// Fail unless svctest passed the boot of `lines` and logged `owed`, and not

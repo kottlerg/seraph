@@ -262,13 +262,23 @@ impl Serial
     }
 }
 
+/// What a reset of the guest does to the QEMU [`launch`] starts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OnReset
+{
+    /// The guest restarts in the same QEMU.
+    Restart,
+    /// QEMU exits (`-no-reboot`).
+    Exit,
+}
+
 /// Launch QEMU on the current images, `vars` its variable store, with a QMP socket,
-/// the gdbstub as `gdb` says, and without `-no-reboot`, so a reset restarts the
-/// guest.
+/// the gdbstub as `gdb` says, and a reset of the guest handled as `on_reset`
+/// says.
 #[expect(
     clippy::too_many_arguments,
-    reason = "each is one input of the launch the two pstore cases share; a struct would only \
-              rename them"
+    reason = "each is one input of the launch the two pstore cases and fs-persist share; a \
+              struct would only rename them"
 )]
 pub(super) fn launch(
     qemu_binary: &Path,
@@ -279,6 +289,7 @@ pub(super) fn launch(
     data_image: Option<&Path>,
     sock: &Path,
     gdb: GdbMode<'_>,
+    on_reset: OnReset,
 ) -> Result<Guest>
 {
     let disk_path = ctx.disk_image();
@@ -315,7 +326,7 @@ pub(super) fn launch(
     // Under -no-reboot QEMU turns a reset into a shutdown.
     let qemu_args: Vec<String> = build_qemu_argv(&spec)?
         .into_iter()
-        .filter(|a| a != "-no-reboot")
+        .filter(|a| on_reset == OnReset::Exit || a != "-no-reboot")
         .collect();
 
     let child = Command::new(qemu_binary)
@@ -359,6 +370,7 @@ fn reset_boots(
         data_image,
         &sock,
         GdbMode::Off,
+        OnReset::Restart,
     )?;
     let mut serial = Serial {
         guest,
@@ -424,6 +436,7 @@ fn knob_boot(
         data_image,
         &sock,
         GdbMode::Off,
+        OnReset::Restart,
     )?;
     let mut serial = Serial {
         guest,

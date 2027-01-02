@@ -342,13 +342,12 @@ fn assert_logged(entries: &[&Logged], text: &str, phase: &str)
 /// first four items) once sessiond has logged its last line ([`LOAD_DONE`]),
 /// and nothing orders that read before the lines of the boot profiles
 /// ([`BOOT_PROFILE_LINES`]), so sessiond's start and those lines together
-/// must stay below the bound. Once every boot profile is started or refused,
-/// the phase counts those lines, and fails when sessiond logged another number
-/// of them than the one the bound is checked with. The phase fails on every boot, with the count
-/// and the bound, when they reach it, and when the read shows sessiond's slot
-/// at the bound, where logd may have dropped its oldest line; a line missing from a
+/// must stay below the bound. The phase fails on every boot, with the count and
+/// the bound, when they reach it, and when the read shows sessiond's slot at the
+/// bound, where logd may have dropped its oldest line; a line missing from a
 /// slot below the bound was never logged. The boot sessions it reads from a
-/// later read.
+/// later read, in which it also counts the lines of the boot profiles: it fails
+/// when sessiond logged another number of them than [`BOOT_PROFILE_LINES`].
 fn profiles_phase(caps: &Caps)
 {
     let phase = "sessiond_profiles";

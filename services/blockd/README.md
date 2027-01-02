@@ -112,6 +112,11 @@ Interface](../procmgr/docs/ipc-interface.md) § Label 26: `DECLARE_NO_CORE`), si
 restarted driver of a mount below `/`, wait for its grant: the crash service reports its death and
 writes no core of it.
 
+blockd is a node of the system reserve, whichever image vfsd starts it from: swapd, which ends a
+pressure episode, takes its partition through blockd at each start, so neither blockd nor its
+restart may wait for memory an episode holds ([memmgr Memory
+Pool](../memmgr/docs/memory-pool.md#distribution-policy) § Distribution policy, **System reserve**).
+
 blockd parses partition tables, whose bytes a disk's maker chooses, and trusts no block server. vfsd
 trusts no answer of blockd: it bounds each wait, decodes each record strictly and ends an instance
 that breaks the protocol ([docs/threat-model.md](../../docs/threat-model.md) § Disk Images).

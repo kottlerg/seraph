@@ -1030,7 +1030,8 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
 - No process the boot depends on for good decodes a partition table: blockd does, and vfsd starts
   another when it dies, within a budget ([storage.md](storage.md) § Block Layer). A disk whose table
   took blockd over reaches the blocks of every disk, since blockd holds each one's whole-disk
-  capability, and no other state of vfsd's. vfsd checks each of its records with the decoders of
+  capability, the pages of the system reserve, since blockd is a node of it, and no state of
+  vfsd's. vfsd checks each of its records with the decoders of
   `shared/ipc/src/blockd_labels.rs` (`DiskRecord::from_words`, `PartitionRecord::from_words`) and
   holds at most `MAX_DISKS` of them (`services/vfsd/disks`), bounds each call, and ends an instance
   that answers otherwise.

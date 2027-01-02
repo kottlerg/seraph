@@ -16,10 +16,13 @@
 //! then on a `MOUNT` is refused the same way, and both filesystems serve on. No
 //! blockd runs after the phase, so a phase that mounts, or has swapd take its
 //! partition again, comes before it.
+//!
+//! Each blockd the phase kills, the boot module's first and then those started from
+//! the installed file, must be a node of the system reserve (`ATTACH_FLAG_RESERVE`).
 
 use std::time::{Duration, Instant};
 
-use ipc::vfsd_errors;
+use ipc::{procmgr_labels, vfsd_errors};
 
 use crate::bootstrap::Caps;
 use crate::phases::crash::{badge_named, find_listed};
@@ -171,10 +174,18 @@ fn await_restart(after: Option<u64>, kills: u32) -> Option<u64>
         })
 }
 
-/// Kill the blockd `process` and wait until it is not listed.
+/// Kill the blockd `process`, which must be a node of the system reserve whichever
+/// image vfsd started it from, since swapd's start waits for one
+/// (services/memmgr/docs/memory-pool.md § Distribution policy), and wait until it is
+/// not listed.
 fn kill(authority: u64, process: u64)
 {
-    super::logd_restart::kill(authority, process, "vfsd_block_layer_death: blockd");
+    let flags = super::logd_restart::kill(authority, process, "vfsd_block_layer_death: blockd");
+    assert_ne!(
+        flags & procmgr_labels::ATTACH_FLAG_RESERVE,
+        0,
+        "{PHASE}: blockd's budget node is outside the system reserve"
+    );
     Progress::start()
         .until(LOOK_INTERVAL, |_| {
             find_listed(authority, |badge, _| badge == process)

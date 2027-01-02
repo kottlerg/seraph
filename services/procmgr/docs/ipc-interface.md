@@ -705,7 +705,9 @@ logd's, swapd's, pwrmgr's and acpid's in the default image, and starts every oth
 the reserve ([services/svcmgr/docs/service-definitions.md](../../svcmgr/docs/service-definitions.md)
 § `reserve`). devmgr, a reserve node, sets it for each driver of the `block` device class and for
 the IOMMU driver, the storage path swapd calls
-([docs/driver-binding.md](../../../docs/driver-binding.md) § Driver Declarations).
+([docs/driver-binding.md](../../../docs/driver-binding.md) § Driver Declarations). vfsd, a reserve
+node too, sets it for the root mount's filesystem driver and for blockd
+([memory-pool.md](../../memmgr/docs/memory-pool.md) § Distribution policy, System reserve).
 
 The label's bit 33 (`CREATE_NODE_HANDLE`) asks for a node handle to the child's budget node, the
 reply's last cap. procmgr registers the child with memmgr's `REGISTER_NODE_HANDLE` and passes on

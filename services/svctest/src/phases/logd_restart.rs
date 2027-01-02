@@ -859,15 +859,16 @@ pub fn reentry_main(role: &str)
 /// Kill the process `process` through an attach, which must report it on the
 /// core path: its main thread takes a fault no handler resolves (see the
 /// module documentation). `what` names the phase and the process in
-/// a failure.
-pub(crate) fn kill(authority: u64, process: u64, what: &str)
+/// a failure. Returns what the attach reported (`ATTACH_WORD_FLAGS`).
+pub(crate) fn kill(authority: u64, process: u64, what: &str) -> u64
 {
-    let (threads, _) = attach(authority, process, what);
+    let (threads, flags) = attach(authority, process, what);
     fault_main(&Suspender::new(what), &threads, what);
     for cap in threads
     {
         let _ = syscall::cap_delete(cap);
     }
+    flags
 }
 
 /// Attach to the process `process`, which must report it on the core path:

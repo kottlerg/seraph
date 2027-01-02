@@ -20,6 +20,8 @@
 use std::os::seraph::process::ArgvEnvCap;
 
 use ipc::{IpcMessage, procmgr_labels};
+use namespace_protocol::NsError;
+use ns_client::WalkedFile;
 
 use crate::deadline::{Deadline, FALLTHROUGH_TIMEOUT_MS};
 use crate::worker_pool::{BootstrapCaps, BootstrapOrder, CreateFromFileOrder, WorkerPool};
@@ -89,9 +91,10 @@ pub struct Child<'a>
 #[derive(Clone, Copy)]
 pub enum Membership
 {
-    /// A reserve node, created with `CREATE_RESERVE`: the root mount's driver.
+    /// A reserve node, created with `CREATE_RESERVE`: the root mount's driver, and the
+    /// block layer.
     Reserve,
-    /// Outside the reserve: every other mount's driver, and the block layer.
+    /// Outside the reserve: every other mount's driver.
     Outside,
 }
 
@@ -394,6 +397,45 @@ fn child_argv_env(child: &Child<'_>) -> Option<ArgvEnvCap>
     }
 }
 
+/// Walk to `program`'s installed file from vfsd's own root, on the calling thread
+/// and within one request's bound.
+fn walk_to(rt: &VfsdRuntime, program: Program) -> Result<WalkedFile, NsError>
+{
+    // LOOKUP on each directory the walk passes, READ on the file.
+    let rights = u64::from(namespace_protocol::rights::LOOKUP | namespace_protocol::rights::READ);
+    Deadline::start(&rt.hold).walk(|| {
+        // SAFETY: the calling thread's registered IPC buffer.
+        unsafe {
+            ns_client::walk_to_file(
+                rt.system_root_cap,
+                program.path.trim_start_matches('/').as_bytes(),
+                rights,
+                FALLTHROUGH_TIMEOUT_MS,
+                std::os::seraph::current_ipc_buf(),
+            )
+        }
+    })
+}
+
+/// Walk to `program`'s installed file once, before anything starts it from there. The
+/// root filesystem's driver keeps the node of each entry its service endpoint reached
+/// while the entry exists, so the walk of a later start takes no new page of it, which
+/// memmgr refuses it while memory is critical
+/// (`services/memmgr/docs/memory-pool.md` § Distribution policy, System reserve). A
+/// failure is logged.
+pub fn warm(rt: &VfsdRuntime, program: Program)
+{
+    match walk_to(rt, program)
+    {
+        Ok(walked) => crate::log_cap_delete("walked file cap", walked.file_cap),
+        Err(e) =>
+        {
+            let Program { name, path } = program;
+            std::os::seraph::log!(warn: "{name}: {path} not reached, err={e:?}");
+        }
+    }
+}
+
 /// Post-boot spawn path: resolve the program's installed file via vfsd's held
 /// namespace cap, then hand the resulting file cap plus size hint to an active
 /// worker that issues `CREATE_FROM_FILE` and `START_PROCESS` from
@@ -413,21 +455,7 @@ fn spawn_via_vfs(
 ) -> Option<u64>
 {
     let Program { name, path } = child.program;
-    // LOOKUP on each directory the walk passes, READ on the file.
-    let rights = u64::from(namespace_protocol::rights::LOOKUP | namespace_protocol::rights::READ);
-    let walked = Deadline::start(&rt.hold).walk(|| {
-        // SAFETY: the calling thread's registered IPC buffer.
-        unsafe {
-            ns_client::walk_to_file(
-                rt.system_root_cap,
-                path.trim_start_matches('/').as_bytes(),
-                rights,
-                FALLTHROUGH_TIMEOUT_MS,
-                std::os::seraph::current_ipc_buf(),
-            )
-        }
-    });
-    let walked = match walked
+    let walked = match walk_to(rt, child.program)
     {
         Ok(walked) => walked,
         Err(e) =>

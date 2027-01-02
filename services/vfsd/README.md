@@ -186,7 +186,8 @@ vfsd/
   instance comes from a boot module, since the root is mounted through it, and each later one from
   `/system/services/blockd`. Once the root is mounted, a thread of vfsd's (`vfsd-blockd`) waits for
   blockd's death and starts the next, `RESTART_BURST` times in a window (shared/restart-budget);
-  the next one has read the disks before vfsd asks it anything. What was mounted serves on
+  the next one has read the disks before vfsd asks it anything. Every instance is a node of the
+  system reserve (`CREATE_RESERVE`), since swapd's start waits for one. What was mounted serves on
   throughout. While no blockd serves, a `MOUNT` and a `GET_SWAP_PARTITION` are refused
   `NO_BLOCK_LAYER`; an fs driver's restart and an auto-mount, which nobody would ask for again, wait
   up to 60 s (`RESTART_WAIT`) for one. vfsd takes no answer of blockd's on trust: each call has a

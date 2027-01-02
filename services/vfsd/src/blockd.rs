@@ -419,7 +419,10 @@ fn launch(
         &Child {
             program: BLOCKD,
             argv: b"blockd\0",
-            membership: Membership::Outside,
+            // swapd, which ends a pressure episode, has vfsd ask blockd for its
+            // partition at each start (services/memmgr/docs/memory-pool.md
+            // § Distribution policy, System reserve).
+            membership: Membership::Reserve,
             death_queue: death_queue.0,
         },
         BootstrapCaps::new([receive.into_inner(), block_class.into_inner()]),
@@ -434,9 +437,12 @@ fn launch(
 
 /// Start the thread that waits for blockd's death and starts another
 /// ([`restarts`]), once the root filesystem is mounted, which a restart reads
-/// blockd's file from. A death before it stays in the death queue until then.
+/// blockd's file from. A death before it stays in the death queue until then. The
+/// file is walked to first ([`child::warm`]), so a restart takes no memory outside
+/// the system reserve.
 pub fn supervise(rt: &'static VfsdRuntime)
 {
+    child::warm(rt, BLOCKD);
     let started = std::thread::Builder::new()
         .name("vfsd-blockd".into())
         .spawn(move || restarts(rt));

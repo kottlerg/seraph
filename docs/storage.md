@@ -395,6 +395,9 @@ them, and grants partitions. [services/blockd/README.md](../services/blockd/READ
 - **vfsd supervises it.** blockd runs before svcmgr does, since svcmgr is read from the root
   filesystem, and a restart needs what vfsd holds: the class SEND and the path to the program.
   vfsd's table of disks, the grants and the mounts outlive each blockd.
+- **In the system reserve.** swapd, which ends a memory-pressure episode, takes its partition
+  through blockd at each start, so vfsd creates blockd with `CREATE_RESERVE`, and its restart waits
+  for no memory the episode holds.
 
 ---
 

@@ -181,21 +181,22 @@ its clients make it store on a sub-node outside the reserve ([memmgr Memory
 Pool](../services/memmgr/docs/memory-pool.md) § Distribution policy, **System reserve**). A
 restart's walk to its binary takes no new memory of that driver, since the first start walked the
 same path on the driver's service endpoint, which keeps a node while its entry exists, so a reserve
-service's restart depends on no memory outside the reserve. It still depends on two things of that
-driver. The first is free capability slots: while memory is critical the driver refuses a request on
-a session's endpoint that would leave fewer than reading one binary takes, so no session spends
-them, but the other system services, whose opens come in on the same service endpoint, can, within
-that endpoint's share ([Resource Limits](limits.md) § fs-fat). A read refused so is a binary not
-read, which the launch retry makes again (§ Restart Authority). The second is the page cache, whose
-every page other clients can hold, which makes the read slower and refuses it only when the driver
-holds no page it can reuse. It waits first for procmgr to have reclaimed the last instance, which
-the same retry outlasts ([Restart
-Protocol](../services/svcmgr/docs/restart-protocol.md#decision-tree)). A first launch has no such
-walk behind it: while memory is critical, the driver refuses the walk of a path no live endpoint has
-reached by a walk, create or rename, when it takes a new page (`walk error=out-of-memory`), and
-neither the launch retry nor the memory wait takes a first launch so refused, so a reserve service
-svcmgr first launches then is given up, logged `launch failed: <name>` ([Restart Protocol § Decision
-tree](../services/svcmgr/docs/restart-protocol.md#decision-tree)).
+service's restart depends on no memory outside the reserve. blockd, which swapd's start takes the
+swap partition through, is a reserve node for the same reason, and vfsd walks to its file once the
+root is mounted. A restart still depends on two things of the root mount's driver. The first is free
+capability slots: while memory is critical the driver refuses a request on a session's endpoint that
+would leave fewer than reading one binary takes, so no session spends them, but the other system
+services, whose opens come in on the same service endpoint, can, within that endpoint's share
+([Resource Limits](limits.md) § fs-fat). A read refused so is a binary not read, which the launch
+retry makes again (§ Restart Authority). The second is the page cache, whose every page other
+clients can hold, which makes the read slower and refuses it only when the driver holds no page it
+can reuse. It waits first for procmgr to have reclaimed the last instance, which the same retry
+outlasts ([Restart Protocol](../services/svcmgr/docs/restart-protocol.md#decision-tree)). A first
+launch has no such walk behind it: while memory is critical, the driver refuses the walk of a path
+no live endpoint has reached by a walk, create or rename, when it takes a new page (`walk
+error=out-of-memory`), and neither the launch retry nor the memory wait takes a first launch so
+refused, so a reserve service svcmgr first launches then is given up, logged `launch failed: <name>`
+([Restart Protocol § Decision tree](../services/svcmgr/docs/restart-protocol.md#decision-tree)).
 
 The path from a core or critical death to power-off MUST NOT depend on the service that died.
 `cargo xtask test shutdown` kills memmgr, procmgr (a request worker, and its reaper thread),

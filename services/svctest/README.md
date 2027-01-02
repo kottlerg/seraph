@@ -1562,6 +1562,8 @@ it.
 
 The `vfsd_block_layer_death` phase (`phases/block_layer.rs`, right after `sessiond_shutdown`) shows
 what the death of blockd costs ([docs/storage.md](../../docs/storage.md#block-layer) § Block Layer).
+Each blockd it kills, the boot module's and those vfsd started from the installed file, must report
+`ATTACH_FLAG_RESERVE`.
 It unmounts `/data/owners`, stops vfsd's threads that create a process and kills blockd, which must
 have declared itself on the core path: a `MOUNT` must be refused `NO_BLOCK_LAYER` within 5 s, and
 the root filesystem must serve: a file reads, and one the phase writes reads back. With those

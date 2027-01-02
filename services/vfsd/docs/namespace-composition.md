@@ -904,7 +904,8 @@ reply contract, including `NO_MOUNT` when the root self-mount failed,
 is specified in [`vfs-ipc-interface.md`](vfs-ipc-interface.md).
 
 vfsd starts blockd before any of this, and a thread that restarts it after the root is mounted
-([`docs/storage.md`](../../../docs/storage.md#block-layer) § Block Layer).
+([`docs/storage.md`](../../../docs/storage.md#block-layer) § Block Layer). Every blockd is created
+with `CREATE_RESERVE`, since swapd's start waits for one.
 
 vfsd is also the owner of fs-process lifecycle: `MOUNT` spawns the
 fatfs driver via `worker_pool` (or, on the very first mount, from the

@@ -1301,10 +1301,10 @@ fn handle_session_endpoint(
     reply.set_status(code);
 }
 
-/// Serve `added` under `key`: fund the capability slots it holds, leaving those
-/// a service's restart needs; take it a slot ([`Endpoints::add`]), never one
+/// Serve `added` under `key`: take it a slot ([`Endpoints::add`]), never one
 /// whose last endpoint's node holds are still to be dropped, and one whose tag
-/// still counts sessions or slots only when every other is taken; make
+/// still counts sessions or slots only when every other is taken; fund the
+/// capability slots it holds, leaving those a service's restart needs; make
 /// its slot's wait set and receive thread when the set has none yet, and
 /// join its receive side to the set, the slot its badge; only then is the
 /// slot open, for the set's thread to find. Returns the status to answer;
@@ -1333,15 +1333,6 @@ fn add_session_endpoint(
     {
         return refuse(ipc::fs_errors::INVALID_ARGUMENT);
     }
-    // The endpoint holds both caps for its life, and its set's wait set and
-    // thread theirs for the driver's. No request of the session has to come for
-    // vfsd to add it, so they are funded here.
-    if !sh
-        .cache
-        .fund_run_time_headroom(startup_info().self_cspace, SESSION_REQUEST_SLOTS)
-    {
-        return refuse(ipc::fs_errors::TOO_MANY_OPEN);
-    }
     let tally = sh
         .opens
         .lock()
@@ -1358,6 +1349,18 @@ fn add_session_endpoint(
         Err((_, EndpointRefusal::Exists)) => return refuse(ipc::fs_errors::EXISTS),
         Err((_, EndpointRefusal::Full)) => return refuse(ipc::fs_errors::TOO_MANY_OPEN),
     };
+    // The endpoint holds both caps for its life, and its set's wait set and
+    // thread theirs for the driver's. No request of the session has to come for
+    // vfsd to add it, so they are funded here; after the key is read, since a
+    // second sending of an add already carried out is answered `EXISTS`
+    // whatever slots are free.
+    if !sh
+        .cache
+        .fund_run_time_headroom(startup_info().self_cspace, SESSION_REQUEST_SLOTS)
+    {
+        let _ = endpoints.abandon(joining);
+        return refuse(ipc::fs_errors::TOO_MANY_OPEN);
+    }
     let slot = joining.slot();
     let Some(set) = endpoint_set(sets, set_of(slot), endpoints, sh)
     else

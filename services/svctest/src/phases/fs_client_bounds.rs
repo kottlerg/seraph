@@ -18,9 +18,8 @@
 //! svctest makes through std on the service endpoint. Once the first session
 //! ends, every page charged to its node comes back.
 //!
-//! The bounds grow with the machine's RAM. Past [`SESSIONS_MAX`] sessions for
-//! one client the phase does nothing but log that, since reaching them would
-//! take more of the boot than they are worth there.
+//! The bounds grow with the machine's RAM, and the phase reaches them whatever
+//! that is.
 
 use std::io::Read;
 use std::time::Instant;
@@ -47,10 +46,6 @@ pub fn phases() -> &'static [Phase]
         run: client_bounds_phase,
     }]
 }
-
-/// The most filesystem sessions the phase takes for one client: what one holds
-/// on a machine of 2 GiB.
-const SESSIONS_MAX: u64 = 4096;
 
 /// The fewest pages of RAM the driver's limits are made from
 /// (`fs_session::share::limit_ram`).
@@ -245,13 +240,6 @@ fn client_bounds_phase(caps: &Caps)
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let ram = ram_pages().max(RAM_FLOOR);
     let (sessions_most, slots_most) = (ram / PAGES_PER_SESSION, ram / PAGES_PER_SLOT);
-    if sessions_most > SESSIONS_MAX
-    {
-        std::os::seraph::log!(
-            "{PHASE}: skipped, one client may hold {sessions_most} sessions on this machine"
-        );
-        return;
-    }
     // Each session hands two caps over, and each slot of the driver's at most
     // one more.
     fund_copies(

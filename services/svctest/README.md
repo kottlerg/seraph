@@ -847,65 +847,65 @@ is refused the same on an open that holds fewer than an open may, and requires a
 served and a page given back to make room for one. With that client at both bounds it requires a
 second session's filesystem session, open and lent-page read, and an open and a read through std on
 the service endpoint, to succeed, and every page charged to the first's node to come back once it
-ends. On a machine of more than 2 GiB, where one client may hold over 4096 sessions, it only logs
-that. The `logd_dead_senders` phase sends a line on each of up to 256 process badges no process has,
-through a session's endpoint, and requires logd to evict one of their slots by a resync. The
-`logd_sessions` phase opens a session through `logd.sessions.test` and requires logd to show the
-lines of a process and a service of the session under its origin, `QUERY_ORIGIN` to read its class,
-owner and profile, ended once the session ends, and the endpoint's table to refuse its labels
-outside their badge's kind. It then ends a session in sessiond's order while a thread sends lines on
-the SEND of one of the session's processes: once logd has answered seventeen lines, one past its
-hold window, or refused one `WINDOW_FULL`, which the thread sends again after its retry hint, it
-revokes every SEND derived from the session's parent SEND, then sends `END_SESSION`; past 24
-answered lines, fewer than logd keeps of one sender, the thread waits for the revoke before its next
-line. The sending thread's last call must fail within the unserved bound, every line logd answered
-must be in the history of the process's badge, and a SEND derived from the session's endpoint after
-the end must go unanswered: the endpoint is drained and dead. The `logd_session_receive_revoked`
-phase revokes the receive side logd holds for one of two sessions while a call is queued on its
-endpoint, and requires logd to end that session, serve the other, and serve one opened after. The
-`logd_readers` phase ([`logd_readers.rs`](src/phases/logd_readers.rs)) opens three sessions whose
-read scopes are their own owner's, their own and the system's, and another session's owner's, and
-requires each session's reader to list only the slots and lines its scope shows, `QUERY_ORIGIN` and
-`QUERY_SLOT_IDENTITY` of what it hides to answer `QUERY_STALE`, a reader's subscriber to be
-signalled for a line its scope shows and not for one it hides, a session's third subscription to be
-refused `QUERY_FULL`, and its reader to die with the session's parent SEND. The
-`crash_report_badges` phase ([`crash_reports.rs`](src/phases/crash_reports.rs)) opens two sessions
-of different owners through `logd.sessions.test` and, on the first one's endpoint, derives a
-process's SEND and its crash report's (`ipc::log_labels::crash_report_badge`). It requires the crash
-report's name registration refused `NAME_REFUSED`, its `CRASH_ORIGIN` to read the session's class
-and owner and the process's to be refused by the endpoint's table, and the first session's reader to
-list the two slots apart, the crash report's flagged and named `crash-report` and the process's,
-whose line is shaped as a crash report's, not flagged; the second session's reader lists neither.
-Through `caps[37]` it then asks procmgr's `CRASH_REPORTER` for svctest itself, a system process that
-declared itself undebuggable, whose crash report's `CRASH_ORIGIN` must read the system's origin and
-whose slot is flagged and of no session, and for the leader of an operator session it opens through
-`caps[15]`, whose crash report's `CRASH_ORIGIN` must read the class and owner `QUERY_ORIGIN` reads
-of its slot's session, with the operator profile, and whose slot must be evicted by the leader's
-death once the session ends. For a child it kills (`crashme live`), the crash report's line must be
-taken while the child lives and, once the death has evicted the slot, be refused
-`CRASH_REPORT_ENDED`, reported not taken by `std::os::seraph::log::emit_line_on`, and be in no
-history. `CRASH_REPORTER` on svctest's own procmgr SEND must be refused by procmgr's request gate,
-and for a badge no process carries `INVALID_BADGE`. The `crash_origin` phase
-([`crash_origin.rs`](src/phases/crash_origin.rs)), with crashd's test recipe staged, requires a line
-it sends on its log `SEND` past a call deadline (`std::os::seraph::log::emit_line_on`, crashd's
-call) to be reported not taken and absent from the history, then opens an operator session through
-`caps[15]` and requires: a fault of its job (`crashme vm`) to leave one new slot flagged and named
-`crash-report`, keyed by the crash-report badge over the job's identity, under the session's origin
-(operator profile, class `interactive`), whose history read through `caps[6]` holds the block from
-`CRASH-BEGIN` to `CRASH-END`, and one new core whose name carries the session's owner; a complete
-block its job writes on its own log cap (`crashme forge`) to sit only in unflagged slots; faults of
-svctest's own `crashme vm` children, processes of the system, until a system core is evicted, then
-faults of its jobs, under the recipe's `CORE_DIR_BYTES`, to leave after each dump the listing before
-it less what `core_file::store::evict` chooses, until a system core and then a core of the session's
-owner have been evicted, the system keeping a core throughout; and crashme in its `oom-hold` mode,
-created by a job-leader session's host and ended by `INTERRUPT` with the destroy default, to leave
-no new core and no new flagged slot. The svcmgr stray-cap phase sends svcmgr, through `caps[20]`,
-eight calls of each of four cases, every call carrying `MSG_CAP_SLOTS_MAX` caps, each refused
-`REQUEST_REFUSED` for its own reason: an unknown label, `HANDOVER_COMPLETE` and `PUBLISH_ENDPOINT`
-for their missing right, and `QUERY_ENDPOINT` for its cap count. The caps are SENDs on an endpoint
-of svctest's. The phase requires each call's reply, with no cap, each cap to leave svctest's
-`CSpace`, and svctest's own cap to be the endpoint's only reference afterwards, so svcmgr kept none.
-`caps[6]` is a `SEND|GRANT` on the master log endpoint badged `LOG_QUERY_AUTHORITY` ([logd IPC
+ends. The bounds grow with the guest's RAM, and the phase reaches them at any size. The
+`logd_dead_senders` phase sends a line on each of up to 256 process badges no process has, through a
+session's endpoint, and requires logd to evict one of their slots by a resync. The `logd_sessions`
+phase opens a session through `logd.sessions.test` and requires logd to show the lines of a process
+and a service of the session under its origin, `QUERY_ORIGIN` to read its class, owner and profile,
+ended once the session ends, and the endpoint's table to refuse its labels outside their badge's
+kind. It then ends a session in sessiond's order while a thread sends lines on the SEND of one of
+the session's processes: once logd has answered seventeen lines, one past its hold window, or
+refused one `WINDOW_FULL`, which the thread sends again after its retry hint, it revokes every SEND
+derived from the session's parent SEND, then sends `END_SESSION`; past 24 answered lines, fewer than
+logd keeps of one sender, the thread waits for the revoke before its next line. The sending thread's
+last call must fail within the unserved bound, every line logd answered must be in the history of
+the process's badge, and a SEND derived from the session's endpoint after the end must go
+unanswered: the endpoint is drained and dead. The `logd_session_receive_revoked` phase revokes the
+receive side logd holds for one of two sessions while a call is queued on its endpoint, and requires
+logd to end that session, serve the other, and serve one opened after. The `logd_readers` phase
+([`logd_readers.rs`](src/phases/logd_readers.rs)) opens three sessions whose read scopes are their
+own owner's, their own and the system's, and another session's owner's, and requires each session's
+reader to list only the slots and lines its scope shows, `QUERY_ORIGIN` and `QUERY_SLOT_IDENTITY` of
+what it hides to answer `QUERY_STALE`, a reader's subscriber to be signalled for a line its scope
+shows and not for one it hides, a session's third subscription to be refused `QUERY_FULL`, and its
+reader to die with the session's parent SEND. The `crash_report_badges` phase
+([`crash_reports.rs`](src/phases/crash_reports.rs)) opens two sessions of different owners through
+`logd.sessions.test` and, on the first one's endpoint, derives a process's SEND and its crash
+report's (`ipc::log_labels::crash_report_badge`). It requires the crash report's name registration
+refused `NAME_REFUSED`, its `CRASH_ORIGIN` to read the session's class and owner and the process's
+to be refused by the endpoint's table, and the first session's reader to list the two slots apart,
+the crash report's flagged and named `crash-report` and the process's, whose line is shaped as a
+crash report's, not flagged; the second session's reader lists neither. Through `caps[37]` it then
+asks procmgr's `CRASH_REPORTER` for svctest itself, a system process that declared itself
+undebuggable, whose crash report's `CRASH_ORIGIN` must read the system's origin and whose slot is
+flagged and of no session, and for the leader of an operator session it opens through `caps[15]`,
+whose crash report's `CRASH_ORIGIN` must read the class and owner `QUERY_ORIGIN` reads of its slot's
+session, with the operator profile, and whose slot must be evicted by the leader's death once the
+session ends. For a child it kills (`crashme live`), the crash report's line must be taken while the
+child lives and, once the death has evicted the slot, be refused `CRASH_REPORT_ENDED`, reported not
+taken by `std::os::seraph::log::emit_line_on`, and be in no history. `CRASH_REPORTER` on svctest's
+own procmgr SEND must be refused by procmgr's request gate, and for a badge no process carries
+`INVALID_BADGE`. The `crash_origin` phase ([`crash_origin.rs`](src/phases/crash_origin.rs)), with
+crashd's test recipe staged, requires a line it sends on its log `SEND` past a call deadline
+(`std::os::seraph::log::emit_line_on`, crashd's call) to be reported not taken and absent from the
+history, then opens an operator session through `caps[15]` and requires: a fault of its job
+(`crashme vm`) to leave one new slot flagged and named `crash-report`, keyed by the crash-report
+badge over the job's identity, under the session's origin (operator profile, class `interactive`),
+whose history read through `caps[6]` holds the block from `CRASH-BEGIN` to `CRASH-END`, and one new
+core whose name carries the session's owner; a complete block its job writes on its own log cap
+(`crashme forge`) to sit only in unflagged slots; faults of svctest's own `crashme vm` children,
+processes of the system, until a system core is evicted, then faults of its jobs, under the recipe's
+`CORE_DIR_BYTES`, to leave after each dump the listing before it less what `core_file::store::evict`
+chooses, until a system core and then a core of the session's owner have been evicted, the system
+keeping a core throughout; and crashme in its `oom-hold` mode, created by a job-leader session's
+host and ended by `INTERRUPT` with the destroy default, to leave no new core and no new flagged
+slot. The svcmgr stray-cap phase sends svcmgr, through `caps[20]`, eight calls of each of four
+cases, every call carrying `MSG_CAP_SLOTS_MAX` caps, each refused `REQUEST_REFUSED` for its own
+reason: an unknown label, `HANDOVER_COMPLETE` and `PUBLISH_ENDPOINT` for their missing right, and
+`QUERY_ENDPOINT` for its cap count. The caps are SENDs on an endpoint of svctest's. The phase
+requires each call's reply, with no cap, each cap to leave svctest's `CSpace`, and svctest's own cap
+to be the endpoint's only reference afterwards, so svcmgr kept none. `caps[6]` is a `SEND|GRANT` on
+the master log endpoint badged `LOG_QUERY_AUTHORITY` ([logd IPC
 interface](../logd/docs/ipc-interface.md) § Queries); the `logd_death_forward` phase reads the
 retired slots and history of its two dead children, which register one name, through it, requires
 their instance numbers to be 1 and 2, and requires logd's request gate to refuse a query on

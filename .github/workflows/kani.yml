@@ -109,12 +109,12 @@ jobs:
     # fuzz job of kani-fuzz.yml takes one, and a build-test run up to 17 (12
     # validate cells, 2 one-CPU cells, 2 bench cells and host-tests), or 18
     # while a kani-build of many crates outlasts the builds the cells wait
-    # for. In that overlap, about 40 s by measured runs, one gating job can
-    # wait for a runner; a bound of one would avoid it and double the time of
-    # a full proof run. Nothing waits on a full proof run. docs/testing.md §
-    # Bounded verification (Measured time) gives the jobs of a run that proves
-    # every one and its time at this bound; a push run proves only the jobs
-    # whose keys its change moved.
+    # for. That overlap, none in most of 24 recent runs and at most about 2.5
+    # minutes, can leave one gating job waiting for a runner; a bound of one
+    # would avoid it and double the time of a full proof run. Nothing waits on
+    # a full proof run. docs/testing.md § Bounded verification (Measured time)
+    # gives the jobs of a run that proves every one and its time at this
+    # bound; a push run proves only the jobs whose keys its change moved.
     needs: plan
     if: needs.plan.outputs.owed == 'true'
     name: prove (${{ matrix.package }} ${{ matrix.shard }})

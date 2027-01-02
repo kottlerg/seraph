@@ -1328,11 +1328,13 @@ profiles, for the three lines of `other-hidden`'s refused start, and for `requir
 before that of `dependent`, which requires it though its file is read after. logd retains a sender's
 newest entries only, `logd_slot_table::PER_SLOT_HISTORY_MIN` (82) at the floor of its per-slot
 bound, the bound of the 512 MiB CI cells ([logd](../logd/README.md)), and nothing orders the first
-read before the boot profiles' lines, one for each started and three for `other-hidden`. The phase
-therefore reads the history oldest first, and fails on every boot, with the count and the bound,
-when sessiond's start and its boot profiles' lines together reach that count, and when the read
-holds that many of sessiond's entries, where logd may have dropped the oldest of its start. A line
-missing from fewer entries was never logged.
+read before the boot profiles' lines, six for each started, of which five are the steps of its
+session's making, and six for `other-hidden`, of which three are. The phase therefore reads the
+history oldest first, and fails on every boot, with the count and the bound, when sessiond's start
+and its boot profiles' lines together reach that count, and when the read holds that many of
+sessiond's entries, where logd may have dropped the oldest of its start. It fails too when sessiond
+logged another number of those lines than it counts. A line missing from fewer entries was never
+logged.
 
 The `sessiond_operator` phase (`phases/sessiond.rs`, right after the svcmgr phases) fails when
 `caps[15]` or `caps[33]` is not set. sessiond's request gate must refuse, as `GateCheck`

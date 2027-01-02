@@ -20,6 +20,7 @@ use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 
 use crate::acpid::{Address, Bridge, Bridges, Osc, address};
+use crate::config_guard::extended_capabilities;
 use crate::pci::{
     CAP_ID_PCI_EXPRESS, COMMAND, COMMAND_BUS_MASTER, COMMAND_INTERRUPT_DISABLE, COMMAND_MEMORY,
     STATUS, find_capability,
@@ -110,6 +111,16 @@ pub const SLOT_WAIT_MS: u64 = 1000;
 /// The wait after the link comes up before a configuration request goes
 /// below the port (§ 6.6.1), in milliseconds.
 pub const LINK_SETTLE_MS: u64 = 100;
+/// The wait after a slot's power controller is turned off before its power
+/// indicator is turned off or its power on again (§ 6.7.1.8), in
+/// milliseconds.
+pub const POWER_OFF_MS: u64 = 1000;
+
+/// Extended capability ID of Device Serial Number (§ 7.9.3); the offsets of
+/// the number's two dwords in it.
+const EXT_ID_SERIAL_NUMBER: u16 = 0x03;
+const SERIAL_LOW: u16 = 0x04;
+const SERIAL_HIGH: u16 = 0x08;
 
 /// A type-1 header's Memory Base and Memory Limit, its Prefetchable Memory
 /// Base and Limit, and the prefetchable window's upper 32 bits.
@@ -881,6 +892,10 @@ pub enum SlotState
     /// slot is powered off until its attention button is pressed or a card
     /// is inserted again.
     Off,
+    /// Off as the machine slept, so a card present may be another one than
+    /// the one removed: the first poll powers it up to be read
+    /// ([`Action::Check`]).
+    Slept,
     /// Taken over with a function behind the slot that no longer reads as its
     /// live record ([`Behind::Replaced`]): the first poll posts the removal
     /// of the recorded card, a card present then asked for, so it is added
@@ -918,11 +933,19 @@ pub enum Action
     /// Post the slot's removal job. The slot is powered off once the job
     /// completes ([`completed`]).
     Remove,
+    /// A card is present in a slot that was off as the machine slept: power
+    /// the slot on, its power indicator blinking, wait for its link, and post
+    /// its check job, which tells another card from the removed one
+    /// ([`LastCard::another`]) and completes as a removal does: the slot is
+    /// powered off, and another card then powered up. The slot is off when
+    /// the link does not come up.
+    Check,
 }
 
 /// The poller's decision for a slot in `state` whose Slot Status reads
 /// `status`, with the state it holds the slot in after any action but
-/// [`Action::PowerUp`]. `link_down` is whether the slot reports its link
+/// [`Action::PowerUp`], or [`Action::Check`] when the link does not come up.
+/// `link_down` is whether the slot reports its link
 /// (Data Link Layer Link Active Reporting) and the link went down since the
 /// last poll: Data Link Layer State Changed is latched and Link Active reads
 /// clear. A status of all ones, from a port that does not answer, changes
@@ -985,8 +1008,15 @@ pub const fn next(state: SlotState, status: u16, link_down: bool) -> (SlotState,
         // A card inserted or swapped, or the attention button pressed, asks
         // for a card present to be powered up: one in a failed slot is tried
         // again.
-        SlotState::Off | SlotState::Failed if asks(status) => (state, Action::PowerUp),
-        SlotState::Failed | SlotState::Off if !present => (SlotState::Empty, Action::None),
+        SlotState::Off | SlotState::Slept | SlotState::Failed if asks(status) =>
+        {
+            (state, Action::PowerUp)
+        }
+        SlotState::Off | SlotState::Slept | SlotState::Failed if !present =>
+        {
+            (SlotState::Empty, Action::None)
+        }
+        SlotState::Slept => (SlotState::Removing { asked: false }, Action::Check),
         SlotState::Empty | SlotState::Occupied | SlotState::Failed | SlotState::Off =>
         {
             (state, Action::None)
@@ -1051,6 +1081,7 @@ pub const fn completed(state: SlotState, status: u16) -> SlotState
         | SlotState::Failed
         | SlotState::Pressed { .. }
         | SlotState::Off
+        | SlotState::Slept
         | SlotState::Replaced => state,
     }
 }
@@ -1141,8 +1172,10 @@ pub const fn initial(behind: Behind) -> SlotState
 /// function no longer reads as recorded or the wake did not take one back, so
 /// the card is removed and, when one is present, powered up anew. A slot whose
 /// removal runs already is asked for another card when the one it holds is not
-/// the one being removed. A card that left, or that arrived in
-/// an empty slot, is seen on the next poll without a latch.
+/// the one being removed. With nothing recorded behind it, a slot that is off
+/// has the card present checked ([`Action::Check`]), and a failed one is tried
+/// again, since either card may be another one. A card that left, or that
+/// arrived in an empty slot, is seen on the next poll without a latch.
 #[must_use]
 pub const fn after_sleep(current: SlotState, behind: Behind) -> SlotState
 {
@@ -1153,6 +1186,8 @@ pub const fn after_sleep(current: SlotState, behind: Behind) -> SlotState
             SlotState::Replaced
         }
         (SlotState::Removing { .. }, Behind::Replaced) => SlotState::Removing { asked: true },
+        (SlotState::Off, Behind::Nothing) => SlotState::Slept,
+        (SlotState::Failed, Behind::Nothing) => SlotState::Empty,
         _ => current,
     }
 }
@@ -1165,27 +1200,180 @@ pub const fn after_sleep(current: SlotState, behind: Behind) -> SlotState
 #[must_use]
 pub fn same_function(cfg: &impl ConfigSpace, record: &PciDevice) -> bool
 {
-    let (b, d, f) = (record.bus, record.dev, record.func);
-    let revision_class = cfg.read32(b, d, f, PCI_REVISION_CLASS);
-    let [revision, ..] = revision_class.to_le_bytes();
-    // Header layout: the header type without its multi-function bit.
-    let layout = cfg.read8(b, d, f, 0x0E) & 0x7F;
-    let subsystem = if layout == 0
+    Identity::read(cfg, (record.bus, record.dev, record.func)) == Identity::of(record)
+}
+
+/// What a function's configuration header says it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Identity
+{
+    vendor: u16,
+    device: u16,
+    revision: u8,
+    class_code: u32,
+    /// Subsystem vendor and ID of a type-0 header; 0 for every other.
+    subsystem: (u16, u16),
+}
+
+impl Identity
+{
+    fn read(cfg: &impl ConfigSpace, (bus, dev, func): (u8, u8, u8)) -> Self
     {
-        (
-            cfg.read16(b, d, f, PCI_SUBSYSTEM),
-            cfg.read16(b, d, f, PCI_SUBSYSTEM + 2),
-        )
+        let revision_class = cfg.read32(bus, dev, func, PCI_REVISION_CLASS);
+        let [revision, ..] = revision_class.to_le_bytes();
+        // Header layout: the header type without its multi-function bit.
+        let layout = cfg.read8(bus, dev, func, 0x0E) & 0x7F;
+        let subsystem = if layout == 0
+        {
+            (
+                cfg.read16(bus, dev, func, PCI_SUBSYSTEM),
+                cfg.read16(bus, dev, func, PCI_SUBSYSTEM + 2),
+            )
+        }
+        else
+        {
+            (0, 0)
+        };
+        Self {
+            vendor: cfg.read16(bus, dev, func, 0x00),
+            device: cfg.read16(bus, dev, func, 0x02),
+            revision,
+            class_code: revision_class >> 8,
+            subsystem,
+        }
     }
-    else
+
+    const fn of(record: &PciDevice) -> Self
     {
-        (0, 0)
-    };
-    cfg.read16(b, d, f, 0x00) == record.vendor_id
-        && cfg.read16(b, d, f, 0x02) == record.device_id
-        && revision == record.revision
-        && revision_class >> 8 == record.class_code
-        && subsystem == (record.subsystem_vendor, record.subsystem_id)
+        Self {
+            vendor: record.vendor_id,
+            device: record.device_id,
+            revision: record.revision,
+            class_code: record.class_code,
+            subsystem: (record.subsystem_vendor, record.subsystem_id),
+        }
+    }
+}
+
+/// A card as its function 0, which every card has, identifies it: its
+/// configuration header's identity and its Device Serial Number, where it has
+/// one. Two cards of one identity with no serial number are not told apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Card
+{
+    identity: Identity,
+    /// The low and the high dword.
+    serial: Option<(u32, u32)>,
+}
+
+impl Card
+{
+    /// The card on `bus`, a slot's secondary bus, in `cfg`; `None` when no
+    /// function 0 answers there.
+    #[must_use]
+    pub fn read(cfg: &impl ConfigSpace, bus: u8) -> Option<Self>
+    {
+        if cfg.read16(bus, 0, 0, 0x00) == u16::MAX
+        {
+            return None;
+        }
+        let read32 = |at| cfg.read32(bus, 0, 0, at);
+        let serial = extended_capabilities(&read32)
+            .find(|&(_, id)| id == EXT_ID_SERIAL_NUMBER)
+            .map(|(at, _)| {
+                (
+                    read32(at.saturating_add(SERIAL_LOW)),
+                    read32(at.saturating_add(SERIAL_HIGH)),
+                )
+            });
+        Some(Self {
+            identity: Identity::read(cfg, (bus, 0, 0)),
+            serial,
+        })
+    }
+}
+
+/// The last card devmgr took from a managed slot, kept past its records, so
+/// that after a system sleep, which clears the slot's latches, a card present
+/// is told from it. A card that could not be read is `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastCard
+{
+    /// No add or removal job of the slot has run, and no record lay behind it
+    /// when it was managed.
+    Unseen,
+    /// The card was there when the slot was managed, or its add job ran,
+    /// whether or not that recorded a function.
+    Added(Option<Card>),
+    /// The card's removal job ran.
+    Removed(Option<Card>),
+}
+
+impl LastCard
+{
+    /// The last card as the slot's removal job starts, before the slot loses
+    /// its power: one that was not read yet, its add job refused, is read now.
+    #[must_use]
+    pub fn removing(self, now: impl FnOnce() -> Option<Card>) -> Self
+    {
+        match self
+        {
+            Self::Unseen | Self::Added(None) => Self::Added(now()),
+            Self::Added(Some(_)) | Self::Removed(_) => self,
+        }
+    }
+
+    /// The last card once the slot's removal job has run.
+    #[must_use]
+    pub const fn removed(self) -> Self
+    {
+        match self
+        {
+            Self::Unseen => Self::Removed(None),
+            Self::Added(card) | Self::Removed(card) => Self::Removed(card),
+        }
+    }
+
+    /// Whether `now`, the card that answers behind the slot, is another one.
+    /// With no card answering there is none. Any card is another one than one
+    /// not read, but for one removed: what the slot's removal was asked for
+    /// stays off.
+    #[must_use]
+    pub fn another(self, now: Option<Card>) -> bool
+    {
+        match self
+        {
+            Self::Removed(None) => false,
+            Self::Unseen => now.is_some(),
+            Self::Added(last) | Self::Removed(last) => now.is_some() && now != last,
+        }
+    }
+
+    /// What lies behind the slot after a system sleep, `behind` being what the
+    /// live records make of it: a card whose removal job has not run is
+    /// replaced when `now` reads another one, which its serial number can tell
+    /// where the records, which hold none, do not. One not read is told from
+    /// another by the records alone, while there are any. One whose removal job
+    /// ran may be powered off, so it is not read here: the poller has it
+    /// checked ([`after_sleep`]).
+    #[must_use]
+    pub fn after_sleep(self, behind: Behind, now: impl FnOnce() -> Option<Card>) -> Behind
+    {
+        let compared = match self
+        {
+            Self::Added(Some(_)) => behind != Behind::Replaced,
+            Self::Added(None) => behind == Behind::Nothing,
+            Self::Unseen | Self::Removed(_) => false,
+        };
+        if compared && self.another(now())
+        {
+            Behind::Replaced
+        }
+        else
+        {
+            behind
+        }
+    }
 }
 
 /// The Slot Control value `control` with the slot's power on where the slot
@@ -1202,21 +1390,9 @@ pub const fn power_on(control: u16, capabilities: u32) -> u16
 }
 
 /// The Slot Control value `control` with the slot's power off where the slot
-/// has a power controller, and its power indicator off where it has one.
-#[must_use]
-pub const fn power_off(control: u16, capabilities: u32) -> u16
-{
-    indicator(
-        power_controller_off(control, capabilities),
-        capabilities,
-        SLOTCTL_POWER_INDICATOR_OFF,
-    )
-}
-
-/// The Slot Control value `control` with the slot's power off where the slot
-/// has a power controller, its power indicator as it was: the first of the
-/// removal's two writes, the indicator turned off by the second
-/// ([`indicator_off`]).
+/// has a power controller, its power indicator as it was: the first of two
+/// writes, the indicator turned off by the second ([`indicator_off`]) once the
+/// slot's power is gone ([`POWER_OFF_MS`]).
 #[must_use]
 pub const fn power_controller_off(control: u16, capabilities: u32) -> u16
 {
@@ -1553,7 +1729,7 @@ mod tests
     /// One function: its header dwords, and the writable bits of each BAR.
     struct Function
     {
-        regs: [u32; 64],
+        regs: [u32; 1024],
         bar_masks: [u32; MAX_BARS],
     }
 
@@ -1569,7 +1745,7 @@ mod tests
     {
         fn add(&self, bdf: (u8, u8, u8), dwords: &[u32])
         {
-            let mut regs = [0u32; 64];
+            let mut regs = [0u32; 1024];
             regs[..dwords.len()].copy_from_slice(dwords);
             self.funcs.borrow_mut().insert(
                 bdf,
@@ -1590,7 +1766,7 @@ mod tests
             self.funcs
                 .borrow()
                 .get(&(bus, dev, func))
-                .map_or(u32::MAX, |f| f.regs[usize::from(reg / 4) % 64])
+                .map_or(u32::MAX, |f| f.regs[usize::from(reg / 4)])
         }
 
         fn write(&self, bus: u8, dev: u8, func: u8, reg: u16, value: u32, mask: u32)
@@ -1601,7 +1777,7 @@ mod tests
             {
                 return;
             };
-            let at = usize::from(reg / 4) % 64;
+            let at = usize::from(reg / 4);
             let shift = u32::from(reg % 4) * 8;
             let (value, mask) = (value << shift, mask << shift);
             let writable = if (0x10..0x28).contains(&reg)
@@ -2547,6 +2723,93 @@ mod tests
         assert_eq!(of(&[(false, Bound)]), Behind::Replaced);
     }
 
+    // Defect caught: a card swapped for one of the same model taken for the
+    // removed one though its serial number differs, or a card that does not
+    // answer taken for another.
+    #[test]
+    fn a_card_is_another_one_by_its_identity_or_its_serial_number()
+    {
+        let card = |dwords: &[u32], serial: Option<u32>| {
+            let space = Space::default();
+            space.add((1, 0, 0), dwords);
+            if let Some(low) = serial
+            {
+                // Advanced Error Reporting first, then the serial number.
+                space.set((1, 0, 0), 0x100, 0x1482_0001);
+                space.set((1, 0, 0), 0x148, 0x0001_0003);
+                space.set((1, 0, 0), 0x14C, low);
+                space.set((1, 0, 0), 0x150, 0x0200_0000);
+            }
+            Card::read(&space, 1)
+        };
+        let edu: &[u32] = &[0x11e8_1234, 0, 0x00ff_0010, 0];
+        let revised: &[u32] = &[0x11e8_1234, 0, 0x00ff_0011, 0];
+        assert_eq!(Card::read(&Space::default(), 1), None);
+        assert_eq!(card(edu, Some(7)).unwrap().serial, Some((7, 0x0200_0000)));
+        let last = LastCard::Removed(card(edu, Some(7)));
+        assert!(!last.another(card(edu, Some(7))));
+        assert!(last.another(card(edu, Some(8))));
+        assert!(last.another(card(edu, None)));
+        assert!(last.another(card(revised, Some(7))));
+        assert!(!last.another(None));
+        // Two of one model with no serial number are not told apart.
+        let last = LastCard::Added(card(edu, None));
+        assert!(!last.another(card(edu, None)));
+        assert!(!last.removed().another(card(edu, None)));
+        // A card that was never read is no card read now, but a removed one
+        // stays off.
+        for unread in [LastCard::Unseen, LastCard::Added(None)]
+        {
+            assert!(unread.another(card(edu, None)) && !unread.another(None));
+            assert!(!unread.removed().another(card(edu, None)));
+            // Its removal job reads it, and no card that was read before.
+            let read = unread.removing(|| card(edu, Some(7)));
+            assert_eq!(read, LastCard::Added(card(edu, Some(7))));
+            assert_eq!(read.removing(|| card(edu, Some(8))), read);
+        }
+    }
+
+    // Defect caught: a slot off, or failed, as the machine slept left so with
+    // another card in it; or the removed card powered up without being asked for.
+    #[test]
+    fn a_slot_off_in_a_sleep_has_its_card_checked()
+    {
+        let present = SLOTSTA_PRESENT;
+        let slept = after_sleep(SlotState::Off, Behind::Nothing);
+        assert_eq!(slept, SlotState::Slept);
+        assert_eq!(after_sleep(slept, Behind::Nothing), slept);
+        assert_eq!(completed(slept, present), slept);
+        let checking = SlotState::Removing { asked: false };
+        assert_eq!(next(slept, present, false), (checking, Action::Check));
+        assert_eq!(next(slept, 0, false), (SlotState::Empty, Action::None));
+        // A card inserted or asked for after the wake needs no check.
+        for latched in [SLOTSTA_PRESENCE_CHANGED, SLOTSTA_BUTTON]
+        {
+            assert_eq!(
+                next(slept, present | latched, false),
+                (slept, Action::PowerUp)
+            );
+        }
+        assert_eq!(next(slept, u16::MAX, false), (slept, Action::None));
+        // A failed slot's card is tried again.
+        let failed = after_sleep(SlotState::Failed, Behind::Nothing);
+        assert_eq!(
+            next(failed, present, false),
+            (SlotState::Empty, Action::PowerUp)
+        );
+        // What the add job of a slot that holds no record may still add, and a
+        // removal under way, go on.
+        for state in [
+            SlotState::Empty,
+            SlotState::Occupied,
+            SlotState::Pressed { polls_left: 2 },
+            checking,
+        ]
+        {
+            assert_eq!(after_sleep(state, Behind::Nothing), state);
+        }
+    }
+
     #[test]
     fn a_failed_slot_whose_card_is_swapped_or_asked_for_is_powered_up_again()
     {
@@ -2744,6 +3007,17 @@ mod tests
         Never,
     }
 
+    /// What becomes of a slot's card while the machine sleeps.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Asleep
+    {
+        Stays,
+        /// Replaced by one of its model, with another serial number.
+        SwappedForItsModel,
+        /// Replaced by one of another model.
+        Swapped,
+    }
+
     /// A native hotplug slot as QEMU models it (hw/pci/pcie.c), or one whose
     /// card stays in when it is powered off.
     struct ModelSlot
@@ -2752,6 +3026,10 @@ mod tests
         control: u16,
         status: u16,
         card: bool,
+        /// Which model the card is, or was.
+        edition: u8,
+        /// The card's serial number.
+        serial: u32,
         /// Cards QEMU unplugged (`DEVICE_DELETED`).
         deleted: usize,
     }
@@ -2766,8 +3044,35 @@ mod tests
                 control: 0x07C0,
                 status: 0,
                 card: false,
+                edition: 0,
+                serial: 0,
                 deleted: 0,
             }
+        }
+
+        /// The card as it reads: it answers only while the slot is powered.
+        fn read(&self) -> Option<Card>
+        {
+            (self.card && self.control & SLOTCTL_POWER_OFF == 0).then_some(Card {
+                identity: Identity {
+                    vendor: 0x1234,
+                    device: 0x11E8,
+                    revision: self.edition,
+                    class_code: 0x00_FF00,
+                    subsystem: (0, 0),
+                },
+                serial: Some((self.serial, 0)),
+            })
+        }
+
+        /// The card replaced while the machine slept, by one of its own model
+        /// or of another: no latch tells of it.
+        fn swap_asleep(&mut self, card: Asleep)
+        {
+            self.card = true;
+            self.edition += u8::from(card == Asleep::Swapped);
+            self.serial += 1;
+            self.status = SLOTSTA_PRESENT;
         }
 
         fn powered_off(control: u16) -> bool
@@ -2847,16 +3152,31 @@ mod tests
     {
         Added,
         Removed,
+        Check,
+    }
+
+    /// What the control thread tells the poller.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ModelWord
+    {
+        Slept(Behind),
+        Removed,
     }
 
     /// The poller and the control thread of devmgr over one model slot: the
-    /// jobs posted, in order, the completions, and the functions recorded.
+    /// jobs posted and the words to the poller, each in order, and the
+    /// functions recorded.
     struct Model
     {
         slot: ModelSlot,
         state: SlotState,
         jobs: std::collections::VecDeque<ModelJob>,
-        completions: usize,
+        words: std::collections::VecDeque<ModelWord>,
+        last: LastCard,
+        /// Whether an add job records the card's function.
+        records: bool,
+        /// Whether an add job is refused, for devmgr's `CSpace` headroom.
+        refused: bool,
         /// The live records behind the slot, each with its driver.
         live: usize,
         /// Functions withdrawn, each counted once.
@@ -2871,19 +3191,26 @@ mod tests
                 slot: ModelSlot::new(unplug),
                 state: SlotState::Empty,
                 jobs: std::collections::VecDeque::new(),
-                completions: 0,
+                words: std::collections::VecDeque::new(),
+                last: LastCard::Unseen,
+                records: true,
+                refused: false,
                 live: 0,
                 withdrawn: 0,
             }
         }
 
-        /// One poller pass: power off each slot whose removal completed,
-        /// then read, clear and act on Slot Status, as src/hotplug.rs does.
+        /// One poller pass: take each word, powering off a slot whose removal
+        /// or check completed, then read, clear and act on Slot Status, as src/hotplug.rs does.
         fn poll(&mut self) -> Action
         {
-            while self.completions > 0
+            while let Some(word) = self.words.pop_front()
             {
-                self.completions -= 1;
+                if let ModelWord::Slept(behind) = word
+                {
+                    self.state = after_sleep(self.state, behind);
+                    continue;
+                }
                 // Every function behind the slot is withdrawn before its power
                 // goes off, and no job of it is left.
                 assert_eq!(self.live, 0);
@@ -2923,34 +3250,86 @@ mod tests
                     self.jobs.push_back(ModelJob::Added);
                     SlotState::Occupied
                 }
+                Action::Check =>
+                {
+                    self.slot
+                        .write(blink(power_on(self.slot.control, CAPS), CAPS));
+                    self.jobs.push_back(ModelJob::Check);
+                    state
+                }
             };
             action
         }
 
         /// The control thread: run every posted job, in order, each to its
         /// end. An add records the card's function if it is still there; a
-        /// removal withdraws every live one and completes.
+        /// removal withdraws every live one and completes; a check tells of
+        /// another card and completes.
         fn control(&mut self)
         {
             while let Some(job) = self.jobs.pop_front()
             {
                 match job
                 {
+                    ModelJob::Added if self.refused => self.last = LastCard::Added(None),
                     ModelJob::Added =>
                     {
-                        if self.slot.card
+                        if self.slot.card && self.records
                         {
                             self.live += 1;
                         }
+                        self.last = LastCard::Added(self.slot.read());
                     }
                     ModelJob::Removed =>
                     {
+                        self.last = self.last.removing(|| self.slot.read());
                         self.withdrawn += self.live;
                         self.live = 0;
-                        self.completions += 1;
+                        self.last = self.last.removed();
+                        self.words.push_back(ModelWord::Removed);
+                    }
+                    ModelJob::Check =>
+                    {
+                        if self.last.another(self.slot.read())
+                        {
+                            self.words.push_back(ModelWord::Slept(Behind::Replaced));
+                        }
+                        self.words.push_back(ModelWord::Removed);
                     }
                 }
             }
+        }
+
+        /// A sleep, over which the card does as `card` says, and the
+        /// control thread's recheck after it. A live record tells a card of
+        /// another model alone.
+        fn sleep(&mut self, card: Asleep)
+        {
+            self.slot.read_and_clear();
+            if card != Asleep::Stays
+            {
+                self.slot.swap_asleep(card);
+            }
+            let behind = match (self.live, card)
+            {
+                (0, _) => Behind::Nothing,
+                (_, Asleep::Swapped) => Behind::Replaced,
+                _ => Behind::Recorded,
+            };
+            let behind = self.last.after_sleep(behind, || self.slot.read());
+            if behind != Behind::Recorded
+            {
+                self.words.push_back(ModelWord::Slept(behind));
+            }
+        }
+
+        /// Ask for the card's removal with the button and run its job.
+        fn remove(&mut self)
+        {
+            self.slot.press();
+            assert_eq!(self.poll(), Action::Blink);
+            assert_eq!(self.wait_window(), Action::Remove);
+            self.control();
         }
 
         /// Poll until the abort window of a press ends; the action of the
@@ -3088,6 +3467,163 @@ mod tests
         assert_eq!(m.poll(), Action::None);
         // A press asks for it again.
         m.slot.press();
+        assert_eq!(m.poll(), Action::PowerUp);
+        m.control();
+        assert_eq!((m.live, m.state), (1, SlotState::Occupied));
+    }
+
+    // Defect caught: a card swapped in a sleep, in a slot off since its removal
+    // or whose removal's completion the poller had not taken, left off; or the
+    // removed card powered up by a sleep.
+    #[test]
+    fn a_card_swapped_in_a_sleep_in_an_emptied_slot_is_added_and_the_removed_one_is_not()
+    {
+        for taken in [true, false]
+        {
+            let mut m = Model::new(Unplug::Never);
+            m.slot.plug();
+            m.poll();
+            m.control();
+            m.remove();
+            if taken
+            {
+                assert_eq!(m.poll(), Action::None);
+                assert_eq!(m.state, SlotState::Off);
+            }
+            // The removed card, still there after each sleep, goes off again.
+            for _ in 0..2
+            {
+                m.sleep(Asleep::Stays);
+                assert_eq!(m.poll(), Action::Check);
+                assert_eq!(m.slot.indicator(), SLOTCTL_POWER_INDICATOR_BLINK);
+                m.control();
+                assert_eq!(m.poll(), Action::None);
+                assert_eq!((m.live, m.state), (0, SlotState::Off));
+                assert!(ModelSlot::powered_off(m.slot.control));
+            }
+            // Another card is added with no press.
+            m.sleep(Asleep::Swapped);
+            assert_eq!(m.poll(), Action::Check);
+            m.control();
+            assert_eq!(m.poll(), Action::PowerUp);
+            m.control();
+            assert_eq!((m.live, m.state), (1, SlotState::Occupied));
+            assert_eq!(m.slot.indicator(), SLOTCTL_POWER_INDICATOR_ON);
+            assert_eq!(m.poll(), Action::None);
+        }
+        // Swapped in the sleep that began before the poller took the completion.
+        let mut m = Model::new(Unplug::Never);
+        m.slot.plug();
+        m.poll();
+        m.control();
+        m.remove();
+        m.sleep(Asleep::Swapped);
+        assert_eq!(m.poll(), Action::Check);
+        m.control();
+        assert_eq!(m.poll(), Action::PowerUp);
+        m.control();
+        assert_eq!((m.live, m.state), (1, SlotState::Occupied));
+        // Pressed during the check, the removed card is powered up after it.
+        m.remove();
+        assert_eq!(m.poll(), Action::None);
+        m.sleep(Asleep::Stays);
+        assert_eq!(m.poll(), Action::Check);
+        m.slot.press();
+        assert_eq!(m.poll(), Action::None);
+        m.control();
+        assert_eq!(m.poll(), Action::PowerUp);
+    }
+
+    // A removed card that no add job read stays off over a sleep: its removal
+    // job read it. Another one is added.
+    #[test]
+    fn a_removed_card_whose_add_was_refused_stays_off_after_a_sleep()
+    {
+        let mut m = Model::new(Unplug::Never);
+        m.refused = true;
+        m.slot.plug();
+        m.poll();
+        m.control();
+        m.remove();
+        assert_eq!(m.poll(), Action::None);
+        m.refused = false;
+        m.sleep(Asleep::Stays);
+        assert_eq!(m.poll(), Action::Check);
+        m.control();
+        assert_eq!(m.poll(), Action::None);
+        assert_eq!((m.live, m.state), (0, SlotState::Off));
+        m.sleep(Asleep::SwappedForItsModel);
+        assert_eq!(m.poll(), Action::Check);
+        m.control();
+        assert_eq!(m.poll(), Action::PowerUp);
+    }
+
+    // A recorded card swapped in a sleep is removed and the new one added,
+    // whether its records or only its serial number tell it, and whether or
+    // not its removal was asked for before.
+    #[test]
+    fn a_recorded_card_swapped_in_a_sleep_is_removed_and_the_new_one_added()
+    {
+        for card in [Asleep::Stays, Asleep::SwappedForItsModel, Asleep::Swapped]
+        {
+            for polls in [0, 1, 1 + ABORT_POLLS]
+            {
+                let mut m = Model::new(Unplug::Never);
+                m.slot.plug();
+                m.poll();
+                m.control();
+                if polls > 0
+                {
+                    m.slot.press();
+                }
+                for _ in 0..polls
+                {
+                    m.poll();
+                }
+                m.sleep(card);
+                // Its removal, where one is due, ends within the abort window.
+                for _ in 0..=ABORT_POLLS
+                {
+                    m.poll();
+                    m.control();
+                }
+                m.poll();
+                m.control();
+                let stays = card == Asleep::Stays;
+                let (live, state) = if stays && polls > 0
+                {
+                    (0, SlotState::Off)
+                }
+                else
+                {
+                    (1, SlotState::Occupied)
+                };
+                assert_eq!((m.live, m.state), (live, state), "{card:?} {polls}");
+                assert_eq!(m.withdrawn, usize::from(!stays || polls > 0));
+            }
+        }
+    }
+
+    // Defect caught: a card swapped in a sleep for one no function of which was
+    // recorded, powered but never added.
+    #[test]
+    fn a_card_swapped_in_a_sleep_for_an_unrecorded_one_is_added()
+    {
+        let mut m = Model::new(Unplug::Never);
+        m.records = false;
+        m.slot.plug();
+        m.poll();
+        // Its add job not run yet: the job reads whichever card is there.
+        m.sleep(Asleep::Stays);
+        assert_eq!(m.poll(), Action::None);
+        m.control();
+        assert_eq!((m.live, m.state), (0, SlotState::Occupied));
+        m.sleep(Asleep::Stays);
+        assert_eq!(m.poll(), Action::None);
+        m.records = true;
+        m.sleep(Asleep::Swapped);
+        assert_eq!(m.poll(), Action::Remove);
+        m.control();
         assert_eq!(m.poll(), Action::PowerUp);
         m.control();
         assert_eq!((m.live, m.state), (1, SlotState::Occupied));
@@ -3553,13 +4089,14 @@ mod tests
     #[test]
     fn power_on_and_off_change_only_what_the_slot_has()
     {
+        let off = |control, caps| indicator_off(power_controller_off(control, caps), caps);
         // The captured slot: power controller and both indicators, powered
         // off with the indicators off.
         assert_eq!(power_on(0x07C0, 0x000a_007b), 0x01C0);
-        assert_eq!(power_off(0x01C0, 0x000a_007b), 0x07C0);
+        assert_eq!(off(0x01C0, 0x000a_007b), 0x07C0);
         // No power controller and no power indicator: nothing to write.
         assert_eq!(power_on(0x07C0, 0x0000_0040), 0x07C0);
-        assert_eq!(power_off(0x01C0, 0x0000_0040), 0x01C0);
+        assert_eq!(off(0x01C0, 0x0000_0040), 0x01C0);
         // The event enables are kept as they were.
         assert_eq!(
             power_on(0x07C0 | 0x8, 0x000a_007b) & SLOTCTL_EVENT_ENABLES,

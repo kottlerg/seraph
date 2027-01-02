@@ -1256,6 +1256,68 @@ mod tests
         ));
     }
 
+    // Defect caught: a record, or an end promised the reaper, that no counted
+    // slot stands for, so that a client at its bound still grows the id index
+    // or the reaper's queue.
+    #[test]
+    fn a_clients_slots_bound_its_index_and_its_ends()
+    {
+        /// The most sessions and opens one page of records holds.
+        const RECORDS_PER_PAGE: u64 = 32;
+        let mut t = table();
+        let session = start(&mut t, 900);
+        let node = NodeId::from_raw_truncated(NODE);
+        let mut page = 0;
+        let mut opens = 1;
+        loop
+        {
+            if t.open_in_session(session, node).is_ok()
+            {
+                opens += 1;
+                continue;
+            }
+            let Ok(claim) = t.claim_page(session)
+            else
+            {
+                break;
+            };
+            t.add_page(session, grant(page)).unwrap();
+            claim.keep();
+            page += 1;
+        }
+        let slots = counted(&t).slots;
+        assert_eq!(opens, t.sessions.live() as u64);
+        assert!(
+            opens <= RECORDS_PER_PAGE * slots,
+            "{opens} in {slots} slots"
+        );
+        assert!(t.sessions.index_heads() <= 2 * t.sessions.live());
+        assert_eq!(
+            fake(&t).ends.promised.get(),
+            1,
+            "a page of records has no end"
+        );
+
+        let mut t = table();
+        let session = start(&mut t, 900);
+        let mut page = 0;
+        'bound: loop
+        {
+            let open = open(&mut t, session);
+            for _ in 0..PAGES_PER_OPEN
+            {
+                if t.lend_from(open, None).is_err()
+                {
+                    break 'bound;
+                }
+                lend(&mut t, open, page).unwrap().unwrap();
+                page += 1;
+            }
+        }
+        assert!(fake(&t).ends.promised.get() as u64 <= counted(&t).slots);
+        assert_eq!(fake(&t).ends.promised.get() as u64, page + 1);
+    }
+
     // Defect caught: a page lent, or a session made, whose end has no room, and
     // a refusal that takes something of another request with it.
     #[test]

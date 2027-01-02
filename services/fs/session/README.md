@@ -104,7 +104,9 @@ endpoint the request came in on, by its tag. A request past a bound is refused `
 before it asks memmgr for a page.
 
 There are two shares of sessions and two of slots: one the service endpoint's alone, and one the
-session endpoints divide. Each holds a session for 32 pages of the machine's RAM and a slot for 8,
+session endpoints divide. The same counts bound what else the driver pays by the session: its id
+index, at most 256 bytes for each slot a page of records takes, and the reaper's queue, at most one
+entry for each slot. Each share holds a session for 32 pages of the machine's RAM and a slot for 8,
 with a floor of 256 MiB (`Limits::for_ram`). The service endpoint may hold all of its share. A
 session endpoint takes of a share `S` by one rule (`share::admits`):
 
@@ -247,7 +249,7 @@ refuses every page, and an id counter that runs out:
 | A request or a sweep gives at most `FIRST_CALLS` ends a call and hands the rest over; a page is unmapped before its caps are ended | `src/sessions.rs`: `every_path_makes_a_requests_calls_at_most_and_hands_over_the_rest`, `a_close_of_a_full_open_ends_it_and_its_session_with_nothing_handed_over`, `a_release_one_call_does_not_end_gives_the_page_up`, `a_page_that_will_not_unmap_is_not_handed_over` |
 | A refused place in the reaper's queue refuses its request alone | `src/sessions.rs`: `a_refused_promise_answers_its_request_and_leaves_the_rest` |
 | A paged table keeps its records' words and pages | `src/paged.rs`: every test |
-| A client at its bound is refused before it takes a page, and no other client is; what ends is counted no more | `src/sessions.rs`: `a_client_at_its_bound_is_refused_and_another_is_not`; `src/tally.rs`: every test |
+| A client at its bound is refused before it takes a page, and no other client is; what ends is counted no more; the counts bound its part of the id index and of the reaper's queue | `src/sessions.rs`: `a_client_at_its_bound_is_refused_and_another_is_not`, `a_clients_slots_bound_its_index_and_its_ends`; `src/tally.rs`: every test |
 | A first part is free for the next client while at most 128 hold any, in any order; 64 leave a quarter; one alone holds a quarter; past the guarantee a newcomer can find nothing | `src/share.rs`: `greedy_clients_leave_the_next_its_part_in_any_order`, `a_client_alone_holds_a_quarter`, `nothing_passes_the_share` |
 | A slot that still counts what an ended endpoint left is taken last, or not at all | `src/endpoints.rs`: `a_slot_with_something_left_is_taken_last_or_not_at_all` |
 | A session keeps its own endpoint tag | `a_session_keeps_its_own_endpoint_tag` |

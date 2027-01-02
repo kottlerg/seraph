@@ -9,12 +9,15 @@
 //! (`services/vfsd/docs/namespace-composition.md` § Revocation).
 //!
 //! The ledger's lock is held for a read or an update of it alone. The calls to
-//! the block driver run between them, the place taken in the ledger keeping
-//! another `MOUNT` from the partition.
+//! the block driver and the block layer run between them, the place taken in the
+//! ledger keeping another `MOUNT` from the partition.
 
 use grant::{Place, Registration, TakeError};
+use ipc::blockd_errors;
 
-use crate::{PartitionIo, VfsdRuntime, held_disk_cap, register_partition};
+use crate::VfsdRuntime;
+use crate::blockd::{Refused, Wait};
+use crate::partition::PartitionIo;
 
 /// Why a partition was not granted; logged.
 #[derive(Clone, Copy, Debug)]
@@ -25,15 +28,62 @@ pub enum NotGranted
     /// An earlier grant of it could not be cut off, so its driver may still
     /// reach the partition; the next grant tries again.
     Uncut,
-    /// Its disk is removed, the block driver refused the registration or did
-    /// not answer, or there was no memory for the ledger's entry.
+    /// No block layer serves.
+    NotServing,
+    /// The block layer asks for as many grants as it can at once.
+    Busy,
+    /// Its disk is removed, the block layer or the block driver refused the
+    /// registration, the driver did not answer, or there was no memory for the
+    /// ledger's entry.
     Unregistered,
 }
 
-/// Grant the partition of `length_lba` blocks at `place`: register it with its
-/// disk's block driver, once an earlier grant of it whose cut-off failed is
-/// cut off, and return the grant's two caps: the partition cap, for the
-/// driver, and the grant cap, which the caller keeps and ends with [`end`].
+/// Have the block layer get the partition of `length_lba` blocks at `place`
+/// granted by its disk's block driver ([`crate::blockd::BlockLayer::grant`]), and
+/// return the grant's two caps. A failure is logged.
+///
+/// # Errors
+///
+/// [`NotGranted::NotServing`], [`NotGranted::Busy`] or
+/// [`NotGranted::Unregistered`].
+pub fn register(
+    rt: &VfsdRuntime,
+    place: Place,
+    length_lba: u64,
+    wait: Wait,
+    ipc_buf: *mut u64,
+) -> Result<Registration, NotGranted>
+{
+    let Some(id) = rt.disks.lock().present(place.disk).map(|disk| disk.id)
+    else
+    {
+        std::os::seraph::log!(
+            warn: "partition not registered, first_block={}: its disk is removed",
+            place.first_lba
+        );
+        return Err(NotGranted::Unregistered);
+    };
+    rt.blockd
+        .grant(id, place.first_lba, length_lba, wait, ipc_buf)
+        .map_err(|why| {
+            std::os::seraph::log!(
+                warn: "partition not registered, disk={id} first_block={}: {why:?}",
+                place.first_lba
+            );
+            match why
+            {
+                Refused::NotServing => NotGranted::NotServing,
+                Refused::By(blockd_errors::BUSY) => NotGranted::Busy,
+                Refused::By(_) => NotGranted::Unregistered,
+            }
+        })
+}
+
+/// Grant the partition of `length_lba` blocks at `place`: [`register`] it, once an
+/// earlier grant of it whose cut-off failed is cut off, and return the grant's two
+/// caps: the partition cap, for the driver, and the grant cap, which the caller
+/// keeps and ends with [`end`]. `wait` says whether it waits for a block layer that
+/// does not serve.
 ///
 /// # Errors
 ///
@@ -42,6 +92,7 @@ pub fn make(
     rt: &VfsdRuntime,
     place: Place,
     length_lba: u64,
+    wait: Wait,
     ipc_buf: *mut u64,
 ) -> Result<Registration, NotGranted>
 {
@@ -70,16 +121,12 @@ pub fn make(
             return Err(NotGranted::Uncut);
         }
     }
-    let registered = held_disk_cap(rt, place.disk)
-        .and_then(|blk_ep| register_partition(blk_ep, place.first_lba, length_lba, ipc_buf));
-    registered.ok_or_else(|| {
+    let registered = register(rt, place, length_lba, wait, ipc_buf);
+    if registered.is_err()
+    {
         rt.grants.lock().give_back(place);
-        std::os::seraph::log!(
-            warn: "partition not granted, first_block={}: not registered",
-            place.first_lba
-        );
-        NotGranted::Unregistered
-    })
+    }
+    registered
 }
 
 /// End the grant of the partition at `place` whose grant cap is `kept`

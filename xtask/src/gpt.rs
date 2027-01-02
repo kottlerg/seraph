@@ -198,7 +198,7 @@ fn entry(p: &Partition<'_>, last_lba: u64) -> Result<Vec<u8>>
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Overlaps
 {
-    /// No: [`encode`] refuses the table, as vfsd refuses the disk.
+    /// No: [`encode`] refuses the table, as blockd refuses the disk.
     Refused,
     /// Yes: the hostile table of the `storage-roles` case alone.
     Written,
@@ -419,7 +419,7 @@ mod tests
         u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
     }
 
-    /// The used entries of the table whose header is at `lba`, read by vfsd's parser.
+    /// The used entries of the table whose header is at `lba`, read by blockd's parser.
     fn parsed_entries(disk: &[u8], block_size: u64, lba: u64) -> Vec<gpt_parser::GptEntry>
     {
         let Ok(header) = gpt_parser::parse_header(block(disk, block_size, lba), lba)

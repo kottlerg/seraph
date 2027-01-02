@@ -15,8 +15,8 @@
 //! * A driver's death ([`driver_died`]): the mount is restarted
 //!   ([`crate::restart`]) while its restart budget has room, and otherwise
 //!   torn down without the driver, its mount point falling through to the
-//!   root filesystem; either way the disk under it is probed
-//!   ([`partition::probe`]).
+//!   root filesystem; either way devmgr is asked whether it still serves the disk
+//!   under it ([`partition::probe`]).
 //! * A change of the class ([`class_changed`]): every held disk is probed.
 //!
 //! A disk devmgr withdrew is marked removed and each mount on it torn down
@@ -40,7 +40,7 @@ use root_backend::{MAX_MOUNTS, Mount, RestartError, VfsdRootBackend};
 use syscall_abi::WAIT_SET_MAX_MEMBERS;
 
 use crate::VfsdRuntime;
-use crate::partition::{self, DiskState};
+use crate::partition::{self, Served};
 
 /// The class watch's badge in the set. A death queue's badge is its own cap
 /// handle, whose bit 63 the kernel keeps clear, so no queue's badge is this
@@ -179,40 +179,31 @@ enum AfterDeath
 /// devmgr signalled a change of the `block` class: a driver served or
 /// withdrawn. Probe every held disk and handle each one withdrawn. A new
 /// driver changes nothing here: the discovery before the next role lookup
-/// holds its disk (`find_partition`), since a discovery reads the disk's
-/// GPT, a call on its driver the watch thread never makes.
+/// holds its disk (`find_partition`), since a discovery waits for the block
+/// layer's answer, which the watch thread never does.
 fn class_changed(rt: &VfsdRuntime, ipc_buf: *mut u64)
 {
     // Clear the bits before the probes, so a change during them signals
     // again.
     let _ = syscall::notification_try_wait(rt.watch.note);
-    let count = rt.disks.lock().len();
+    let count = rt.disks.lock().as_slice().len();
     for disk in 0..count
     {
         probe_disk(rt, disk, ipc_buf);
     }
 }
 
-/// Ask devmgr whether it still serves the held disk at `disk`
+/// Ask devmgr whether it still serves the driver of the held disk at `disk`
 /// ([`partition::probe`]) and handle its loss when it withdrew it
 /// ([`disk_lost`]). A removed disk is not asked again.
 pub fn probe_disk(rt: &VfsdRuntime, disk: usize, ipc_buf: *mut u64)
 {
-    if let Some(ordinal) = held_ordinal(rt, disk)
-        && partition::probe(rt.caps.block_class, ordinal, ipc_buf) == DiskState::Withdrawn
+    let id = rt.disks.lock().present(disk).map(|disk| disk.id);
+    if let Some(id) = id
+        && partition::probe(rt.caps.block_class, id, ipc_buf) == Served::Withdrawn
     {
         disk_lost(rt, disk, ipc_buf);
     }
-}
-
-/// The ordinal of the held disk at `disk`; `None` once it is removed.
-fn held_ordinal(rt: &VfsdRuntime, disk: usize) -> Option<u64>
-{
-    rt.disks
-        .lock()
-        .get(disk)
-        .filter(|d| !d.removed)
-        .map(|d| d.ordinal)
 }
 
 /// The death queue `queue` is ready. When it belongs to a mount lookups
@@ -287,7 +278,7 @@ fn take_death(
 }
 
 /// devmgr withdrew the held disk at `disk`: mark it removed
-/// ([`partition::Disk::remove`]), tear down each mount on it as a forced
+/// ([`disks::Table::remove`]), tear down each mount on it as a forced
 /// unmount, and drop what is left of the grants of its partitions
 /// ([`crate::grants::forget_disk`]). A disk already removed is left as it is.
 /// The root mount on it ends vfsd. A mount restarting is not claimed here: its
@@ -295,16 +286,13 @@ fn take_death(
 /// ([`crate::restart`]).
 fn disk_lost(rt: &VfsdRuntime, disk: usize, ipc_buf: *mut u64)
 {
-    let newly_removed = rt.disks.lock().get_mut(disk).and_then(|held| {
-        let ordinal = held.ordinal;
-        held.remove().then_some(ordinal)
-    });
-    let Some(ordinal) = newly_removed
+    let newly_removed = rt.disks.lock().remove(disk);
+    let Some(id) = newly_removed
     else
     {
         return;
     };
-    std::os::seraph::log!(warn: "disk removed, ordinal={ordinal}");
+    std::os::seraph::log!(warn: "disk removed, ordinal={id}");
     while let Some((node, mount)) = claim(rt, |m| m.disk == disk)
     {
         crate::force_unmount(rt, node, &mount, ipc_buf);
@@ -344,7 +332,7 @@ pub fn unmount_if_removed(
 /// there).
 pub fn disk_removed(rt: &VfsdRuntime, disk: usize) -> bool
 {
-    rt.disks.lock().get(disk).is_none_or(|d| d.removed)
+    rt.disks.lock().present(disk).is_none()
 }
 
 /// Claim the first mount lookups cross whose record `matches` ([`begin_claim`]

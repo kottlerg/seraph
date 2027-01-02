@@ -18,12 +18,8 @@ use crate::logging::{log, log_parts};
 use crate::{MemoryAlloc, TEMP_MAP_BASE};
 use ipc::stream_labels::LEVEL_WARN;
 
-/// Name of the boot module that holds the configuration: the install path
-/// its signature names.
-pub(crate) const MODULE_NAME: &[u8] = b"/system/config/init/log-levels.conf";
-
-/// Read the levels the [`MODULE_NAME`] boot module sets: the configuration its
-/// body holds, after the trailer the bootloader verified
+/// Read the levels the [`init_modules::LOG_LEVELS`] boot module sets: the
+/// configuration its body holds, after the trailer the bootloader verified
 /// (`init_log_levels::parse_module`). A missing or unreadable module, or one
 /// whose trailer does not parse, sets none, so every service logs at its
 /// default; a line that is not a setting is logged and ignored.
@@ -33,7 +29,7 @@ pub(crate) const MODULE_NAME: &[u8] = b"/system/config/init/log-levels.conf";
 /// in it: the module is mapped there for the parse and unmapped again.
 pub(crate) unsafe fn read(info: &InitInfo) -> Levels
 {
-    let Some(slot) = crate::find_module_by_name(info, MODULE_NAME)
+    let Some(slot) = crate::find_module_by_name(info, init_modules::LOG_LEVELS)
     else
     {
         return Levels::default();

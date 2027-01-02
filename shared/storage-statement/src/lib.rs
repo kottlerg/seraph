@@ -15,8 +15,9 @@
 //! and one whose first byte is `#`, is skipped; every other line names one
 //! partition for one role: the role's keyword, the mount path when the role
 //! takes one, the disk the partition must be on ([`Disk`]: `boot`, or
-//! `pci:SSSS:BB:DD.F`, the PCI location devmgr reports for the disk), and
-//! the partition's unique GUID in its canonical text form (`8-4-4-4-12` hex
+//! `pci:SSSS:BB:DD.F`, the PCI location devmgr reports for the disk, with its
+//! place among the disks of one driver after a `/` when there are several),
+//! and the partition's unique GUID in its canonical text form (`8-4-4-4-12` hex
 //! digits, either case), joined by single spaces. The roles are the rows of
 //! [`Role`]: `data <path> <disk> <guid>`, any number of them, and
 //! `swap <disk> <guid>`, at most one. A later role is one more row.
@@ -41,6 +42,8 @@ pub mod property;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use ipc::blk_location::{SUB_LOCATION_TEXT_MAX, SubLocation};
+
 /// The statement's install path, the name it is signed under in the
 /// configuration role (docs/signing.md § Configuration).
 pub const PATH: &str = "/system/config/vfsd/storage.conf";
@@ -52,17 +55,19 @@ pub const MAX_PATH_LEN: usize = 255;
 /// The length of a GUID's canonical text form.
 pub const GUID_TEXT_LEN: usize = 36;
 
-/// The length of a disk field's longest form, `pci:SSSS:BB:DD.F`.
-pub const DISK_TEXT_MAX: usize = 16;
+/// The length of a PCI disk field with no place beneath the function,
+/// `pci:SSSS:BB:DD.F`.
+const PCI_TEXT_LEN: usize = 16;
+
+/// The length of a disk field's longest form, `pci:SSSS:BB:DD.F/` and the
+/// longest sub-location.
+pub const DISK_TEXT_MAX: usize = PCI_TEXT_LEN + 1 + SUB_LOCATION_TEXT_MAX;
 
 /// The disk field of the boot disk.
 const BOOT_TEXT: &[u8] = b"boot";
 
 /// What a PCI location's disk field starts with.
 const PCI_PREFIX: &[u8] = b"pci:";
-
-/// The length of a PCI location's text after [`PCI_PREFIX`]: `SSSS:BB:DD.F`.
-const PCI_LOCATION_LEN: usize = 12;
 
 /// The largest PCI device number.
 const MAX_PCI_DEVICE: u8 = 31;
@@ -92,17 +97,22 @@ pub enum Disk
 {
     /// The boot disk, wherever vfsd found it: `boot`.
     Boot,
-    /// The disk whose device sits at the location, compared whole:
+    /// The disk whose controller sits at the location, at its place among the
+    /// disks that controller's driver serves, both compared whole:
     /// `pci:SSSS:BB:DD.F`, the segment, bus and device in hex digits of
-    /// either case and the function a digit from 0 to 7.
-    Pci(PciLocation),
+    /// either case and the function a digit from 0 to 7, then, for a driver
+    /// that serves several disks, `/` and the place's text
+    /// ([`SubLocation::parse`]). A field with no place names no disk of such a
+    /// driver, and one with a place no disk of a driver that serves one.
+    Pci(PciLocation, Option<SubLocation>),
 }
 
 impl Disk
 {
     /// The disk `text` names: `boot`, or `pci:` and a location of four,
     /// two and two hex digits and one digit, joined by `:`, `:` and `.`,
-    /// whose device is at most 31 and function at most 7.
+    /// whose device is at most 31 and function at most 7, alone or followed by
+    /// `/` and a sub-location in its form.
     #[must_use]
     pub fn parse(text: &[u8]) -> Option<Self>
     {
@@ -110,23 +120,14 @@ impl Disk
         {
             return Some(Self::Boot);
         }
-        let at = text.strip_prefix(PCI_PREFIX)?;
-        // `SSSS:BB:DD.F`, read at its places.
-        if at.len() != PCI_LOCATION_LEN
-            || at.get(4) != Some(&b':')
-            || at.get(7) != Some(&b':')
-            || at.get(10) != Some(&b'.')
+        let (location, sub) = text.split_first_chunk::<PCI_TEXT_LEN>()?;
+        let sub = match sub.split_first()
         {
-            return None;
-        }
-        let location = PciLocation {
-            segment: u16::from_be_bytes([hex_byte(at, 0)?, hex_byte(at, 2)?]),
-            bus: hex_byte(at, 5)?,
-            device: hex_byte(at, 8)?,
-            function: hex_value(*at.get(11)?)?,
+            None => None,
+            Some((b'/', sub)) => Some(SubLocation::parse(sub)?),
+            Some(_) => return None,
         };
-        (location.device <= MAX_PCI_DEVICE && location.function <= MAX_PCI_FUNCTION)
-            .then_some(Self::Pci(location))
+        Some(Self::Pci(read_location(location)?, sub))
     }
 
     /// The disk's field as a line writes it, in lowercase, and its length.
@@ -144,22 +145,29 @@ impl Disk
                 }
                 (text, BOOT_TEXT.len())
             }
-            Self::Pci(at) =>
+            Self::Pci(at, sub) =>
             {
-                let [high, low] = at.segment.to_be_bytes();
-                let mut written = *b"pci:0000:00:00.0";
-                for (place, byte) in [(4usize, high), (6, low), (9, at.bus), (12, at.device)]
+                if let Some(head) = text.get_mut(..PCI_TEXT_LEN)
                 {
-                    if let Some(pair) = written.get_mut(place..place.wrapping_add(2))
+                    head.copy_from_slice(&write_location(*at));
+                }
+                let Some(sub) = sub
+                else
+                {
+                    return (text, PCI_TEXT_LEN);
+                };
+                let (tail, len) = sub.text();
+                if let Some((slash, rest)) = text
+                    .get_mut(PCI_TEXT_LEN..)
+                    .and_then(<[u8]>::split_first_mut)
+                {
+                    *slash = b'/';
+                    if let (Some(rest), Some(tail)) = (rest.get_mut(..len), tail.get(..len))
                     {
-                        pair.copy_from_slice(&[hex_digit(byte >> 4), hex_digit(byte & 0xF)]);
+                        rest.copy_from_slice(tail);
                     }
                 }
-                if let Some(digit) = written.get_mut(15)
-                {
-                    *digit = hex_digit(at.function & 0xF);
-                }
-                (written, DISK_TEXT_MAX)
+                (text, PCI_TEXT_LEN.saturating_add(1).saturating_add(len))
             }
         }
     }
@@ -173,6 +181,44 @@ impl core::fmt::Display for Disk
         // Every byte `text` writes is ASCII.
         f.write_str(core::str::from_utf8(text.get(..len).unwrap_or_default()).unwrap_or_default())
     }
+}
+
+/// The PCI function `text` names, `pci:SSSS:BB:DD.F` in hex digits of either case,
+/// whose device is at most 31 and function at most 7.
+fn read_location(text: &[u8; PCI_TEXT_LEN]) -> Option<PciLocation>
+{
+    let at = text.strip_prefix(PCI_PREFIX)?;
+    // `SSSS:BB:DD.F`, read at its places.
+    if at.get(4) != Some(&b':') || at.get(7) != Some(&b':') || at.get(10) != Some(&b'.')
+    {
+        return None;
+    }
+    let location = PciLocation {
+        segment: u16::from_be_bytes([hex_byte(at, 0)?, hex_byte(at, 2)?]),
+        bus: hex_byte(at, 5)?,
+        device: hex_byte(at, 8)?,
+        function: hex_value(*at.get(11)?)?,
+    };
+    (location.device <= MAX_PCI_DEVICE && location.function <= MAX_PCI_FUNCTION).then_some(location)
+}
+
+/// The text [`read_location`] reads `at` from, in lowercase.
+fn write_location(at: PciLocation) -> [u8; PCI_TEXT_LEN]
+{
+    let [high, low] = at.segment.to_be_bytes();
+    let mut written = *b"pci:0000:00:00.0";
+    for (place, byte) in [(4usize, high), (6, low), (9, at.bus), (12, at.device)]
+    {
+        if let Some(pair) = written.get_mut(place..place.wrapping_add(2))
+        {
+            pair.copy_from_slice(&[hex_digit(byte >> 4), hex_digit(byte & 0xF)]);
+        }
+    }
+    if let Some(digit) = written.get_mut(15)
+    {
+        *digit = hex_digit(at.function & 0xF);
+    }
+    written
 }
 
 /// The byte of the two hex digits at `at` and `at + 1` of `text`.
@@ -269,7 +315,8 @@ pub enum ErrorKind
     /// of `A-Z a-z 0-9 . _ -`, and neither `.` nor `..`; or it is `/`. A
     /// space in it, a field too many, is refused here.
     Path,
-    /// The disk field is not `boot` or a PCI location in its form
+    /// The disk field is not `boot`, or a PCI location in its form, alone or with
+    /// a sub-location in its form after a `/`
     /// ([`Disk::parse`]). A space in a `swap` line's, a field too many, is
     /// refused here.
     Disk,
@@ -297,7 +344,7 @@ impl core::fmt::Display for ErrorKind
             Self::UnknownRole => "no role has this keyword",
             Self::Fields => "the fields are not the role's",
             Self::Path => "the mount path is not in its form",
-            Self::Disk => "the disk is not boot or a PCI location in its form",
+            Self::Disk => "the disk is not boot or a location in its form",
             Self::Guid => "the GUID is not in its canonical form",
             Self::PathRepeated => "the mount path is named twice",
             Self::PartitionRepeated => "the partition is named twice on its disk",
@@ -348,7 +395,8 @@ impl Named
     /// [`ErrorKind::Fields`] when `path` is given for a role that takes
     /// none, or missing for one that takes one; [`ErrorKind::Path`] when it
     /// is not in its form; [`ErrorKind::Disk`] for a PCI location whose
-    /// device is past 31 or function past 7, which no line names.
+    /// device is past 31 or function past 7, or a sub-location out of its ranges
+    /// ([`SubLocation::checked`]), which no line names.
     pub fn new(
         role: Role,
         path: Option<&str>,
@@ -363,8 +411,10 @@ impl Named
             (false, None) => None,
             (true, None) | (false, Some(_)) => return Err(ErrorKind::Fields),
         };
-        if let Disk::Pci(at) = disk
-            && (at.device > MAX_PCI_DEVICE || at.function > MAX_PCI_FUNCTION)
+        if let Disk::Pci(at, sub) = disk
+            && (at.device > MAX_PCI_DEVICE
+                || at.function > MAX_PCI_FUNCTION
+                || sub.is_some_and(|sub| sub.checked().is_none()))
         {
             return Err(ErrorKind::Disk);
         }
@@ -762,12 +812,14 @@ mod tests
     }
 
     /// `pci:0000:00:12.0`, the slot of a split launch's second disk.
-    const SLOT: Disk = Disk::Pci(PciLocation {
+    const SLOT: Disk = Disk::Pci(SLOT_AT, None);
+
+    const SLOT_AT: PciLocation = PciLocation {
         segment: 0,
         bus: 0,
         device: 0x12,
         function: 0,
-    });
+    };
 
     // Defect caught: a location read with its fields swapped or its digits
     // out of place, so a line binds its partition to another disk than the
@@ -777,12 +829,15 @@ mod tests
     {
         assert_eq!(Disk::parse(b"boot"), Some(Disk::Boot));
         assert_eq!(Disk::parse(b"pci:0000:00:12.0"), Some(SLOT));
-        let far = Disk::Pci(PciLocation {
-            segment: 0xab01,
-            bus: 0xcd,
-            device: 0x1f,
-            function: 7,
-        });
+        let far = Disk::Pci(
+            PciLocation {
+                segment: 0xab01,
+                bus: 0xcd,
+                device: 0x1f,
+                function: 7,
+            },
+            None,
+        );
         assert_eq!(Disk::parse(b"pci:AB01:Cd:1F.7"), Some(far));
         assert_eq!(far.to_string(), "pci:ab01:cd:1f.7");
         assert_eq!(SLOT.to_string(), "pci:0000:00:12.0");
@@ -803,6 +858,104 @@ mod tests
         ]
         {
             assert_eq!(Disk::parse(bad.as_bytes()), None, "{bad}");
+        }
+    }
+
+    /// The disk of namespace `id` beneath [`SLOT_AT`].
+    fn namespace(id: u32) -> Disk
+    {
+        Disk::Pci(SLOT_AT, Some(SubLocation::Namespace(id)))
+    }
+
+    // Defect caught: the place of a disk among its driver's dropped or read as
+    // another's, so a line gives its role to a partition of the disk beside the one
+    // it names; and a malformed place taken as none.
+    #[test]
+    fn a_disk_reads_with_its_place_beneath_the_controller_and_writes_back()
+    {
+        let longest = "pci:0000:00:12.0/usb:255.255.255.255.255.255:15";
+        assert_eq!(longest.len(), DISK_TEXT_MAX);
+        for (text, sub) in [
+            ("ns:7", Some(SubLocation::Namespace(7))),
+            ("scsi:2:11", Some(SubLocation::Scsi { target: 2, lun: 11 })),
+            ("ahci:31", Some(SubLocation::Ahci(31))),
+            ("usb:1.4:0", SubLocation::parse(b"usb:1.4:0")),
+            (
+                &longest[17..],
+                SubLocation::parse(&longest.as_bytes()[17..]),
+            ),
+        ]
+        {
+            assert!(sub.is_some(), "{text}");
+            let text = format!("pci:0000:00:12.0/{text}");
+            let disk = Disk::Pci(SLOT_AT, sub);
+            assert_eq!(Disk::parse(text.as_bytes()), Some(disk), "{text}");
+            assert_eq!(disk.to_string(), text);
+        }
+        assert_ne!(Disk::parse(b"pci:0000:00:12.0/ns:7"), Some(SLOT));
+        for bad in [
+            "pci:0000:00:12.0/",
+            "pci:0000:00:12.0/ns:",
+            "pci:0000:00:12.0/ns:0",
+            "pci:0000:00:12.0/ns:07",
+            "pci:0000:00:12.0/NS:7",
+            "pci:0000:00:12.0/ns:7/",
+            "pci:0000:00:12.0/ns:7/ns:8",
+            "pci:0000:00:12.0//ns:7",
+            "pci:0000:00:12.0/ahci:32",
+            "pci:0000:00:12.0/7",
+            "pci:0000:00:12.0 /ns:7",
+            "pci:0000:00:12.0ns:7",
+            "pci:0000:00:12/ns:7",
+            "pci:/ns:7",
+            "boot/ns:7",
+            "ns:7",
+        ]
+        {
+            assert_eq!(Disk::parse(bad.as_bytes()), None, "{bad}");
+        }
+    }
+
+    // Defect caught: a line of either role refusing the place, or two disks of one
+    // driver judged one, so their partitions of one GUID are refused as repeated;
+    // and one partition of one disk named twice, taken.
+    #[test]
+    fn every_line_that_names_a_disk_takes_its_place()
+    {
+        let text = format!(
+            "data /a pci:0000:00:12.0/ns:1 {GUID_TEXT}\n\
+             data /b pci:0000:00:12.0/ns:2 {GUID_TEXT}\n\
+             data /c pci:0000:00:12.0 {GUID_TEXT}\n\
+             swap pci:0000:00:12.0/scsi:1:2 {GUID_TEXT}\n"
+        );
+        let statement = parse(text.as_bytes()).unwrap();
+        let disks: Vec<Disk> = statement.entries().iter().map(|entry| entry.disk).collect();
+        let unit = Disk::Pci(SLOT_AT, Some(SubLocation::Scsi { target: 1, lun: 2 }));
+        assert_eq!(disks, [namespace(1), namespace(2), SLOT, unit]);
+        assert_eq!(statement.render(), text);
+
+        for (lines, line, kind) in [
+            (
+                format!(
+                    "data /a pci:0000:00:12.0/ns:1 {GUID_TEXT}\n\
+                     swap pci:0000:00:12.0/ns:1 {GUID_TEXT}\n"
+                ),
+                2,
+                ErrorKind::PartitionRepeated,
+            ),
+            (
+                format!("data /a pci:0000:00:12.0/ns:x {GUID_TEXT}\n"),
+                1,
+                ErrorKind::Disk,
+            ),
+            (
+                format!("swap pci:0000:00:12.0/ {GUID_TEXT}\n"),
+                1,
+                ErrorKind::Disk,
+            ),
+        ]
+        {
+            assert_eq!(refused(&lines), Error { line, kind }, "{lines}");
         }
     }
 
@@ -1035,20 +1188,22 @@ mod tests
         assert!(taken, "no seed names a partition for every role");
     }
 
-    // Defect caught: a PCI location no line names taken by `Named::new` and
-    // rendered as text that parses to another disk (function 0x10 as `0`).
+    // Defect caught: a location no line names taken by `Named::new` and
+    // rendered as text that parses to another disk (function 0x10 as `0`) or to
+    // none (namespace 0).
     #[test]
     fn a_named_entry_refuses_a_pci_location_no_line_names()
     {
         let at = |device, function| {
-            Disk::Pci(PciLocation {
+            let at = PciLocation {
                 segment: 0,
                 bus: 0,
                 device,
                 function,
-            })
+            };
+            Disk::Pci(at, None)
         };
-        for disk in [at(32, 0), at(0, 8), at(0, 0x10)]
+        for disk in [at(32, 0), at(0, 8), at(0, 0x10), namespace(0)]
         {
             assert_eq!(
                 Named::new(Role::Swap, None, disk, [0; 16]).err(),
@@ -1091,9 +1246,11 @@ mod tests
 #[cfg(kani)]
 mod proofs
 {
+    use ipc::blk_location::SubLocation;
+
     use super::{Disk, ErrorKind, Key, PciLocation, Role, conflict, property};
 
-    /// Every line of at most 12 bytes holds the line contract: an empty
+    /// Every line of at most 12 bytes holds the short line's contract: an empty
     /// line, a comment, and each refusal of a line too short to name a
     /// partition, for both roles and none (an unknown keyword, a field
     /// missing, extra or empty): 12 bytes hold a keyword and four one-byte
@@ -1101,12 +1258,15 @@ mod proofs
     /// many for either role, and a field empty between two spaces.
     #[kani::proof]
     #[kani::unwind(14)]
-    fn every_short_line_holds_the_line_contract()
+    fn every_short_line_holds_the_short_line_contract()
     {
         let bytes: [u8; 12] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= bytes.len());
-        property::line_holds(&bytes[..len]);
+        // One length after another, not a symbolic one, which would have the
+        // readers of a line's fields walk every text too.
+        for len in 0..=bytes.len()
+        {
+            property::short_line_holds(&bytes[..len]);
+        }
     }
 
     /// Every line of at most 48 bytes is split into its fields at their
@@ -1244,16 +1404,45 @@ mod proofs
         property::guid_holds(&bytes[..len]);
     }
 
-    /// Every disk field of at most 17 bytes holds the disk contract: `boot`,
-    /// a PCI location's 16 bytes, and one more.
+    /// Every 16 bytes a disk field holds as a PCI location are judged, read and
+    /// written back as its form says.
     #[kani::proof]
     #[kani::unwind(18)]
-    fn every_disk_text_holds_the_disk_contract()
+    fn every_location_text_holds_the_location_contract()
     {
-        let bytes: [u8; 17] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= bytes.len());
-        property::disk_holds(&bytes[..len]);
+        property::location_holds(&kani::any());
+    }
+
+    /// Every disk field too short for a PCI location holds the disk contract:
+    /// `boot`, and every other, which names no disk.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn every_short_disk_text_holds_the_disk_contract()
+    {
+        let bytes: [u8; 15] = kani::any();
+        // One length after another, not a symbolic one, which would have the
+        // readers of a longer field walk every text too.
+        for len in 0..=bytes.len()
+        {
+            property::disk_holds(&bytes[..len]);
+        }
+    }
+
+    /// Every disk field of a PCI location, any byte, a namespace's name and any byte
+    /// for its number holds the disk contract: the place is read beneath the
+    /// location when the first is a `/` and the second a number a namespace has,
+    /// and written back as it was read. What any other place's text gives is
+    /// `ipc`'s proof (`blk_location`), and that it is written back is the fuzz
+    /// target's to check: a symbolic place written back passes the memory a proof is
+    /// given.
+    #[kani::proof]
+    #[kani::unwind(22)]
+    fn a_place_beneath_a_controller_holds_the_disk_contract()
+    {
+        let mut bytes = *b"pci:aB01:cd:1f.7/ns:7";
+        bytes[16] = kani::any();
+        bytes[20] = kani::any();
+        property::disk_holds(&bytes);
     }
 
     /// Every path of at most 8 bytes holds the path contract: room for two
@@ -1282,12 +1471,22 @@ mod proofs
         }
         else
         {
-            Disk::Pci(PciLocation {
+            let at = PciLocation {
                 segment: kani::any(),
                 bus: kani::any(),
                 device: kani::any(),
                 function: kani::any(),
-            })
+            };
+            let sub = match kani::any::<u8>() % 3
+            {
+                0 => None,
+                1 => Some(SubLocation::Namespace(kani::any())),
+                _ => Some(SubLocation::Scsi {
+                    target: kani::any(),
+                    lun: kani::any(),
+                }),
+            };
+            Disk::Pci(at, sub)
         }
     }
 

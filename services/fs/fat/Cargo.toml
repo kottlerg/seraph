@@ -13,7 +13,7 @@ test = false
 # Pure FAT BPB + directory decoders; fatfs wraps them with block I/O and the
 # log!-emitting state machine. Package is `fatfs-parse` (the bare `fatfs` name
 # is this crate); the short `fat_parse` key keeps in-crate `use` paths terse,
-# mirroring vfsd's `gpt`.
+# mirroring blockd's `gpt`.
 fat_parse = { path = "fat-parse", package = "fatfs-parse" }
 # The sessions, opens and held pages every filesystem driver keeps.
 fs-session = { path = "../session" }

@@ -63,8 +63,8 @@ enum InstallDest
     Kernel,
     /// Installed under `sysroot/system/services/<install_name>`. Holds the
     /// non-driver, non-fs userspace components sourced from
-    /// `services/<x>/` (init, procmgr, memmgr, devmgr, vfsd, svcmgr,
-    /// logd, pwrmgr, acpid, timed, entropyd).
+    /// `services/<x>/` (init, procmgr, memmgr, devmgr, blockd, vfsd,
+    /// svcmgr, logd, pwrmgr, acpid, timed, entropyd).
     Services,
     /// Installed under `sysroot/system/services/drivers/<install_name>`.
     /// Holds device drivers sourced from `services/drivers/<x>/`
@@ -181,6 +181,13 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "devmgr",
+        install_name: None,
+        profile: BuildProfile::StdUser,
+        dest: InstallDest::Services,
+        arch_only: None,
+    },
+    Spec {
+        name: "blockd",
         install_name: None,
         profile: BuildProfile::StdUser,
         dest: InstallDest::Services,

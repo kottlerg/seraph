@@ -137,8 +137,8 @@ loading from it, and nothing else. On the default boot that is:
   procmgr ([process-lifecycle.md](process-lifecycle.md) § Userspace Boot Order);
 - the IOMMU driver of the architecture, which devmgr binds before any DMA-capable driver maps a
   ring ([driver-binding.md](driver-binding.md) § Matching);
-- the driver of the root filesystem's disk (`virtio-blk`) and the root filesystem's driver
-  (`fatfs`).
+- the driver of the root filesystem's disk (`virtio-blk`), the block layer (`blockd`), which finds
+  the disk's partitions and has the root's granted, and the root filesystem's driver (`fatfs`).
 
 A test harness in the `init` slot (ktest) is its own closure together with the boot-time policy
 every bundle carries. Anything else is loaded from the root filesystem once vfsd has mounted it: by
@@ -164,18 +164,18 @@ Tables); none in the tree does.
 
 A bundle copy runs only during bootstrap, the IOMMU driver's aside (below), and its memory is
 returned when bootstrap ends: each consumer deletes its copy of a module once it has started the
-process (vfsd its `fatfs` copy after the root mount, devmgr each driver module after its IOMMU and
-boot passes), and init donates the modules' sources to memmgr at its reap
+process (vfsd its `blockd` copy and, after the root mount, its `fatfs` copy, devmgr each driver
+module after its IOMMU and boot passes), and init donates the modules' sources to memmgr at its reap
 ([process-lifecycle.md](process-lifecycle.md) § Init reap).
 
 Every later start of an object, a restart of the IOMMU driver aside (below), is from its installed
 path, a further instance of a driver that also booted included: vfsd starts `fatfs` from the
 bundle for the root mount alone and from `/system/services/fs/fatfs` for every later mount
 ([storage.md](storage.md) § First-mount structural
-constraint), and devmgr starts a driver from its bundle copy in its IOMMU and boot passes alone, and
-from the root filesystem in every later pass, a hot-added device's included
-([driver-binding.md](driver-binding.md) § Declaration Bounds, Source). A
-restart of a driver by devmgr ([devmgr responsibilities § Driver
+constraint), and restarts `blockd` from `/system/services/blockd`; and devmgr starts a driver from
+its bundle copy in its IOMMU and boot passes alone, and from the root filesystem in every later
+pass, a hot-added device's included ([driver-binding.md](driver-binding.md) § Declaration Bounds,
+Source). A restart of a driver by devmgr ([devmgr responsibilities § Driver
 Restart](../services/devmgr/docs/responsibilities.md#driver-restart)) or of a filesystem driver
 ([namespace composition § Driver
 restart](../services/vfsd/docs/namespace-composition.md#driver-restart)) is a later start.

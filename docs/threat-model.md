@@ -640,30 +640,31 @@ service executes as built, since procmgr verified it.
   `ArgvEnvTally` in `services/procmgr/process-table/src/create_blobs.rs`, `decode_memory_max` in
   `services/procmgr/process-table/src/lib.rs`) and of the rounds protocol a creator endpoint serves
   (`check_request` and `create_rounds` in `services/procmgr/process-table/src/creator.rs`), vfsd's
-  partition-table decoder (`services/blockd/gpt`, § Disk Images), devmgr's decoder of acpid's requests
-  (`services/devmgr/firmware/src/acpid_request.rs`), its decoders of a class request's ordinal, of
-  the words of a `QUERY_ACPI_TABLE`, a `QUERY_ACPI_RESOURCES`, a `DMA_MAP` and a `DMA_UNMAP`
-  (`services/devmgr/firmware/src/worker_request.rs`), its PCI scan (§ Devices), and svcmgr's
-  decoders of a stop-authority holder's requests: the key of a `STOP_CANDIDATE`
-  (`DeathTag::from_correlator` in `services/svcmgr/svc-defs/src/death_tag.rs`) and the cursor of a
-  `LIST_CANDIDATES` and of a `LIST_STOP_SOURCES` (`ListCursor` in
+  decoder of the block layer's records (`shared/ipc/src/blockd_labels.rs`, § Disk Images), devmgr's
+  decoder of acpid's requests (`services/devmgr/firmware/src/acpid_request.rs`), its decoders of a
+  class request's ordinal, of the words of a `QUERY_ACPI_TABLE`, a `QUERY_ACPI_RESOURCES`, a
+  `DMA_MAP` and a `DMA_UNMAP` (`services/devmgr/firmware/src/worker_request.rs`), its PCI scan (§
+  Devices), and svcmgr's decoders of a stop-authority holder's requests: the key of a
+  `STOP_CANDIDATE` (`DeathTag::from_correlator` in `services/svcmgr/svc-defs/src/death_tag.rs`) and
+  the cursor of a `LIST_CANDIDATES` and of a `LIST_STOP_SOURCES` (`ListCursor` in
   `services/svcmgr/svc-defs/src/stop.rs`). (2) Each wait on a less-trusted server is bounded, by a
-  time derived from the server's own bounds or from an honest
-  server's slowest answer: a request of devmgr's, vfsd's or procmgr's to a filesystem driver
-  (`FS_ANSWER_TIMEOUT_MS` in `shared/ipc/src/fs_labels.rs`), devmgr's listing of a directory
-  (`LIST_TIMEOUT` in `services/devmgr/src/decls.rs`), vfsd's mount probe and its `FS_UNMOUNT`
-  (`PROBE_TIMEOUT_MS` in `services/vfsd/src/driver.rs`, `FS_UNMOUNT_TIMEOUT_MS` in
-  `services/vfsd/src/main.rs`) and its requests to a block driver, a disk's whole partition read
-  together (`BLK_ANSWER_TIMEOUT_MS` in `shared/ipc/src/blk_labels.rs`), devmgr's requests to the
-  IOMMU driver (`IOMMU_ANSWER_TIMEOUT_MS` in `shared/ipc/src/iommu_labels.rs`), a child's bootstrap
-  rounds (`ROUNDS_BOUND_MS` in `shared/ipc/src/bootstrap.rs`), svcmgr's file operations
-  (`FILE_OP_BOUND_MS` in `services/svcmgr/svc-defs/src/file_ops.rs`; a listing also ends at
-  `MAX_DIR_ENTRIES` entries, `shared/unnamed-files/src/lib.rs`), its `SHUTDOWN`
-  (`SHUTDOWN_ANSWER_TIMEOUT_MS` in `shared/ipc/src/pwrmgr_labels.rs`) and its emergency writes to
-  the serial driver (`services/svcmgr/src/emergency.rs`), and every log message
-  (`LOG_CALL_TIMEOUT_MS` in `shared/log/src/lib.rs`). procmgr also gives each request that waits on
-  a server its sender chose one deadline in all: a file create or a verified read (`file_deadline`
-  in `services/procmgr/process-table/src/client_waits.rs`), an app's or a signed statement's request
+  time derived from the server's own bounds or from an honest server's slowest answer: a request of
+  devmgr's, vfsd's or procmgr's to a filesystem driver (`FS_ANSWER_TIMEOUT_MS` in
+  `shared/ipc/src/fs_labels.rs`), devmgr's listing of a directory (`LIST_TIMEOUT` in
+  `services/devmgr/src/decls.rs`), vfsd's mount probe and its `FS_UNMOUNT` (`PROBE_TIMEOUT_MS` in
+  `services/vfsd/src/driver.rs`, `FS_UNMOUNT_TIMEOUT_MS` in `services/vfsd/src/main.rs`), its
+  requests to a block driver (`BLK_ANSWER_TIMEOUT_MS` in `shared/ipc/src/blk_labels.rs`) and those
+  to the block layer (`ANSWER_TIMEOUT_MS` and `GRANT_TIMEOUT_MS` in
+  `shared/ipc/src/blockd_labels.rs`), devmgr's requests to the IOMMU driver
+  (`IOMMU_ANSWER_TIMEOUT_MS` in `shared/ipc/src/iommu_labels.rs`), a child's bootstrap rounds
+  (`ROUNDS_BOUND_MS` in `shared/ipc/src/bootstrap.rs`), svcmgr's file operations (`FILE_OP_BOUND_MS`
+  in `services/svcmgr/svc-defs/src/file_ops.rs`; a listing also ends at `MAX_DIR_ENTRIES` entries,
+  `shared/unnamed-files/src/lib.rs`), its `SHUTDOWN` (`SHUTDOWN_ANSWER_TIMEOUT_MS` in
+  `shared/ipc/src/pwrmgr_labels.rs`) and its emergency writes to the serial driver
+  (`services/svcmgr/src/emergency.rs`), and every log message (`LOG_CALL_TIMEOUT_MS` in
+  `shared/log/src/lib.rs`). procmgr also gives each request that waits on a server its sender chose
+  one deadline in all: a file create or a verified read (`file_deadline` in
+  `services/procmgr/process-table/src/client_waits.rs`), an app's or a signed statement's request
   (`APP_REQUEST_DEADLINE_MS` in `services/procmgr/process-table/src/app_read.rs`), and a capture's
   calls on its account (`ACCOUNT_WAIT_MS` in `services/procmgr/src/snapshot.rs`), and it waits on
   the swap service, before it holds the target and under the hold, for a time of its own
@@ -700,22 +701,19 @@ service executes as built, since procmgr verified it.
   `services/procmgr/process-table/src/teardowns.rs`;
   [services/procmgr/README.md](../services/procmgr/README.md) § Process Ends), what the holder of a
   partition has of the block driver, its regions with the ended ones whose clean-up is not done
-  (`MAX_REGIONS_PER_PARTITION` and `MAX_UNSETTLED_REGIONS` in
-  `shared/blk-server/src/regions.rs`), one request served in turn
-  with every other holder's and after vfsd's (`next_turn` in
-  `services/drivers/virtio/blk/src/main.rs`), and one step of the clean-up of each region or
-  grant it ended in turn with every other's (`Reaper` in
-  `shared/cap-reaper/src/reaper.rs`), what was derived from a capability sessiond gave a session,
-  ended likewise past one call (`services/sessiond/src/ends.rs`), the copies a session's reader
-  derived from its log subscription's token, which logd revokes on such a thread too, one step of
-  each ended subscription in turn (`revoke_ended_readers` in `services/logd/src/main.rs`), what a
-  client of a filesystem driver or of the view service derived from a page it was lent, a liveness
-  capability, a socket's or a FIFO's capability or a job badge, of which one request or sweep ends
-  at most `FIRST_CALLS` with one call each and leaves the rest to such a thread
-  (`services/fs/session/src/ends.rs`), a
+  (`MAX_REGIONS_PER_PARTITION` and `MAX_UNSETTLED_REGIONS` in `shared/blk-server/src/regions.rs`),
+  one request served in turn with every other holder's and after vfsd's (`next_turn` in
+  `services/drivers/virtio/blk/src/main.rs`), and one step of the clean-up of each region or grant
+  it ended in turn with every other's (`Reaper` in `shared/cap-reaper/src/reaper.rs`), what was
+  derived from a capability sessiond gave a session, ended likewise past one call
+  (`services/sessiond/src/ends.rs`), the copies a session's reader derived from its log
+  subscription's token, which logd revokes on such a thread too, one step of each ended subscription
+  in turn (`revoke_ended_readers` in `services/logd/src/main.rs`), what a client of a filesystem
+  driver or of the view service derived from a page it was lent, a liveness capability, a socket's
+  or a FIFO's capability or a job badge, of which one request or sweep ends at most `FIRST_CALLS`
+  with one call each and leaves the rest to such a thread (`services/fs/session/src/ends.rs`), a
   device's DMA mappings in devmgr (`MAX_MAPPINGS_PER_DEVICE` in
-  `services/devmgr/firmware/src/dma.rs`),
-  the requests that hold one of devmgr's registry workers
+  `services/devmgr/firmware/src/dma.rs`), the requests that hold one of devmgr's registry workers
   while they wait for its control thread, at most as many of one badge as acpid has threads that
   call it and one fewer in all than the workers (`Waits` in
   `services/devmgr/firmware/src/waits.rs`), the memory pages it keeps for acpid's operation regions
@@ -724,8 +722,8 @@ service executes as built, since procmgr verified it.
   (`services/devmgr/firmware/src/pci_records.rs`), the drivers a session reaches on endpoints of its
   own in vfsd (`MAX_SESSION_DRIVERS` in `services/vfsd/session/src/drivers.rs`), the capabilities
   clients derived on such an endpoint or on a mount's, which vfsd ends on such a thread too, one
-  step of each endpoint in turn (`services/vfsd/src/endpoint.rs`), vfsd's sessions,
-  the anchors of each and the watches of its owners directory (`MAX_SESSIONS`, `MAX_ANCHORS` and
+  step of each endpoint in turn (`services/vfsd/src/endpoint.rs`), vfsd's sessions, the anchors of
+  each and the watches of its owners directory (`MAX_SESSIONS`, `MAX_ANCHORS` and
   `MAX_OWNER_WATCHES` in `shared/ipc/src/vfsd_labels.rs`), its mounts and the nodes of its synthetic
   tree (`MAX_MOUNTS` and `MAX_NODES` in `services/vfsd/root-backend/src/lib.rs`), the watchers of a
   device class in devmgr (`MAX_CLASS_WATCHERS`, and `MAX_HOLDER_WATCHES` of one holder,
@@ -1004,10 +1002,11 @@ Implementation status: provisional until v0.13.0
 **Attacker.** Anyone who can write a disk the system reads: its partition table, and every block of
 a filesystem on it ([signing.md](signing.md) § Threat Model, the same storage writer).
 
-**Assets.** The integrity and availability of vfsd and of each filesystem driver; the blocks of the
-other partitions and disks; the boot, which needs the root filesystem mounted; for a filesystem
-driver that can serve the root, whose death is system death, the availability of the whole system
-([supervision.md](supervision.md) § Filesystem Drivers That Can Serve the Root).
+**Assets.** The integrity and availability of vfsd, of the block layer (blockd) and of each
+filesystem driver; the blocks of the other partitions and disks; the boot, which needs the root
+filesystem mounted; for a filesystem driver that can serve the root, whose death is system death,
+the availability of the whole system ([supervision.md](supervision.md) § Filesystem Drivers That Can
+Serve the Root).
 
 **Assumptions.** The block driver and its device return the blocks the disk holds (§ Devices covers
 a device that does not). Executables and policy files on a filesystem are signed and verified before
@@ -1015,19 +1014,26 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
 
 **Mitigations.**
 
-- The GUID Partition Table is decoded by a pure crate, `services/blockd/gpt`: `parse_header` checks a
-  header's signature, size, CRC32 and `MyLBA`, and refuses a block size, an entry size, or an entry
-  array that neither starts at LBA 2 or later and ends by `first_usable_lba` nor starts after
+- The GUID Partition Table is decoded by a pure crate, `services/blockd/gpt`: `parse_header` checks
+  a header's signature, size, CRC32 and `MyLBA`, and refuses a block size, an entry size, or an
+  entry array that neither starts at LBA 2 or later and ends by `first_usable_lba` nor starts after
   `last_usable_lba` and ends by the header's own LBA, for either copy, and a header whose own LBA
   lies in `first_usable_lba..=last_usable_lba`; `parse_entry` refuses an inverted or overflowing
   range; `collect_partitions` checks exactly the header's entry count and the array's CRC32, stops
   at a failed read, refuses an array in which a used entry leaves the header's
   `first_usable_lba..=last_usable_lba` or two used entries share a block (`placement_fault`), so no
   block of a disk is in two partitions, and refuses an array of more used entries than
-  `MAX_PARTITIONS` (256), so a disk's partition list on vfsd's heap stays within 16 KiB, reserved
+  `MAX_PARTITIONS` (256), so a disk's partition list on blockd's heap stays within 16 KiB, reserved
   before the disk is read, so no role is resolved over a list cut short by a failed allocation;
   `read_gpt` reads the backup GPT at the disk's last LBA only when the primary fails. A CRC32
   detects a corrupt table, not this attacker, who recomputes it.
+- No process the boot depends on for good decodes a partition table: blockd does, and vfsd starts
+  another when it dies, within a budget ([storage.md](storage.md) § Block Layer). A disk whose table
+  took blockd over reaches the blocks of every disk, since blockd holds each one's whole-disk
+  capability, and no other state of vfsd's. vfsd checks each of its records with the decoders of
+  `shared/ipc/src/blockd_labels.rs` (`DiskRecord::from_words`, `PartitionRecord::from_words`) and
+  holds at most `MAX_DISKS` of them (`services/vfsd/disks`), bounds each call, and ends an instance
+  that answers otherwise.
 - A filesystem driver reaches its disk through a block-device capability badged for its partition:
   the block driver refuses every transfer outside the partition or past the device's capacity, and
   refuses to register a partition past that capacity (`Grants::admit_transfer` and
@@ -1048,7 +1054,7 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   `services/fs/fat/fat-parse/src/fsinfo.rs`).
 - A disk's own partition table gives a role on the boot disk alone, the disk at the PCI location
   the bootloader reported that carries the boot ESP it booted (`find_boot_disk` in
-  `services/blockd/gpt/src/lib.rs`). Another disk takes a role only where the storage statement,
+  `services/vfsd/roles/src/lib.rs`). Another disk takes a role only where the storage statement,
   signed in the configuration role and read through procmgr's verified read, names its partition
   by unique GUID on the disk it binds it to, the boot disk or the disk at a PCI location
   (`resolve_named`), so a written disk at any priority, a copy of the boot disk, or a copy of a
@@ -1088,11 +1094,17 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   block and a whole disk, from the seeds in `services/blockd/gpt/fuzz/gpt/seeds/`; a pull request
   whose change can affect it runs it locally (`cargo xtask fuzz gpt`), `kani-fuzz.yml`'s `fuzz`
   job runs it on each push to `master`, and the campaign for 30 minutes.
-- The `proofs` module of `services/blockd/gpt/src/lib.rs` proves the property's check of a header and
-  of an entry over every input, the choice between the two copies, the check of the partitions'
-  places over every list of up to 4 entries, and, by induction, the CRC32, the entry-array walk and
-  the lookup ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them, and the
-  boot-disk lookup and the named resolution over every disk set they bound.
+- The `proofs` module of `services/blockd/gpt/src/lib.rs` proves the property's check of a header
+  and of an entry over every input, the choice between the two copies, the check of the partitions'
+  places over every list of up to 4 entries, and, by induction, the CRC32 and the entry-array walk
+  ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
+- `vfsd-roles` (`xtask/fuzz/targets/src/bin/vfsd-roles.rs`) drives
+  `vfsd_roles::property::roles_hold` over the partitions of several disks, from the seeds in
+  `services/vfsd/roles/fuzz/vfsd-roles/seeds/`, and the `proofs` module of
+  `services/vfsd/roles/src/lib.rs` proves, by induction, the lookup on a disk, the boot-disk search
+  and the named resolution. `kani-fuzz.yml` runs the target and the proofs on each push to `master`.
+- `ipc` drives the decoders of blockd's records, whose proofs are in the `proofs` module of
+  `shared/ipc/src/blockd_labels.rs` (§ IPC and Capability Transfer).
 - `storage-statement` (`xtask/fuzz/targets/src/bin/storage-statement.rs`) drives
   `storage_statement::property::storage_statement_holds` from the seeds in
   `shared/storage-statement/fuzz/storage-statement/seeds/`, and the `proofs` module of

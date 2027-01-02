@@ -164,11 +164,13 @@ impl DataDisk
     #[must_use]
     pub const fn disk(self) -> storage_statement::Disk
     {
-        storage_statement::Disk::Pci(match self
+        let at = match self
         {
             Self::Slot => crate::qemu::SECOND_DISK_LOCATION,
             Self::HotplugPort => crate::qemu::PORT_DISK_LOCATION,
-        })
+        };
+        // A virtio-blk function serves one disk, which has no place beneath it.
+        storage_statement::Disk::Pci(at, None)
     }
 }
 
@@ -1457,7 +1459,7 @@ mod tests
     }
 
     /// `(first_lba, type GUID)` of each partition, in partition order, read
-    /// back through vfsd's GPT parser at `block_size`.
+    /// back through blockd's GPT parser at `block_size`.
     fn read_partitions(path: &Path, block_size: BlockSize) -> Vec<(u64, Guid)>
     {
         let size = block_size.bytes();
@@ -1796,7 +1798,7 @@ mod tests
     }
 
     // Defect caught: a table of the storage-roles case's overlap boot that
-    // vfsd refuses for anything but the overlap (a stale CRC32, another
+    // blockd refuses for anything but the overlap (a stale CRC32, another
     // partition's GUID, one copy alone), so the boot passes without the check.
     #[test]
     fn the_overlapping_data_image_differs_from_the_data_image_in_the_overlap_alone()
@@ -1822,9 +1824,9 @@ mod tests
             let blocks = fs::metadata(&data_image).unwrap().len() / size;
             assert_eq!(fs::metadata(&overlapping).unwrap().len() / size, blocks);
             let read = |path: &Path| {
-                let mut list = vfsd_gpt::PartitionList::reserve().unwrap();
+                let mut list = gpt_parser::PartitionList::reserve().unwrap();
                 let size = usize::try_from(size).unwrap();
-                vfsd_gpt::read_gpt(size, blocks, &mut list, |lba, buf| {
+                gpt_parser::read_gpt(size, blocks, &mut list, |lba, buf| {
                     buf.copy_from_slice(&read_range(
                         path,
                         lba * block_size.bytes(),
@@ -1833,7 +1835,7 @@ mod tests
                     true
                 })
             };
-            let overlap = vfsd_gpt::GptFault::Array(vfsd_gpt::ScanStop::Overlap {
+            let overlap = gpt_parser::GptFault::Array(gpt_parser::ScanStop::Overlap {
                 first: 1,
                 second: 2,
             });

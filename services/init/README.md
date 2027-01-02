@@ -25,6 +25,8 @@ init/
 │                               # init's side of the capability flow
 ├── log-levels/                 # `init-log-levels` crate: the log-level configuration's
 │                               # parser (host-tested)
+├── modules/                    # `init-modules` crate: the boot modules' names, and which
+│                               # of them vfsd and devmgr receive (host-tested)
 ├── sender-table/               # `init-sender-table` crate: init-logd's per-sender
 │                               # slot table, which numbers each instance of a
 │                               # display name (host-tested)

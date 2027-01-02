@@ -32,9 +32,11 @@ pub const UNAUTHORIZED: u64 = 9;
 /// opens. Also a `MOUNT`, which mounted nothing, and an `UNMOUNT`, with 0
 /// opens and its driver not asked, that would have taken vfsd's last free
 /// service thread into a wait for a system sleep that holds the disks, or that
-/// came while other mounts and unmounts held every service thread but one. Also a
-/// `PATH_ROOT` or an `OWNER_ROOT` that would have taken that thread, which the
-/// minter sends again. Codes 7, 8, 10 and 255 are retired and not reused.
+/// came while other mounts and unmounts held every service thread but one; and a
+/// `MOUNT` whose grant the block layer refused since too many of its others wait
+/// for a block server. Also a `PATH_ROOT` or an `OWNER_ROOT` that would have
+/// taken that thread, which the minter sends again. Codes 7, 8, 10 and 255 are
+/// retired and not reused.
 pub const BUSY: u64 = 11;
 /// A session-minter request's session id, or an `UNWATCH_OWNERS` watch id,
 /// names no open session or watch of the calling minter
@@ -46,3 +48,8 @@ pub const INVALID_ARGUMENT: u64 = 13;
 /// A session's record page could not be charged to its node or mapped, or
 /// vfsd's heap or `CSpace` could not hold what the request needs.
 pub const OUT_OF_MEMORY: u64 = 14;
+/// No block layer serves, which finds the disks and has a partition granted
+/// (`services/blockd/README.md`): it died and vfsd has not started another yet,
+/// or starts none any more. A `MOUNT` and a `GET_SWAP_PARTITION` are refused
+/// with it; what is mounted serves on.
+pub const NO_BLOCK_LAYER: u64 = 15;

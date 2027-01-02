@@ -11,6 +11,7 @@ Userspace OS processes — managers, the crate-collections they bind, and freest
 | [`devmgr/`](devmgr/README.md) | Device manager — platform enumeration, driver binding |
 | [`drivers/`](drivers/README.md) | Userspace device drivers (bound by `devmgr`) |
 | [`vfsd/`](vfsd/README.md) | Virtual filesystem daemon |
+| [`blockd/`](blockd/README.md) | Block layer: finds the partitions of each disk and has the block driver grant them (started and restarted by `vfsd`) |
 | [`fs/`](fs/README.md) | Filesystem driver implementations (mounted by `vfsd`) |
 | [`logd/`](logd/README.md) | Logging daemon |
 | [`crashd/`](crashd/README.md) | Crash service — reports each process that dies on a fault to the system log |

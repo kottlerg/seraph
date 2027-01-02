@@ -2093,8 +2093,9 @@ partition the signed storage statement names ([storage.md](storage.md) § GPT Ro
 no boot set without a second disk shows either. `cargo xtask test storage-roles [--arch]` (both
 arches) boots the default boot set six times with a second disk, each to the terminal's
 `terminal: READY for injection` line, the start of the terminal's session and swapd's
-`swap partition:` line, and reads vfsd's lines: the boot disk it found must be at the location of
-the boot controller it was told of, and each of the root, `/esp`, `/data/owners` and swap must be on
+`swap partition:` line, and reads the location blockd logs of each disk it holds and vfsd's lines:
+blockd must hold both disks, the boot disk vfsd found must be at the location of the boot
+controller it was told of, and each of the root, `/esp`, `/data/owners` and swap must be on
 the disk the boot says:
 
 1. Repack the images in the split-data layout, which stages the statement naming the data and
@@ -2109,9 +2110,9 @@ the disk the boot says:
    ([session-supervision.md](session-supervision.md) § Session end).
 3. Boot the same images with, at the slot the statement names, a copy of `disk-data.img` whose
    partition table, in both copies, ends the data partition in the first block of the swap
-   partition: vfsd refuses the table, logging the disk's location and the two partition numbers, so
-   `/data/owners` and swap are not taken, and swapd's line and the terminal's session are as in
-   boot 2.
+   partition: blockd refuses the table, logging the disk and the two partition numbers, and vfsd
+   finds the partitions the statement names on no disk, so `/data/owners` and swap are not taken,
+   and swapd's line and the terminal's session are as in boot 2.
 4. Repack the single image, and boot with a foreign disk on the second slot whose ESP, root, data
    and swap partitions carry priority `0xFFFF`, above the boot disk's, under GUIDs of their own:
    every role is on the boot disk.
@@ -3036,7 +3037,7 @@ the cells of every surface a non-inert line of its own diff is on.
 | Surface | Files, directories, and items | Cells it owes |
 |---|---|---|
 | Shared: devmgr, the VirtIO core, the IRQ delivery path, and the devmgr protocol | `services/devmgr/` and the firmware-table formats it decodes with (`shared/firmware-tables/`), `services/drivers/virtio/core/`, `services/drivers/power/`, `core/kernel/src/irq.rs`, `core/kernel/src/arch/x86_64/ioapic.rs`, `core/kernel/src/arch/riscv64/aia.rs`, `core/kernel/src/arch/riscv64/aia_encoding.rs`, `core/kernel/src/arch/x86_64/msi.rs`, and `core/kernel/src/arch/x86_64/remap.rs`; the IRQ syscalls (`sys_irq_register`, `sys_irq_ack`, `sys_irq_msg_alloc`, `sys_irq_route`, and `sys_irq_remap`) and the kernel's Interrupt object (`InterruptObject`); the device-interrupt routing and entry (`route_device_irq`, `unroute_device_irq`, `irq_line_count`, `dispatch_device_irq`, the message-signaled targets' slots (`alloc_message_target`, `free_message_target`, and the slot entry a delivery reads, `slot_entry`), and, on x86_64, `irq_dispatch`, `common_irq_trampoline`, `device_irq_stubs`, `ioapics_into`, `select_ioapics`, and the allocation of the per-CPU device-vector rows the routes and targets take (`init_vector_storage`)); the interrupt-remapping switch and the entries it needs (`set_remap`, `remap_entry`, and `remap_handles`); the interrupt controller's acknowledge, mask, and unmask (by definition alone: `acknowledge`, `mask`, and `unmask` in `core/kernel/src/arch/*/interrupts.rs`); the riscv64 external-interrupt dispatch and claim (`dispatch_external`), the allocation of the IMSIC identity rows the routes and targets take (`init_eid_storage`), and the interrupt id range `SYS_IRQ_REGISTER` admits (`MIN_IRQ_ID` and `MAX_IRQ_ID`); and the devmgr protocol modules, as files (`shared/ipc/src/devmgr_labels.rs`, `shared/ipc/src/devmgr_errors.rs`, `shared/ipc/src/devmgr_dma_labels.rs`, `shared/ipc/src/devmgr_dma_errors.rs`, `shared/ipc/src/driver_power_labels.rs`, and `shared/ipc/src/device_info_kind.rs`); and the launchers' IOMMU attachment and the irqchip it decides (`Iommu`, `virtio_property`, `RISCV_IOMMU_DEVICE`, `X86_IOMMU_DEVICE`, `X86_IOMMU_DEVICE_DMA_ONLY`, `InterruptRemapping`, `X86Irqchip`, `X86_MACHINE_SPLIT_IRQCHIP`, and `X86_MACHINE_KVM_IRQCHIP`) | every device cell |
-| Storage-wide: vfsd, the storage protocol, and xtask's disk tooling | `services/vfsd/`, the GPT crate `services/blockd/gpt/`, the crate of its rule for a held disk, `shared/held-disk/`, the storage statement's crate `shared/storage-statement/`, `xtask/src/disk.rs`, its GPT writer `xtask/src/gpt.rs`, its FAT writer `xtask/src/fat.rs`, and `xtask/src/commands/mkdisk.rs`; the protocol modules between vfsd, the filesystem drivers, and the block drivers, as files (`shared/ipc/src/vfsd_labels.rs`, `shared/ipc/src/vfsd_errors.rs`, `shared/ipc/src/fs_labels.rs`, `shared/ipc/src/fs_errors.rs`, `shared/ipc/src/blk_labels.rs`, `shared/ipc/src/blk_errors.rs`, `shared/ipc/src/blk_location.rs`, and `shared/ipc/src/blk_region.rs`); and the launchers' disk devices and options (`blk_device`, `drive_arg`, `disk_cache`, `DISK_CACHE_NO_FLUSH`, `check_block_size`, `SecondDisk`, `disk_block_size`, `second_disk` and the `second_disk_*` options, `second_src`, `second_dst`, `second_line`, `DiskLine`, `SecondSlot`, `FIRST_DISK_SLOT`, `SECOND_DISK_SLOT`, `SHARED_LINE_FIRST_DISK_SLOT`, `MOVED_DISK_SLOT`, `first_disk_slot`, `SECOND_DISK_LOCATION`, `BlockSize`, and `split_data`) | every storage cell |
+| Storage-wide: vfsd, the block layer, the storage protocol, and xtask's disk tooling | `services/vfsd/`, the block layer `services/blockd/`, its GPT crate included, the crate of vfsd's rule for a held disk, `shared/held-disk/`, the storage statement's crate `shared/storage-statement/`, `xtask/src/disk.rs`, its GPT writer `xtask/src/gpt.rs`, its FAT writer `xtask/src/fat.rs`, and `xtask/src/commands/mkdisk.rs`; the protocol modules between vfsd, the block layer, the filesystem drivers, and the block drivers, as files (`shared/ipc/src/blockd_labels.rs`, `shared/ipc/src/blockd_errors.rs`, `shared/ipc/src/vfsd_labels.rs`, `shared/ipc/src/vfsd_errors.rs`, `shared/ipc/src/fs_labels.rs`, `shared/ipc/src/fs_errors.rs`, `shared/ipc/src/blk_labels.rs`, `shared/ipc/src/blk_errors.rs`, `shared/ipc/src/blk_location.rs`, and `shared/ipc/src/blk_region.rs`); and the launchers' disk devices and options (`blk_device`, `drive_arg`, `disk_cache`, `DISK_CACHE_NO_FLUSH`, `check_block_size`, `SecondDisk`, `disk_block_size`, `second_disk` and the `second_disk_*` options, `second_src`, `second_dst`, `second_line`, `DiskLine`, `SecondSlot`, `FIRST_DISK_SLOT`, `SECOND_DISK_SLOT`, `SHARED_LINE_FIRST_DISK_SLOT`, `MOVED_DISK_SLOT`, `first_disk_slot`, `SECOND_DISK_LOCATION`, `BlockSize`, and `split_data`) | every storage cell |
 | virtio-blk, and the server side of the block contract | `services/drivers/virtio/blk/` and the crate of the grants, regions and transfers it serves, `shared/blk-server/` | every storage cell, and no-iommu |
 | fatfs | `services/fs/fat/` and `services/fs/session/` | 4kn |
 | virtio-input | `services/drivers/virtio/input/` | no-iommu |
@@ -3075,6 +3076,7 @@ git diff --stat "$B" <head> -- services/devmgr/ shared/firmware-tables/ \
     services/drivers/virtio/core/ core/kernel/src/irq.rs core/kernel/src/arch/x86_64/ioapic.rs \
     core/kernel/src/arch/riscv64/aia.rs core/kernel/src/arch/riscv64/aia_encoding.rs \
     core/kernel/src/arch/x86_64/msi.rs core/kernel/src/arch/x86_64/remap.rs services/vfsd/ \
+    services/blockd/ shared/ipc/src/blockd_labels.rs shared/ipc/src/blockd_errors.rs \
     shared/held-disk/ shared/storage-statement/ xtask/src/disk.rs xtask/src/gpt.rs \
     xtask/src/fat.rs xtask/src/commands/mkdisk.rs \
     services/drivers/virtio/blk/ shared/blk-server/ services/fs/fat/ services/fs/session/ \

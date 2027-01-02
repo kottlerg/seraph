@@ -15,8 +15,9 @@ test = false
 boot-protocol = { path = "../../abi/boot-protocol" }
 # The thread that ends the endpoints the filesystem drivers serve.
 cap-reaper = { path = "../../shared/cap-reaper" }
-# Pure GPT-format parser; vfsd wraps it with block-device I/O in partition.rs.
-gpt = { path = "../blockd/gpt", package = "blockd-gpt" }
+# Pure host-tested table of the disks the block layer holds, and its discovery; the
+# `disks` key keeps the in-crate path short.
+disks = { path = "disks", package = "vfsd-disks" }
 # Pure host-tested cut-off of a partition grant (revoke, retire, delete).
 grant = { path = "grant", package = "vfsd-grant" }
 # The rule by which a wait on a filesystem driver lets a system sleep's device
@@ -28,6 +29,8 @@ namespace-protocol = { path = "../../shared/namespace-protocol" }
 ns-client = { path = "../../shared/ns-client" }
 # The default `RecvGuard` diagnostic hook (`log_recv_failure`).
 recv-pool = { path = "../../shared/recv-pool" }
+# The budget within which vfsd starts the block layer again.
+restart-budget = { path = "../../shared/restart-budget" }
 # Pure host-tested choice of the partition that takes a role; the `roles` key
 # keeps the in-crate path short.
 roles = { path = "roles", package = "vfsd-roles" }
@@ -37,8 +40,6 @@ root_backend = { path = "root-backend", package = "vfsd-root-backend" }
 # Pure host-tested records of the session minters' sessions (`Table`,
 # `Anchors`, `Watches`, `Owners`); the `session` key names what it holds.
 session = { path = "session", package = "vfsd-session" }
-# The read of a block out of the page the block driver fills.
-shmem = { path = "../../shared/shmem" }
 # The storage statement's format (`/system/config/vfsd/storage.conf`), shared with
 # xtask, which stages one.
 storage-statement = { path = "../../shared/storage-statement" }

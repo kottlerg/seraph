@@ -51,6 +51,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "blockd"
+version = "0.1.9"
+dependencies = [
+ "blockd-gpt",
+ "ipc",
+ "recv-pool",
+ "shmem",
+ "syscall",
+ "syscall-abi",
+]
+
+[[package]]
 name = "blockd-gpt"
 version = "0.1.9"
 dependencies = [
@@ -585,6 +597,7 @@ dependencies = [
  "boot-protocol",
  "elf",
  "init-log-levels",
+ "init-modules",
  "init-protocol",
  "init-sender-table",
  "ipc",
@@ -605,6 +618,14 @@ version = "0.1.9"
 dependencies = [
  "log",
  "objsig",
+]
+
+[[package]]
+name = "init-modules"
+version = "0.1.9"
+dependencies = [
+ "boot-protocol",
+ "init-protocol",
 ]
 
 [[package]]
@@ -1314,6 +1335,7 @@ name = "storage-statement"
 version = "0.1.9"
 dependencies = [
  "boot-protocol",
+ "ipc",
 ]
 
 [[package]]
@@ -1590,7 +1612,6 @@ dependencies = [
 name = "vfsd"
 version = "0.1.9"
 dependencies = [
- "blockd-gpt",
  "boot-protocol",
  "cap-reaper",
  "held-disk",
@@ -1598,15 +1619,23 @@ dependencies = [
  "namespace-protocol",
  "ns-client",
  "recv-pool",
- "shmem",
+ "restart-budget",
  "storage-statement",
  "syscall",
  "syscall-abi",
+ "vfsd-disks",
  "vfsd-grant",
  "vfsd-roles",
  "vfsd-root-backend",
  "vfsd-session",
  "vfsd-swap",
+]
+
+[[package]]
+name = "vfsd-disks"
+version = "0.1.9"
+dependencies = [
+ "ipc",
 ]
 
 [[package]]

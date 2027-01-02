@@ -39,7 +39,7 @@ Utility crates shared across components, none of them a kernel/userspace ABI;
 | [`recv-pool/`](recv-pool/README.md) | Worker-pool receive helper: several threads serving one endpoint, each on its own IPC buffer page |
 | [`registry/`](registry/README.md) | Growable name→endpoint-cap registry used by supervisor services |
 | [`registry-client/`](registry-client/README.md) | Client-side helper for the svcmgr name→cap discovery registry |
-| [`restart-budget/`](restart-budget/README.md) | Windowed restart budget svcmgr keeps per service, devmgr per device record whose driver it restarts, and vfsd per mount whose fs driver it restarts |
+| [`restart-budget/`](restart-budget/README.md) | Windowed restart budget svcmgr keeps per service, devmgr per device record whose driver it restarts, and vfsd per mount whose fs driver it restarts and for the block layer |
 | [`riscv-step/`](riscv-step/README.md) | Successor-address decoder a debugger single-steps a riscv64 thread with |
 | [`shmem/`](shmem/README.md) | Shared-memory byte transport — SPSC ring, and read-once reads of peer-writable memory |
 | [`storage-statement/`](storage-statement/README.md) | Format, parser and writer of the storage statement, `/system/config/vfsd/storage.conf`, shared by vfsd and xtask, `no_std` with `alloc` |

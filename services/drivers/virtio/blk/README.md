@@ -55,7 +55,7 @@ its device is set up, immediately before its service loop, the driver reports
 `DRIVER_READY` on the devmgr query endpoint; devmgr serves the driver's
 endpoint only after that report, so a driver that exits in its device setup
 is never handed to a client (see [devmgr
-Responsibilities](../../../devmgr/docs/responsibilities.md#responsibilities)). vfsd
+Responsibilities](../../../devmgr/docs/responsibilities.md#responsibilities)). blockd
 obtains a whole-disk `SEND_GRANT` cap through devmgr's `QUERY_DEVICE` on the `block` class SEND,
 carrying `MOUNT_AUTHORITY`. The delegation chain is owned by
 [docs/storage.md](../../../../docs/storage.md) § Capability Delegation Chain.
@@ -81,11 +81,12 @@ ready behind the others
 
 - A request on the service endpoint waits for the request in service and for those ahead of it on
   that endpoint, and for no grant's backlog. The endpoint's senders are the holder of the whole-disk
-  cap and of the grant caps (vfsd, whose threads each wait for the answer), and three threads of the
-  driver's, each with one request there at a time: the sweeper, which sends one for each region
-  whose liveness cap its client dropped, the devmgr thread, which sends one for each region devmgr
-  answered for, and the control thread, which passes on devmgr's verbs. A region's registration was
-  itself served before, so a holder makes neither send faster than its own turns let it register.
+  cap (blockd) and that of the grant caps (vfsd), whose threads each wait for the answer, and three
+  threads of the driver's, each with one request there at a time: the sweeper, which sends one for
+  each region whose liveness cap its client dropped, the devmgr thread, which sends one for each
+  region devmgr answered for, and the control thread, which passes on devmgr's verbs. A region's
+  registration was itself served before, so a holder makes neither send faster than its own turns
+  let it register.
 - A request on a grant endpoint waits, besides, for at most one request of every other grant that
   has one waiting, and for those ahead of it on its own endpoint. A holder that keeps many
   requests queued delays itself.
@@ -353,9 +354,9 @@ A device that does not acknowledge the reset is answered `FAILED`, and serves no
 a filesystem driver or swapd, has its requests queued on the grant's own endpoint, where they wait.
 On the service endpoint everything that needs no device is served: the geometry, a partition's
 registration and its retirement, a region's registration, unregistration and state, and what the
-sweeper and the devmgr thread send. A transfer, which there is vfsd's read of a partition table, and
-a flush are answered `REGION_PENDING`, and so is the state of a region that serves otherwise. The
-devmgr thread runs on: a `DMA_MAP` or `DMA_UNMAP` that devmgr holds back until its IOMMU driver
+sweeper and the devmgr thread send. A transfer, which there is blockd's read of a partition table,
+and a flush are answered `REGION_PENDING`, and so is the state of a region that serves otherwise.
+The devmgr thread runs on: a `DMA_MAP` or `DMA_UNMAP` that devmgr holds back until its IOMMU driver
 serves again keeps neither verb waiting.
 
 **`RESUME`.** The driver sets the device up as at its start: reset, features, geometry, the vectors,

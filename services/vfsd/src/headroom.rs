@@ -11,13 +11,15 @@ use std::os::seraph::{CSpaceHeadroom, startup_info};
 
 /// Threads that can take slots at once: the service threads, the namespace
 /// threads, a receive thread for each session wait set, the watch thread, the
-/// bootstrap worker and the active workers, and a restart's thread.
+/// bootstrap worker and the active workers, a restart's thread, and the block
+/// layer's supervisor.
 const THREADS: u64 = (crate::SERVICE_THREAD_COUNT
     + crate::NAMESPACE_THREAD_COUNT
     + session::MAX_SETS
     + 1
     + 1
     + crate::worker_pool::ACTIVE_WORKER_COUNT
+    + 1
     + 1) as u64;
 
 /// Slots one request takes at once at most: the caps it carries, a relay's

@@ -109,8 +109,9 @@ pub const DEVMGR_BAND_MAX: u8 = 26;
 /// vfsd — the namespace/VFS authority.
 pub const VFSD_PRIORITY: u8 = 23;
 
-/// Filesystem drivers (fatfs), spawned by vfsd at its own level: an
-/// fs driver is the blocking dependency of every vfsd read.
+/// Filesystem drivers (fatfs) and the block layer (blockd), spawned by vfsd
+/// at its own level: an fs driver is the blocking dependency of every vfsd
+/// read, and blockd of every mount.
 pub const FS_DRIVER_PRIORITY: u8 = 23;
 
 /// svcmgr — service supervisor and discovery registry. Above every

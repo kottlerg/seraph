@@ -3,51 +3,38 @@
 
 // services/vfsd/src/driver.rs
 
-//! Filesystem driver process spawning.
+//! Starting a filesystem driver.
 //!
-//! Creates fatfs driver processes via procmgr, over the two spawn paths
-//! `services/vfsd/README.md` § Responsibilities (Filesystem driver
-//! lifecycle) specifies: the root self-mount spawns from the boot-module
-//! fatfs cap (`spawn_via_module`), and every later mount (`spawn_via_vfs`)
-//! from the file cap vfsd walks to `/system/services/fs/fatfs` through
-//! `CREATE_FROM_FILE`, whose `FS_READ` re-entry the worker pool absorbs so
-//! vfsd's main reply path is not blocked.
-//!
-//! Both paths route the per-child cap delivery through the bootstrap worker
-//! so the main thread's `reply_tcb` is never clobbered while servicing the
-//! caller's MOUNT. After the worker signals delivery, main sends
+//! Each mount's fatfs driver is a child of vfsd ([`crate::child`]): the root
+//! self-mount's starts from the boot module, and every later one from
+//! `/system/services/fs/fatfs` (`services/vfsd/README.md` § Responsibilities,
+//! Filesystem driver lifecycle). Once it holds its caps, the starting thread sends
 //! `FS_MOUNT` (request layout in `services/fs/docs/fs-driver-protocol.md`
 //! § Label 10: `FS_MOUNT`) to the new driver as a BPB-validation probe.
 //!
-//! The `partition_ep` passed in is the partition cap of a grant virtio-blk
-//! made of a specific LBA range; vfsd keeps the grant cap, which ends it, in
+//! The `partition_ep` passed in is the partition cap of a grant its disk's
+//! driver made of a specific LBA range; vfsd keeps the grant cap, which ends it, in
 //! the mount record.
 //! fatfs is never handed the whole-disk cap and cannot escape the partition
 //! regardless of what sector number it computes.
 //!
 //! Each driver gets a death queue to whose relay procmgr posts the driver's
-//! end (`docs/namespace-composition.md` § Mount record); both spawn paths
-//! return the driver's process handle.
+//! end (`docs/namespace-composition.md` § Mount record).
 
-use std::os::seraph::process::ArgvEnvCap;
 use std::time::Duration;
 
-use ipc::{IpcMessage, fs_labels, procmgr_labels};
+use ipc::{IpcMessage, fs_labels};
 
-use crate::deadline::{Deadline, FALLTHROUGH_TIMEOUT_MS};
+use crate::VfsdRuntime;
+use crate::child::{
+    self, BootModule, Child, Image, Membership, Program, end_child, new_death_queue,
+};
+use crate::deadline::Deadline;
 use crate::endpoint::{self, Halves};
-use crate::worker_pool::{BootstrapOrder, CreateFromFileOrder, WorkerPool, delete_bootstrap_caps};
-use crate::{VfsdCaps, VfsdRuntime};
+use crate::worker_pool::BootstrapCaps;
 
-/// Where fatfs is installed: the path vfsd walks to start it from the root
-/// filesystem, and the name its signed object is verified under, whether
-/// vfsd starts it from that file or from the boot module init hands it, a
-/// byte copy of the same file.
-pub const FATFS_PATH: &str = "/system/services/fs/fatfs";
-
-// The fatfs name fits a create request's name block, so a request built with
-// it carries its name.
-const _: () = assert!(FATFS_PATH.len() <= procmgr_labels::CREATE_NAME_MAX);
+/// The filesystem driver.
+const FATFS: Program = Program::new("fatfs", "/system/services/fs/fatfs");
 
 /// A started fatfs driver instance: what the mount record keeps of it
 /// (`root_backend::Mount`, `docs/namespace-composition.md` § Mount record).
@@ -71,26 +58,16 @@ pub struct FatfsDriver
     pub death_queue: u64,
 }
 
-/// Entries a driver's death queue holds: procmgr posts the driver's end to
-/// the relay once, at its reap or destroy, and nothing else posts to it. No
-/// thread of the driver is bound to the queue: a thread's own end is the
-/// process's only when it is the first (`docs/process-lifecycle.md` § Exit
-/// reason), so a binding could post a reason procmgr does not give the
-/// driver, ahead of the relay's.
-const DEATH_QUEUE_CAPACITY: u32 = 1;
-
 /// Spawn a fatfs driver instance for a partition, to be mounted at
 /// `mount_path`, which names it ([`driver_argv`]), and return it.
-/// `module_cap` is non-zero only for the root mount; pass zero to use the
-/// post-boot path that resolves `/system/services/fs/fatfs` via vfsd's own held
-/// namespace cap (`system_root_cap`) and submits `CREATE_FROM_FILE` to
-/// procmgr.
+/// `module` is the boot module, for the root mount alone; any other driver is
+/// started from its installed file.
 ///
 /// Takes ownership of `partition_ep`, the driver's partition cap: on
 /// success it is the child's, and on `None` it has been released along
 /// with every cap vfsd derived or received for the spawn, and any child
 /// that already started has had its service endpoint ended
-/// ([`teardown_driver`]). `module_cap` stays the caller's.
+/// ([`teardown_driver`]). `module`'s cap stays the caller's.
 ///
 /// `membership` says whether procmgr creates the driver with
 /// `CREATE_RESERVE`, a reserve node
@@ -101,17 +78,10 @@ pub fn spawn_fatfs_driver(
     mount_path: &[u8],
     membership: Membership,
     partition_ep: u64,
-    module_cap: u64,
+    module: Option<BootModule>,
     ipc_buf: *mut u64,
 ) -> Option<FatfsDriver>
 {
-    if rt.caps.bootstrap_ep == 0
-    {
-        std::os::seraph::log!(warn: "fatfs spawn: worker thread not initialised");
-        let _ = syscall::cap_delete(partition_ep);
-        return None;
-    }
-
     // Room for the end of the service endpoint comes before the endpoint, so
     // every driver started can be torn down.
     if !endpoint::promise(&rt.reaper)
@@ -145,7 +115,7 @@ pub fn spawn_fatfs_driver(
             mount_path,
             membership,
         },
-        module_cap,
+        module,
         ipc_buf,
     );
     if let Some((send, process)) = started
@@ -182,16 +152,6 @@ struct DriverCaps<'a>
     membership: Membership,
 }
 
-/// Whether procmgr creates a filesystem driver in the system reserve.
-#[derive(Clone, Copy)]
-pub enum Membership
-{
-    /// A reserve node, created with `CREATE_RESERVE`: the root mount's driver.
-    Reserve,
-    /// Outside the reserve: every other mount's driver.
-    Outside,
-}
-
 impl Membership
 {
     /// The membership of the driver of the mount at `mount_path`.
@@ -204,16 +164,6 @@ impl Membership
         else
         {
             Self::Outside
-        }
-    }
-
-    /// The create flag the membership asks procmgr for.
-    pub const fn create_flag(self) -> u64
-    {
-        match self
-        {
-            Self::Reserve => procmgr_labels::CREATE_RESERVE,
-            Self::Outside => 0,
         }
     }
 }
@@ -232,45 +182,39 @@ pub fn teardown_driver(rt: &VfsdRuntime, endpoint: Halves)
 
 /// Spawn the driver behind `driver.endpoint`, deliver its bootstrap caps,
 /// and probe it with `FS_MOUNT`, within [`PROBE_TIMEOUT_MS`]; the wait
-/// for its bootstrap round ends at its death or its bound. Returns the
-/// `SEND_GRANT` derivation of the endpoint and the driver's process handle on
-/// success. On `None`,
-/// `driver.partition_ep`, the process handle, and every cap not derived
-/// from the endpoint or the death queue are released; the caller ends
-/// the endpoint to release the rest, and deletes the death queue.
+/// for its bootstrap round ends at its death or its bound. The round's caps are,
+/// in its order (`services/fs/docs/fs-driver-protocol.md` § Bootstrap caps), the
+/// partition cap and the driver's receive and mint caps on its own endpoint.
+/// Returns the `SEND_GRANT` derivation of the endpoint and the driver's process
+/// handle on success. On `None`, `driver.partition_ep`, the process handle, and
+/// every cap not derived from the endpoint or the death queue are released; the
+/// caller ends the endpoint to release the rest, and deletes the death queue.
 fn start_driver(
     rt: &VfsdRuntime,
     driver: &DriverCaps,
-    module_cap: u64,
+    module: Option<BootModule>,
     ipc_buf: *mut u64,
 ) -> Option<(u64, u64)>
 {
-    let (caps, pool) = (&rt.caps, &rt.pool);
-    let Some((bootstrap, badged_creator)) =
-        new_bootstrap_order(caps, driver.endpoint, driver.partition_ep)
+    let Some(service) = driver.endpoint.lend()
     else
     {
         let _ = syscall::cap_delete(driver.partition_ep);
         return None;
     };
-
-    // Both paths release the order's caps and `badged_creator` on failure.
-    let process = if module_cap != 0
-    {
-        spawn_via_module(
-            caps,
-            pool,
-            bootstrap,
-            module_cap,
-            badged_creator,
-            driver,
-            ipc_buf,
-        )
-    }
-    else
-    {
-        spawn_via_vfs(rt, bootstrap, badged_creator, driver)
-    }?;
+    let process = child::spawn(
+        &rt.caps,
+        &rt.pool,
+        &module.map_or(Image::Installed(rt), Image::Module),
+        &Child {
+            program: FATFS,
+            argv: &driver_argv(driver.mount_path),
+            membership: driver.membership,
+            death_queue: driver.death_queue,
+        },
+        BootstrapCaps::new([driver.partition_ep, service.receive, service.mint]),
+        ipc_buf,
+    )?;
 
     let send = probe_driver(rt, driver.endpoint, ipc_buf);
     if send.is_none()
@@ -328,230 +272,6 @@ fn probe_driver(rt: &VfsdRuntime, endpoint: Halves, ipc_buf: *mut u64) -> Option
     Some(send)
 }
 
-/// Build the bootstrap order for one fatfs child and the badged creator
-/// endpoint it will REQUEST on. Returns `None` on any derivation or entropy
-/// failure; the caller still owns `partition_ep`, and any cap derived here is
-/// released by ending `endpoint`.
-fn new_bootstrap_order(
-    caps: &VfsdCaps,
-    endpoint: Halves,
-    partition_ep: u64,
-) -> Option<(BootstrapOrder, u64)>
-{
-    let service = endpoint.lend()?;
-
-    // A SEND on the worker-owned bootstrap endpoint with a fresh badge. The child
-    // receives it as its `creator_endpoint` and fetches its caps through it by the
-    // bootstrap protocol; the bootstrap worker finds the order by the badge value.
-    let badge = ipc::bootstrap::draw_child_badge()?;
-    let badged_creator =
-        syscall::cap_derive_badge(caps.bootstrap_ep, syscall::RIGHTS_EP_SEND, badge).ok()?;
-    let bootstrap = BootstrapOrder {
-        badge,
-        caps: [partition_ep, service.receive, service.mint],
-    };
-    Some((bootstrap, badged_creator))
-}
-
-/// A driver's death queue: an event queue with room for the relay's post
-/// ([`DEATH_QUEUE_CAPACITY`]) and no death-observer node, since nothing is
-/// bound to it. Returns the original, or `None` when the queue cannot be
-/// created.
-fn new_death_queue() -> Option<u64>
-{
-    let bytes = syscall_abi::event_queue_retype_bytes(u64::from(DEATH_QUEUE_CAPACITY), 0);
-    std::os::seraph::object_slab_retype(bytes, |slab| {
-        syscall::event_queue_create(slab, DEATH_QUEUE_CAPACITY).ok()
-    })
-}
-
-/// A `POST`-only derivation of `death_queue`: the relay a create request
-/// carries under `CREATE_DEATH_RELAY`, to which procmgr posts the child's
-/// end.
-pub fn derive_death_relay(death_queue: u64) -> Option<u64>
-{
-    syscall::cap_derive(death_queue, syscall::RIGHTS_EQ_POST).ok()
-}
-
-/// Start a process procmgr created with a death relay
-/// ([`derive_death_relay`]).
-///
-/// `reply_caps` are the caps of the `CREATE_PROCESS` / `CREATE_FROM_FILE`
-/// success reply: `[process_handle, child Thread cap]`. Every cap but the
-/// process handle is deleted unused: procmgr holds the relay from the create
-/// on, so the driver's end posts to its death queue whenever it comes. The
-/// process handle is returned for the mount record. A process that cannot be
-/// started is destroyed (`DESTROY_PROCESS`) so procmgr does not keep it, and
-/// its handle deleted. Returns `None` without any call when the reply
-/// carried no process handle.
-pub fn start_child(reply_caps: &[u64], ipc_buf: *mut u64) -> Option<u64>
-{
-    let mut reply = reply_caps.iter().copied();
-    let process_handle = reply.next()?;
-    for cap in reply
-    {
-        let _ = syscall::cap_delete(cap);
-    }
-
-    let start_msg = IpcMessage::new(procmgr_labels::START_PROCESS);
-    // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
-    let start_reply = unsafe { ipc::ipc_call(process_handle, &start_msg, ipc_buf) };
-    if matches!(start_reply, Ok(ref r) if r.label == 0)
-    {
-        return Some(process_handle);
-    }
-    end_child(process_handle, ipc_buf);
-    None
-}
-
-/// Destroy the fs driver `process` names (`DESTROY_PROCESS`, a no-op for one
-/// that exited), and delete the handle. A failure of either is logged.
-pub fn end_child(process: u64, ipc_buf: *mut u64)
-{
-    let destroy = IpcMessage::new(procmgr_labels::DESTROY_PROCESS);
-    // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
-    if let Err(code) = unsafe { ipc::ipc_call(process, &destroy, ipc_buf) }
-    {
-        std::os::seraph::log!(warn: "driver DESTROY_PROCESS failed, code={code}");
-    }
-    crate::log_cap_delete("driver process handle", process);
-}
-
-/// Boot-module spawn path: register the bootstrap order, then issue
-/// `CREATE_PROCESS` directly from main and `START_PROCESS`. Used for the
-/// root mount only; `/system/services/fs/fatfs` is not yet reachable when this runs.
-///
-/// Returns the child's process handle once the child holds its bootstrap
-/// caps. On `None` no cap of `bootstrap`, no `badged_creator` and no cap
-/// derived from `driver`'s death queue is left in vfsd's `CSpace`.
-fn spawn_via_module(
-    caps: &VfsdCaps,
-    pool: &WorkerPool,
-    bootstrap: BootstrapOrder,
-    module_cap: u64,
-    badged_creator: u64,
-    driver: &DriverCaps,
-    ipc_buf: *mut u64,
-) -> Option<u64>
-{
-    let module_copy = syscall::cap_derive(module_cap, syscall::RIGHTS_ALL).ok();
-    let relay = derive_death_relay(driver.death_queue);
-    let (Some(module_copy), Some(relay)) = (module_copy, relay)
-    else
-    {
-        for cap in [module_copy, relay].into_iter().flatten()
-        {
-            let _ = syscall::cap_delete(cap);
-        }
-        let _ = syscall::cap_delete(badged_creator);
-        delete_bootstrap_caps(bootstrap.caps);
-        return None;
-    };
-
-    let badge = bootstrap.badge;
-    // A refused order has its caps released by the pool.
-    let Some(handle) = pool.submit_bootstrap(bootstrap)
-    else
-    {
-        let _ = syscall::cap_delete(module_copy);
-        let _ = syscall::cap_delete(relay);
-        let _ = syscall::cap_delete(badged_creator);
-        return None;
-    };
-
-    let argv_env = driver_argv_env(driver.mount_path);
-    let argv_env_flag = if argv_env.is_some()
-    {
-        procmgr_labels::CREATE_ARGV_ENV
-    }
-    else
-    {
-        0
-    };
-    // Same placement as the on-disk fs-driver spawn path (worker.rs): an
-    // fs driver runs at vfsd's own level with a matching band ceiling.
-    // Caps: [module, creator, argv_env?, relay]; the module's length rides
-    // in data word 0, the argv/env header in words 1..5, the module's bundle
-    // entry name in the name block after them, and the relay is the last cap
-    // (`services/procmgr/docs/ipc-interface.md` § Label 1).
-    let label = procmgr_labels::CREATE_PROCESS
-        | argv_env_flag
-        | driver.membership.create_flag()
-        | procmgr_labels::CREATE_DEATH_RELAY
-        | procmgr_labels::create_sched_bits(
-            ipc::sched_policy::FS_DRIVER_PRIORITY,
-            ipc::sched_policy::FS_DRIVER_PRIORITY,
-        );
-    let request = || {
-        let builder = IpcMessage::builder(label)
-            .word(0, caps.fatfs_module_len)
-            .cap(module_copy)
-            .cap(badged_creator);
-        match &argv_env
-        {
-            Some(env) => builder
-                .words(procmgr_labels::CREATE_FIRST_WORD, &env.header_words())
-                .cap(env.cap()),
-            None => builder,
-        }
-    };
-    // `FATFS_PATH` fits a name block (asserted at its definition); a request
-    // without one would still carry every cap, for procmgr to refuse and
-    // delete.
-    let create_msg = procmgr_labels::with_create_name(request(), label, FATFS_PATH.as_bytes())
-        .unwrap_or_else(request)
-        .cap(relay)
-        .build();
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    let create_reply = unsafe { ipc::ipc_call(caps.procmgr_ep, &create_msg, ipc_buf) };
-    // procmgr has copied the env by now, or refused the request.
-    if let Some(env) = argv_env
-    {
-        env.settle(create_reply.as_ref().map_or(0, |r| r.label));
-    }
-    // A call refused before delivery transfers no cap, and an answered one
-    // moved all three unless the kernel refused the transfer, which leaves
-    // them vfsd's (docs/ipc-design.md § Message Format): each that moved has
-    // a stale handle, whose delete fails closed, and each that did not is
-    // deleted.
-    let _ = syscall::cap_delete(module_copy);
-    let _ = syscall::cap_delete(badged_creator);
-    let _ = syscall::cap_delete(relay);
-    let Ok(create_reply) = create_reply
-    else
-    {
-        std::os::seraph::log!(warn: "fatfs CREATE_PROCESS ipc_call failed");
-        pool.abandon_bootstrap(badge, handle);
-        return None;
-    };
-    if create_reply.label != 0
-    {
-        std::os::seraph::log!(
-            warn: "fatfs CREATE_PROCESS refused, label={:#x}",
-            create_reply.label
-        );
-        pool.abandon_bootstrap(badge, handle);
-        return None;
-    }
-
-    if create_reply.caps().is_empty()
-    {
-        std::os::seraph::log!(warn: "fatfs CREATE_PROCESS reply missing caps");
-        pool.abandon_bootstrap(badge, handle);
-        return None;
-    }
-
-    let Some(process) = start_child(create_reply.caps(), ipc_buf)
-    else
-    {
-        std::os::seraph::log!(warn: "fatfs START_PROCESS failed");
-        pool.abandon_bootstrap(badge, handle);
-        return None;
-    };
-
-    pool.await_bootstrap(badge, handle, driver.death_queue, process, ipc_buf)
-}
-
 /// The prefix of every fs driver's name: the driver's own name and a colon,
 /// before the path it is mounted at ([`driver_argv`]).
 const DRIVER_NAME_PREFIX: &[u8] = b"fatfs:";
@@ -565,90 +285,4 @@ const DRIVER_NAME_PREFIX: &[u8] = b"fatfs:";
 fn driver_argv(mount_path: &[u8]) -> Vec<u8>
 {
     [DRIVER_NAME_PREFIX, mount_path, b"\0"].concat()
-}
-
-/// The argv and env an fs driver mounted at `mount_path` is created with:
-/// its name ([`driver_argv`]), and vfsd's own level, which every fs driver
-/// inherits (`std::os::seraph::log::inherited_level_entry`), as its one env
-/// entry while vfsd logs at another level than info. `None`, after a
-/// warning, when the cap cannot be built; the driver then has no name and
-/// logs at info. Both spawn paths use it.
-fn driver_argv_env(mount_path: &[u8]) -> Option<ArgvEnvCap>
-{
-    let entry = std::os::seraph::log::inherited_level_entry();
-    let (env, env_count) = entry.as_deref().map_or((&[][..], 0), |e| (e, 1));
-    match ArgvEnvCap::new(&driver_argv(mount_path), 1, env, env_count)
-    {
-        Ok(argv_env) => argv_env,
-        Err(e) =>
-        {
-            std::os::seraph::log!(warn: "fatfs spawn: argv/env not built, {e}");
-            None
-        }
-    }
-}
-
-/// Post-boot spawn path: resolve `/system/services/fs/fatfs` via vfsd's held namespace
-/// cap, then hand the resulting file cap plus size hint to an active
-/// worker that issues `CREATE_FROM_FILE` and `START_PROCESS` from
-/// outside main. The walk runs on the calling thread (cross-thread to
-/// one of vfsd's own namespace dispatchers, so safe); the worker absorbs the
-/// procmgr round so a re-entry into vfsd's OPEN does not deadlock the
-/// caller's MOUNT reply path.
-///
-/// Returns the child's process handle once the child holds its bootstrap
-/// caps. On `None` no cap of `bootstrap`, no `badged_creator` and no cap
-/// derived from `driver`'s death queue is left in vfsd's `CSpace`.
-fn spawn_via_vfs(
-    rt: &VfsdRuntime,
-    bootstrap: BootstrapOrder,
-    badged_creator: u64,
-    driver: &DriverCaps,
-) -> Option<u64>
-{
-    // LOOKUP on each directory the walk passes, READ on the file.
-    let rights = u64::from(namespace_protocol::rights::LOOKUP | namespace_protocol::rights::READ);
-    let walked = Deadline::start(&rt.hold).walk(|| {
-        // SAFETY: the calling thread's registered IPC buffer.
-        unsafe {
-            ns_client::walk_to_file(
-                rt.system_root_cap,
-                FATFS_PATH.trim_start_matches('/').as_bytes(),
-                rights,
-                FALLTHROUGH_TIMEOUT_MS,
-                std::os::seraph::current_ipc_buf(),
-            )
-        }
-    });
-    let walked = match walked
-    {
-        Ok(walked) => walked,
-        Err(e) =>
-        {
-            std::os::seraph::log!(warn: "fatfs spawn: {FATFS_PATH} not opened, err={e:?}");
-            let _ = syscall::cap_delete(badged_creator);
-            delete_bootstrap_caps(bootstrap.caps);
-            return None;
-        }
-    };
-
-    // A refused order has every cap it carries released by the pool, and
-    // the worker releases them on each of its failure returns.
-    let handle = rt.pool.submit_create_from_file(CreateFromFileOrder {
-        procmgr_ep: rt.caps.procmgr_ep,
-        file_cap: walked.file_cap,
-        file_size: walked.size,
-        badged_creator,
-        death_queue: driver.death_queue,
-        argv_env: driver_argv_env(driver.mount_path),
-        membership: driver.membership,
-        bootstrap,
-    })?;
-
-    let process = handle.wait();
-    if process.is_none()
-    {
-        std::os::seraph::log!(warn: "fatfs spawn failed");
-    }
-    process
 }

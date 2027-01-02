@@ -53,12 +53,12 @@ kernel-supplied badge says what a cap is:
 
 1. **Whole-disk cap** (on the service endpoint, a client badge carrying `MOUNT_AUTHORITY`, right
    0, over the disk's identity, `blk_labels::disk_badge`): disk 0's is minted by devmgr on
-   `QUERY_DEVICE` on the `block` class and held by vfsd, and a later disk's by the server
+   `QUERY_DEVICE` on the `block` class and held by blockd, and a later disk's by the server
    (§ Label 13). Reads and writes are bounded only by the disk's capacity. Permitted to issue
    `REGISTER_PARTITION`.
 2. **Grant cap** (on the service endpoint, `blk_labels::grant_badge`: the grant kind, kind 3, over
-   the grant's identity): returned by `REGISTER_PARTITION` and kept by the registrant, vfsd. It
-   serves `BLK_RETIRE_PARTITION` alone.
+   the grant's identity): returned by `REGISTER_PARTITION` and kept by vfsd, to which the
+   registrant, blockd, hands it. It serves `BLK_RETIRE_PARTITION` alone.
 3. **Partition cap** (on the grant endpoint, `blk_labels::partition_badge`: a client badge with no
    right over the grant's identity, one per registration, never reused, within the 48-bit identity
    field): returned by `REGISTER_PARTITION` beside the grant cap; vfsd hands it to the partition's
@@ -105,14 +105,14 @@ and the regions registered through them in one model, `Grants`, whose host tests
   out of the server's wait set before its reply. A request already queued there fails once the
   server deletes the endpoint, and a cap of it names nothing from then on.
 
-Whoever registered a range cuts its holder off with `BLK_RETIRE_PARTITION` on the grant cap, and
-then deletes that cap. The holder cannot retire the grant: its caps carry other kinds. To grant the
-range again the registrant registers it again. After the retire the cut-off holder reaches
+The holder of the grant cap cuts the range's holder off with `BLK_RETIRE_PARTITION` on it, and
+then deletes that cap. The range's holder cannot retire the grant: its caps carry other kinds. To
+grant the range again the registrant registers it again. After the retire the cut-off holder reaches
 nothing, and the next holder's identity and endpoint are others, so nothing the cut-off holder sent
-reaches the next grant. vfsd is that registrant
-([namespace-composition.md](../../services/vfsd/docs/namespace-composition.md#revocation)
-§ Revocation). A whole-disk badge is not retired: its cap ends with the server's service endpoint,
-and no granter grants it again.
+reaches the next grant. vfsd holds the grant caps, and blockd registers for it
+([namespace-composition.md](../../services/vfsd/docs/namespace-composition.md#revocation) §
+Revocation). A whole-disk badge is not retired: its cap ends with the server's service endpoint, and
+no granter grants it again.
 
 At most `MAX_GRANTS` (1023) grants stand at once, a retired one counted until its endpoint is
 deleted and none of its regions is unsettled: the wait set holds 1024 members, one of them the
@@ -185,8 +185,8 @@ set and no cap.
 
 Report the disk's logical block size and the caller's addressable length. Callable with a
 whole-disk or a partition cap, whatever its access: a `MOUNT_AUTHORITY` badge addresses the whole
-disk, a partition badge its registered range. vfsd reads the block size before it reads the GPT, and
-fatfs before it reads the BPB; the geometry is fixed for the server's life.
+disk, a partition badge its registered range. blockd reads the block size before it reads the GPT,
+and fatfs before it reads the BPB; the geometry is fixed for the server's life.
 
 **Request:**
 

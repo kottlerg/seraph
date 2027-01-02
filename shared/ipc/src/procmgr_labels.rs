@@ -855,8 +855,8 @@ pub const HOLD_FAULTED: u64 = 64;
 /// marks it, and every [`ATTACH_PROCESS`] reply for it from then on
 /// carries [`ATTACH_FLAG_NO_CORE`], so the crash service writes no core of
 /// it, a dump that would wait on the process it describes. Sent at startup
-/// by vfsd, each filesystem driver, each block driver, devmgr and each
-/// IOMMU driver, through which a core is written, and by the log sink,
+/// by vfsd, each filesystem driver, each block driver, blockd, devmgr and
+/// each IOMMU driver, through which a core is written, and by the log sink,
 /// which the dump's outcome line and every process's log output wait on
 /// while the dump holds its threads. No data, no caps. Replies `SUCCESS`,
 /// `UNAUTHORIZED` from a process of a tree marked no-opt-out

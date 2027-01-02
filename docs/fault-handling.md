@@ -983,11 +983,11 @@ filesystem, under a bound of its own and within a per-core and a directory byte 
 owner of the process's origin, the oldest core of the owner holding the most bytes deleted first
 ([crashd Operation § Core Dump](../services/crashd/docs/operation.md#core-dump),
 [Core Format](../services/crashd/docs/core-format.md)). A process a dump waits on, vfsd, the FAT
-driver, the block driver, devmgr and the IOMMU driver, through which the core is written, and logd,
-which the dump's outcome line and every process's log output wait on, declares itself so to
-procmgr at startup (`DECLARE_NO_CORE`), and the crash service writes no core of it, so a dump
-never waits on the process that died. A policy that holds a crashed process stopped for a
-debugger to rebind is design intent; not yet implemented.
+driver, the block driver, blockd, devmgr and the IOMMU driver, through which the core is written,
+and logd, which the dump's outcome line and every process's log output wait on, declares itself so
+to procmgr at startup (`DECLARE_NO_CORE`), and the crash service writes no core of it, so a dump
+never waits on the process that died. A policy that holds a crashed process stopped for a debugger
+to rebind is design intent; not yet implemented.
 
 ---
 

@@ -2123,7 +2123,7 @@ fn main() -> !
     // Set up I/O buffer (driver-owned page hosting request header at offset
     // 0 and status byte at offset 1024). Data segments live in the regions
     // clients register, so the driver makes no smoke-read of its own; the
-    // first client read (vfsd's GPT header) serves as the first-use check.
+    // first client read (blockd's, of the GPT header) serves as the first-use check.
     let layout = setup_io_buffer(&caps, ipc_buf);
 
     // Enter service loop.

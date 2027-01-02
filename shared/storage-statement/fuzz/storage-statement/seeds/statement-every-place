@@ -1,0 +1,6 @@
+# A disk of each kind of controller that serves several, on a line of each role.
+data /a pci:0000:00:05.0/ns:1 c0ffee01-2345-6789-abcd-ef0123456789
+data /b pci:0000:00:05.0/ns:2 c0ffee01-2345-6789-abcd-ef0123456789
+data /c pci:0000:00:1f.2/ahci:5 c0ffee01-2345-6789-abcd-ef0123456789
+data /d pci:0000:00:14.0/usb:2.1:0 c0ffee01-2345-6789-abcd-ef0123456789
+swap pci:0000:00:07.0/scsi:3:16383 5a9f0e11-2345-6789-abcd-ef0123456789

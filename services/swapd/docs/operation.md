@@ -13,7 +13,8 @@ Interface](../../memmgr/docs/ipc-interface.md) § Labels 22 to 26 and § Label 4
    which svctest's recipe alone seeds), `vfsd.swap` and `memmgr.swap`.
 2. It asks vfsd for the swap partition (`GET_SWAP_PARTITION`). `NO_MOUNT`, no swap partition on any
    disk, makes it log `no swap partition` and exit cleanly, and svcmgr does not
-   restart it. Any other failure ends it with a fault, and svcmgr restarts it within its budget.
+   restart it. Any other failure ends it with a fault, `NO_BLOCK_LAYER` while the
+   block layer restarts among them, and svcmgr restarts it within its budget.
 3. It reads the partition's geometry (`BLK_GET_GEOMETRY`). Slot `n` lies at `n` times 64 KiB into
    the partition, so the partition holds its length in 64 KiB slots, a partial slot at its end
    unused. A partition of no slot makes it log so and exit cleanly.

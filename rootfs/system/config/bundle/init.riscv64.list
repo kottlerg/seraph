@@ -7,8 +7,8 @@
 # table excepted), boot module otherwise.
 #
 # Only the bootstrap closure belongs here (docs/boot-media.md § The Bootstrap
-# Closure): the block and filesystem drivers that read the root filesystem,
-# and the services that bring userspace up to its mount. Every other driver,
+# Closure): the block driver, the block layer and the filesystem driver that
+# read the root filesystem, and the services that bring userspace up to its mount. Every other driver,
 # the consoles' included, and every platform description table is loaded from
 # the root filesystem after the mount; an entry here costs memory that
 # outlives the bootloader (step9_populate_boot_info, core/boot/src/main.rs).
@@ -16,6 +16,7 @@ init /system/services/init
 /system/services/procmgr
 /system/services/devmgr
 /system/services/vfsd
+/system/services/blockd
 /system/services/drivers/virtio-blk
 /system/services/fs/fatfs
 /system/services/memmgr

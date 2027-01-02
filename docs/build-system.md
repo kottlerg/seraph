@@ -507,7 +507,7 @@ sysroot/
       boot.efi              # Bootloader, embedding the trust store
     services/               # Long-running userspace components sourced
                             # from services/ in the repo tree (init,
-                            # procmgr, memmgr, devmgr, vfsd, svcmgr, logd,
+                            # procmgr, memmgr, devmgr, vfsd, blockd, svcmgr, logd,
                             # pwrmgr, timed, entropyd).
     services/drivers/       # Device drivers sourced from
                             # services/drivers/<x>/ (the

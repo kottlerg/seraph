@@ -127,52 +127,41 @@ resolves the partition with `resolve_role` in
 [`services/vfsd/src/main.rs`](../src/main.rs): the partition the signed
 storage statement names for the role on the disk the statement binds it to,
 when vfsd holds that disk and has not marked it removed
-([`gpt::resolve_named`](../gpt/src/lib.rs)), else the boot disk's
+([`roles::resolve_named`](../roles/src/lib.rs)), else the boot disk's
 partition of the type GUID
-([`gpt::lookup_on_disk`](../gpt/src/lib.rs); DPS-style priority
+([`roles::lookup_on_disk`](../roles/src/lib.rs); DPS-style priority
 tie-break on attribute bits 48-63, on the boot disk alone; a tie at the
 highest priority is rejected with `NO_MOUNT` (fatal only for the root self-mount); see
 [docs/storage.md](../../../docs/storage.md#gpt-role-guid-discovery)),
-registers the partition bound with the virtio-blk instance of the disk
-that holds it, spawns a fatfs driver, sends `FS_MOUNT` (see
-[services/fs/docs/fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md))
-to validate the BPB, stores the mount's record (the driver's caps and
-the grant cap of the partition, whose own cap went to the driver; see
-[`namespace-composition.md`](namespace-composition.md#mount-record)
-§ Mount record) in `VfsdRootBackend`, and replies with a badged SEND on
-the new filesystem's namespace endpoint addressing its root. A mount
-on `/` once root is already mounted, on a path that is already a mount
-point, at `/data` or at or below `/data/machine`, which stay on the root
-filesystem
-([`namespace-composition.md`](namespace-composition.md#kept-nodes)
-§ Kept nodes), below `/data/owners`
-([`namespace-composition.md`](namespace-composition.md#sealed-nodes)
-§ Sealed nodes), or on a path with a component the namespace protocol cannot
-name, is rejected (`TABLE_FULL`) before any partition is registered or
-driver spawned. Before the role lookup vfsd queries devmgr for the block devices
-it served since vfsd's last query (from the first instance ordinal not yet
-queried) and holds them, so a partition the statement names resolves on
-the disk it binds it to whenever devmgr serves that disk, under the rules
-of [docs/storage.md](../../../docs/storage.md#gpt-role-guid-discovery): a
-disk added or inserted again after startup is found, and takes a role only
-by the statement, at the location it names; it is not ranked against the
-boot disk's partitions. A partition is mounted
-once: a mount of a partition a mount holds, at another path, one
-restarting or whose removal is under way included, is rejected (`TABLE_FULL`) before any
-driver is spawned, so no two drivers serve one partition. A mount that
-fails after the spawn (the `FS_MOUNT` probe, an install a concurrent
-`MOUNT` beat, an install past the tree's
-`MAX_MOUNTS` or one that cannot allocate its tree nodes, or a disk removed
-during the mount) retires the partition grant vfsd made
-(`BLK_RETIRE_PARTITION`), which removes the partition from virtio-blk's
-table and ends the driver's partition cap and block regions of it. It then ends the new
-driver's service endpoint, which stops a driver that receives on it, ends
-the driver's process (`DESTROY_PROCESS`), whatever it does, and deletes the
-process handle and the death queue. A grant whose retire fails is cut off
-again before the partition is granted anew, and a mount of the partition is
-refused (`IO_ERROR`) while that fails
-([`namespace-composition.md`](namespace-composition.md#revocation)
-§ Revocation).
+has blockd register the partition bound with the virtio-blk instance of the disk
+that holds it ([services/blockd/README.md](../../blockd/README.md#requests)), spawns a fatfs driver,
+sends `FS_MOUNT` (see [services/fs/docs/fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md))
+to validate the BPB, stores the mount's record (the driver's caps and the grant cap of the
+partition, whose own cap went to the driver; see
+[`namespace-composition.md`](namespace-composition.md#mount-record) § Mount record) in
+`VfsdRootBackend`, and replies with a badged SEND on the new filesystem's namespace endpoint
+addressing its root. A mount on `/` once root is already mounted, on a path that is already a mount
+point, at `/data` or at or below `/data/machine`, which stay on the root filesystem
+([`namespace-composition.md`](namespace-composition.md#kept-nodes) § Kept nodes), below
+`/data/owners` ([`namespace-composition.md`](namespace-composition.md#sealed-nodes) § Sealed nodes),
+or on a path with a component the namespace protocol cannot name, is rejected (`TABLE_FULL`) before
+any partition is registered or driver spawned. Before the role lookup vfsd has blockd look for the
+block devices devmgr served since the last lookup and takes the disks it holds, so a partition the
+statement names resolves on the disk it binds it to whenever devmgr serves that disk, under the
+rules of [docs/storage.md](../../../docs/storage.md#gpt-role-guid-discovery): a disk added or
+inserted again after startup is found, and takes a role only by the statement, at the location it
+names; it is not ranked against the boot disk's partitions. A partition is mounted once: a mount of
+a partition a mount holds, at another path, one restarting or whose removal is under way included,
+is rejected (`TABLE_FULL`) before any driver is spawned, so no two drivers serve one partition. A
+mount that fails after the spawn (the `FS_MOUNT` probe, an install a concurrent `MOUNT` beat, an
+install past the tree's `MAX_MOUNTS` or one that cannot allocate its tree nodes, or a disk removed
+during the mount) retires the partition grant vfsd made (`BLK_RETIRE_PARTITION`), which removes the
+partition from virtio-blk's table and ends the driver's partition cap and block regions of it. It
+then ends the new driver's service endpoint, which stops a driver that receives on it, ends the
+driver's process (`DESTROY_PROCESS`), whatever it does, and deletes the process handle and the death
+queue. A grant whose retire fails is cut off again before the partition is granted anew, and a mount
+of the partition is refused (`IO_ERROR`) while that fails
+([`namespace-composition.md`](namespace-composition.md#revocation) § Revocation).
 
 When the requested role is the rootfs (`MountRole::Root`, byte `0`),
 vfsd additionally reads the storage statement and auto-mounts the boot
@@ -206,9 +195,11 @@ arch-neutral `SERAPH_DATA` type GUID.
 | `caps[0]` | Badged SEND on the new filesystem's namespace endpoint, addressing its root (omitted if cap derivation failed; the mount itself still landed) |
 
 **Reply (error)**: `label = vfsd_errors::*` (`NOT_FOUND` for an unknown role byte or invalid path
-length, `NO_MOUNT` if the role resolves to no partition after the query for new disks (none of the
-role's type on the boot disk, or the named partition not on the disk the statement binds it to, of
-another type there, or there twice), if duplicate-priority partitions are detected, or if the disk
+length, `NO_BLOCK_LAYER` while no blockd serves (the last one died and the next has not read the
+disks yet, so the client can ask again, or the restart budget is spent and none follows), `NO_MOUNT`
+if the role resolves to no partition after the query for new disks (none of the role's type on the
+boot disk, or the named partition not on the disk the statement binds it to, of another type there,
+or there twice), if duplicate-priority partitions are detected, or if the disk
 was removed during the mount, `SPAWN_FAILED`, `IO_ERROR`, the partition's last grant not retired
 included, `TABLE_FULL` if the synthetic-root install fails: root already mounted, the path already a
 mount point (one restarting or whose removal is under way included), the path `/data` or at or below
@@ -330,17 +321,16 @@ which no request of that holder is served; delete the kept grant cap;
 [shared/blk-server](../../../shared/blk-server/README.md#grants-and-regions) § Grants and regions).
 The request then resolves the role (the
 same resolution as `MOUNT`: the statement's `swap` line, else the boot disk by type GUID and
-priority), registers the partition's range with that disk's block driver as a new grant, keeps
-the grant cap the driver returns until the next request cuts it off, and returns the partition cap.
-vfsd's startup does none of this, so a disk with no swap partition is a
-supported configuration: vfsd boots and mounts as it would otherwise, and each request then
-replies `NO_MOUNT`. A lookup or registration that fails keeps nothing, and the next request
-tries again. One lock covers the whole hand-out, so two concurrent requests leave exactly one
-live cap. A retire that fails other than for the block driver's death hands out nothing, leaving
-the previous holder the only one, and the next request tries the cut-off again; a registration
-that fails leaves no holder, never a stale one, until a later request succeeds.
-The pure decisions are [`vfsd-swap`](../swap/src/lib.rs) and [`vfsd-grant`](../grant/src/lib.rs),
-host-tested.
+priority), has blockd register the partition's range with that disk's block driver as a new grant,
+keeps the grant cap the driver returns until the next request cuts it off, and returns the partition
+cap. vfsd's startup does none of this, so a disk with no swap partition is a supported
+configuration: vfsd boots and mounts as it would otherwise, and each request then replies
+`NO_MOUNT`. A lookup or registration that fails keeps nothing, and the next request tries again. One
+lock covers the whole hand-out, so two concurrent requests leave exactly one live cap. A retire that
+fails other than for the block driver's death hands out nothing, leaving the previous holder the
+only one, and the next request tries the cut-off again; a registration that fails leaves no holder,
+never a stale one, until a later request succeeds. The pure decisions are
+[`vfsd-swap`](../swap/src/lib.rs) and [`vfsd-grant`](../grant/src/lib.rs), host-tested.
 
 **Request**
 
@@ -358,9 +348,9 @@ host-tested.
 
 **Reply (error)**: `label = vfsd_errors::*` (`NO_MOUNT` when the swap role resolves to no partition
 (none of the swap type on the boot disk, two there tied at the highest priority, or the partition
-the statement names not on the disk it binds it to, of another type there, or there twice), and
-`IO_ERROR` when the registration, the cut-off of the previous holder's grant, or the derivation
-fails).
+the statement names not on the disk it binds it to, of another type there, or there twice),
+`NO_BLOCK_LAYER` while no blockd serves, the previous holder cut off all the same, and `IO_ERROR`
+when the registration, the cut-off of the previous holder's grant, or the derivation fails).
 
 ---
 

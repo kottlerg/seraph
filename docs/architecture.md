@@ -218,7 +218,7 @@ live in the component scope:
 
 Boot modules (the files the init harness's bundle list of the architecture in
 [`rootfs/system/config/bundle/`](../rootfs/system/config/bundle/) names: procmgr, memmgr,
-devmgr, vfsd, virtio-blk, fatfs, the architecture's IOMMU driver, iommu-vtd on
+devmgr, vfsd, blockd, virtio-blk, fatfs, the architecture's IOMMU driver, iommu-vtd on
 x86-64 and iommu-riscv on riscv64, the log-level configuration, and the boot-time policy
 `/system/config/boot/policy.conf`), each named by its install path
 (`/system/services/drivers/virtio-blk`) and copied from its installed file, are packed into

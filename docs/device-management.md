@@ -268,8 +268,8 @@ A driver programs its device only with the device address of a DMA mapping of th
   region's frame, once mapped, stays so, and the driver keeps its capability, until the region is
   unregistered and its mapping withdrawn after that: by its client;
   by the driver once the client holds no liveness capability for it, its process gone; by the
-  retire of the partition grant the client registered it through, which whoever registered the
-  partition (vfsd) sends to cut the client off
+  retire of the partition grant the client registered it through, which the holder of the
+  grant cap (vfsd) sends to cut the client off
   ([shared/blk-server](../shared/blk-server/README.md#grants-and-regions)
   § Grants and regions); or by the driver at the next transfer after the client revoked
   the capability it registered, which takes the driver's and devmgr's copies with it, since
@@ -957,7 +957,8 @@ init
  │    ├── driver/serial            (UART hw + IRQ caps; serial class)
  │    ├── driver/framebuffer       (MMIO cap; framebuffer class)
  │    └── driver/{cmos-rtc,goldfish-rtc} (RTC hw cap; rtc class)
- ├── vfsd  (receives storage endpoint via QUERY_DEVICE on the block class SEND)
+ ├── vfsd  (holds the block class SEND)
+ │    └── blockd  (storage endpoints via QUERY_DEVICE on a copy of that SEND)
  ├── ...
  └── svcmgr
       ├── logd     (serial, framebuffer endpoints via QUERY_DEVICE on class SENDs)
@@ -967,7 +968,7 @@ init
       └── terminal (input, framebuffer, serial endpoints via QUERY_DEVICE on class SENDs)
 ```
 
-vfsd and the consumers svcmgr launches after handover (logd, pwrmgr, timed, entropyd, terminal)
+blockd and the consumers svcmgr launches after handover (logd, pwrmgr, timed, entropyd, terminal)
 query devmgr's registry for their device endpoints and hardware caps, which devmgr serves only after
 initial enumeration and binding complete. A device endpoint is queried with
 `devmgr_labels::QUERY_DEVICE`, where its device sits with `devmgr_labels::QUERY_DEVICE_LOCATION`,
@@ -1007,7 +1008,7 @@ that dies is withdrawn, its service endpoint revoked so callers queued on it ret
 tombstone holds its ordinal, whose query replies `devmgr_errors::WITHDRAWN` while the ordinals
 after it keep their drivers; a withdrawn serial, framebuffer, or RTC driver's query replies
 `WITHDRAWN` too. Past the last served driver of a class the reply is `devmgr_errors::NO_DEVICE`.
-vfsd queries every block ordinal from 0, passing a `WITHDRAWN` one, until another reply is not
+blockd queries every block ordinal from 0, passing a `WITHDRAWN` one, until another reply is not
 `SUCCESS`, and holds every live disk; the terminal sends none, so it binds the first input instance.
 
 The debug port is a byte transport apart from the console's UART, which a debugger stub, the
@@ -1089,7 +1090,7 @@ devmgr loads driver binaries from one of two places:
   path.
 
 Storage-side cap delegation downstream of devmgr (whole-disk
-endpoint → vfsd → partition-scoped endpoint → fs driver) is
+endpoint → blockd → partition-scoped endpoint → vfsd → fs driver) is
 specified in [`docs/storage.md`](storage.md).
 
 ---

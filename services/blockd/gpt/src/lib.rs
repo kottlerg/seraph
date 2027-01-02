@@ -1648,7 +1648,7 @@ mod tests
         })
     }
 
-    /// The used partitions of `disk`, read as vfsd reads each block device.
+    /// The used partitions of `disk`, read as blockd reads each block device.
     fn discover(disk: &[u8]) -> Vec<GptEntry>
     {
         let gpt = read_disk(disk, &[]).expect("GPT");
@@ -1787,7 +1787,7 @@ mod tests
         assert!(replayed > 0, "no checked-in input under {}", dir.display());
     }
 
-    /// A block driver over a played clock, as vfsd reads a disk through it.
+    /// A block driver over a played clock, as blockd reads a disk through it.
     struct Driver<'a>
     {
         disk: &'a [u8],

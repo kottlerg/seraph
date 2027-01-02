@@ -57,6 +57,15 @@ ends vfsd and shuts the system down (see
 [`vfsd/docs/namespace-composition.md`](../vfsd/docs/namespace-composition.md)
 § Driver restart).
 
+A driver that can serve the root, one a boot bundle can carry as the root filesystem's driver,
+follows the four rules for the inputs of a fatal service, since its death is system death: every
+decoder of less-trusted input carries a property, a fuzz target and proof harnesses; every wait on a
+less-trusted server is bounded; every resource held for a client is bounded against that client; and
+a reply from a less-trusted server is decoded before it is acted on
+([`docs/supervision.md`](../../docs/supervision.md) § Filesystem Drivers That Can Serve the Root).
+That is `fat/` today, whose gaps [`docs/threat-model.md`](../../docs/threat-model.md) § Disk Images
+lists.
+
 The root mount's driver is a node of the system reserve, since every
 binary a reserve service's restart reads is read through it, and every
 other mount's driver is outside it. A driver charges the stores that grow
@@ -97,6 +106,7 @@ A new filesystem is a subdirectory of `fs/` holding a binary crate that implemen
 | [docs/ipc-design.md](../../docs/ipc-design.md) | IPC semantics, message format |
 | [docs/device-management.md](../../docs/device-management.md) | Block device endpoint origin |
 | [docs/storage.md](../../docs/storage.md) | Storage composition, fs↔block contract, failure invariants |
+| [docs/supervision.md](../../docs/supervision.md) | Rules for the inputs of a driver that can serve the root |
 | [docs/coding-standards.md](../../docs/coding-standards.md) | Formatting, naming, safety rules |
 | [shared/namespace-protocol/README.md](../../shared/namespace-protocol/README.md) | `NS_*` wire surface and `NamespaceBackend` trait |
 

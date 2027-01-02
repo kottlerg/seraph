@@ -168,7 +168,7 @@ capabilities it carries, and whether and when it comes.
 holds; the objects and data of its other clients. For a fatal service (memmgr, procmgr, svcmgr,
 devmgr and vfsd), whose death is system death, the availability of the whole system
 ([supervision.md](supervision.md) § Fatal Services), and likewise for a filesystem driver that can
-serve the root (§ Disk Images).
+serve the root (§ Disk Images) and a block driver that can serve its disk (§ Devices).
 
 **Assumptions.** The kernel delivers messages and badges as § Syscall Interface states. Every
 service executes as built, since procmgr verified it.
@@ -1146,8 +1146,6 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   gate: the geometry's, whose word count it does not check (`query_geometry` in
   `services/fs/fat/src/main.rs`), and a region registration's (`register_buffer` in
   `services/fs/fat/src/cache.rs`) ([#2880](https://github.com/kottlerg/seraph/issues/2880)).
-- The driver of the root filesystem's disk never restarts either, and its loss is system death, but
-  the four rules do not bind it ([#2883](https://github.com/kottlerg/seraph/issues/2883)).
 
 ---
 
@@ -1357,11 +1355,14 @@ Implementation status: provisional until v0.13.0
 ([#686](https://github.com/kottlerg/seraph/issues/686)).
 
 **Attacker.** A device that does not behave as its specification states, whether faulty, malicious,
-or hot-added; and a driver process compromised through its other inputs, which programs its device's
-DMA engine and registers.
+or hot-added; a driver process compromised through its other inputs, which programs its device's
+DMA engine and registers; and, against a block driver that can serve the root's disk, a process that
+holds a capability on the driver's endpoints.
 
 **Assets.** The memory of the kernel and of every other process; the frames a client lends a driver;
-the other devices; interrupt delivery.
+the other devices; interrupt delivery; for a block driver that can serve the root's disk, whose
+death is system death, the availability of the whole system ([supervision.md](supervision.md)
+§ Block Drivers That Can Serve the Root's Disk).
 
 **Assumptions.** An IOMMU confines DMA as its specification states, and firmware's DMAR or RIMT
 describes the remapping units truly.
@@ -1411,6 +1412,23 @@ describes the remapping units truly.
 - A block driver that loses a request resets its device before it gives the client's memory back,
   and exits without replying when the device does not acknowledge the reset (`quiesce_device` in
   `services/drivers/virtio/blk/src/main.rs`).
+- The inputs of a block driver that can serve the root's disk follow the four rules of a fatal
+  service ([supervision.md](supervision.md) § Block Drivers That Can Serve the Root's Disk), against
+  its device and its clients. virtio-blk is the one such driver, and meets them in the code named
+  here; the gaps below list where it does not.
+  (1) Decoders: of its requests, the gate over `blk_labels::TABLE` (`shared/ipc/src/blk_labels.rs`),
+  whose target and proofs § IPC Handlers lists; of its device's used ring and configuration,
+  `services/drivers/virtio/core/src`, as above.
+  (2) Waits: a request to the device ends within `REQUEST_TIMEOUT` (50 s,
+  `services/drivers/virtio/blk/src/io.rs`), a reset within `RESET_TIMEOUT` and a configuration read
+  within `CONFIG_READ_ATTEMPTS` tries (`services/drivers/virtio/core/src/pci.rs`), and each log
+  message within `LOG_CALL_TIMEOUT_MS` (`shared/log/src/lib.rs`). The driver waits on no client.
+  (3) Per-client resources: each partition grant holds at most `MAX_REGIONS_PER_PARTITION` live
+  regions and `MAX_UNSETTLED_REGIONS` with the ended ones, beneath `MAX_GRANTS` grants
+  (`services/drivers/virtio/blk/src/lib.rs`), and each grant has one request served in turn with the
+  other grants' (`next_turn` in `services/drivers/virtio/blk/src/main.rs`).
+  (4) Replies: logd's answer to a log message, through `StreamAnswer::take`
+  (`shared/ipc/src/stream_labels.rs`).
 
 **Fuzz targets and proof harnesses.**
 
@@ -1458,6 +1476,28 @@ describes the remapping units truly.
   not only during one request
   ([services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md) § DMA
   Discipline).
+- virtio-blk does not meet rule 1 for these decoders, which carry no property, fuzz target or proof.
+  Of a client's words and capabilities: a region's access and a transfer's span in it
+  (`RegionAccess::from_wire` and `Region::span` in `services/drivers/virtio/blk/src/lib.rs`), a run
+  of blocks and a partition's range (`resolve_run`, `resolve_lba` and `handle_register_partition` in
+  `services/drivers/virtio/blk/src/main.rs`), and a lent Memory capability's kind, rights and size
+  (`memory_cap_size` in the same file). Of the device: a request's status byte and the disk's
+  geometry (`IoOutcome::reply_label` and `Geometry::new` in
+  `services/drivers/virtio/blk/src/lib.rs`), the requestq's size (`size_queue` in
+  `services/drivers/virtio/blk/src/device.rs`), the configuration fields read together
+  (`settle_with`) and the doorbell's place (`doorbell_fits` and `notify_addr_offset`) in
+  `services/drivers/virtio/core/src/pci.rs`, and the interrupt status (`LineWatch::timed_out` in
+  `services/drivers/virtio/core/src/isr.rs`)
+  ([#2900](https://github.com/kottlerg/seraph/issues/2900)).
+- virtio-blk does not meet rule 3 for the holder of a whole-disk capability. devmgr gives every such
+  capability one badge (`reply_served` in `services/devmgr/src/main.rs`), so two holders share one
+  count of regions; the partition grants a holder registers have a total and no count against it;
+  and the service endpoint, which its requests reach, is served before every grant's (`next_turn`),
+  so a holder that keeps a request waiting there stops every transfer of the grants, the root
+  filesystem's among them. vfsd, a fatal service, is the one holder in a shipped system, where no
+  service definition seeds `devmgr.class.block`; a service seeded it, as svctest is, is a
+  less-trusted one
+  ([#2901](https://github.com/kottlerg/seraph/issues/2901)).
 
 ---
 

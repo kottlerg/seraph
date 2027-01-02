@@ -13,7 +13,8 @@ This document is authoritative for:
   it.
 - The late-launch rule: which services init launches and which svcmgr launches.
 - The core set, the services that never restart, and system death.
-- The fatal services, and the rules a fatal service's inputs follow.
+- The fatal services, the rules a fatal service's inputs follow, and the drivers whose inputs follow
+  the same rules.
 - What a service or driver does when its setup fails, and what follows.
 - The restart shapes, and which service uses which.
 - The authority a supervisor holds to restart what it supervises.
@@ -172,7 +173,8 @@ disk (devmgr withdraws the disk when its driver dies or the device is removed), 
 death svcmgr routes to the graceful shutdown above ([Storage § Failure and Revocation
 Invariants](storage.md#failure-and-revocation-invariants)). The inputs of every filesystem driver
 that can serve the root therefore follow the four rules of a fatal service
-(§ Filesystem Drivers That Can Serve the Root).
+(§ Filesystem Drivers That Can Serve the Root), and so do those of every block driver that can serve
+the root's disk (§ Block Drivers That Can Serve the Root's Disk).
 
 Both drivers are nodes of the system reserve, so a pressure episode does not end the system through
 them, and every process a reserve service's restart reads its binary through is a reserve node:
@@ -186,10 +188,11 @@ driver. The first is free capability slots: while memory is critical the driver 
 a session's endpoint that would leave fewer than reading one binary takes, so no session spends
 them, but the other system services, whose opens come in on the same service endpoint, can, within
 that endpoint's share ([Resource Limits](limits.md) § fs-fat). A read refused so is a binary not
-read, which the launch retry makes again (§ Restart Authority). The second is the page cache, whose
-every page other clients can hold, which makes the read slower and refuses it only when the driver
-holds no page it can reuse. It waits first for procmgr to have reclaimed the last instance, which
-the same retry outlasts ([Restart
+read, which the launch retry makes again (§ Restart Authority). The second is the page cache, which
+other clients' reads can fill with their own files' pages. No client holds a page of it, so the read
+takes one back and is only slower; it is refused only when the driver holds no page it can reuse.
+The restart waits first for procmgr to have reclaimed the last instance, which the same retry
+outlasts ([Restart
 Protocol](../services/svcmgr/docs/restart-protocol.md#decision-tree)). A first launch has no such
 walk behind it: while memory is critical, the driver refuses the walk of a path no live endpoint has
 reached by a walk, create or rename, when it takes a new page (`walk error=out-of-memory`), and
@@ -350,6 +353,54 @@ review is held, and its outcome.
 
 [Threat Model § Disk Images](threat-model.md#disk-images) lists the code of `fatfs` that meets each
 rule, and the rules `fatfs` does not meet.
+
+### Block Drivers That Can Serve the Root's Disk
+
+The driver of the root filesystem's disk is no fatal service either, and the fatal services treat it
+as less-trusted, but it never restarts and its death ends vfsd, which is system death (§ Core Set
+and System Death). The four rules above therefore bind the inputs of every block driver that can
+serve the root's disk.
+
+A block driver can serve the root's disk when a boot bundle can carry it as the driver of the root
+filesystem's disk, since devmgr starts that driver from the bundle, before the root is mounted
+([Boot Media § The Bootstrap Closure](boot-media.md#the-bootstrap-closure)). That is `virtio-blk`
+alone today. Design intent adds the drivers of the other disks a root can lie on (#1978), and any
+block service stacked on such a driver that the root filesystem's transfers pass through. The rules
+bind the driver's binary, not the disk, so an instance that serves another disk follows them too.
+
+A service that no transfer of the root passes through, and that restarts, is not in the set. The
+block-layer service is design intent of that shape (#1957): it finds the disks and has their
+partitions granted, and a filesystem driver's transfers go to the block driver without it. It is a
+less-trusted client of the block driver.
+
+Less-trusted to such a driver is every process but the fatal services: each holder of a capability
+on its endpoints, logd, which takes its log messages, and, for a stacked block service, the block
+server below it. The device of a driver that holds one is less-trusted as well: what the device
+writes into memory, and what its registers read.
+
+1. **Decoders.** Rule 1 binds the decoder of each request the driver serves, of what the request's
+   words and capabilities name (a region, a run of blocks, a partition's range, lent memory), of
+   each value it takes from the device, and of each reply it takes.
+2. **Waits.** Rule 2 binds every request to the device, every wait for one of its registers to
+   change, a reset's among them, every log message, and any call or wait on a client. For a stacked
+   block service it binds every request to the block server below, and every wait for that server to
+   make a region ready. A request whose wait expired can still reach the memory it named. A driver
+   that holds the device therefore ends the device's access before it answers the request with an
+   error, and when it cannot, it ends itself without answering. A driver that has reset its device
+   so may answer every later transfer with an error. A stacked block service holds no device to
+   reset: it goes on to its other requests, uses that memory for nothing else, and answers the
+   expired request with an error only once the transfer can no longer reach the memory. Until then
+   the root filesystem's driver is not held, since rule 2 bounds its own wait for the answer.
+3. **Per-client resources.** Rule 3 binds what the driver holds for a client's partition grants and
+   registered regions: their records, their capability slots, the kernel objects made for them, and
+   the device's mappings. It binds the driver's turns too, since a client whose waiting requests are
+   always served first hangs every other. The holder of one partition grant is one client, and the
+   holder of a whole-disk capability another.
+4. **Replies.** Rule 4 binds logd's answer to a log message, the reply of any client the driver
+   calls, and, for a stacked block service, the replies of the block server below it.
+
+[Threat Model § Devices](threat-model.md#devices) lists the code of `virtio-blk` that meets each
+rule, and the rules `virtio-blk` does not meet.
 
 ---
 
@@ -542,6 +593,10 @@ Each item below is specified above or in the document it names, and is not yet i
 - `fatfs` meets the four rules in full, where [Threat Model § Disk
   Images](threat-model.md#disk-images) lists a gap: #2880.
 - A driver other than `fatfs` serves the root: #884 and #2012.
+- `virtio-blk` meets the four rules in full, where [Threat Model § Devices](threat-model.md#devices)
+  lists a gap: #2900 and #2901.
+- A block driver other than `virtio-blk` serves the root's disk: #1978. The block-layer service runs
+  between the block drivers and vfsd: #1957.
 
 ---
 
@@ -550,6 +605,8 @@ Each item below is specified above or in the document it names, and is not yet i
 [Architecture Overview](architecture.md), [Boot Media](boot-media.md),
 [Process Lifecycle](process-lifecycle.md),
 [Session Supervision](session-supervision.md), [Threat Model](threat-model.md),
+[services/drivers/README.md](../services/drivers/README.md),
+[Driver Model](../services/drivers/docs/driver-model.md),
 [services/fs/README.md](../services/fs/README.md),
 [Adding a Filesystem](../services/fs/docs/adding-a-filesystem.md),
 [services/procmgr/README.md](../services/procmgr/README.md),

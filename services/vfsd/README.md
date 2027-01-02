@@ -185,7 +185,8 @@ vfsd/
   reads their partition tables and has partitions granted, and is its one client. The first
   instance comes from a boot module, since the root is mounted through it, and each later one from
   `/system/services/blockd`. Once the root is mounted, a thread of vfsd's (`vfsd-blockd`) waits for
-  blockd's death and starts the next, `RESTART_BURST` times in a window (shared/restart-budget);
+  blockd's death and starts the next, `RESTART_BURST` times in a window (shared/restart-budget), a
+  start that fails made again up to `START_RETRY_LIMIT` times, 1 s to 32 s apart, and not charged;
   the next one has read the disks before vfsd asks it anything. Every instance is a node of the
   system reserve (`CREATE_RESERVE`), since swapd's start waits for one. What was mounted serves on
   throughout. While no blockd serves, a `MOUNT` and a `GET_SWAP_PARTITION` are refused

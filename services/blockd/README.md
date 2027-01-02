@@ -99,7 +99,7 @@ could.
 ## Supervision
 
 vfsd starts blockd from the boot bundle, before the root is mounted, and from
-`/system/services/blockd` after a death, within a restart budget
+`/system/services/blockd` after a death, within a restart budget and the retries of a failed start
 ([vfsd/README.md](../vfsd/README.md) § Responsibilities). blockd keeps no state a restart loses: the
 next one finds the drivers through devmgr and reads the tables again.
 

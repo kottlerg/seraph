@@ -436,9 +436,11 @@ The supported failure-handling primitives are:
   `GET_SWAP_PARTITION` are refused `NO_BLOCK_LAYER`, while the restart of
   an fs driver waits for it, up to 60 s (`RESTART_WAIT`), so a mount is not
   lost to two deaths at once. Restarts are bounded by a budget of the same
-  size as a mount's. A death that finds it spent is logged critical and is
-  the last: the mounts serve on, every request that needs the block layer
-  is refused, and a dead fs driver's mount is torn down. A blockd that
+  size as a mount's, and a start that fails, which the budget is not
+  charged, is made again over about a minute (`START_RETRY_LIMIT`). A death
+  that finds the budget spent, or whose next start never succeeds, is logged
+  critical and is the last: the mounts serve on, every request that needs
+  the block layer is refused, and a dead fs driver's mount is torn down. A blockd that
   breaks the protocol, or does not answer within its bound, is ended and
   counts as one that died. A death before the root is mounted fails the
   root self-mount, and the boot with it.

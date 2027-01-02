@@ -1,6 +1,7 @@
 # shared/restart-budget
 
-The windowed restart budget a supervisor keeps for each process or mount it restarts.
+The windowed restart budget a supervisor keeps for each process or mount it restarts, and the delays
+on which it makes a failed start again.
 
 ---
 
@@ -11,7 +12,7 @@ restart-budget/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    └── lib.rs              # RestartBudget, RESTART_BURST, RESTART_WINDOW_NS
+    └── lib.rs              # RestartBudget, RESTART_BURST, RESTART_WINDOW_NS, start_retry_delay_ms
 ```
 
 `no_std`, no allocation, no dependency. Host-tested (`cargo xtask test`).
@@ -25,6 +26,13 @@ A supervised process may restart `RESTART_BURST` (3) times within one `RESTART_W
 returns `false`, charging nothing, once the open window's burst is spent. The window opens at the
 first restart after the previous window has passed, so a process that crashes rarely restarts
 every time, however long the boot, while one that crash-loops is stopped after a burst.
+
+The budget bounds deaths. A start that fails, its binary not read or its create refused, is charged
+nothing and made again on `start_retry_delay_ms`: `START_RETRY_LIMIT` (6) retries, 1, 2, 4, 8, 16
+and 32 s after the failure before each. vfsd starts blockd on it. svcmgr and devmgr keep the same
+delays with the causes each retries ([launch
+retry](../../services/svcmgr/docs/restart-protocol.md#launch-retry), [create
+retry](../../services/devmgr/docs/responsibilities.md#create-retry)).
 
 ---
 

@@ -7,7 +7,8 @@
 //! (`services/blockd/README.md`).
 //!
 //! vfsd starts blockd from the boot module before it looks for the boot disk, and
-//! from its installed file whenever it dies later, within a restart budget
+//! from its installed file whenever it dies later, within a restart budget, a start
+//! that fails made again within a bound of its own
 //! ([`supervise`]). No transfer passes through blockd and vfsd keeps the grant cap
 //! of every partition, so a mount outlives its death: what waits for a blockd is a
 //! lookup of new disks and a grant of a partition.
@@ -28,7 +29,7 @@ use grant::Registration;
 use ipc::blockd_labels::{self, ANSWER_TIMEOUT_MS, DiskId, GRANT_TIMEOUT_MS};
 use ipc::devmgr_labels::PciLocation;
 use ipc::{IpcMessage, blk_labels, blockd_errors, reply};
-use restart_budget::RestartBudget;
+use restart_budget::{RestartBudget, START_RETRY_LIMIT, start_retry_delay_ms};
 
 use crate::child::{self, BootModule, Child, Image, Membership, Program};
 use crate::lock::Locked;
@@ -93,7 +94,8 @@ enum Phase
     Serving,
     /// It died or was ended, or its disks are not read yet.
     Down,
-    /// It died and the restart budget is spent: none follows it.
+    /// It died and the restart budget, or the retries of a start, are spent: none
+    /// follows it.
     Ended,
 }
 
@@ -453,8 +455,8 @@ pub fn supervise(rt: &'static VfsdRuntime)
 }
 
 /// Wait for each blockd's death and start the next from its installed file, until
-/// the restart budget is spent. Existing mounts then serve on, and every request
-/// that needs a block layer fails.
+/// the restart budget or a start's retries are spent. Existing mounts then serve on,
+/// and every request that needs a block layer fails.
 fn restarts(rt: &VfsdRuntime)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -475,22 +477,60 @@ fn restarts(rt: &VfsdRuntime)
         drop(instance);
         rt.blockd.turn(Phase::Down);
         std::os::seraph::log!(warn: "block layer died, exit_reason={reason:#x}");
-        loop
+        if let Err(why) = restart(rt, &mut budget, ipc_buf)
         {
-            if !budget.try_charge(crate::restart::now_ns())
-            {
-                rt.blockd.turn(Phase::Ended);
-                std::os::seraph::log!(
-                    critical: "block layer not restarted: restart budget spent, no new mount"
-                );
-                return;
-            }
-            let next = launch(&rt.caps, &rt.pool, &Image::Installed(rt), ipc_buf);
-            if next.is_some_and(|next| rt.blockd.succeed(next, ipc_buf))
-            {
-                std::os::seraph::log!(notice: "block layer restarted");
-                break;
-            }
+            rt.blockd.turn(Phase::Ended);
+            std::os::seraph::log!(critical: "block layer not restarted: {why}, no new mount");
+            return;
         }
+        std::os::seraph::log!(notice: "block layer restarted");
+    }
+}
+
+/// Start a blockd that serves, each instance charged to `budget`: one that started
+/// and was ended before it served counts as one that died.
+///
+/// # Errors
+/// Why none follows.
+fn restart(
+    rt: &VfsdRuntime,
+    budget: &mut RestartBudget,
+    ipc_buf: *mut u64,
+) -> Result<(), &'static str>
+{
+    loop
+    {
+        if !budget.try_charge(crate::restart::now_ns())
+        {
+            return Err("restart budget spent");
+        }
+        let next = launch_installed(rt, ipc_buf).ok_or("no start succeeded")?;
+        if rt.blockd.succeed(next, ipc_buf)
+        {
+            return Ok(());
+        }
+    }
+}
+
+/// Start a blockd from its installed file, and make a start that fails again on the
+/// delays of [`start_retry_delay_ms`]: the root filesystem's driver or procmgr can
+/// refuse one for want of memory or slots a later one finds. `None` once the retries
+/// are spent.
+fn launch_installed(rt: &VfsdRuntime, ipc_buf: *mut u64) -> Option<Instance>
+{
+    let mut retry = 0u32;
+    loop
+    {
+        let started = launch(&rt.caps, &rt.pool, &Image::Installed(rt), ipc_buf);
+        if started.is_some()
+        {
+            return started;
+        }
+        retry = retry.saturating_add(1);
+        let delay = start_retry_delay_ms(retry)?;
+        std::os::seraph::log!(
+            warn: "block layer not started, retry={retry} limit={START_RETRY_LIMIT} delay={delay} ms"
+        );
+        std::thread::sleep(Duration::from_millis(delay));
     }
 }

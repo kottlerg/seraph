@@ -73,7 +73,7 @@ sessiond-config = { path = "../../../services/sessiond/config" }
 sessiond-owners = { path = "../../../services/sessiond/owners" }
 storage-statement = { path = "../../../shared/storage-statement" }
 svcmgr-defs = { path = "../../../services/svcmgr/svc-defs" }
-vfsd-gpt = { path = "../../../services/vfsd/gpt" }
+vfsd-gpt = { path = "../../../services/blockd/gpt" }
 viewd-apps = { path = "../../../services/viewd/apps" }
 virtio-core = { path = "../../../services/drivers/virtio/core" }
 

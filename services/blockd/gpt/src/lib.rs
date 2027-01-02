@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// services/vfsd/gpt/src/lib.rs
+// services/blockd/gpt/src/lib.rs
 
 //! Pure GUID Partition Table parsing.
 //!

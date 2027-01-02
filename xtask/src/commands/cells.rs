@@ -1582,7 +1582,7 @@ mod tests
         assert!(summary.contains("one-cpu) owed=$ONE_CPU_OWED ;;\n"));
     }
 
-    /// A workspace of two fuzz targets, `gpt` over `services/vfsd/gpt`, which
+    /// A workspace of two fuzz targets, `gpt` over `services/blockd/gpt`, which
     /// reaches `shared/crc`, and `pstore` over `services/logd/codec`, with
     /// the engine, the wrapper shim, xtask and an unrelated kernel.
     fn fuzz_workspace() -> (Workspace, Vec<FuzzTarget>)
@@ -1597,11 +1597,11 @@ mod tests
                 package(
                     "fuzz-targets",
                     FUZZ_TARGETS,
-                    &[FUZZ_ENGINE, "services/vfsd/gpt", "services/logd/codec"],
+                    &[FUZZ_ENGINE, "services/blockd/gpt", "services/logd/codec"],
                 ),
                 package("fuzz-engine", FUZZ_ENGINE, &[]),
                 package("seraph-wrapper-shim", FUZZ_SHIM, &[]),
-                package("vfsd-gpt", "services/vfsd/gpt", &["shared/crc"]),
+                package("vfsd-gpt", "services/blockd/gpt", &["shared/crc"]),
                 package("logd-codec", "services/logd/codec", &[]),
                 package("crc", "shared/crc", &[]),
                 package("kernel", "core/kernel", &[]),
@@ -1615,7 +1615,7 @@ mod tests
             crates: vec![dir.to_owned()],
         };
         let targets = vec![
-            target("gpt", "services/vfsd/gpt"),
+            target("gpt", "services/blockd/gpt"),
             target("pstore", "services/logd/codec"),
         ];
         (ws, targets)
@@ -1643,7 +1643,7 @@ mod tests
                 .contains("shared/crc/src/lib.rs")
         );
         assert_eq!(
-            names(&select_for("services/vfsd/gpt/fuzz/gpt/seeds/a")),
+            names(&select_for("services/blockd/gpt/fuzz/gpt/seeds/a")),
             ["gpt"]
         );
         assert_eq!(
@@ -1655,7 +1655,7 @@ mod tests
             &targets,
             &[
                 "services/logd/codec/src/lib.rs".to_owned(),
-                "services/vfsd/gpt/src/lib.rs".to_owned(),
+                "services/blockd/gpt/src/lib.rs".to_owned(),
             ],
         )
         .unwrap();
@@ -1668,7 +1668,7 @@ mod tests
             ".github/workflows/fuzz.yml",
             ".github/workflows/kani-fuzz.yml",
             "xtask/fuzz/targets/README.md",
-            "services/vfsd/gpt/README.md",
+            "services/blockd/gpt/README.md",
             "core/kernel/src/lib.rs",
             "docs/testing.md",
         ]
@@ -1707,10 +1707,10 @@ mod tests
     {
         let (ws, targets) = fuzz_workspace();
         let files = [
-            "services/vfsd/gpt/src/lib.rs",
+            "services/blockd/gpt/src/lib.rs",
             "services/logd/codec/src/lib.rs",
-            "services/vfsd/gpt/fuzz/gpt/seeds/a",
-            "services/vfsd/gpt/src/table.toml",
+            "services/blockd/gpt/fuzz/gpt/seeds/a",
+            "services/blockd/gpt/src/table.toml",
             "Cargo.lock",
         ]
         .map(str::to_owned);

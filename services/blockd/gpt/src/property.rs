@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// services/vfsd/gpt/src/property.rs
+// services/blockd/gpt/src/property.rs
 
 //! The contract of this crate's parsers as one property over any input,
 //! [`gpt_holds`], which the fuzz target `gpt` (`xtask/fuzz/targets`) drives

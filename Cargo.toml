@@ -49,7 +49,7 @@ members = [
     "services/logdisk",
     "services/entropyd",
     "services/vfsd",
-    "services/vfsd/gpt",
+    "services/blockd/gpt",
     "services/vfsd/grant",
     "services/vfsd/root-backend",
     "services/vfsd/session",

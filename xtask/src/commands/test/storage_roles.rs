@@ -117,7 +117,7 @@ const NONE_FOUND: &str = ", none found";
 /// the disk's ordinal and up to the reason, for the overlap boot's table, before
 /// the disk's location. Kept in sync with `used_entries` in
 /// `services/vfsd/src/partition.rs` and `GptFault` in
-/// `services/vfsd/gpt/src/lib.rs`.
+/// `services/blockd/gpt/src/lib.rs`.
 const OVERLAP_MARKER: &str = ": GPT parse failed: primary partitions 1 and 2 overlap; backup \
                               partitions 1 and 2 overlap, ";
 

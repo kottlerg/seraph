@@ -4785,7 +4785,7 @@ CBMC timed out. You may want to rerun your proof with a larger timeout or       
                 },
                 Harnessed {
                     package: "vfsd-gpt".to_owned(),
-                    dir: "services/vfsd/gpt".to_owned(),
+                    dir: "services/blockd/gpt".to_owned(),
                     harnesses: 15,
                 },
             ]

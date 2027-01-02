@@ -640,7 +640,7 @@ service executes as built, since procmgr verified it.
   `ArgvEnvTally` in `services/procmgr/process-table/src/create_blobs.rs`, `decode_memory_max` in
   `services/procmgr/process-table/src/lib.rs`) and of the rounds protocol a creator endpoint serves
   (`check_request` and `create_rounds` in `services/procmgr/process-table/src/creator.rs`), vfsd's
-  partition-table decoder (`services/vfsd/gpt`, § Disk Images), devmgr's decoder of acpid's requests
+  partition-table decoder (`services/blockd/gpt`, § Disk Images), devmgr's decoder of acpid's requests
   (`services/devmgr/firmware/src/acpid_request.rs`), its decoders of a class request's ordinal, of
   the words of a `QUERY_ACPI_TABLE`, a `QUERY_ACPI_RESOURCES`, a `DMA_MAP` and a `DMA_UNMAP`
   (`services/devmgr/firmware/src/worker_request.rs`), its PCI scan (§ Devices), and svcmgr's
@@ -1015,7 +1015,7 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
 
 **Mitigations.**
 
-- The GUID Partition Table is decoded by a pure crate, `services/vfsd/gpt`: `parse_header` checks a
+- The GUID Partition Table is decoded by a pure crate, `services/blockd/gpt`: `parse_header` checks a
   header's signature, size, CRC32 and `MyLBA`, and refuses a block size, an entry size, or an entry
   array that neither starts at LBA 2 or later and ends by `first_usable_lba` nor starts after
   `last_usable_lba` and ends by the header's own LBA, for either copy, and a header whose own LBA
@@ -1048,7 +1048,7 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   `services/fs/fat/fat-parse/src/fsinfo.rs`).
 - A disk's own partition table gives a role on the boot disk alone, the disk at the PCI location
   the bootloader reported that carries the boot ESP it booted (`find_boot_disk` in
-  `services/vfsd/gpt/src/lib.rs`). Another disk takes a role only where the storage statement,
+  `services/blockd/gpt/src/lib.rs`). Another disk takes a role only where the storage statement,
   signed in the configuration role and read through procmgr's verified read, names its partition
   by unique GUID on the disk it binds it to, the boot disk or the disk at a PCI location
   (`resolve_named`), so a written disk at any priority, a copy of the boot disk, or a copy of a
@@ -1085,10 +1085,10 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
 **Fuzz targets and proof harnesses.**
 
 - `gpt` (`xtask/fuzz/targets/src/bin/gpt.rs`) drives `vfsd_gpt::property::gpt_holds` over a header
-  block and a whole disk, from the seeds in `services/vfsd/gpt/fuzz/gpt/seeds/`; a pull request
+  block and a whole disk, from the seeds in `services/blockd/gpt/fuzz/gpt/seeds/`; a pull request
   whose change can affect it runs it locally (`cargo xtask fuzz gpt`), `kani-fuzz.yml`'s `fuzz`
   job runs it on each push to `master`, and the campaign for 30 minutes.
-- The `proofs` module of `services/vfsd/gpt/src/lib.rs` proves the property's check of a header and
+- The `proofs` module of `services/blockd/gpt/src/lib.rs` proves the property's check of a header and
   of an entry over every input, the choice between the two copies, the check of the partitions'
   places over every list of up to 4 entries, and, by induction, the CRC32, the entry-array walk and
   the lookup ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them, and the

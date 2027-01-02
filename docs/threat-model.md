@@ -1066,7 +1066,8 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   `FIRST_CALLS` of the capabilities clients derived, with one call each
   (`services/fs/session/src/ends.rs`).
   (4) Replies: a transfer's through the reply gate (`ipc::reply::take`) and a region's state through
-  `ipc::blk_region::state`, both called in `services/fs/fat/src/cache.rs`.
+  `ipc::blk_region::state`, both called in `services/fs/fat/src/cache.rs`, and logd's answer to a
+  log message through `StreamAnswer::take` (`shared/ipc/src/stream_labels.rs`).
 
 **Fuzz targets and proof harnesses.**
 
@@ -1117,12 +1118,16 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   at the location and the boot halts the same way.
 - No target drives fatfs's own logic over a corrupt volume (its cache, allocation, chain walks and
   write paths): the targets drive the parser crates only.
-- fatfs does not meet rule 1 for three decoders of its volume, which carry no property, fuzz target
+- fatfs does not meet rule 1 for these decoders of its volume, which carry no property, fuzz target
   or proof: the FSInfo sector's signatures and hints (`load_fsinfo` in
-  `services/fs/fat/src/alloc.rs`), the chain links and bound of a directory walk (`next_link` and
-  `walk` in `services/fs/fat/fat-parse/src/dir_walk.rs`), and the short names an insert reads to
-  choose a numeric tail (`for_each_short_name` in `services/fs/fat/src/dir.rs`)
-  ([#2882](https://github.com/kottlerg/seraph/issues/2882)).
+  `services/fs/fat/src/alloc.rs`); the judgement of each link of a file's or a directory's chain
+  (`next_link` in `services/fs/fat/fat-parse/src/dir_walk.rs`); the directory walk, its bound, and
+  the scans of each sector that decide a lookup and a listing (`walk`, `find_entry` and
+  `entry_at_index` in the same file); and what `services/fs/fat/src/dir.rs` reads of a directory
+  itself: the walk an insert makes for free slots, with a bound of its own (`find_free_slot_run`),
+  the short names it chooses a numeric tail by (`for_each_short_name`), whether a directory to be
+  removed is empty (`directory_is_empty`), and a slot's deleted marker on the device
+  (`device_slot_state`) ([#2882](https://github.com/kottlerg/seraph/issues/2882)).
 - fatfs does not meet rule 2 for the block driver. Every block request is a call with no timeout
   (`block_call` in `services/fs/fat/src/cache.rs`), made while the driver serves no other request of
   its mount, and the wait for a region at the mount has no bound while the block driver answers that
@@ -1132,8 +1137,11 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
 - fatfs does not meet rule 3 for what it pays itself. The capability slots of sessions, opens and
   lent pages come from one supply all clients share, past which every client is refused
   `TOO_MANY_OPEN`; each session's liveness Notification is retyped from the driver's own memory
-  (`services/fs/session/src/request.rs`); and the node table keeps a node for each entry any client
-  reached, 2^24 - 1 in all (`services/fs/fat/src/backend.rs`). None is counted against the client
+  (`services/fs/session/src/request.rs`); the index of session and open ids
+  (`services/fs/session/src/pool.rs`) and the reaper's queue (`services/fs/session/src/ends.rs`)
+  grow with every client's sessions, opens and lent pages, on the driver's sub-node and its heap;
+  and the node table keeps a node for each entry any client reached, 2^24 - 1 in all
+  (`services/fs/fat/src/backend.rs`). None has a count against the client beneath a total
   ([#2881](https://github.com/kottlerg/seraph/issues/2881)).
 - fatfs does not meet rule 4 for two replies of the block driver, which it reads outside the reply
   gate: the geometry's, whose word count it does not check (`query_geometry` in

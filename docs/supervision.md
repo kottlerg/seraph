@@ -317,8 +317,9 @@ declaration lets vfsd choose it for the root (#884). The rules bind the driver's
 mount, so an instance that serves another mount follows them too.
 
 Less-trusted to such a driver is every process but the fatal services: each holder of a capability
-on its endpoints, and the block driver, or a block service above it, that its transfers reach. The
-blocks of its volume are less-trusted input as well, whoever serves them.
+on its endpoints, the block driver, or a block service above it, that its transfers reach, and logd,
+which takes its log messages. The blocks of its volume are less-trusted input as well, whoever
+serves them.
 
 1. **Decoders.** Rule 1 binds the decoder of each structure the driver reads from its volume, of
    each request it serves, and of each reply it takes.
@@ -328,11 +329,13 @@ blocks of its volume are less-trusted input as well, whoever serves them.
    named, so the driver uses that buffer for nothing else until the transfer can no longer do so.
 3. **Per-client resources.** Rule 3 binds what the driver holds for a client's sessions, opens, lent
    pages and nodes: their records, their capability slots, and every kernel object made for them.
-   The badge of the capability a client sends on, or the endpoint vfsd made for its session,
-   identifies the client. A page charged to the client's budget node is counted against the client,
-   by the node's max; what the driver pays itself needs a count of its own.
-4. **Replies.** Rule 4 binds the replies of the block driver or block service, and of any client the
-   driver calls.
+   The endpoint a request came in on identifies the client: vfsd makes one for each of its sessions,
+   and the driver's service endpoint, which the services outside a session share, is one more
+   client. A node capability's badge identifies none, since it names the node and its rights alone.
+   A page charged to a budget node the client names is bounded by that node's max; what the driver
+   pays itself needs a count against the client's endpoint, beneath a total.
+4. **Replies.** Rule 4 binds the replies of the block driver or block service, logd's answer to a
+   log message, and the reply of any client the driver calls.
 
 The proof harnesses rule 1 requires have a review point for the decoders of filesystem drivers. If
 writing and keeping the proofs materially slows development, the requirement of proof harnesses is

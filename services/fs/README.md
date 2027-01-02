@@ -75,7 +75,7 @@ reached takes no new memory
 
 | Crate | Filesystem | Status |
 |---|---|---|
-| [`fat/`](fat/README.md) | Read/write FAT16/FAT32 (write-through, no fsync) | Working |
+| [`fat/`](fat/README.md) | Read/write FAT16/FAT32 (write-through, flushed before each reply) | Working |
 
 ---
 

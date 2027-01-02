@@ -12,6 +12,7 @@ use ipc::blk_labels;
 
 use crate::regions::{MAX_UNSETTLED_REGIONS, Mapping, Post, Region, RegionId, RegionTable, Report};
 use crate::sweep::{FIRST_SWEEP_QUEUE, MAX_SWEEP_QUEUES};
+use crate::transfer::PartitionRequest;
 
 /// Partition grants the server holds something for at once: the live ones,
 /// each of whose endpoints is a member of the service loop's wait set beside
@@ -22,14 +23,44 @@ use crate::sweep::{FIRST_SWEEP_QUEUE, MAX_SWEEP_QUEUES};
 /// (`blk_errors::REGISTER_REJECTED`); `docs/limits.md` classifies the bound.
 pub const MAX_GRANTS: usize = syscall_abi::WAIT_SET_MAX_MEMBERS as usize - 1;
 
+/// What a partition grant lets its holder do, for the grant's life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartitionAccess
+{
+    /// `blk_labels::PARTITION_READ_ONLY`: read. Every write and every flush is
+    /// refused.
+    ReadOnly,
+    /// `blk_labels::PARTITION_READ_WRITE`: read, write and flush.
+    ReadWrite,
+}
+
+impl PartitionAccess
+{
+    /// The access `REGISTER_PARTITION`'s `data[2]` names; `None` for every value
+    /// but the two.
+    #[must_use]
+    pub fn from_wire(word: u64) -> Option<Self>
+    {
+        match word
+        {
+            blk_labels::PARTITION_READ_ONLY => Some(Self::ReadOnly),
+            blk_labels::PARTITION_READ_WRITE => Some(Self::ReadWrite),
+            _ => None,
+        }
+    }
+}
+
 /// Per-badge partition bound: the LBA range, in logical blocks, a
-/// partition-badged caller may access.
+/// partition-badged caller may access, the disk it is on, and how.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PartitionBound
 {
     pub badge: u64,
     pub base_lba: u64,
     pub length_lba: u64,
+    /// The number of the disk, 0 for a server of one.
+    pub disk: u64,
+    pub access: PartitionAccess,
 }
 
 /// The partition grants registered on the server, keyed by partition badge.
@@ -103,16 +134,14 @@ impl<E> PartitionTable<E>
         self.entries.iter().find(|(b, _)| b.badge == badge)
     }
 
-    /// Register the range `[base_lba, base_lba + length_lba)` as a new grant,
-    /// keeping `endpoint` with it, and return the grant's fresh identity.
-    ///
-    /// The caller checks the range against the device capacity first.
+    /// Register the range `request` names as a new grant, keeping `endpoint` with
+    /// it, and return the grant's fresh identity.
     ///
     /// # Errors
     /// `endpoint`, for an empty range, past [`MAX_GRANTS`], when the
     /// fresh-identity counter has passed the identity field, or when the heap
     /// cannot grow the table or the record of its retired grants.
-    pub fn register(&mut self, base_lba: u64, length_lba: u64, endpoint: E) -> Result<u64, E>
+    pub fn register(&mut self, request: PartitionRequest, endpoint: E) -> Result<u64, E>
     {
         let identity = self.next_identity;
         let held = self.held();
@@ -121,7 +150,7 @@ impl<E> PartitionTable<E>
         {
             return Err(endpoint);
         };
-        if length_lba == 0
+        if request.length_lba == 0
             || held >= MAX_GRANTS
             || self.entries.try_reserve(1).is_err()
             || self
@@ -135,8 +164,10 @@ impl<E> PartitionTable<E>
         self.next_identity = identity.saturating_add(1);
         let bound = PartitionBound {
             badge,
-            base_lba,
-            length_lba,
+            base_lba: request.base_lba,
+            length_lba: request.length_lba,
+            disk: request.disk,
+            access: request.access,
         };
         self.entries.push((bound, endpoint));
         Ok(identity)
@@ -183,8 +214,8 @@ const _: () = {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope
 {
-    /// A whole-disk cap: the whole device.
-    WholeDisk,
+    /// A whole-disk cap: the whole of the disk of this number.
+    WholeDisk(u64),
     /// A registered partition grant: its range.
     Partition(PartitionBound),
 }
@@ -272,20 +303,15 @@ impl<K: Copy, E> Grants<K, E>
         }
     }
 
-    /// `REGISTER_PARTITION`: grant `[base_lba, base_lba + length_lba)` under
+    /// `REGISTER_PARTITION`: grant the range `request` names under
     /// a fresh identity, which it returns, keeping `endpoint` with the grant
     /// ([`PartitionTable::register`]).
     ///
     /// # Errors
     /// `endpoint`, when the grant cannot be made.
-    pub fn register_partition(
-        &mut self,
-        base_lba: u64,
-        length_lba: u64,
-        endpoint: E,
-    ) -> Result<u64, E>
+    pub fn register_partition(&mut self, request: PartitionRequest, endpoint: E) -> Result<u64, E>
     {
-        self.partitions.register(base_lba, length_lba, endpoint)
+        self.partitions.register(request, endpoint)
     }
 
     /// What was kept with the live grant whose partition badge `badge` is.
@@ -335,9 +361,9 @@ impl<K: Copy, E> Grants<K, E>
     #[must_use]
     pub fn scope(&self, badge: u64) -> Option<Scope>
     {
-        if blk_labels::is_whole_disk(badge)
+        if let Some(disk) = blk_labels::disk_number(badge)
         {
-            return Some(Scope::WholeDisk);
+            return Some(Scope::WholeDisk(disk));
         }
         self.partitions.lookup(badge).map(Scope::Partition)
     }
@@ -476,6 +502,17 @@ mod tests
     use super::*;
     use crate::regions::tests::{OWN_BADGE, region};
 
+    /// A read-write request for `length` blocks from `base` of the first disk.
+    fn range(base: u64, length: u64) -> PartitionRequest
+    {
+        PartitionRequest {
+            disk: 0,
+            base_lba: base,
+            length_lba: length,
+            access: PartitionAccess::ReadWrite,
+        }
+    }
+
     // Defect caught: a second grant of a range sharing the first's badge, so
     // retiring one grant would cut off the other, or a retired badge minted
     // again for a later grant, reaching its holder's late requests.
@@ -483,8 +520,10 @@ mod tests
     fn every_registration_is_a_fresh_badge_and_a_removed_one_names_nothing()
     {
         let mut t = PartitionTable::new();
-        let a = t.register(2048, 100, 'a').expect("fresh range");
-        let b = t.register(2048, 100, 'b').expect("the same range again");
+        let a = t.register(range(2048, 100), 'a').expect("fresh range");
+        let b = t
+            .register(range(2048, 100), 'b')
+            .expect("the same range again");
         assert_ne!(a, b);
         assert_eq!(t.entries.len(), 2);
         assert_eq!(
@@ -492,7 +531,9 @@ mod tests
             Some(PartitionBound {
                 badge: a,
                 base_lba: 2048,
-                length_lba: 100
+                length_lba: 100,
+                disk: 0,
+                access: PartitionAccess::ReadWrite
             })
         );
         assert_eq!(t.remove(a), Some('a'));
@@ -500,7 +541,7 @@ mod tests
         assert_eq!(t.lookup(a), None);
         assert!(t.lookup(b).is_some());
         let c = t
-            .register(2048, 100, 'c')
+            .register(range(2048, 100), 'c')
             .expect("the range after its retire");
         assert!(c != a && c != b);
         assert_eq!(t.entries.len(), 2);
@@ -510,9 +551,9 @@ mod tests
     fn partition_table_refuses_empty_ranges_and_never_names_badge_zero()
     {
         let mut t = PartitionTable::new();
-        assert_eq!(t.register(10, 0, 'e'), Err('e'));
+        assert_eq!(t.register(range(10, 0), 'e'), Err('e'));
         assert_eq!(t.lookup(0), None);
-        let a = t.register(10, 1, 'e').expect("fresh range");
+        let a = t.register(range(10, 1), 'e').expect("fresh range");
         assert_ne!(a, 0);
         assert_eq!(t.lookup(a + 1), None);
     }
@@ -523,16 +564,16 @@ mod tests
     fn partition_badges_stop_at_the_identity_field()
     {
         let mut t = PartitionTable::new();
-        let first = t.register(0, 1, 'e').expect("first fresh badge");
+        let first = t.register(range(0, 1), 'e').expect("first fresh badge");
         assert_eq!(
             ipc::badge::Badge::from_raw(first).identity(),
             ipc::devmgr_labels::DRIVER_CLIENT_IDENTITY + 1
         );
         t.next_identity = ipc::badge::IDENTITY_MASK;
-        let last = t.register(0, 1, 'e').expect("last fresh badge");
+        let last = t.register(range(0, 1), 'e').expect("last fresh badge");
         assert_eq!(last, ipc::badge::IDENTITY_MASK);
-        assert_eq!(t.register(1, 1, 'e'), Err('e'));
-        assert_eq!(t.register(0, 1, 'e'), Err('e'));
+        assert_eq!(t.register(range(1, 1), 'e'), Err('e'));
+        assert_eq!(t.register(range(0, 1), 'e'), Err('e'));
         assert!(t.lookup(last).is_some());
     }
 
@@ -544,9 +585,9 @@ mod tests
     {
         use ipc::badge::Kind;
         let mut g: Grants<(), ()> = Grants::new();
-        let grant = g.register_partition(8, 4, ()).expect("grant");
+        let grant = g.register_partition(range(8, 4), ()).expect("grant");
         let whole = ipc::devmgr_labels::driver_badge(blk_labels::MOUNT_AUTHORITY);
-        assert_eq!(g.scope(whole), Some(Scope::WholeDisk));
+        assert_eq!(g.scope(whole), Some(Scope::WholeDisk(0)));
         assert!(matches!(g.scope(grant), Some(Scope::Partition(_))));
         let identity = Badge::from_raw(grant).identity();
         for badge in [
@@ -595,8 +636,8 @@ mod tests
     fn a_retire_ends_every_region_of_its_badge_and_no_other()
     {
         let mut g: Grants<u8, char> = Grants::new();
-        let a = g.register_partition(0, 64, 'e').unwrap();
-        let b = g.register_partition(64, 64, 'e').unwrap();
+        let a = g.register_partition(range(0, 64), 'e').unwrap();
+        let b = g.register_partition(range(64, 64), 'e').unwrap();
         let disk = ipc::devmgr_labels::driver_badge(ipc::blk_labels::MOUNT_AUTHORITY);
         let ids: Vec<RegionId> = [(1, a), (2, b), (3, a), (4, disk), (5, a)]
             .into_iter()
@@ -676,9 +717,9 @@ mod tests
         for order in orderings(&events)
         {
             let mut g: Grants<u8, char> = Grants::new();
-            let other = g.register_partition(0, 64, 'e').unwrap();
+            let other = g.register_partition(range(0, 64), 'e').unwrap();
             let kept_other = grant_region(&mut g, other, 9);
-            let badge = g.register_partition(0, 64, 'e').unwrap();
+            let badge = g.register_partition(range(0, 64), 'e').unwrap();
             let early = grant_region(&mut g, badge, 1);
             let mut retired = false;
             for event in &order
@@ -728,7 +769,7 @@ mod tests
             // The other grant of the same range is untouched.
             assert_eq!(g.region(kept_other).map(|(_, k)| *k), Some(9));
             // The granter grants the range again under a new badge.
-            let again = g.register_partition(0, 64, 'e').unwrap();
+            let again = g.register_partition(range(0, 64), 'e').unwrap();
             assert!(again != badge && again != other, "{order:?}");
             grant_region(&mut g, again, 3);
             assert_eq!(g.scope(badge), None, "{order:?}");
@@ -747,13 +788,13 @@ mod tests
 
         let lost: Vec<u64> = (0..4)
             .map(|_| {
-                let badge = g.register_partition(0, 64, 'e').unwrap();
+                let badge = g.register_partition(range(0, 64), 'e').unwrap();
                 g.await_delivery(badge);
                 assert_eq!(g.settle_delivery(Delivery::Lost), Some((badge, 'e')));
                 badge
             })
             .collect();
-        let kept = g.register_partition(0, 64, 'e').unwrap();
+        let kept = g.register_partition(range(0, 64), 'e').unwrap();
         g.await_delivery(kept);
         assert_eq!(g.settle_delivery(Delivery::Delivered), None);
         // A later turn's settle, with nothing waiting, keeps the grant.
@@ -785,26 +826,26 @@ mod tests
     {
         let mut g: Grants<u8, char> = Grants::new();
         let ids: Vec<u64> = (0..MAX_GRANTS)
-            .map(|_| g.register_partition(0, 1, 'e').unwrap())
+            .map(|_| g.register_partition(range(0, 1), 'e').unwrap())
             .collect();
-        assert_eq!(g.register_partition(0, 1, 'x'), Err('x'));
+        assert_eq!(g.register_partition(range(0, 1), 'x'), Err('x'));
         let region = grant_region(&mut g, ids[2], 5);
         assert_eq!(g.retire(ids[0], |_, _, _| {}), Some('e'));
         assert_eq!(g.endpoint(ids[0]), None);
         assert_eq!(g.endpoint(ids[1]), Some(&'e'));
-        assert_eq!(g.register_partition(0, 1, 'x'), Err('x'));
+        assert_eq!(g.register_partition(range(0, 1), 'x'), Err('x'));
         g.grant_reaped(ids[0]);
-        g.register_partition(0, 1, 'x').unwrap();
-        assert_eq!(g.register_partition(0, 1, 'x'), Err('x'));
+        g.register_partition(range(0, 1), 'x').unwrap();
+        assert_eq!(g.register_partition(range(0, 1), 'x'), Err('x'));
         assert_eq!(g.held(), MAX_GRANTS + 1);
 
         // A grant retired with a region: each of the three ends is waited for.
         assert_eq!(g.retire(ids[2], |_, _, _| {}), Some('e'));
         assert_eq!(g.reaped(region), None);
         g.grant_reaped(ids[2]);
-        assert_eq!(g.register_partition(0, 1, 'x'), Err('x'));
+        assert_eq!(g.register_partition(range(0, 1), 'x'), Err('x'));
         assert_eq!(g.post(region.correlator()), Post::Settled(5));
-        g.register_partition(0, 1, 'x').unwrap();
+        g.register_partition(range(0, 1), 'x').unwrap();
         assert_eq!(g.held(), MAX_GRANTS);
     }
 
@@ -812,11 +853,11 @@ mod tests
     fn a_retired_badge_never_scopes_even_one_minted_past_it()
     {
         let mut g: Grants<u8, char> = Grants::new();
-        let a = g.register_partition(0, 8, 'e').unwrap();
+        let a = g.register_partition(range(0, 8), 'e').unwrap();
         assert!(retire(&mut g, a).is_some());
         for _ in 0..16
         {
-            let b = g.register_partition(0, 8, 'e').unwrap();
+            let b = g.register_partition(range(0, 8), 'e').unwrap();
             assert_ne!(b, a);
             assert_eq!(g.scope(a), None);
         }
@@ -825,7 +866,7 @@ mod tests
             g.scope(ipc::devmgr_labels::driver_badge(
                 ipc::blk_labels::MOUNT_AUTHORITY
             )),
-            Some(Scope::WholeDisk)
+            Some(Scope::WholeDisk(0))
         );
     }
 }

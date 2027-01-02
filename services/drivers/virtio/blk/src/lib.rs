@@ -10,7 +10,8 @@
 //! side of the block contract (`blk_server`). This library holds what is the
 //! device's or the driver's own: the geometry the device's configuration
 //! gives ([`geometry`]) and the sector a block starts at ([`device_sector`]),
-//! the outcome a request's status byte means ([`IoOutcome`]), the requests the
+//! the requests it makes of the device ([`Request`], [`carry_out`]), the outcome a
+//! request's status byte means ([`IoOutcome`]), the requests the
 //! driver's own threads send its service loop ([`OWN_TABLE`]), the record of a
 //! request's time ([`RequestTiming`]), from which the driver logs a request
 //! slower than [`SLOW_REQUEST`] with the reading of where its time went
@@ -19,12 +20,17 @@
 //! wired line, which the driver gives up for one ([`LineBinding`]).
 
 mod line;
+mod request;
 mod sleep;
 
 use core::fmt;
 use core::time::Duration;
 
 pub use line::{LineBinding, LineCalls};
+pub use request::{
+    Chain, Data, MAX_CHAIN, Request, VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_FLUSH, block_features,
+    carry_out,
+};
 pub use sleep::{Hold, Relay, Relayed};
 
 use blk_server::{Geometry, Outcome};
@@ -36,10 +42,6 @@ use ipc::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 /// field and of the `capacity` config field, whatever the device's logical
 /// block size (`VirtIO` 1.2 §5.2.4, §5.2.6).
 pub const VIRTIO_SECTOR_SIZE: u64 = 512;
-
-/// `VIRTIO_BLK_F_BLK_SIZE` feature bit: the device reports its logical block
-/// size in the `blk_size` config field (`VirtIO` 1.2 §5.2.3).
-pub const VIRTIO_BLK_F_BLK_SIZE: u64 = 1 << 6;
 
 /// Byte offset of the `blk_size` field in the device config (`VirtIO` 1.2
 /// §5.2.4: after `capacity`, `size_max`, `seg_max`, and `geometry`).

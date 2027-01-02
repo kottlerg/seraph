@@ -111,6 +111,7 @@
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use ipc::reply::Fault;
 use ipc::{
     IpcMessage, blk_errors, blk_labels, blk_region, fs_errors, memmgr_errors, memmgr_labels,
 };
@@ -161,7 +162,7 @@ struct DeviceBuffer
 {
     /// The buffer's Memory cap, kept with its mapping for the process
     /// lifetime and never revoked: a revoke ends the region at its next
-    /// transfer (services/drivers/virtio/blk/README.md § Label 6).
+    /// transfer (shared/blk-server/README.md § Label 6).
     cap: u64,
     va: u64,
     /// Pages the buffer maps from `va`.
@@ -301,6 +302,13 @@ pub struct PageCache
     /// The partition's length in sectors, set at mount: no fill reads past
     /// it. `u64::MAX`, no bound, until mount sets it.
     partition_sectors: AtomicU64,
+    /// Whether the device took bytes it may still hold in its cache, so a loss
+    /// of power may lose them: set by a write that was not made durable, cleared
+    /// by [`Self::flush`]. Only the dispatching thread writes the device.
+    unflushed: AtomicBool,
+    /// Whether the device refused a flush because it offers none
+    /// ([`Self::note_flushless`]).
+    flushless: AtomicBool,
     next_seq: AtomicU64,
     /// memmgr endpoint the slot pages are given back to.
     memmgr_ep: u64,
@@ -404,6 +412,8 @@ impl PageCache
             index: Mutex::new(index),
             sector_size: AtomicU32::new(DEFAULT_SECTOR_SIZE),
             partition_sectors: AtomicU64::new(u64::MAX),
+            unflushed: AtomicBool::new(false),
+            flushless: AtomicBool::new(false),
             next_seq: AtomicU64::new(1),
             memmgr_ep,
             charge_node,
@@ -700,21 +710,88 @@ impl PageCache
         Some(region_id)
     }
 
-    /// Write one sector, the first sector-size bytes of `data`, through the
-    /// cache: [`Self::write_run`] of that one sector.
+    /// Write one sector of the volume's structure (a FAT, a directory, the
+    /// `FSInfo` sector), the first sector-size bytes of `data`, through the
+    /// cache and in its order: everything written before it is durable before it
+    /// is sent, and it is durable when this returns. The order of the structure's
+    /// writes, which a loss of power must not change
+    /// (services/fs/fat/docs/crash-safety.md § Write ordering), is so the order
+    /// of the calls.
     ///
     /// # Errors
-    /// [`FatError::Io`] when `data` is shorter than a sector, and as
-    /// [`Self::write_run`] errs.
+    /// [`FatError::Io`] when `data` is shorter than a sector or what was
+    /// written before could not be made durable, and nothing is then written;
+    /// otherwise as [`Self::write_run`] errs, a write the device took and could
+    /// not make durable included.
     pub fn write_sector(&self, lba: u64, data: &[u8], ipc_buf: *mut u64) -> Result<(), FatError>
     {
         let sector = data.get(..self.sector_bytes()).ok_or(FatError::Io)?;
-        self.write_run(lba, sector, ipc_buf)
+        self.flush(ipc_buf)?;
+        self.write_through(lba, sector, blk_labels::WRITE_FUA, ipc_buf)
+    }
+
+    /// Write a run of contiguous sectors of file data from `lba` on, as
+    /// [`Self::write_through`] does. The device may hold them in its cache
+    /// until [`Self::flush`] or the next [`Self::write_sector`], and may make
+    /// them durable in any order until then.
+    ///
+    /// # Errors
+    /// As [`Self::write_through`].
+    pub fn write_run(&self, lba: u64, data: &[u8], ipc_buf: *mut u64) -> Result<(), FatError>
+    {
+        self.write_through(lba, data, 0, ipc_buf)
+    }
+
+    /// Make durable what the device took and may still hold in its cache
+    /// (`BLK_FLUSH`); no request when there is nothing. A request that wrote is
+    /// answered only after this
+    /// (services/fs/docs/fs-driver-protocol.md § Durability).
+    ///
+    /// # Errors
+    /// [`FatError::Io`] when the device could not, or did not answer; what it
+    /// holds is then still to be flushed.
+    pub fn flush(&self, ipc_buf: *mut u64) -> Result<(), FatError>
+    {
+        if !self.unflushed.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        if !self.flushless.load(Ordering::Acquire)
+        {
+            let msg = IpcMessage::new(blk_labels::BLK_FLUSH);
+            // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
+            let reply = unsafe { block_call(BLOCK_DEV.load(Ordering::Acquire), &msg, ipc_buf) }
+                .ok_or(FatError::Io)?;
+            match ipc::reply::take::<0, 0>(&reply, &FLUSH_REFUSALS)
+            {
+                Ok(_) =>
+                {}
+                Err(Fault::Refused(blk_errors::NO_FLUSH)) => self.note_flushless(),
+                Err(_) => return Err(FatError::Io),
+            }
+        }
+        self.unflushed.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Record that the block device cannot say when a write is durable
+    /// (`blk_errors::NO_FLUSH`), and log it, once per mount: no flush is asked of
+    /// it again, and its writes are as durable, and in the order, the device
+    /// makes them.
+    fn note_flushless(&self)
+    {
+        if !self.flushless.swap(true, Ordering::AcqRel)
+        {
+            std::os::seraph::log!(
+                warn: "block device offers no flush, a loss of power may lose answered writes"
+            );
+        }
     }
 
     /// Write a run of contiguous sectors from `lba` on, `data` holding their
     /// bytes (whole sectors, at most a page), through the cache
-    /// (write-through), in one block request.
+    /// (write-through), in one block request with the `flags`: `WRITE_FUA` to
+    /// have them durable before its reply, on a device that flushes, or 0.
     ///
     /// Acquires the one or two cache pages the run covers (a run that starts
     /// mid-page ends in the next one), saves the cached bytes of its sectors,
@@ -725,6 +802,9 @@ impl PageCache
     /// arrives, so a later read of the cache sees no write the device refused;
     /// the device may still have taken some or all of the run, which only
     /// [`Self::reload_sector`] can tell.
+    ///
+    /// A device that offers no flush refuses a durable write before it writes
+    /// anything; the run is then written as any other.
     ///
     /// The device is given the run's sectors only, from the scratch page,
     /// never a cache page as a unit: a cached page's other sectors have no
@@ -737,7 +817,13 @@ impl PageCache
     /// empty, not whole sectors, or longer than a page, on cache acquire
     /// failure, missing scratch page (cache init never ran), or block-driver
     /// error.
-    pub fn write_run(&self, lba: u64, data: &[u8], ipc_buf: *mut u64) -> Result<(), FatError>
+    fn write_through(
+        &self,
+        lba: u64,
+        data: &[u8],
+        flags: u64,
+        ipc_buf: *mut u64,
+    ) -> Result<(), FatError>
     {
         let len = self.sector_bytes();
         let Some(scratch) = SCRATCH_MEMORY.get()
@@ -799,13 +885,31 @@ impl PageCache
             core::ptr::copy_nonoverlapping(data.as_ptr(), scratch.va as *mut u8, data.len());
         }
 
-        let ok = region_transfer(
-            scratch,
-            blk_labels::BLK_WRITE_REGION,
-            lba,
-            count as u64,
-            ipc_buf,
-        );
+        let request =
+            |flags| region_transfer(scratch, Move::Write { flags }, lba, count as u64, ipc_buf);
+        let flags = if self.flushless.load(Ordering::Acquire)
+        {
+            0
+        }
+        else
+        {
+            flags
+        };
+        let mut durable = flags == blk_labels::WRITE_FUA;
+        let mut outcome = request(flags);
+        if durable && outcome == Err(Fault::Refused(blk_errors::NO_FLUSH))
+        {
+            self.note_flushless();
+            durable = false;
+            outcome = request(0);
+        }
+        let ok = outcome.is_ok();
+        // A failed write may have reached the device all the same, a durable one
+        // included, whose flush may be what failed.
+        if !(ok && durable)
+        {
+            self.unflushed.store(true, Ordering::Release);
+        }
         if !ok
         {
             for (&sector_va, old) in vas.iter().zip(previous.chunks_exact(len))
@@ -882,9 +986,13 @@ impl PageCache
     /// One `BLK_READ_REGION` of one sector lands in the scratch page and is
     /// copied out from there.
     ///
+    /// What the device holds is made durable first ([`Self::flush`]), so a
+    /// request settled by what this read finds rests on bytes a loss of power
+    /// leaves.
+    ///
     /// Returns `false` when `buf` is shorter than a sector, the scratch
-    /// page is missing, or the read fails; `buf` and the cache are then
-    /// unchanged.
+    /// page is missing, or the flush or the read fails; `buf` and the cache are
+    /// then unchanged.
     pub fn reload_sector(&self, lba: u64, buf: &mut [u8], ipc_buf: *mut u64) -> bool
     {
         let len = self.sector_bytes();
@@ -894,7 +1002,8 @@ impl PageCache
             return false;
         };
         if buf.len() < len
-            || !region_transfer(scratch, blk_labels::BLK_READ_REGION, lba, 1, ipc_buf)
+            || self.flush(ipc_buf).is_err()
+            || region_transfer(scratch, Move::Read, lba, 1, ipc_buf).is_err()
         {
             return false;
         }
@@ -1142,13 +1251,7 @@ impl PageCache
         let spp = spp.get();
         // At most `run` pages of sectors, so at most `run` pages of bytes.
         let filled = sectors.saturating_mul(self.sector_divisor().get());
-        if !region_transfer(
-            transfer,
-            blk_labels::BLK_READ_REGION,
-            page_lba_base,
-            sectors,
-            ipc_buf,
-        )
+        if region_transfer(transfer, Move::Read, page_lba_base, sectors, ipc_buf).is_err()
         {
             return false;
         }
@@ -1311,46 +1414,84 @@ impl PageCache
     }
 }
 
-/// `label` (`BLK_READ_REGION` or `BLK_WRITE_REGION`) of `sectors` sectors
-/// from `lba`, through device buffer `transfer`'s region (the scratch page
-/// or the run buffer) from its offset 0; `sectors` fit in the buffer. No cap
-/// moves: the request names the region by the cap it is sent on.
+/// The direction of a [`region_transfer`].
+#[derive(Clone, Copy)]
+enum Move
+{
+    /// `BLK_READ_REGION`.
+    Read,
+    /// `BLK_WRITE_REGION`, with its flags.
+    Write
+    {
+        flags: u64
+    },
+}
+
+/// `direction`'s transfer of `sectors` sectors from `lba`, through device buffer `transfer`'s
+/// region (the scratch page or the run buffer) from its offset 0; `sectors` fit in the buffer. No
+/// cap moves: the request names the region by the cap it is sent on.
 ///
-/// `false` when the buffer is not registered, the call fails, the driver
-/// refuses the transfer, or its reply is none the protocol allows, whose
-/// capabilities are deleted ([`ipc::reply::take`]).
+/// # Errors
+/// [`Fault::Refused`] with the code the driver refuses the transfer with;
+/// [`Fault::Malformed`] when the buffer is not registered, the call fails, or
+/// the reply is none the protocol allows, whose capabilities are deleted
+/// ([`ipc::reply::take`]).
 fn region_transfer(
     transfer: &DeviceBuffer,
-    label: u64,
+    direction: Move,
     lba: u64,
     sectors: u64,
     ipc_buf: *mut u64,
-) -> bool
+) -> Result<(), Fault>
 {
     let region = transfer.region.load(Ordering::Acquire);
     if region == 0
     {
-        return false;
+        return Err(Fault::Malformed);
     }
-    let msg = IpcMessage::builder(label)
+    let label = match direction
+    {
+        Move::Read => blk_labels::BLK_READ_REGION,
+        Move::Write { .. } => blk_labels::BLK_WRITE_REGION,
+    };
+    let request = IpcMessage::builder(label)
         .word(0, lba)
         .word(1, sectors)
-        .word(2, 0)
-        .build();
+        .word(2, 0);
+    let request = match direction
+    {
+        Move::Read => request,
+        Move::Write { flags } => request.word(3, flags),
+    };
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-    unsafe { block_call(region, &msg, ipc_buf) }
-        .is_some_and(|reply| ipc::reply::take::<0, 0>(&reply, &TRANSFER_REFUSALS).is_ok())
+    let reply = unsafe { block_call(region, &request.build(), ipc_buf) }.ok_or(Fault::Malformed)?;
+    ipc::reply::take::<0, 0>(&reply, &TRANSFER_REFUSALS).map(|_| ())
 }
 
+/// The codes the block driver refuses a flush with
+/// (shared/blk-server/README.md § Label 12: `BLK_FLUSH`).
+const FLUSH_REFUSALS: [u64; 7] = [
+    blk_errors::DEVICE_STATUS_IOERR,
+    blk_errors::DEVICE_STATUS_UNSUPP,
+    blk_errors::OUT_OF_BOUNDS,
+    blk_errors::DEVICE_FAULT,
+    blk_errors::REGION_PENDING,
+    blk_errors::READ_ONLY,
+    blk_errors::NO_FLUSH,
+];
+
 /// The codes the block driver refuses a transfer with
-/// (services/drivers/virtio/blk/README.md § Label 7 and § Label 8).
-const TRANSFER_REFUSALS: [u64; 6] = [
+/// (shared/blk-server/README.md § Label 7 and § Label 8).
+const TRANSFER_REFUSALS: [u64; 9] = [
     blk_errors::DEVICE_STATUS_IOERR,
     blk_errors::DEVICE_STATUS_UNSUPP,
     blk_errors::OUT_OF_BOUNDS,
     blk_errors::INVALID_MEMORY_CAP,
     blk_errors::DEVICE_FAULT,
     blk_errors::REGION_PENDING,
+    blk_errors::READ_ONLY,
+    blk_errors::NO_FLUSH,
+    blk_errors::UNKNOWN_FLAG,
 ];
 
 /// Register device buffer `buffer` with the block device `block_dev`

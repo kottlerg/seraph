@@ -43,7 +43,7 @@ Four system-scope invariants govern the stack:
   that name gives its service whole-disk authority, `REGISTER_PARTITION`
   included. Out-of-bounds LBAs are rejected by
   the block driver on every request. See
-  [`services/drivers/virtio/blk/README.md`](../services/drivers/virtio/blk/README.md).
+  [`shared/blk-server/README.md`](../shared/blk-server/README.md).
 - **System root is delivered, never discovered.** Every process
   spawned with a namespace receives its authority as
   `ProcessInfo.system_root_cap` installed by
@@ -103,7 +103,7 @@ whose SEND is a `block` class SEND, which init requests for
 vfsd and svcmgr publishes seed-only as `devmgr.class.block`. The block driver
 enforces the LBA bound on every read and write against the caller's
 badge. See
-[`services/drivers/virtio/blk/README.md`](../services/drivers/virtio/blk/README.md).
+[`shared/blk-server/README.md`](../shared/blk-server/README.md).
 
 ---
 
@@ -326,7 +326,7 @@ by structure. See
 
 ## fs ↔ block IPC Contract
 
-The contract between fs drivers and the block driver has three
+The contract between fs drivers and the block driver has five
 elements:
 
 - **Two tiers of cap.** Whole-disk `blk_labels::MOUNT_AUTHORITY`-badged on the
@@ -352,10 +352,16 @@ elements:
   partition for good). After a request the device loses, the driver resets the device before it
   replies and then fails every later transfer with `DeviceFault`; if the device does not acknowledge
   the reset, the driver exits without replying.
+- **Flush.** A completed write may still be in the disk's volatile cache. `BLK_FLUSH`, on a
+  partition or whole-disk cap, makes every write completed before it durable, and a write with
+  `WRITE_FUA` is durable before its reply. A disk that can promise neither refuses both, and the
+  client decides whether to serve on.
+- **Read-only grant.** `REGISTER_PARTITION` fixes what the grant may do for its life. No cap of a
+  read-only grant writes a block or flushes the disk. vfsd registers every partition read-write.
 
 Authoritative wire shapes for `REGISTER_PARTITION`, `BLK_GET_GEOMETRY`,
-and the region and grant labels 6 to 11 live in
-[`services/drivers/virtio/blk/README.md`](../services/drivers/virtio/blk/README.md).
+the region and grant labels 6 to 11, `BLK_FLUSH` and `BLK_GET_DISK` live in
+[`shared/blk-server/README.md`](../shared/blk-server/README.md).
 The fs-driver side — `FS_MOUNT`, `FS_UNMOUNT`, `FS_SESSION`, `FS_OPEN`,
 `FS_READ`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, `FS_WRITE`,
 `FS_WRITE_MEMORY`, `FS_TRUNCATE`, `FS_CLOSE`, and the directory-mutation

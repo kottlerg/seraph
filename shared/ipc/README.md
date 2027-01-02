@@ -82,6 +82,8 @@ shared/ipc/
     ├── devmgr_busy.rs          # a request devmgr refuses BUSY, sent again after a pause
     ├── procmgr_busy.rs         # call: a request procmgr or sessiond refuses BUSY, sent again
     │                           #   with its caps
+    ├── blk_location.rs         # SubLocation: a disk's place among those of one block driver, in
+    │                           #   words and in text
     ├── wait_set.rs             # WaitSet: a wait set of endpoints, and when it must be replaced
     └── memmgr_grant.rs         # memmgr_grant_layout reply decoder
 ```

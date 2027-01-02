@@ -387,8 +387,18 @@ fn transfer(swap: &Swap, label: u64, extent: Extent, buf: &Buffer) -> Transfer
     let msg = IpcMessage::builder(label)
         .word(0, extent.lba)
         .word(1, extent.count)
-        .word(2, 0)
-        .build();
+        .word(2, 0);
+    // A write's flags: none, since a slot's bytes outlive no boot and need not be
+    // durable.
+    let msg = if label == blk_labels::BLK_WRITE_REGION
+    {
+        msg.word(3, 0)
+    }
+    else
+    {
+        msg
+    };
+    let msg = msg.build();
     let live = |cap: u64| syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).is_ok();
     loop
     {

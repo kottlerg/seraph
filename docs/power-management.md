@@ -228,8 +228,9 @@ serves one at a time, and gives one up only after 50 s.
   so; the `rtc` drivers' lines are their devices' alone, and the `tpm` driver has none. A client's
   request for the device waits. The `tpm` and `rtc` drivers hold it at a gate that their service
   loop passes before it touches the device. `virtio-blk` passes the verb to its service loop, which
-  takes the device down between two requests, leaves its filesystem and swap clients' requests in
-  their queues, and goes on answering its service endpoint, on which vfsd bounds its wait ([its
+  takes the device down between two requests, after a flush of the writes it completed (a flush that
+  fails or takes more than 10 s refuses the sleep), leaves its filesystem and swap clients' requests
+  in their queues, and goes on answering its service endpoint, on which vfsd bounds its wait ([its
   README](../services/drivers/virtio/blk/README.md) § System Sleep).
 - **`RESUME`** sets the device up from nothing and serves again. After a `SUSPEND` that was refused
   it only serves, unless the refused request left the device down, which it then sets up too, and

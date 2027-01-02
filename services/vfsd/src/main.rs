@@ -2296,7 +2296,7 @@ pub(crate) struct PartitionIo(pub(crate) *mut u64);
 impl grant::GrantOps for PartitionIo
 {
     /// `BLK_RETIRE_PARTITION` on `cap`
-    /// (`services/drivers/virtio/blk/README.md` § Label 10:
+    /// (`shared/blk-server/README.md` § Label 10:
     /// `BLK_RETIRE_PARTITION`), classified by [`grant::Step::of_retire`].
     /// Anything but its success is logged. A driver that does not answer in
     /// time leaves the grant as a refused retire does.
@@ -2411,6 +2411,7 @@ pub(crate) fn register_partition(
     let msg = IpcMessage::builder(blk_labels::REGISTER_PARTITION)
         .word(0, base_lba)
         .word(1, length_lba)
+        .word(2, blk_labels::PARTITION_READ_WRITE)
         .build();
     match BlockCalls::new(ipc_buf).call(blk_ep, &msg)
     {

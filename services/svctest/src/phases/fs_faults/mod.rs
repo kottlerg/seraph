@@ -44,10 +44,12 @@
 //! `TOO_MANY_OPEN`, keeps serving, and serves the same request once its
 //! memory is given back (`own_memory`; `ipc::fs_errors::TOO_MANY_OPEN`).
 //! The volume's last sectors, whose cache page runs past the partition's
-//! end, are read and written (`last_page`). Every case that ends a driver
+//! end, are read and written (`last_page`). A request is answered once what it
+//! wrote is out of the device's write cache (`flush`). Every case that ends a driver
 //! ends its own.
 
 mod file_write;
+mod flush;
 mod last_page;
 mod own_memory;
 mod pressure;
@@ -131,6 +133,7 @@ pub fn fs_block_faults_phase(_: &Caps)
     mkdir_unsettled_keeps_its_cluster(&fs, &disk);
     mkdir_dropped_entry_write_frees_its_cluster(&fs, &disk);
     file_write::failed_and_far_writes(&fs, &disk);
+    flush::answered_requests_are_durable(&fs, &disk);
     error_replies_keep_driver_serving(&fs, &disk);
     revoked_block_cap_ends_driver(&mut fs, &disk);
     fs.stop();
@@ -143,6 +146,7 @@ pub fn fs_block_faults_phase(_: &Caps)
     device_death_ends_the_wait_for_a_region();
     own_memory::session_refused_while_driver_memory_refused();
     last_page::last_page_reads_and_writes();
+    flush::device_without_a_flush_is_served();
 }
 
 /// Sectors in one page of fatfs's cache, which fills a page by one read

@@ -58,10 +58,77 @@ impl Geometry
     }
 }
 
+/// The volume a stacked service presents: the blocks of the one it consumes that
+/// follow its own header, in the consumed block size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Volume
+{
+    header: u64,
+    geometry: Geometry,
+}
+
+impl Volume
+{
+    /// The volume on `consumed` behind a header of `header` blocks. `None` when the
+    /// header leaves it no block.
+    #[must_use]
+    pub fn new(consumed: Geometry, header: u64) -> Option<Self>
+    {
+        let capacity = consumed.capacity.checked_sub(header)?;
+        (capacity != 0).then_some(Self {
+            header,
+            geometry: Geometry {
+                capacity,
+                ..consumed
+            },
+        })
+    }
+
+    /// The geometry the service presents.
+    #[must_use]
+    pub fn geometry(self) -> Geometry
+    {
+        self.geometry
+    }
+
+    /// The consumed block the run of `count` blocks from `lba` of the volume starts
+    /// at. `None` for a run that leaves the volume, so none reaches the header or
+    /// a block past what the service consumes.
+    #[must_use]
+    pub fn consumed(self, lba: u64, count: u64) -> Option<u64>
+    {
+        if lba.checked_add(count)? > self.geometry.capacity
+        {
+            return None;
+        }
+        self.header.checked_add(lba)
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
     use super::*;
+
+    // Defect caught: a stacked volume that counts its header among its blocks, so
+    // its last ones lie past what it consumes, or whose first is its header.
+    #[test]
+    fn a_volume_ends_below_what_it_consumes()
+    {
+        let consumed = Geometry::new(4096, 1000).unwrap();
+        let volume = Volume::new(consumed, 16).unwrap();
+        assert_eq!(volume.geometry(), Geometry::new(4096, 984).unwrap());
+        assert_eq!(volume.consumed(0, 1), Some(16));
+        assert_eq!(volume.consumed(983, 1), Some(999));
+        assert_eq!(volume.consumed(976, 8), Some(992));
+        for (lba, count) in [(984, 1), (983, 2), (0, 985), (u64::MAX, 1), (1, u64::MAX)]
+        {
+            assert_eq!(volume.consumed(lba, count), None, "{lba} {count}");
+        }
+        assert_eq!(Volume::new(consumed, 999).unwrap().geometry().capacity, 1);
+        assert_eq!(Volume::new(consumed, 1000), None);
+        assert_eq!(Volume::new(consumed, 1001), None);
+    }
 
     fn geometry(block_size: u32) -> Geometry
     {

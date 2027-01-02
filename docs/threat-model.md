@@ -191,7 +191,7 @@ service executes as built, since procmgr verified it.
   minters choose, and gates its privileged labels on that badge's kind and rights; an un-badged
   source stays with the server and its trusted minters ([capability-model.md](capability-model.md) §
   Badges). A partition's block-device badge, for example, bounds every transfer to the partition
-  (`resolve_lba` in `services/drivers/virtio/blk/src/main.rs`).
+  (`Grants::admit_transfer` in `shared/blk-server/src/transfer.rs`).
 - sessiond checks every request against its endpoint's constant table before any handler runs,
   through the request gate (`ipc::gate`, `shared/ipc/src/gate.rs`; `sessiond_labels::SERVICE_TABLE`
   on its service endpoint, `SHUTDOWN_TABLE` on its shutdown endpoint, `STOP_TABLE` on its stop
@@ -816,7 +816,8 @@ service executes as built, since procmgr verified it.
   serial, framebuffer, input, RTC and block drivers' (`serial_labels::TABLE`, `fb_labels::TABLE`,
   `input_labels::TABLE`, `rtc_labels::TABLE`, `blk_labels::TABLE`) with their read of a byte write
   (`serial_labels::decode_write`, `fb_labels::decode_write`), a serial client's of a read's reply
-  (`serial_labels::read_reply`), the `test-fault` and `test-dma` fixtures'
+  (`serial_labels::read_reply`), a block client's of a disk's sub-location, from words and from text
+  (`blk_location::SubLocation`), the `test-fault` and `test-dma` fixtures'
   (`test_fault_labels::TABLE`, `test_dma_labels::TABLE`), procmgr's tables of its service and crash
   endpoints (`procmgr_labels::TABLE`, `CRASH_TABLE`), vfsd's of its service endpoint
   (`vfsd_labels::TABLE`) and its read of each request (`decode_mount`, `decode_unmount`,
@@ -1023,8 +1024,9 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   detects a corrupt table, not this attacker, who recomputes it.
 - A filesystem driver reaches its disk through a block-device capability badged for its partition:
   the block driver refuses every transfer outside the partition or past the device's capacity, and
-  refuses to register a partition past that capacity (`resolve_lba`, `handle_register_partition` in
-  `services/drivers/virtio/blk/src/main.rs`).
+  refuses to register a partition past that capacity (`Grants::admit_transfer` and
+  `PartitionRequest::read` in `shared/blk-server/src/transfer.rs`). A capability of a partition
+  registered read-only writes no block, whatever its holder asks.
 - The FAT decoders are a pure crate, `services/fs/fat/fat-parse`: `parse_bpb_geometry` refuses a bad
   signature, a zero divisor, a sector size other than the device's, a cluster size that is not a
   power of two, FAT12, an inconsistent

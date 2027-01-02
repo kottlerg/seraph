@@ -1546,8 +1546,8 @@ const fn second_disk_slot(slot: SecondSlot) -> u8
 /// disk a launch attaches (`-drive` and `-blockdev`, through [`disk_cache`]) and
 /// every block node a host adds over QMP (`crate::qmp::blockdev_add_raw`): the
 /// image's file node inherits it from the format node over it. The virtio-blk
-/// driver negotiates no `VIRTIO_BLK_F_FLUSH`, so QEMU runs its disks
-/// writethrough, and with flushes on every guest write would wait for a flush of
+/// driver negotiates `VIRTIO_BLK_F_FLUSH` and fatfs flushes for every request that
+/// writes, so with flushes on every such request would wait for flushes of
 /// the host's file system, whose latency is the host disk's (on a host that is
 /// itself a virtual machine, its own host's) and moves with it: the boots'
 /// timings, `fsbench.write`'s among them, would follow the host's storage, not the

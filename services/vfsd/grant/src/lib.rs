@@ -8,7 +8,7 @@
 //! (`services/vfsd/docs/namespace-composition.md` § Revocation).
 //!
 //! vfsd registers a partition with its disk's block driver (`blk_labels::REGISTER_PARTITION`).
-//! The driver answers with two caps of one grant (`services/drivers/virtio/blk/README.md`
+//! The driver answers with two caps of one grant (`shared/blk-server/README.md`
 //! § Grants and regions): the partition cap, which vfsd hands one holder, and the grant cap,
 //! which vfsd keeps and alone can end the grant with. [`cut_off`] ends it: retire the grant
 //! (`blk_labels::BLK_RETIRE_PARTITION`), which ends the holder's cap, every cap derived from it
@@ -56,7 +56,7 @@ impl Step
     ///
     /// `OUT_OF_BOUNDS` is [`Step::Done`]: the kept cap names a grant the driver made, so the
     /// driver refuses it only once that grant is retired, by an earlier retire whose reply was
-    /// lost (`services/drivers/virtio/blk/README.md` § Label 10).
+    /// lost (`shared/blk-server/README.md` § Label 10).
     #[must_use]
     pub fn of_retire(reply: Result<Result<(), reply::Fault>, i64>) -> Self
     {

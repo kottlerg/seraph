@@ -298,6 +298,8 @@ services/svctest/
         ├── fs_std.rs          # `std::fs` over the FS IPC contract
         ├── fs_faults/
         │   ├── mod.rs         # Own fatfs under block faults: failed writes, removes, renames
+        │   ├── flush.rs       # Own fatfs on a disk with a write cache: what it answers is durable,
+        │   │                  #   and a disk without the flush is served
         │   ├── pressure.rs    # Own fatfs gives idle cache pages back at memory pressure Low
         │   ├── ramdisk.rs     # RAM FAT16 volume and block server with armed faults, read and
         │   │                  #   write logs
@@ -310,7 +312,8 @@ services/svctest/
         │                      #   registration ended, devmgr suspended with a map and an unmap
         │                      #   outstanding, one grant's backlog delaying no other,
         │                      #   a retire ending its holder's caps, and one that does not
-        │                      #   wait for what was derived from them
+        │                      #   wait for what was derived from them; the flush and a durable
+        │                      #   write, a read-only grant's refusals, the disks of the driver
         ├── app_read.rs        # procmgr's read of an app's file by its seal: a program file
         │                      #   returned as stored, an unlisted name refused, each refusal
         │                      #   fixture refused as its defect says, and more seals than
@@ -1757,51 +1760,54 @@ receive loop, its log sender and its fault poll, and suspends them, so it answer
 not die, and asks for the DMA probe: devmgr must destroy the driver at its answer bound
 (`iommu_labels::IOMMU_ANSWER_TIMEOUT_MS`, 30 s), restart it, and serve the probe's mapping on the
 new instance, under another badge, with the MSI still delivered. Without an IOMMU confining the
-device both are skipped. The MSI release phase takes a copy of the fixture's
-`Interrupt` cap (`INTERRUPT_COPY`) and of its registers' `Mmio` cap (`REGISTERS_COPY`), derives over
-600 more from each, more than two calls of `SYS_CAP_REVOKE` end, and sends `FIXTURE_EXIT`, after
-which the fixture leaves its interrupt raised and exits; the phase polls `caps[9]` until devmgr
-answers `WITHDRAWN`, then waits until no copy is left, and for a new line of devmgr's in logd's
-history that says what became of the fixture's memory, and asserts `system_ram == kernel_reserved +
-pool_total`. devmgr releases the device, which frees the message-signaled target it minted for it,
-on its control thread after the last copy's end, and no request svctest makes observes the release
-end, so the `ram_accounted_identity` phase that ends the run asserts the identity again after it.
-The release phase runs last of the phases that use the fixture, since no fixture serves the class
-again in that boot. The `fs_block_faults` phase spawns a fatfs of its own from
-`/system/services/fs/fatfs` through procmgr, delivers it a block endpoint a thread of its own serves
-from a RAM FAT16 volume, and tears it down with `DESTROY_PROCESS`. Its first case checks from the
-block server's log of writes that a 4 KiB `FS_WRITE_MEMORY` over consecutive clusters is one
-`BLK_WRITE_REGION` of its sectors, and that a run write the server drops fails the write and leaves
-the run's cached sectors as they were. Later cases drop the data write, the FAT link or the
-directory-entry write of an `FS_WRITE` that takes a cluster and read the volume's FAT: the cluster
-must be free again, unless the entry reached the device (the write then succeeds) or cannot be read
-back (the cluster stays claimed). An `FS_WRITE` far past a file's end must be answered `EXTENDED`
-until one request can fill the gap, and a block reply that carries a capability must fail the write
-that got it. A later case mounts a second driver on a volume the first one wrote and fails the read
-of a directory's sector: `NS_LOOKUP` and `NS_READDIR` must answer `IoError`, and `FS_REMOVE`,
-`FS_RENAME` and an `FS_CREATE` that opens an existing file `IO_ERROR`, never an absent name, the end
-of the listing, or a new entry. Its last cases end their driver themselves, each observed through an
-event queue bound to the driver's main thread: the block server revokes every capability derived
-from its endpoint, two more drivers, each on a volume of its own, take `FS_UNMOUNT`, and a fourth
-loses its service endpoint as vfsd ends a driver it cannot use and must exit at its next receive; a
-fifth's mount, on a device that refuses its region registrations at its region bound
-(`REGION_LIMIT`), in the reply or, for another driver, by signal, fails with `LIMIT`, and one whose
-device dies before it has mapped the driver's region ends that wait and fails with `IO_ERROR`, the
-driver exiting. Another, spawned with a node handle to its budget node (`CREATE_NODE_HANDLE`), as
-every driver of the phase is, has its max set below its usage, so memmgr refuses the driver's own
-memory: its first `FS_SESSION`, whose session index cannot have its first page, must be refused
-`TOO_MANY_OPEN` (a bound of the driver, however the index would be funded) with the driver still
-serving, and the same request must succeed once the max is lifted. A last case, on a partition whose
-length is no multiple of a cache page's sectors, reads a file on the volume's last clusters through
-`FS_READ_MEMORY` and inline and writes its last sector: from the block server's log of reads, each
-fill of the page holding those sectors reads up to the partition's end, past which the server
-refuses a request. The `fs_pressure_release` phase before it starts a fatfs the same way, reads a
-file twice, drives memmgr's level to `Low` and back as `memmgr_pressure` does, and checks from the
-block server's log of reads that the driver gave back every idle cache page but the few it keeps,
-with its children's charge falling to match and memmgr's pool total unchanged, and from the usage of
-the session's node that it gave back the page the session kept for its next read. The `fs_run_fill`
-phase after it starts fatfs the same way four times on one volume: from the block server's log of
-reads, a sequential `FS_READ_MEMORY` scan of a file fills runs of more than a page and at most
+device both are skipped. The MSI release phase takes a copy of the fixture's `Interrupt` cap
+(`INTERRUPT_COPY`) and of its registers' `Mmio` cap (`REGISTERS_COPY`), derives over 600 more from
+each, more than two calls of `SYS_CAP_REVOKE` end, and sends `FIXTURE_EXIT`, after which the fixture
+leaves its interrupt raised and exits; the phase polls `caps[9]` until devmgr answers `WITHDRAWN`,
+then waits until no copy is left, and for a new line of devmgr's in logd's history that says what
+became of the fixture's memory, and asserts `system_ram == kernel_reserved + pool_total`. devmgr
+releases the device, which frees the message-signaled target it minted for it, on its control thread
+after the last copy's end, and no request svctest makes observes the release end, so the
+`ram_accounted_identity` phase that ends the run asserts the identity again after it. The release
+phase runs last of the phases that use the fixture, since no fixture serves the class again in that
+boot. The `fs_block_faults` phase spawns a fatfs of its own from `/system/services/fs/fatfs` through
+procmgr, delivers it a block endpoint a thread of its own serves from a RAM FAT16 volume, and tears
+it down with `DESTROY_PROCESS`. Its first case checks from the block server's log of writes that a 4
+KiB `FS_WRITE_MEMORY` over consecutive clusters is one `BLK_WRITE_REGION` of its sectors, and that a
+run write the server drops fails the write and leaves the run's cached sectors as they were. Later
+cases drop the data write, the FAT link or the directory-entry write of an `FS_WRITE` that takes a
+cluster and read the volume's FAT: the cluster must be free again, unless the entry reached the
+device (the write then succeeds) or cannot be read back (the cluster stays claimed). An `FS_WRITE`
+far past a file's end must be answered `EXTENDED` until one request can fill the gap, and a block
+reply that carries a capability must fail the write that got it. A later case mounts a second driver
+on a volume the first one wrote and fails the read of a directory's sector: `NS_LOOKUP` and
+`NS_READDIR` must answer `IoError`, and `FS_REMOVE`, `FS_RENAME` and an `FS_CREATE` that opens an
+existing file `IO_ERROR`, never an absent name, the end of the listing, or a new entry. Its last
+cases end their driver themselves, each observed through an event queue bound to the driver's main
+thread: the block server revokes every capability derived from its endpoint, two more drivers, each
+on a volume of its own, take `FS_UNMOUNT`, and a fourth loses its service endpoint as vfsd ends a
+driver it cannot use and must exit at its next receive; a fifth's mount, on a device that refuses
+its region registrations at its region bound (`REGION_LIMIT`), in the reply or, for another driver,
+by signal, fails with `LIMIT`, and one whose device dies before it has mapped the driver's region
+ends that wait and fails with `IO_ERROR`, the driver exiting. Another, spawned with a node handle to
+its budget node (`CREATE_NODE_HANDLE`), as every driver of the phase is, has its max set below its
+usage, so memmgr refuses the driver's own memory: its first `FS_SESSION`, whose session index cannot
+have its first page, must be refused `TOO_MANY_OPEN` (a bound of the driver, however the index would
+be funded) with the driver still serving, and the same request must succeed once the max is lifted.
+A last case, on a partition whose length is no multiple of a cache page's sectors, reads a file on
+the volume's last clusters through `FS_READ_MEMORY` and inline and writes its last sector: from the
+block server's log of reads, each fill of the page holding those sectors reads up to the partition's
+end, past which the server refuses a request. The RAM disk models a volatile write cache: every
+request that changes the volume must leave it empty once answered, no write of the volume's
+structure may pass an earlier write still in it, a write in place whose flush fails must be answered
+`IO_ERROR`, and a disk that offers no flush must be asked for one once and served on. The
+`fs_pressure_release` phase before it starts a fatfs the same way, reads a file twice, drives
+memmgr's level to `Low` and back as `memmgr_pressure` does, and checks from the block server's log
+of reads that the driver gave back every idle cache page but the few it keeps, with its children's
+charge falling to match and memmgr's pool total unchanged, and from the usage of the session's node
+that it gave back the page the session kept for its next read. The `fs_run_fill` phase after it
+starts fatfs the same way four times on one volume: from the block server's log of reads, a
+sequential `FS_READ_MEMORY` scan of a file fills runs of more than a page and at most
 `fat_parse::RUN_PAGES` pages, and a read off the sequence fills one page; a scan whose first run
 read the device fails is served by its page's own fill (a run of one page through the run buffer's
 region), and later misses of the scan fill runs again; then an open whose chain cursor stands deep

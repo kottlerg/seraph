@@ -123,8 +123,7 @@ mapped for the duration of one request (§ DMA Authorisation). The driver answer
 and an unregistration before devmgr has made or withdrawn the mapping, and serves nothing on a
 region in between. Until the mapping is withdrawn devmgr keeps the frames out of memmgr's pool, and
 when devmgr did not withdraw it, the driver signals that, since the device may still reach the
-frames ([services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md) § Label 6
-and § Label 9).
+frames ([shared/blk-server/README.md](../shared/blk-server/README.md) § Label 6 and § Label 9).
 
 The kernel is agnostic to DMA mode: it does not read or write IOMMU
 registers, does not track per-device DMA state, and does not return a
@@ -271,7 +270,7 @@ A driver programs its device only with the device address of a DMA mapping of th
   by the driver once the client holds no liveness capability for it, its process gone; by the
   retire of the partition grant the client registered it through, which whoever registered the
   partition (vfsd) sends to cut the client off
-  ([virtio-blk README](../services/drivers/virtio/blk/README.md#grants-and-regions)
+  ([shared/blk-server](../shared/blk-server/README.md#grants-and-regions)
   § Grants and regions); or by the driver at the next transfer after the client revoked
   the capability it registered, which takes the driver's and devmgr's copies with it, since
   both derive from the client's. From that revoke until the mapping is withdrawn the frames stay

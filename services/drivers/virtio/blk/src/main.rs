@@ -5,24 +5,20 @@
 
 //! Seraph `VirtIO` block device driver.
 //!
-//! Receives the MMIO caps of the BARs the device's register regions name and
-//! the device's interrupt (MSI-X vector 0, or the wired line) in the resource
-//! list devmgr delivers the driver it binds to the device, by the declaration
-//! below, and the `VirtioPciStartupInfo` startup message from devmgr.
-//! Initialises the `VirtIO` device via the modern PCI transport,
-//! sets up a split virtqueue, and serves partition registration
-//! (`REGISTER_PARTITION`), the device geometry (`BLK_GET_GEOMETRY`), and
-//! registered regions (`BLK_REGISTER_REGION`, `BLK_READ_REGION`,
-//! `BLK_WRITE_REGION`, `BLK_UNREGISTER_REGION`, `BLK_RETIRE_PARTITION`)
-//! over IPC: every block transfer moves through a region the client
-//! registered, which the driver maps for the device once.
-//! A thread of its own makes the calls to devmgr that map and unmap the regions
-//! ([`dma::Dma`]), so no client waits for devmgr behind another's region.
-//! A sweeper thread unregisters the region of a client that holds no
-//! liveness cap any more ([`start_sweeper`]), and a reaper thread deletes the
-//! capabilities of the regions and partition grants that ended ([`Reaper`]).
-//! A control thread takes devmgr's `SUSPEND` and `RESUME` and passes each to
-//! the service loop, which takes the device down between two requests and
+//! Receives the MMIO caps of the BARs the device's register regions name and the device's interrupt
+//! (MSI-X vector 0, or the wired line) in the resource list devmgr delivers the driver it binds to
+//! the device, by the declaration below, and the `VirtioPciStartupInfo` startup message from
+//! devmgr. Initialises the `VirtIO` device via the modern PCI transport, sets up a split virtqueue,
+//! and serves partition registration (`REGISTER_PARTITION`), the device geometry
+//! (`BLK_GET_GEOMETRY`), and registered regions (`BLK_REGISTER_REGION`, `BLK_READ_REGION`,
+//! `BLK_WRITE_REGION`, `BLK_UNREGISTER_REGION`, `BLK_RETIRE_PARTITION`), with the flush of its
+//! writes (`BLK_FLUSH`), over IPC: every block transfer moves through a region the client
+//! registered, which the driver maps for the device once. A thread of its own makes the calls to
+//! devmgr that map and unmap the regions ([`dma::Dma`]), so no client waits for devmgr behind
+//! another's region. A sweeper thread unregisters the region of a client that holds no liveness cap
+//! any more ([`start_sweeper`]), and a reaper thread deletes the capabilities of the regions and
+//! partition grants that ended ([`Reaper`]). A control thread takes devmgr's `SUSPEND` and `RESUME`
+//! and passes each to the service loop, which takes the device down between two requests and
 //! answers its service endpoint until it is up again ([`virtio_blk::Hold`]).
 
 mod device;
@@ -31,12 +27,13 @@ mod headroom;
 mod io;
 
 use blk_server::{
-    Delivery, Geometry, Grants, Mapping, Placement, Post, Region, RegionAccess, RegionId,
-    RegionRefusal, Report, Scope, SweepQueues,
+    Delivery, Disk, Geometry, Grants, Mapping, PartitionRequest, Placement, Post, Region,
+    RegionAccess, RegionId, RegionRefusal, Report, Standing, SweepQueues, Transfer,
 };
 use cap_reaper::{End, Reap};
 use ipc::badge::Badge;
 use ipc::blk_labels::Op;
+use ipc::blk_location::SubLocation;
 use ipc::gate::{Admitted, gate};
 use ipc::serve::{Reply, next_request_timeout};
 use ipc::{IpcMessage, blk_labels, devmgr_labels, memmgr_errors, memmgr_labels};
@@ -45,7 +42,7 @@ use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 use syscall_abi::PAGE_SIZE;
-use virtio_blk::{Hold, IoOutcome, OwnOp, Relay, Relayed, RequestTiming};
+use virtio_blk::{Data, Hold, IoOutcome, OwnOp, Relay, Relayed, Request, RequestTiming, carry_out};
 use virtio_core::bootstrap::{DeliveredDevice, DeviceInterrupt};
 use virtio_core::pci::PciTransport;
 use virtio_core::virtqueue::{self, SplitVirtqueue};
@@ -584,6 +581,30 @@ pub struct BlkRuntime<'a>
     hold: Hold,
 }
 
+impl BlkRuntime<'_>
+{
+    /// The disk, as a request finds it now.
+    fn disk(&self) -> Disk
+    {
+        Disk {
+            geometry: self.geometry,
+            flushes: self.setup.negotiated.flushes(),
+            standing: if self.device_faulted
+            {
+                Standing::Lost
+            }
+            else if self.hold.held()
+            {
+                Standing::Held
+            }
+            else
+            {
+                Standing::Serving
+            },
+        }
+    }
+}
+
 /// Start the interrupt-service thread, which runs
 /// [`virtio_core::isr::serve_until_paused`] over `irq_notification`, the
 /// notification `interrupt` is bound to: it acknowledges every delivery of a
@@ -691,7 +712,7 @@ fn isr_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
 }
 
 /// A client's request the gate admitted.
-type Request<'a> = Admitted<'a, Op>;
+type Asked<'a> = Admitted<'a, Op>;
 
 /// The badge of the service endpoint's member in the service loop's wait set,
 /// which no partition badge is.
@@ -842,17 +863,18 @@ fn service_loop(ipc_buf: *mut u64, rt: &mut BlkRuntime) -> !
 }
 
 /// Serve the request `msg` the gate admitted.
-fn serve(msg: &Request<'_>, rt: &mut BlkRuntime, reply: &mut Reply)
+fn serve(msg: &Asked<'_>, rt: &mut BlkRuntime, reply: &mut Reply)
 {
     match msg.op()
     {
         Op::ReadRegion =>
         {
-            reply.set_status(region_transfer(msg, rt, io::IoDirection::Read));
+            reply.set_status(region_transfer(msg, rt, Transfer::Read));
         }
         Op::WriteRegion =>
         {
-            reply.set_status(region_transfer(msg, rt, io::IoDirection::Write));
+            let flags = msg.word(3);
+            reply.set_status(region_transfer(msg, rt, Transfer::Write { flags }));
         }
         Op::GetGeometry => handle_get_geometry(msg, rt, reply),
         Op::RegisterRegion => handle_register_region(msg, rt, reply),
@@ -860,6 +882,8 @@ fn serve(msg: &Request<'_>, rt: &mut BlkRuntime, reply: &mut Reply)
         Op::RegionState => handle_region_state(msg, rt, reply),
         Op::RegisterPartition => handle_register_partition(msg, rt, reply),
         Op::RetirePartition => handle_retire_partition(msg, rt, reply),
+        Op::Flush => reply.set_status(handle_flush(msg, rt)),
+        Op::GetDisk => handle_get_disk(msg, rt, reply),
     }
 }
 
@@ -874,46 +898,94 @@ fn drop_caps(caps: &[u64])
     }
 }
 
-/// A checked region transfer, for its slow-request line: its direction, its
-/// first `VirtIO` sector, its length in logical blocks, and the region cap's
-/// badge.
-struct Transfer
+/// A request of the device, for its slow-request line: its length in logical
+/// blocks, 0 for a flush, and the badge of the cap it is made for.
+struct Logged
 {
-    dir: io::IoDirection,
-    sector: u64,
+    request: Request,
     block_count: u64,
     badge: u64,
 }
 
-/// Log `transfer` while it is still in flight `so_far` after its submission,
-/// once it has been for [`virtio_blk::STALLED_REQUEST`] (README § Slow
-/// requests).
-fn log_in_flight(transfer: &Transfer, so_far: Duration)
+impl std::fmt::Display for Logged
 {
-    std::os::seraph::log!(
-        warn: "request in flight: {} blocks={} sector={} badge={:#x} time={} ms",
-        transfer.dir.name(),
-        transfer.block_count,
-        transfer.sector,
-        transfer.badge,
-        so_far.as_millis()
-    );
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result
+    {
+        write!(
+            f,
+            "{} blocks={} sector={} badge={:#x}",
+            self.request.name(),
+            self.block_count,
+            self.request.header().1,
+            self.badge
+        )
+    }
 }
 
-/// Log `transfer` when its `timing` reached [`virtio_blk::SLOW_REQUEST`]
-/// (README § Slow requests).
-fn log_if_slow(transfer: &Transfer, timing: &RequestTiming)
+/// Have the device do the request `logged` names, within `bound`; returns how it
+/// ended and how long it took. Logs it while it is in flight past
+/// [`virtio_blk::STALLED_REQUEST`], and after it when it reached
+/// [`virtio_blk::SLOW_REQUEST`] (README § Slow requests). After one that ended
+/// [`IoOutcome::Lost`] the caller stops the device before anything else.
+fn run_request(rt: &mut BlkRuntime, logged: &Logged, bound: Duration) -> (IoOutcome, Duration)
 {
+    let submitted = Instant::now();
+    let mut device = io::Device {
+        vq: &mut *rt.vq,
+        transport: rt.transport,
+        queue_notify_off: rt.queue_notify_off,
+        completion: rt.completion,
+        relays: &rt.relays,
+    };
+    let (outcome, waits) =
+        io::submit_and_wait(rt.layout, logged.request, bound, &mut device, |so_far| {
+            std::os::seraph::log!(
+                warn: "request in flight: {logged} time={} ms",
+                so_far.as_millis()
+            );
+        });
+    let timing = RequestTiming {
+        device: submitted.elapsed(),
+        waits,
+    };
     if timing.is_slow()
     {
-        std::os::seraph::log!(
-            warn: "slow request: {} blocks={} sector={} badge={:#x} {timing}",
-            transfer.dir.name(),
-            transfer.block_count,
-            transfer.sector,
-            transfer.badge
-        );
+        std::os::seraph::log!(warn: "slow request: {logged} {timing}");
     }
+    (outcome, timing.device)
+}
+
+/// Carry out an admitted request of a client's, and `follow` after it
+/// ([`carry_out`]), within [`io::REQUEST_TIMEOUT`], and return the reply label. A
+/// request the device loses quiesces it first ([`quiesce_device`]).
+fn serve_request(rt: &mut BlkRuntime, logged: &Logged, follow: Option<Request>) -> u64
+{
+    let outcome = carry_out(
+        logged.request,
+        follow,
+        io::REQUEST_TIMEOUT,
+        |request, bound| {
+            let block_count = match request
+            {
+                Request::Flush => 0,
+                Request::Read(_) | Request::Write(_) => logged.block_count,
+            };
+            run_request(
+                rt,
+                &Logged {
+                    request,
+                    block_count,
+                    badge: logged.badge,
+                },
+                bound,
+            )
+        },
+    );
+    if outcome == IoOutcome::Lost
+    {
+        quiesce_device(rt);
+    }
+    outcome.outcome().reply_label()
 }
 
 /// The size in bytes of the Memory cap `mem_cap`, checked to carry the
@@ -933,21 +1005,6 @@ fn memory_cap_size(mem_cap: u64, required: u64) -> Result<u64, u64>
         return Err(invalid);
     }
     syscall::cap_info(mem_cap, syscall::CAP_INFO_MEMORY_SIZE).map_err(|_| invalid)
-}
-
-/// Resolve the run of `block_count` logical blocks starting at
-/// caller-relative `lba` to its absolute starting LBA, checking that the
-/// whole run lies within the caller badge's partition or the device:
-/// [`resolve_lba`] checks one LBA, so the run's inclusive end is checked too.
-fn resolve_run(badge: u64, lba: u64, block_count: u64, rt: &BlkRuntime) -> Result<u64, u64>
-{
-    let absolute = resolve_lba(badge, lba, rt)?;
-    let last_relative = lba.saturating_add(block_count.saturating_sub(1));
-    if resolve_lba(badge, last_relative, rt).is_err()
-    {
-        return Err(ipc::blk_errors::OUT_OF_BOUNDS);
-    }
-    Ok(absolute)
 }
 
 /// Stop the device after it lost a request, so the device reaches no
@@ -975,68 +1032,25 @@ fn quiesce_device(rt: &mut BlkRuntime)
     rt.device_faulted = true;
 }
 
-/// Translate a caller-supplied, partition-relative LBA (in logical blocks)
-/// into an absolute device LBA, enforcing per-badge partition bounds.
-/// Returns a [`blk_errors`] code on rejection.
-///
-/// Badge semantics:
-/// * A client badge carrying [`MOUNT_AUTHORITY`] → whole-disk read;
-///   bounded only by device capacity. Held by callers (currently just
-///   vfsd) that need to walk the partition table before partitioning is
-///   complete.
-/// * A partition badge (`blk_labels::partition_badge`) issued by
-///   [`handle_register_partition`]; bounded by the registered partition,
-///   and refused once retired.
-/// * Any other badge, 0 among them → rejected.
-fn resolve_lba(badge: u64, lba: u64, rt: &BlkRuntime) -> Result<u64, u64>
-{
-    let bound = match rt.grants.scope(badge)
-    {
-        // MOUNT_AUTHORITY holders read the whole disk directly,
-        // bounded only by device capacity.
-        Some(Scope::WholeDisk) if lba < rt.geometry.capacity => return Ok(lba),
-        Some(Scope::Partition(bound)) => bound,
-        Some(Scope::WholeDisk) | None => return Err(ipc::blk_errors::OUT_OF_BOUNDS),
-    };
-    if lba >= bound.length_lba
-    {
-        return Err(ipc::blk_errors::OUT_OF_BOUNDS);
-    }
-    let absolute = bound.base_lba.saturating_add(lba);
-    if absolute >= rt.geometry.capacity
-    {
-        return Err(ipc::blk_errors::OUT_OF_BOUNDS);
-    }
-    Ok(absolute)
-}
-
 /// Handle a `REGISTER_PARTITION` request.
 ///
 /// Authority: the gate admits a client badge carrying [`MOUNT_AUTHORITY`]
 /// alone. A partition badge carries no right: it is already
 /// partition-scoped and has no authority to create additional scopes.
 ///
-/// Data words: `[base_lba, length_lba]`, in logical
-/// blocks. The driver registers the range as a new grant under a fresh badge
-/// ([`Grants::register_partition`]) on an endpoint of its own
-/// ([`grant_endpoint`]), which joins the service loop's wait set, and returns
-/// the partition cap, a `SEND_GRANT` on that endpoint badged with the
-/// partition badge, in `caps[0]` of the reply, and the grant cap, a `SEND` on
-/// the service endpoint badged with the grant badge, in `caps[1]`.
-/// Server-side derivation is required because
-/// [`MOUNT_AUTHORITY`] caps are badged and the kernel rejects
-/// re-badging of a badged source — the caller cannot mint partition
-/// caps itself.
-fn handle_register_partition(msg: &Request<'_>, rt: &mut BlkRuntime, out: &mut Reply)
+/// Data words: `[base_lba, length_lba, access]`, the range in logical blocks
+/// ([`PartitionRequest::read`]). The driver registers the range as a new grant under a fresh badge
+/// ([`Grants::register_partition`]) on an endpoint of its own ([`grant_endpoint`]), which joins the
+/// service loop's wait set, and returns the partition cap, a `SEND_GRANT` on that endpoint badged
+/// with the partition badge, in `caps[0]` of the reply, and the grant cap, a `SEND` on the service
+/// endpoint badged with the grant badge, in `caps[1]`. Server-side derivation is required because
+/// [`MOUNT_AUTHORITY`] caps are badged and the kernel rejects re-badging of a badged source — the
+/// caller cannot mint partition caps itself.
+fn handle_register_partition(msg: &Asked<'_>, rt: &mut BlkRuntime, out: &mut Reply)
 {
-    let base_lba = msg.word(0);
-    let length_lba = msg.word(1);
-
-    // Bound must fit inside device capacity.
-    let end = base_lba.saturating_add(length_lba);
-    let made = (end <= rt.geometry.capacity)
-        .then(|| make_grant(rt, base_lba, length_lba))
-        .flatten();
+    let words = [msg.word(0), msg.word(1), msg.word(2)];
+    let made = PartitionRequest::read(msg.badge(), words, &[rt.disk()])
+        .and_then(|request| make_grant(rt, request));
     let Some((identity, partition_cap, grant_cap)) = made
     else
     {
@@ -1085,14 +1099,12 @@ fn grant_endpoint(service_ep: u64) -> Result<GrantEndpoint, i64>
         .ok_or(refusal)
 }
 
-/// Make a grant of `[base_lba, base_lba + length_lba)`, which lies on the
-/// device: the capability slots it takes ([`headroom::hold`]), room in the
-/// devmgr thread's and the reaper's queues for its end, its endpoint, its entry in the
-/// table, its two caps, and its endpoint's place in the service loop's wait set. Returns its
-/// identity, its partition cap and its grant cap; `None`, with the step logged
-/// and nothing of the grant left but what the reaper still has to delete, when
-/// a step fails.
-fn make_grant(rt: &mut BlkRuntime, base_lba: u64, length_lba: u64) -> Option<(u64, u64, u64)>
+/// Make the grant `request` asks for: the capability slots it takes ([`headroom::hold`]), room in
+/// the devmgr thread's and the reaper's queues for its end, its endpoint, its entry in the table,
+/// its two caps, and its endpoint's place in the service loop's wait set. Returns its identity, its
+/// partition cap and its grant cap; `None`, with the step logged and nothing of the grant left but
+/// what the reaper still has to delete, when a step fails.
+fn make_grant(rt: &mut BlkRuntime, request: PartitionRequest) -> Option<(u64, u64, u64)>
 {
     if !headroom::hold()
     {
@@ -1116,13 +1128,13 @@ fn make_grant(rt: &mut BlkRuntime, base_lba: u64, length_lba: u64) -> Option<(u6
         }
     };
     let cap = endpoint.cap;
-    let identity = match rt.grants.register_partition(base_lba, length_lba, endpoint)
+    let identity = match rt.grants.register_partition(request, endpoint)
     {
         Ok(identity) => identity,
         Err(refused) =>
         {
             std::os::seraph::log!(
-                warn: "partition grant not made: the range is empty or the table full"
+                warn: "partition grant not made: the table is full"
             );
             // Nothing was derived from it.
             drop_caps(&[refused.cap]);
@@ -1190,30 +1202,55 @@ fn end_grant(wait_set: u64, dma: &Dma, badge: u64, endpoint: GrantEndpoint)
 }
 
 /// Handle a `BLK_GET_GEOMETRY` request: reply the logical block size and
-/// the caller's addressable length in blocks, the whole device for a
-/// [`MOUNT_AUTHORITY`] badge and the registered range for a partition badge.
+/// the caller's addressable length in blocks ([`Grants::geometry_of`]).
 ///
 /// A badge naming no range (never registered, or retired) is answered
 /// `OUT_OF_BOUNDS`. The geometry is fixed for the device's life, so a client
 /// reads it once.
-///
-/// [`MOUNT_AUTHORITY`]: ipc::blk_labels::MOUNT_AUTHORITY
-fn handle_get_geometry(msg: &Request<'_>, rt: &BlkRuntime, out: &mut Reply)
+fn handle_get_geometry(msg: &Asked<'_>, rt: &BlkRuntime, out: &mut Reply)
 {
-    let length = match rt.grants.scope(msg.badge())
+    out.set(match rt.grants.geometry_of(msg.badge(), &[rt.disk()])
     {
-        Some(Scope::WholeDisk) => Some(rt.geometry.capacity),
-        Some(Scope::Partition(bound)) => Some(bound.length_lba),
-        None => None,
-    };
-    out.set(match length
-    {
-        Some(length) => IpcMessage::builder(ipc::blk_errors::SUCCESS)
-            .word(0, u64::from(rt.geometry.block_size))
-            .word(1, length)
+        Some(geometry) => IpcMessage::builder(ipc::blk_errors::SUCCESS)
+            .word(0, u64::from(geometry.block_size))
+            .word(1, geometry.capacity)
             .build(),
         None => IpcMessage::new(ipc::blk_errors::OUT_OF_BOUNDS),
     });
+}
+
+/// Handle a `BLK_FLUSH` request on a partition or whole-disk cap: have the device
+/// make every write it completed durable, and return the reply label. The loop
+/// serves one request at a time, so every write answered before this one was taken
+/// is complete.
+fn handle_flush(msg: &Asked<'_>, rt: &mut BlkRuntime) -> u64
+{
+    if let Err(code) = rt.grants.admit_flush(msg.badge(), &[rt.disk()])
+    {
+        return code;
+    }
+    let logged = Logged {
+        request: Request::Flush,
+        block_count: 0,
+        badge: msg.badge(),
+    };
+    serve_request(rt, &logged, None)
+}
+
+/// Handle a `BLK_GET_DISK` request: the one disk, which is the whole device and
+/// has no place beneath it.
+fn handle_get_disk(msg: &Asked<'_>, rt: &BlkRuntime, out: &mut Reply)
+{
+    out.set(
+        match blk_server::disk_cap(msg.badge(), msg.word(0), &[rt.disk()])
+        {
+            Ok(None) => IpcMessage::builder(ipc::blk_errors::SUCCESS)
+                .words(0, &SubLocation::to_words(None))
+                .build(),
+            Ok(Some(_)) => IpcMessage::new(ipc::blk_errors::OUT_OF_BOUNDS),
+            Err(code) => IpcMessage::new(code),
+        },
+    );
 }
 
 // ── Registered regions ─────────────────────────────────────────────────────
@@ -1315,12 +1352,12 @@ fn settle_reaped(rt: &mut BlkRuntime)
     }
 }
 
-/// Handle a `BLK_REGISTER_REGION` request (README § Label 6:
+/// Handle a `BLK_REGISTER_REGION` request (contract README § Label 6:
 /// `BLK_REGISTER_REGION`): register the region the Memory cap in `caps[0]`
 /// covers ([`register_region`]) and reply its region cap and its liveness
 /// cap, before devmgr has mapped it. A refused request deletes the Memory cap, of which
 /// the client keeps its own copy.
-fn handle_register_region(msg: &Request<'_>, rt: &mut BlkRuntime, out: &mut Reply)
+fn handle_register_region(msg: &Asked<'_>, rt: &mut BlkRuntime, out: &mut Reply)
 {
     // A request whose cap transfer failed arrives with none; slot 0 names no
     // Memory cap, so it is refused as one.
@@ -1359,8 +1396,7 @@ fn handle_register_region(msg: &Request<'_>, rt: &mut BlkRuntime, out: &mut Repl
 /// driver keeps `mem_cap` while the region stands.
 ///
 /// [`RegionTable`]: blk_server::RegionTable
-fn register_region(msg: &Request<'_>, mem_cap: u64, rt: &mut BlkRuntime)
--> Result<(u64, u64), u64>
+fn register_region(msg: &Asked<'_>, mem_cap: u64, rt: &mut BlkRuntime) -> Result<(u64, u64), u64>
 {
     // A whole-disk or registered partition badge, a retired one refused.
     let partition = msg.badge();
@@ -1509,21 +1545,15 @@ fn region_caps(
     ))
 }
 
-/// Run the transfer a `BLK_READ_REGION` (`dir` = [`io::IoDirection::Read`])
-/// or `BLK_WRITE_REGION` (`dir` = [`io::IoDirection::Write`]) request on a
-/// region cap names (README § Label 7: `BLK_READ_REGION`), and return the
-/// reply label.
+/// Run the `transfer` a `BLK_READ_REGION` or `BLK_WRITE_REGION` request on a
+/// region cap names ([contract](../../../../../shared/blk-server/README.md) § Label
+/// 7: `BLK_READ_REGION`), and return the reply label.
 ///
 /// `data[0]` is the LBA within the region's partition, `data[1]` the block
-/// count and `data[2]` the byte offset in the region; the run must lie within
-/// the partition and within the region ([`Region::span`]), and a read needs a
-/// region the device writes. The chain is programmed at the region's device
-/// address plus the offset, with no call to devmgr; a region devmgr has not
-/// mapped answers how it stands ([`Mapping::state`]), and while a system sleep
-/// holds the device any other is `REGION_PENDING`. A request the device
-/// loses quiesces it ([`quiesce_device`]); the region stays registered. A
-/// request slower than [`virtio_blk::SLOW_REQUEST`] is logged with its
-/// device time (README § Slow requests).
+/// count and `data[2]` the byte offset in the region. [`Grants::admit_transfer`]
+/// decides whether it is carried out; the chain is then programmed at the region's
+/// device address plus the offset, with no call to devmgr. A request the device
+/// loses quiesces it ([`quiesce_device`]); the region stays registered.
 ///
 /// A region whose kept Memory cap no longer answers `cap_info` is
 /// ended ([`Dma::end_region`]) and the request answered
@@ -1533,7 +1563,7 @@ fn region_caps(
 /// (docs/device-management.md § DMA-Safe Teardown), so the check is what
 /// ends such a region at its next transfer, rather than once its client
 /// unregisters it or dies.
-fn region_transfer(msg: &Request<'_>, rt: &mut BlkRuntime, dir: io::IoDirection) -> u64
+fn region_transfer(msg: &Asked<'_>, rt: &mut BlkRuntime, transfer: Transfer) -> u64
 {
     let Some(id) = RegionId::from_correlator(msg.identity())
     else
@@ -1557,80 +1587,44 @@ fn region_transfer(msg: &Request<'_>, rt: &mut BlkRuntime, dir: io::IoDirection)
         }
         return ipc::blk_errors::OUT_OF_BOUNDS;
     }
-    if !matches!(region.mapping, Mapping::At(_))
+    let words = [msg.word(0), msg.word(1), msg.word(2)];
+    let run = match rt
+        .grants
+        .admit_transfer(&region, transfer, words, &[rt.disk()])
     {
-        return region.mapping.state();
-    }
-    if rt.device_faulted
-    {
-        return ipc::blk_errors::DEVICE_FAULT;
-    }
-    if matches!(dir, io::IoDirection::Read) && !region.access.device_writes()
-    {
-        return ipc::blk_errors::INVALID_MEMORY_CAP;
-    }
-    let (lba, block_count, offset) = (msg.word(0), msg.word(1), msg.word(2));
-    let Some((data_addr, data_len)) = region.span(rt.geometry, offset, block_count)
-    else
-    {
-        return ipc::blk_errors::INVALID_MEMORY_CAP;
-    };
-    // The run's first LBA is below the capacity, so its sector fits.
-    let sector = resolve_run(region.partition, lba, block_count, rt).and_then(|absolute| {
-        virtio_blk::device_sector(rt.geometry, absolute).ok_or(ipc::blk_errors::OUT_OF_BOUNDS)
-    });
-    let sector = match sector
-    {
-        Ok(s) => s,
+        Ok(run) => run,
         Err(code) => return code,
     };
-    if rt.hold.held()
+    // The run's first LBA is below the capacity, so its sector fits.
+    let Some(sector) = virtio_blk::device_sector(rt.geometry, run.lba)
+    else
     {
-        return ipc::blk_errors::REGION_PENDING;
-    }
-    let transfer = Transfer {
-        dir,
+        return ipc::blk_errors::OUT_OF_BOUNDS;
+    };
+    let data = Data {
         sector,
-        block_count,
+        addr: run.mapped_at,
+        len: run.len,
+    };
+    let logged = Logged {
+        request: match transfer
+        {
+            Transfer::Read => Request::Read(data),
+            Transfer::Write { .. } => Request::Write(data),
+        },
+        block_count: msg.word(1),
         badge: msg.badge(),
     };
-    let submitted = Instant::now();
-    let mut device = io::Device {
-        vq: &mut *rt.vq,
-        transport: rt.transport,
-        queue_notify_off: rt.queue_notify_off,
-        completion: rt.completion,
-        relays: &rt.relays,
-    };
-    let (outcome, waits) = io::submit_and_wait(
-        rt.layout,
-        dir,
-        sector,
-        data_addr,
-        data_len,
-        &mut device,
-        |so_far| log_in_flight(&transfer, so_far),
-    );
-    let ended = Instant::now();
-    if outcome == IoOutcome::Lost
-    {
-        quiesce_device(rt);
-    }
-    let timing = RequestTiming {
-        device: ended.duration_since(submitted),
-        waits,
-    };
-    log_if_slow(&transfer, &timing);
-    outcome.outcome().reply_label()
+    serve_request(rt, &logged, run.durable.then_some(Request::Flush))
 }
 
-/// Handle a `BLK_UNREGISTER_REGION` request on a region cap (README § Label
+/// Handle a `BLK_UNREGISTER_REGION` request on a region cap (contract README § Label
 /// 9: `BLK_UNREGISTER_REGION`): take the region from the table, so no later
 /// request on it is served, and have the device's access to it withdrawn
 /// ([`Dma::end_region`]), which its client is told on the region's liveness cap
 /// once it is. Served after a lost request too, since the reset device reaches
 /// nothing. A badge naming no live region is answered `OUT_OF_BOUNDS`.
-fn handle_unregister_region(msg: &Request<'_>, rt: &mut BlkRuntime, out: &mut Reply)
+fn handle_unregister_region(msg: &Asked<'_>, rt: &mut BlkRuntime, out: &mut Reply)
 {
     let removed = RegionId::from_correlator(msg.identity())
         .and_then(|id| Some((id, rt.grants.remove_region(id)?)));
@@ -1645,11 +1639,11 @@ fn handle_unregister_region(msg: &Request<'_>, rt: &mut BlkRuntime, out: &mut Re
     });
 }
 
-/// Handle a `BLK_REGION_STATE` request on a region cap (README § Label 11:
+/// Handle a `BLK_REGION_STATE` request on a region cap (contract README § Label 11:
 /// `BLK_REGION_STATE`): how the region stands ([`Hold::state`]), or
 /// `OUT_OF_BOUNDS` for a badge naming no live region. A driver whose device is
 /// lost holds nothing back: a transfer says so.
-fn handle_region_state(msg: &Request<'_>, rt: &BlkRuntime, out: &mut Reply)
+fn handle_region_state(msg: &Asked<'_>, rt: &BlkRuntime, out: &mut Reply)
 {
     out.set_status(
         RegionId::from_correlator(msg.identity())
@@ -1668,14 +1662,14 @@ fn handle_region_state(msg: &Request<'_>, rt: &BlkRuntime, out: &mut Reply)
     );
 }
 
-/// Handle a `BLK_RETIRE_PARTITION` request on a grant cap (README § Label 10:
+/// Handle a `BLK_RETIRE_PARTITION` request on a grant cap (contract README § Label 10:
 /// `BLK_RETIRE_PARTITION`): retire the grant it names ([`Grants::retire`]),
 /// end every region registered through it as `BLK_UNREGISTER_REGION`
 /// would ([`Dma::end_region`]), and end its endpoint ([`end_grant`]), so no
 /// request of its holder is served, whenever it was sent, all before the
 /// reply. A retired grant's cap is answered `OUT_OF_BOUNDS`. Served after a
 /// lost request too, since the reset device reaches nothing.
-fn handle_retire_partition(msg: &Request<'_>, rt: &mut BlkRuntime, out: &mut Reply)
+fn handle_retire_partition(msg: &Asked<'_>, rt: &mut BlkRuntime, out: &mut Reply)
 {
     let dma = &rt.dma;
     let retired = rt.grants.retire(msg.identity(), |id, region, kept| {
@@ -2105,9 +2099,17 @@ fn main() -> !
     let negotiated = brought_up(device::negotiate(&transport, interrupt));
     let geometry = negotiated.geometry;
     std::os::seraph::log!(
-        "disk: blocks={} block_size={}",
+        "disk: blocks={} block_size={} flush={}",
         geometry.capacity,
-        byte_size::ByteSize(u64::from(geometry.block_size))
+        byte_size::ByteSize(u64::from(geometry.block_size)),
+        if negotiated.flushes()
+        {
+            "negotiated"
+        }
+        else
+        {
+            "not-offered"
+        }
     );
 
     // Set up virtqueue and data buffer.

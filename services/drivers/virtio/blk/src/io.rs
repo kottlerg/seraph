@@ -5,53 +5,23 @@
 
 //! Block I/O request submission and completion for the `VirtIO` block driver.
 //!
-//! Provides the descriptor chain layout for `VirtIO` block read and write
-//! requests (`VirtIO` 1.2 section 5.2.6) and a single submit/wait helper
-//! parameterised over direction.
+//! Submits one request ([`Request`]) at a time and waits for its completion.
 //!
 //! `IoLayout` owns the driver's permanent 1-page DMA buffer. The request header (offset 0, 16
-//! bytes) and status byte (offset 1024, 1 byte) live there permanently. The data segment,
-//! `count * block_size` bytes for a request of `count` logical blocks, lies in a region the client
+//! bytes) and status byte (offset 1024, 1 byte) live there permanently. The data segment of a
+//! transfer, `count * block_size` bytes for `count` logical blocks, lies in a region the client
 //! registered, which the driver mapped for the device once at registration; no Memory cap comes
-//! with a request. [`IoLayout::read_chain`] / [`IoLayout::write_chain`] parameterise the data
-//! segment's device address (the region's, at the transfer's offset) and length. Every address a
-//! chain carries is a device address devmgr returned for the frames (`virtio_core::dma`), never a
-//! physical one. The driver's own page never holds bulk data.
+//! with a request. Every address a chain carries is a device address devmgr returned for the frames
+//! (`virtio_core::dma`), never a physical one. The driver's own page never holds bulk data.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use virtio_blk::{COMPLETION_CHECK, IoOutcome, RELAY_GRACE_MS, STALLED_REQUEST, WaitTrace};
+use virtio_blk::{
+    COMPLETION_CHECK, IoOutcome, RELAY_GRACE_MS, Request, STALLED_REQUEST, WaitTrace,
+};
 use virtio_core::pci::PciTransport;
 use virtio_core::virtqueue::SplitVirtqueue;
-
-/// Block request type: read (`VirtIO` 1.2 section 5.2.6).
-const VIRTIO_BLK_T_IN: u32 = 0;
-/// Block request type: write (`VirtIO` 1.2 section 5.2.6).
-const VIRTIO_BLK_T_OUT: u32 = 1;
-
-/// Direction of a block I/O request.
-#[derive(Copy, Clone)]
-pub enum IoDirection
-{
-    /// Sector read: device DMAs data into the registered region.
-    Read,
-    /// Sector write: device DMAs data out of the registered region.
-    Write,
-}
-
-impl IoDirection
-{
-    /// The direction's name in a log line.
-    pub fn name(self) -> &'static str
-    {
-        match self
-        {
-            IoDirection::Read => "read",
-            IoDirection::Write => "write",
-        }
-    }
-}
 
 /// Block request header (`VirtIO` 1.2 section 5.2.6).
 #[repr(C)]
@@ -65,9 +35,8 @@ pub struct VirtioBlkReqHeader
 /// Device-address/virtual layout for the driver's permanent DMA page.
 ///
 /// Hosts the request header (offset 0, 16 bytes) and status byte (offset 1024, 1 byte). The data
-/// segment, `count * block_size` bytes for a request of `count` logical blocks, lies in a
-/// registered region and is supplied per-request (address and length) via
-/// [`read_chain`](IoLayout::read_chain) and [`write_chain`](IoLayout::write_chain).
+/// segment of a transfer lies in a registered region, and the [`Request`] carries its address and
+/// length.
 pub struct IoLayout
 {
     /// Virtual address of the mapped page.
@@ -102,49 +71,10 @@ impl IoLayout
         self.data_va as *mut VirtioBlkReqHeader
     }
 
-    /// Descriptor chain for a block read request whose data segment lands at
-    /// `data_addr` and is `data_len` bytes long (`data_len` must be a
-    /// non-zero multiple of the logical block size).
-    ///
-    /// Three-element chain: header (readable), data (writable, at the
-    /// data segment's device address), status (writable). The header and
-    /// status segments stay in the driver's own DMA page.
-    pub fn read_chain(&self, data_addr: u64, data_len: u32) -> [(u64, u32, bool); 3]
+    /// Prepare `request`: write its header and reset the status byte.
+    fn prepare(&self, request: Request)
     {
-        [
-            (self.data_addr, 16, false), // request header
-            (data_addr, data_len, true), // data buffer (device writes)
-            (self.status_addr, 1, true), // status byte (device writes)
-        ]
-    }
-
-    /// Descriptor chain for a block write request whose data segment is
-    /// sourced from `data_addr` and is `data_len` bytes long (`data_len`
-    /// must be a non-zero multiple of the logical block size).
-    ///
-    /// Mirror of [`Self::read_chain`] with the data segment's writable flag flipped: the device
-    /// reads from the registered region and writes only the completion status byte in the driver's
-    /// page.
-    pub fn write_chain(&self, data_addr: u64, data_len: u32) -> [(u64, u32, bool); 3]
-    {
-        [
-            (self.data_addr, 16, false),  // request header
-            (data_addr, data_len, false), // data buffer (device reads)
-            (self.status_addr, 1, true),  // status byte (device writes)
-        ]
-    }
-
-    /// Prepare a read or write request starting at `VirtIO` sector `sector`
-    /// (512-byte units, whatever the logical block size).
-    ///
-    /// Writes the block request header and resets the status byte.
-    pub fn prepare(&self, dir: IoDirection, sector: u64)
-    {
-        let req_type = match dir
-        {
-            IoDirection::Read => VIRTIO_BLK_T_IN,
-            IoDirection::Write => VIRTIO_BLK_T_OUT,
-        };
+        let (req_type, sector) = request.header();
         #[expect(
             clippy::multiple_unsafe_ops_per_block,
             reason = "every write is to a field of the request header at `header_va`, which \
@@ -178,11 +108,12 @@ impl IoLayout
 /// interrupts it) costs a re-poll, not part of the budget. A tuning value
 /// that bounds no capacity: it decides only when a lost request is given up
 /// on.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(50);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(50);
 
 // A request on the service endpoint waits behind one request of a partition
-// grant's holder at most, whatever the holders send, and a transfer lasts at
-// most this and the reset that follows a lost one. No request waits for devmgr
+// grant's holder at most, whatever the holders send, and a transfer, with the
+// flush that makes a write durable, or a flush alone lasts at most this and the
+// reset that follows a lost one. No request waits for devmgr
 // (README § Service order).
 const _: () = assert!(
     REQUEST_TIMEOUT.as_millis() + virtio_core::pci::RESET_TIMEOUT.as_millis()
@@ -243,25 +174,20 @@ pub struct Device<'a>
     pub relays: &'a Relays,
 }
 
-/// Submit a read or write request and wait for its completion via the
+/// Submit `request` and wait for its completion via the
 /// completion notification, returning how the request ended and the trace of
 /// its completion waits and used-ring checks.
 ///
 /// [`IoOutcome::Completed`] carries the status byte of the completion of the
 /// submitted chain. [`IoOutcome::NotQueued`] means the chain never reached
 /// the device. [`IoOutcome::Lost`] means no completion of the submitted chain
-/// arrived within [`REQUEST_TIMEOUT`], or the used ring published one the
+/// arrived within `bound`, or the used ring published one the
 /// virtqueue refused or one naming another chain: the request may still be
 /// in flight, and the caller must quiesce the device before it answers the
 /// request.
 ///
-/// `data_addr` is the device address of the data segment: the registered
-/// region's device address at the transfer's offset. `data_len` is `count * block_size`
-/// for `count` consecutive logical blocks starting at `VirtIO` sector
-/// `sector`; the device transfers the entire run in one descriptor chain.
-///
 /// Polls the used ring, then waits on the completion notification for at
-/// most [`COMPLETION_CHECK`] of what is left of [`REQUEST_TIMEOUT`]
+/// most [`COMPLETION_CHECK`] of what is left of `bound`
 /// ([`virtio_blk::completion_wait_ms`]), until the interrupt-service thread
 /// signals an interrupt (it has already read the ISR and acknowledged a wired
 /// line's delivery) or the wait ends, and polls again. The notification keeps
@@ -273,23 +199,16 @@ pub struct Device<'a>
 /// [`STALLED_REQUEST`], `stalled` is called once with the time so far.
 pub fn submit_and_wait(
     layout: &IoLayout,
-    dir: IoDirection,
-    sector: u64,
-    data_addr: u64,
-    data_len: u32,
+    request: Request,
+    bound: Duration,
     device: &mut Device<'_>,
     mut stalled: impl FnMut(Duration),
 ) -> (IoOutcome, WaitTrace)
 {
     let mut trace = WaitTrace::default();
-    layout.prepare(dir, sector);
-
-    let chain = match dir
-    {
-        IoDirection::Read => layout.read_chain(data_addr, data_len),
-        IoDirection::Write => layout.write_chain(data_addr, data_len),
-    };
-    let Some(head) = device.vq.add_chain(&chain)
+    layout.prepare(request);
+    let chain = request.chain(layout.data_addr, layout.status_addr);
+    let Some(head) = device.vq.add_chain(chain.segments())
     else
     {
         return (IoOutcome::NotQueued, trace);
@@ -329,7 +248,7 @@ pub fn submit_and_wait(
             reported = true;
             stalled(at);
         }
-        let Some(wait_ms) = virtio_blk::completion_wait_ms(REQUEST_TIMEOUT, COMPLETION_CHECK, at)
+        let Some(wait_ms) = virtio_blk::completion_wait_ms(bound, COMPLETION_CHECK, at)
         else
         {
             // No completion within the bound: the request may still be in

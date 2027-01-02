@@ -327,13 +327,14 @@ endpoint.
 the endpoint from then on.
 
 **Reply (error)**: `label = ipc::fs_errors::*`, and both caps deleted:
-`INVALID_ARGUMENT` for a zero key, a cap missing, or two caps that are
-not a receive side and an un-badged SEND on one endpoint
-(`SYS_ENDPOINT_BADGE` of the second through the first); `EXISTS` when
-the key names an endpoint the driver serves; `TOO_MANY_OPEN` when the
-driver serves its most per-session endpoints; `OUT_OF_MEMORY` when the
-wait set or its receive thread could not be made, or a wait set that holds a
-revoked receive side not replaced (§ Label 26).
+`INVALID_ARGUMENT` for a zero key, a cap missing, or two caps that are not a
+receive side and an un-badged SEND on one endpoint (`SYS_ENDPOINT_BADGE` of the
+second through the first); `EXISTS` when the key names an endpoint the driver
+serves; `TOO_MANY_OPEN` when the driver serves its most per-session endpoints,
+or cannot fund the capability slots the endpoint holds and keep those a read on
+the service endpoint takes; `OUT_OF_MEMORY` when the wait set or its receive
+thread could not be made, or a wait set that holds a revoked receive side not
+replaced (§ Label 26).
 
 ---
 
@@ -1080,10 +1081,11 @@ carried caps:
 - With `CREATE_OPEN`, the open's refusals as `FS_OPEN` lists them (`LIMIT`,
   `OUT_OF_MEMORY`, `INVALID_ARGUMENT`, `TOO_MANY_OPEN`, `IO_ERROR`), and
   `IO_ERROR` when the driver cannot mint the open cap.
-- `TOO_MANY_OPEN`: the driver's node table is full, or the client's endpoint
-  holds all the nodes it may. `OUT_OF_MEMORY`: the node table needs a new page
-  and memmgr refuses it for want of memory, as it does at `CRITICAL`, since the
-  driver charges the table to a sub-node of its own outside the system reserve
+- `TOO_MANY_OPEN`: the driver's node table is full or cannot fund the capability
+  slot of a new page, or the client's endpoint holds all the nodes it may.
+  `OUT_OF_MEMORY`: the node table needs a new page and memmgr refuses it for
+  want of memory, as it does at `CRITICAL`, since the driver charges the table
+  to a sub-node of its own outside the system reserve
   ([storage-layout.md](../fat/docs/storage-layout.md) § Components).
 - With `CREATE_OPEN_EXISTING`, when the directory holds an entry of that
   name: `PERMISSION_DENIED` (the badge lacks `LOOKUP`), `IS_A_DIRECTORY` (the

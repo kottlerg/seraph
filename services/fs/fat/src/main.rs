@@ -138,7 +138,7 @@ use alloc::{FatError, allocate_cluster, release_added};
 use backend::{FatfsBackend, NodeTable};
 use bpb::{FatState, MAX_SECTOR_SIZE};
 use cache::PageCache;
-use charge::ChargedPages;
+use charge::{ChargedPages, SESSION_REQUEST_SLOTS};
 use dir::{
     DeviceSlotState, DirEntryLocation, NewEntryKind, RemovedEntry, directory_is_empty,
     find_in_directory, free_entry_data, insert_entry, remove_entry, update_entry_metadata,
@@ -277,13 +277,13 @@ fn main() -> !
         std::os::seraph::log!(error: "the reaper thread was refused");
         setup_failed();
     };
-    let nodes = NodeTable::new(ChargedPages::new(window(), charge_node), ram_pages);
+    let nodes = NodeTable::new(ChargedPages::new(window(), charge_node, cache), ram_pages);
     // A page a session keeps between reads goes back under memory pressure
     // ([`release_under_pressure`]).
     let opens = Mutex::new(
         Opens::new(
             Held::new(window(), ends),
-            ChargedPages::new(window(), charge_node),
+            ChargedPages::new(window(), charge_node, cache),
         )
         .keeping(),
     );
@@ -1301,7 +1301,8 @@ fn handle_session_endpoint(
     reply.set_status(code);
 }
 
-/// Serve `added` under `key`: take it a slot ([`Endpoints::add`]), never one
+/// Serve `added` under `key`: fund the capability slots it holds, leaving those
+/// a service's restart needs; take it a slot ([`Endpoints::add`]), never one
 /// whose last endpoint's node holds are still to be dropped, and one whose tag
 /// still counts sessions or slots only when every other is taken; make
 /// its slot's wait set and receive thread when the set has none yet, and
@@ -1331,6 +1332,15 @@ fn add_session_endpoint(
     if syscall::endpoint_badge(receive, send) != Ok(0)
     {
         return refuse(ipc::fs_errors::INVALID_ARGUMENT);
+    }
+    // The endpoint holds both caps for its life, and its set's wait set and
+    // thread theirs for the driver's. No request of the session has to come for
+    // vfsd to add it, so they are funded here.
+    if !sh
+        .cache
+        .fund_run_time_headroom(startup_info().self_cspace, SESSION_REQUEST_SLOTS)
+    {
+        return refuse(ipc::fs_errors::TOO_MANY_OPEN);
     }
     let tally = sh
         .opens

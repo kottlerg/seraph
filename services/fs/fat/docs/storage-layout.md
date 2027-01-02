@@ -90,19 +90,20 @@ each mutation in [crash-safety.md](crash-safety.md).
   an open's record or records a session's caps, each `FS_OPEN` and each `FS_SESSION` tops the
   `CSpace` up so the same funding stays free, less the slot pages and the device buffers' caps the
   cache already holds, so the sessions' caps grow it rather than starve reads, and each
-  `FS_READ_MEMORY` does before it takes the page it lends. The init funding is charged to the
-  driver's own node and every top-up to its store node (below); a request on the service endpoint
-  whose top-up memmgr refuses is served while the slots one request takes are free, one on a
-  per-session endpoint while `SESSION_REQUEST_SLOTS` are (Store node, below), and each is refused
-  `TOO_MANY_OPEN` once they are not. Write-through: a write puts its bytes in the cached page before
-  the on-disk write, and every sector of the run is put back when the write fails. `reload_sector`
-  reads one sector from the device past the cache and refreshes the cached copy; a failed
-  `FS_REMOVE` or `FS_RENAME` whose 8.3 slot write failed uses it to learn whether that slot was
-  deleted. No capability to a cache page leaves the driver, since a page holds sectors as the disk
-  lays them out: another file's, a directory's, or what a freed file left. A read copies the file's
-  bytes out, into its reply or into the page it lends ([fs-driver-protocol.md § Label
-  7](../../docs/fs-driver-protocol.md#label-7-fs_read_memory)), so no client holds a slot, and a
-  miss may refill any slot no request is inside.
+  `FS_READ_MEMORY` does before it takes the page it lends. A per-session endpoint's add does before
+  it keeps the endpoint's two caps, and so does each page a table of the store node takes (below),
+  for its grant's slot. The init funding is charged to the driver's own node and every top-up to its
+  store node (below); a request on the service endpoint whose top-up memmgr refuses is served while
+  the slots one request takes are free, one on a per-session endpoint while `SESSION_REQUEST_SLOTS`
+  are (Store node, below), and each is refused `TOO_MANY_OPEN` once they are not. Write-through: a
+  write puts its bytes in the cached page before the on-disk write, and every sector of the run is
+  put back when the write fails. `reload_sector` reads one sector from the device past the cache and
+  refreshes the cached copy; a failed `FS_REMOVE` or `FS_RENAME` whose 8.3 slot write failed uses it
+  to learn whether that slot was deleted. No capability to a cache page leaves the driver, since a
+  page holds sectors as the disk lays them out: another file's, a directory's, or what a freed file
+  left. A read copies the file's bytes out, into its reply or into the page it lends
+  ([fs-driver-protocol.md § Label 7](../../docs/fs-driver-protocol.md#label-7-fs_read_memory)), so
+  no client holds a slot, and a miss may refill any slot no request is inside.
 * **Store node** (`src/charge.rs`): at start the driver makes a sub-node of its own node, with no
   max and without `SUB_NODE_RESERVE` (`CREATE_SUB_NODE`), and takes every page of the stores that
   grow with what clients do as a one-page grant charged to it (`REQUEST_CHARGE_NODE`): the cache's
@@ -114,14 +115,14 @@ each mutation in [crash-safety.md](crash-safety.md).
   walk, create or rename that needs a new page of the node table fails (`OutOfResources`,
   `OUT_OF_MEMORY`), a refused index page lengthens the index's chains, and a session, an open or a
   lent page is served on the service endpoint while the `CSpace` still has the slots one request
-  takes (`REQUEST_SLOTS`, 8), and on a per-session endpoint while it has those and the slots a
-  service's restart reads its binary with (`SESSION_REQUEST_SLOTS`, 36), and refused `TOO_MANY_OPEN`
-  once it has not, as is the first session, whose index's first page is refused. A max met on the
-  driver's own node refuses these pages as `CRITICAL` does. What is charged here is answered, on the
-  requests a read makes (`FS_SESSION`, `FS_OPEN`, `FS_READ_MEMORY`), as a bound of the driver
-  (`TOO_MANY_OPEN`) or a cache with no page (`IO_ERROR`), never `OUT_OF_MEMORY`, so a reserve
-  service's read never sees `OUT_OF_MEMORY` from outside the reserve; a change that charges a read's
-  memory here keeps that. A driver refused its store node exits at start
+  takes (`REQUEST_SLOTS`, 8), and on a per-session endpoint, as the add of one, while it has those
+  and the slots a service's restart reads its binary with (`SESSION_REQUEST_SLOTS`, 36), and refused
+  `TOO_MANY_OPEN` once it has not, as is the first session, whose index's first page is refused. A
+  max met on the driver's own node refuses these pages as `CRITICAL` does. What is charged here is
+  answered, on the requests a read makes (`FS_SESSION`, `FS_OPEN`, `FS_READ_MEMORY`), as a bound of
+  the driver (`TOO_MANY_OPEN`) or a cache with no page (`IO_ERROR`), never `OUT_OF_MEMORY`, so a
+  reserve service's read never sees `OUT_OF_MEMORY` from outside the reserve; a change that charges
+  a read's memory here keeps that. A driver refused its store node exits at start
   ([services/memmgr/docs/memory-pool.md](../../../memmgr/docs/memory-pool.md) § Distribution policy,
   **System reserve** and **Server-side charges**).
 * **NodeTable** (`src/backend.rs`): dedupes by on-disk slot

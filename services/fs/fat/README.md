@@ -113,7 +113,7 @@ with the endpoint, which vfsd ends at the session's end.
 
 | Bound | Value | Refusal |
 |---|---|---|
-| Per-session endpoints | 1024 (`MAX_SESSION_ENDPOINTS`, vfsd's session bound) | `TOO_MANY_OPEN` |
+| Per-session endpoints | 1024 (`MAX_SESSION_ENDPOINTS`, vfsd's session bound) | `TOO_MANY_OPEN`, as when memory is critical and one more would take capability slots kept for a service's restart (`SESSION_REQUEST_SLOTS`) |
 | Endpoints per wait set and receive thread | 64 (`ENDPOINTS_PER_SET`) | — |
 | Receive threads for per-session endpoints | 16 (`MAX_ENDPOINT_SETS`), each made with its set at the set's first endpoint and kept | `OUT_OF_MEMORY` when one cannot be made, or a stray set not replaced |
 

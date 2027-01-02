@@ -539,9 +539,10 @@ The form of a write is told by the type and the length of the record:
   each. The block's logical size is the file's block size, and the block's place in the file is
   `lr_offset` rounded down to a multiple of it.
 - The pointer of an indirect record is an ordinary data block pointer, with the compression,
-  checksum and copies of the dataset, and a birth equal to the txg in which the data was written. It
-  can be a hole when the data is all zeros, and can be embedded
-  ([block-pointers.md](block-pointers.md)).
+  checksum and copies of the dataset. Its birth is the record's `lrc_txg`, or a later txg when that
+  one was already syncing as the block was written for the log. The pointer can be a hole when the
+  data is all zeros, and then has the block's LSIZE set
+  ([block-pointers.md](block-pointers.md) § Holes), and it can be embedded.
 - A record does not show whether its inline data was copied at the time of the write or read from
   the file when the log was written.
 
@@ -782,9 +783,10 @@ For each head dataset:
   the claim, blocks behind the claimed part can become readable. They were never allocated and MUST
   NOT be replayed or freed.
 - Claimed blocks can have a birth above the claim txg, since the crashed system ran ahead of its
-  last commit by up to three txgs. After the claim, the import lets txgs commit up to the highest
-  birth among the claimed blocks before it goes on. Otherwise a block pointer would be from the
-  future of the pool, and a checker refuses such a pointer.
+  last commit. Three txgs can be in progress at once, but a pool whose commits had stopped can hold
+  births far above that, and an import sets no limit. After the claim, the import lets txgs commit
+  up to the highest birth among the claimed blocks before it goes on. Otherwise a block pointer
+  would be from the future of the pool, and a checker refuses such a pointer.
 
 Source: OpenZFS `module/zfs/zil.c`, `module/zfs/spa.c`, `module/zfs/spa_misc.c`, `module/zfs/zio.c`,
 `module/zfs/metaslab.c`.

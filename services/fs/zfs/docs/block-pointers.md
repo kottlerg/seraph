@@ -213,6 +213,7 @@ pointer that is not embedded and whose first DVA is entirely zero.
 |---|---|
 | Hole without a birth | All 128 bytes are zero |
 | Hole with a birth | LSIZE, type and level in `blk_prop`, and the logical birth; everything else is zero, the byte-order bit included |
+| Hole in an intent-log record | LSIZE in `blk_prop`, everything else is zero. Only `lr_blkptr` of an indirect write has it, when the block's hole has no birth ([intent-log.md](intent-log.md) § Write Records) |
 
 - A reader returns zeros for the whole range below the hole. The size comes from the dnode
   ([dmu.md](dmu.md) § The Dnode): the LSIZE field of an all-zero hole decodes as 512 bytes and means

@@ -651,6 +651,11 @@ Space against blocks:
    queued for freeing: in the objects that the directory entries `sync_bplist`, `free_bpobj` and
    `bptree_obj` name, and in deleted livelists ([dsl.md](dsl.md)). Blocks that a dataset's deadlist
    names are still referred to by a snapshot and are counted there.
+   With `fast_dedup` there is one more kind: a deduplicated block whose last reference is gone stays
+   allocated while its entry, with a reference count of 0, waits in a log of its table. Only a
+   checker that reads those logs can tell it from leaked space. One that does not MUST NOT report a
+   leak as certain, or free the space, in a pool that has a directory key starting with `DDT-`
+   ([dsl.md](dsl.md) § The Object Directory).
 4. Runs of a checkpoint map are allocated in the metaslab maps, lie within one metaslab each, and
    are left out of item 1.
 5. The sum of the allocated sizes of item 3 equals the sum of `smp_alloc` over all metaslab maps

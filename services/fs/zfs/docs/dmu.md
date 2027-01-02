@@ -664,7 +664,7 @@ For a dnode of a type other than 0:
 | `dn_nlevels` is 1 to 12 | It bounds the descent |
 | `dn_nblkptr` is 1 to 3 | It places the bonus buffer |
 | 64 + 128 * `dn_nblkptr`, plus 128 with a spill pointer, plus `dn_bonuslen`, is at most 512 * (`dn_extra_slots` + 1) | The parts of the tail would overlap |
-| `dn_datablkszsec` is 1 to 32,768, and at most 256 without `large_blocks` | It is a divisor and a buffer size |
+| `dn_datablkszsec` is 1 to 32,768, and at most 256 unless the pool has `large_blocks` enabled. The dataset's own entry for the feature is no test: it comes with the first such block that is written | It is a divisor and a buffer size |
 | The data block size is a power of two when `dn_maxblkid` is above 0 | The block arithmetic assumes it |
 | `dn_maxblkid` is less than `dn_nblkptr` << (E * (`dn_nlevels` - 1)), computed without overflow | Blocks would be unreachable |
 

@@ -44,9 +44,9 @@ Keys that belong to later slices:
 |---|---|---|
 | `spares` | Object number of a packed nvlist | The hot spares, an nvlist array under the nvlist key `spares` |
 | `l2cache` | Object number of a packed nvlist | The cache devices, an nvlist array under the nvlist key `l2cache` |
-| `DDT-` *checksum* `-` *type* `-` *class* | Object number of a ZAP of type 42 | One deduplication table. An example is `DDT-sha256-zap-duplicate` |
+| `DDT-` *checksum* `-` *type* `-` *class* | Object number of a ZAP of type 42 | One deduplication table. An example is `DDT-sha256-zap-duplicate`. With `fast_dedup` the key is in the directory of its checksum, not in this one |
 | `DDT-statistics` | Object number of a ZAP of type 43 | Statistics of the deduplication tables |
-| `DDT-` *checksum* | Object number of a ZAP | The directory of one checksum's tables and logs, with `fast_dedup` |
+| `DDT-` *checksum* | Object number of a ZAP of type 0xC4 | The directory of one checksum's tables and logs, with `fast_dedup`. Its keys are those of the tables, `DDT-log-` *checksum* `-0` and `-1` with the object numbers of two logs of type 0xC3, and `version` and `flags`, whose values are plain numbers and name no object |
 | `com.delphix:deleted_clones` | Object number of a ZAP of type 0xC4 | Livelists of destroyed clones whose blocks are still to be freed (§ Livelists) |
 | `com.delphix:removing` | 7 integers of 8 bytes | Progress of a device removal |
 | `com.delphix:obsolete_bpobj` | Object number of a bpobj | Blocks on a removed vdev that are no longer referenced |

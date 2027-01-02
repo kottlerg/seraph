@@ -931,11 +931,12 @@ jobs:
     # change can affect, listing its harnesses and proving none, so a change
     # that breaks a crate's proof build is found before it merges
     # (docs/conventions.md § CI Gating). Not on a push to master, whose
-    # kani-fuzz.yml run builds the crates it proves. Nothing of Kani is
-    # cached: its install and setup take about 10 s. It runs beside the cells,
-    # which take longer, so it adds nothing to the run's length;
-    # docs/testing.md § Bounded verification (Proof builds) gives its time.
-    # The timeout is a backstop.
+    # kani-fuzz.yml run builds the crates it proves. The cargo cache
+    # restores the kani-verifier binaries; what `cargo kani setup` downloads
+    # takes about 10 s and is not cached. It runs beside the cells, which take
+    # longer, so it adds nothing to the run's length; docs/testing.md
+    # § Bounded verification (Proof builds) gives its time. The timeout is a
+    # backstop.
     needs: select
     if: ${{ github.event_name != 'push' && needs.select.outputs.kani-build-owed == 'true' }}
     runs-on: ubuntu-latest

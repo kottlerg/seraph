@@ -374,17 +374,23 @@ partitions granted, and a filesystem driver's transfers go to the block driver w
 less-trusted client of the block driver.
 
 Less-trusted to such a driver is every process but the fatal services: each holder of a capability
-on its endpoints, and logd, which takes its log messages. Its device is less-trusted as well: what
-the device writes into memory, and what its registers read.
+on its endpoints, logd, which takes its log messages, and, for a stacked block service, the block
+server below it. The device of a driver that holds one is less-trusted as well: what the device
+writes into memory, and what its registers read.
 
 1. **Decoders.** Rule 1 binds the decoder of each request the driver serves, of what the request's
    words and capabilities name (a region, a run of blocks, a partition's range, lent memory), of
    each value it takes from the device, and of each reply it takes.
 2. **Waits.** Rule 2 binds every request to the device, every wait for one of its registers to
-   change, a reset's among them, every log message, and any call or wait on a client. A request
-   whose wait expired can still reach the memory it named, so the driver ends the device's access
-   before it answers the request with an error, and when it cannot, it ends itself without
-   answering. A driver that has reset its device so may answer every later transfer with an error.
+   change, a reset's among them, every log message, and any call or wait on a client. For a stacked
+   block service it binds every request to the block server below, and every wait for that server to
+   make a region ready. A request whose wait expired can still reach the memory it named. A driver
+   that holds the device therefore ends the device's access before it answers the request with an
+   error, and when it cannot, it ends itself without answering. A driver that has reset its device
+   so may answer every later transfer with an error. A stacked block service holds no device to
+   reset: it goes on to its other requests, uses that memory for nothing else, and answers the
+   expired request with an error only once the transfer can no longer reach the memory. Until then
+   the root filesystem's driver is not held, since rule 2 bounds its own wait for the answer.
 3. **Per-client resources.** Rule 3 binds what the driver holds for a client's partition grants and
    registered regions: their records, their capability slots, the kernel objects made for them, and
    the device's mappings. It binds the driver's turns too, since a client whose waiting requests are

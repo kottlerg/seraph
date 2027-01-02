@@ -1494,8 +1494,9 @@ describes the remapping units truly.
   count of regions; the partition grants a holder registers have a total and no count against it;
   and the service endpoint, which its requests reach, is served before every grant's (`next_turn`),
   so a holder that keeps a request waiting there stops every transfer of the grants, the root
-  filesystem's among them. vfsd, a fatal service, is the one holder a shipped definition makes; a
-  service seeded `devmgr.class.block`, as svctest is, is a less-trusted one
+  filesystem's among them. vfsd, a fatal service, is the one holder in a shipped system, where no
+  service definition seeds `devmgr.class.block`; a service seeded it, as svctest is, is a
+  less-trusted one
   ([#2901](https://github.com/kottlerg/seraph/issues/2901)).
 
 ---

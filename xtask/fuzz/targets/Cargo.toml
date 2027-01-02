@@ -21,6 +21,7 @@ bin = [
     { name = "driver-binding", path = "src/bin/driver-binding.rs", test = false },
     { name = "elf", path = "src/bin/elf.rs", test = false },
     { name = "fat", path = "src/bin/fat.rs", test = false },
+    { name = "fat-volume", path = "src/bin/fat-volume.rs", test = false },
     { name = "firmware-tables", path = "src/bin/firmware-tables.rs", test = false },
     { name = "gpt", path = "src/bin/gpt.rs", test = false },
     { name = "hwrng-protocol", path = "src/bin/hwrng-protocol.rs", test = false },

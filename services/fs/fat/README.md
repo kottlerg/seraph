@@ -11,10 +11,11 @@ fat/
 ├── Cargo.toml
 ├── README.md
 ├── fat-parse/                  # `fatfs-parse`: BPB/dir decoders, slot scans, cluster bounds,
-│                               #   FAT entries, file positions, name encoding, LFN slots
-│                               #   and tails, node slab, cache bounds and victim pick, page
-│                               #   index, a file write's sector runs, the read-only directory
-│                               #   walk; the decoders' property, fuzz seeds and proofs
+│                               #   FAT entries, FSInfo hints, file positions, name encoding,
+│                               #   LFN slots and tails, node slab, cache bounds and victim
+│                               #   pick, page index, a file write's sector runs, the read-only
+│                               #   directory walks; the decoders' properties, fuzz seeds and
+│                               #   proofs
 ├── docs/
 │   ├── crash-safety.md         # Per-op write ordering and post-crash visible states
 │   └── storage-layout.md       # Allocator, directory mutation, page cache, NodeTable, sessions

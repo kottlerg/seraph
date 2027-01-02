@@ -22,8 +22,9 @@
 //! and never freed by this module.
 
 use fat_parse::file_write::Added;
+use fat_parse::fsinfo::{FsInfo, FsInfoError, parse_fsinfo, write_fsinfo};
 
-use crate::bpb::{FatState, FatType, MAX_SECTOR_SIZE, sector_buffer};
+use crate::bpb::{FatState, FatType, sector_buffer};
 use crate::cache::PageCache;
 use crate::fat::chain_next;
 
@@ -55,11 +56,6 @@ const fn bad_value(fat_type: FatType) -> u32
         FatType::Fat32 => 0x0FFF_FFF7,
     }
 }
-
-/// `FSInfo` sector signatures per Microsoft FAT32 specification §6.
-const FSI_LEAD_SIG: u32 = 0x4161_5252;
-const FSI_STRUCT_SIG: u32 = 0x6141_7272;
-const FSI_TRAIL_SIG: u32 = 0xAA55_0000;
 
 /// Read the FAT entry of data cluster `cluster` (resolved to a 32-bit
 /// cluster number for FAT16, masked to 28 bits for FAT32) through the
@@ -453,29 +449,35 @@ pub fn load_fsinfo(state: &mut FatState, cache: &PageCache, ipc_buf: *mut u64)
         state.fsinfo_sector = u32::MAX;
         return;
     }
-    // The sector, at least 512 bytes, as the array the constant offsets index.
-    let buf: &[u8; MAX_SECTOR_SIZE] = &buf;
-    let lead = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    let structsig = u32::from_le_bytes([buf[484], buf[485], buf[486], buf[487]]);
-    let trail = u32::from_le_bytes([buf[508], buf[509], buf[510], buf[511]]);
-    if lead != FSI_LEAD_SIG || structsig != FSI_STRUCT_SIG || trail != FSI_TRAIL_SIG
+    match parse_fsinfo(state.sector(&buf), state.total_clusters)
     {
-        std::os::seraph::log!(
-            warn: "FSInfo: signature mismatch, lead={lead:#x} struct={structsig:#x} \
+        Ok(info) =>
+        {
+            state.free_count_hint = info.free_clusters.unwrap_or(u32::MAX);
+            state.next_free_hint = info.next_free.unwrap_or(u32::MAX);
+        }
+        Err(error) =>
+        {
+            log_not_fsinfo(error);
+            state.fsinfo_sector = u32::MAX;
+        }
+    }
+}
+
+/// Log why the sector the volume names as its `FSInfo` sector is none.
+fn log_not_fsinfo(error: FsInfoError)
+{
+    match error
+    {
+        FsInfoError::BadSignature {
+            lead,
+            structure,
+            trail,
+        } => std::os::seraph::log!(
+            warn: "FSInfo: signature mismatch, lead={lead:#x} struct={structure:#x} \
              trail={trail:#x}; hints ignored"
-        );
-        state.fsinfo_sector = u32::MAX;
-        return;
-    }
-    let free = u32::from_le_bytes([buf[488], buf[489], buf[490], buf[491]]);
-    let nxt = u32::from_le_bytes([buf[492], buf[493], buf[494], buf[495]]);
-    if free != u32::MAX
-    {
-        state.free_count_hint = free;
-    }
-    if state.is_data_cluster(nxt)
-    {
-        state.next_free_hint = nxt;
+        ),
+        FsInfoError::Short => std::os::seraph::log!(warn: "FSInfo: short sector; hints ignored"),
     }
 }
 
@@ -499,10 +501,17 @@ pub fn flush_fsinfo(state: &mut FatState, cache: &PageCache, ipc_buf: *mut u64)
         std::os::seraph::log!(warn: "FSInfo flush: sector read failed");
         return;
     }
-    // The sector, at least 512 bytes, as the array the constant offsets index.
-    let fsinfo: &mut [u8; MAX_SECTOR_SIZE] = &mut buf;
-    fsinfo[488..492].copy_from_slice(&state.free_count_hint.to_le_bytes());
-    fsinfo[492..496].copy_from_slice(&state.next_free_hint.to_le_bytes());
+    let known = |hint: u32| (hint != u32::MAX).then_some(hint);
+    let info = FsInfo {
+        free_clusters: known(state.free_count_hint),
+        next_free: known(state.next_free_hint),
+    };
+    if let Err(error) = write_fsinfo(state.sector_mut(&mut buf), &info)
+    {
+        log_not_fsinfo(error);
+        state.fsinfo_sector = u32::MAX;
+        return;
+    }
     if cache
         .write_sector(u64::from(state.fsinfo_sector), &*buf, ipc_buf)
         .is_err()

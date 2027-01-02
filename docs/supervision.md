@@ -535,7 +535,7 @@ Each item below is specified above or in the document it names, and is not yet i
 - The enumeration of USB devices runs in a restartable process, and devmgr parses no USB
   descriptor: #1985.
 - `fatfs` meets the four rules in full, where [Threat Model § Disk
-  Images](threat-model.md#disk-images) lists a gap: #2880, #2881 and #2882.
+  Images](threat-model.md#disk-images) lists a gap: #2880 and #2881.
 - A driver other than `fatfs` serves the root: #884 and #2012.
 
 ---

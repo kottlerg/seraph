@@ -131,6 +131,15 @@ enum Filled
     OwnersLost,
 }
 
+/// Log that an open of the session in `slot` has done `step`. Each call of an
+/// open to another server waits with no bound, so a line follows each: the last
+/// line of an open that stops names the call that never returned.
+#[inline(never)]
+fn log_step(slot: usize, step: &str)
+{
+    std::os::seraph::log!("session {slot}: {step}");
+}
+
 impl Sessiond
 {
     // ── Interfaces ───────────────────────────────────────────────────────
@@ -1041,7 +1050,7 @@ impl Sessiond
             self.release_session(slot);
             return Err(Unmade::Failed(code));
         }
-        if let Err((why, code)) = self.connect_leader(key, record, &made)
+        if let Err((why, code)) = self.connect_leader((key, slot), record, &made)
         {
             self.end_session(key, why);
             self.release_session(slot);
@@ -1055,18 +1064,19 @@ impl Sessiond
         Ok(())
     }
 
-    /// Connect the leader of the session `key`, of the profile `record`,
+    /// Connect the leader of the session `key`, in `slot`, of the profile `record`,
     /// made as `made` holds: observe it, and hand the view service an
     /// installer over it, with which it installs the views of the leader's
     /// children. Why it failed, as the session's end states it, and the code
     /// its create carries otherwise.
     fn connect_leader(
         &self,
-        key: u64,
+        (key, slot): (u64, usize),
         record: &crate::profiles::Record,
         made: &Session,
     ) -> Result<(), (&'static str, u64)>
     {
+        log_step(slot, "its leader is made and its tree configured");
         self.watch(key, made.handle)
             .map_err(|_| ("its leader could not be observed", 0))?;
         crate::view::adopt_leader(
@@ -1075,7 +1085,9 @@ impl Sessiond
             made.handle,
             &record.name,
         )
-        .map_err(|code| ("its view service did not adopt its leader", code))
+        .map_err(|code| ("its view service did not adopt its leader", code))?;
+        log_step(slot, "its leader is observed and adopted");
+        Ok(())
     }
 
     /// Open the session `key`'s vfsd endpoint on its services node and,
@@ -1179,6 +1191,7 @@ impl Sessiond
         relay: u64,
     ) -> Result<Session, Unmade>
     {
+        log_step(slot, "its vfsd endpoint is open");
         match self.logd.open(
             class,
             record.owner.to_bytes(),
@@ -1247,6 +1260,7 @@ impl Sessiond
         relay: u64,
     ) -> Result<Session, Unmade>
     {
+        log_step(slot, "its log endpoint is open");
         // A session whose profile excludes the machine scope reads nothing
         // of the statement: no set, and no machine set in its view.
         let statement = if record.trust.machine
@@ -1264,6 +1278,7 @@ impl Sessiond
         let made = Session { tree, ..*opened };
         let machine = statement.as_ref().filter(|_| tree != 0);
         let view = self.open_view(key, slot, record, &made, relay, machine)?;
+        log_step(slot, "its view service serves its view");
         Ok(Session { view, ..made })
     }
 

@@ -380,8 +380,10 @@ every holder of one name shares one count, and the holders of two names never do
   memory is short; a replacement that finds a registered queue revoked ends that interface, as the
   queue's post would.
 - **Logging.** sessiond starts its log sender first, so none of its threads waits on logd to log a
-  line; `END_SESSIONS` gives the sender `SHUTDOWN_LOG_MS` to send what it holds before it
-  answers.
+  line. An open logs each step it has done of a session's making, under the session's slot, since
+  the calls those steps make to other servers have no bound: after the last line of an open that
+  stopped comes the call that did not return. `END_SESSIONS` gives the sender `SHUTDOWN_LOG_MS` to
+  send what it holds before it answers.
 - **Receive failures.** Every thread that receives, on the wait set or on an endpoint, takes a
   failed receive through `ipc::recv_guard::RecvGuard`, which logs it, backs off, and ends sessiond
   when the failures persist

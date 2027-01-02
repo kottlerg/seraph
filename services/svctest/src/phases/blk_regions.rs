@@ -25,9 +25,10 @@
 //!   an unknown flag is refused and writes nothing ([`durable_writes`]);
 //! - a grant registered read-only serves reads, and refuses a write, a durable
 //!   one and a flush, beside a read-write grant of the same blocks that serves
-//!   all three ([`read_only_grant`]);
-//! - `BLK_GET_DISK` names the driver's one disk and refuses a second
-//!   ([`disks_of_the_driver`]);
+//!   all three; once it is retired a flush on its cap is refused `OUT_OF_BOUNDS`
+//!   until the cap is revoked ([`read_only_grant`]);
+//! - `BLK_GET_DISK` names the driver's one disk and refuses a second, and the gate
+//!   refuses a `REGISTER_PARTITION` with no access word ([`disks_of_the_driver`]);
 //! - a region cap names its own region alone: each region's write takes that
 //!   region's contents to disk, and each region's read lands in that region;
 //! - a fifth region on the partition is refused `REGION_LIMIT`;
@@ -1031,6 +1032,23 @@ fn read_only_grant(a: &Region, disk: u64, partition: u64, per_page: u64)
     );
     region.unregister("a read-only grant's region");
     end_scratch(&scratch, "the retire of a read-only grant");
+    // The driver's reaper revokes the cap of a retired grant; until it has, the
+    // badge is answered as one that names no grant.
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let retired = unsafe { ipc::ipc_call(scratch.cap, &flush, current_ipc_buf()) };
+    match retired
+    {
+        Ok(reply) => assert_eq!(
+            reply.label,
+            blk_errors::OUT_OF_BOUNDS,
+            "blk_regions: BLK_FLUSH on a retired grant"
+        ),
+        Err(e) => assert!(
+            gone(scratch.cap),
+            "blk_regions: BLK_FLUSH on a retired grant failed with its cap held ({e})"
+        ),
+    }
+    await_gone(&[scratch.cap], "a retired grant's partition cap");
 
     for access in [0, 2, 4]
     {
@@ -1050,7 +1068,8 @@ fn read_only_grant(a: &Region, disk: u64, partition: u64, per_page: u64)
 
 /// virtio-blk serves one disk: `BLK_GET_DISK` on its whole-disk cap `disk` names
 /// it, at no sub-location and with no second capability, and refuses the next
-/// number; a partition cap, which carries no mount right, asks for none.
+/// number; a partition cap, which carries no mount right, asks for none. Its gate
+/// refuses a `REGISTER_PARTITION` that names no access.
 fn disks_of_the_driver(disk: u64, partition: u64)
 {
     let ask = |number| {
@@ -1073,13 +1092,16 @@ fn disks_of_the_driver(disk: u64, partition: u64)
             "blk_regions: BLK_GET_DISK of disk {number}"
         );
     }
-    GateCheck {
+    let gate = |send, server| GateCheck {
         table: &blk_labels::TABLE,
-        send: partition,
-        server: "virtio-blk, on a partition cap",
+        send,
+        server,
         phase: "blk_regions",
-    }
-    .refuses_missing_right(blk_labels::BLK_GET_DISK);
+    };
+    gate(partition, "virtio-blk, on a partition cap")
+        .refuses_missing_right(blk_labels::BLK_GET_DISK);
+    gate(disk, "virtio-blk, on its whole-disk cap")
+        .refuses_too_few_words(blk_labels::REGISTER_PARTITION);
 }
 
 /// Register region b and a region the device only reads, beside `a`, and
